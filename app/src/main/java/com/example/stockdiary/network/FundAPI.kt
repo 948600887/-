@@ -821,7 +821,10 @@ object FundAPI {
                         return@withContext null
                     }
 
-                    val body = it.body?.string()
+                    // 限量读：legacy 净值单份就有 0.5~2MB，而 chunked 传输没有
+                    // Content-Length，[ResponseSizeGuard] 的快拒拦不住 —— 这里按字节封顶，
+                    // 超限等同于「响应异常」（走下面的过短/失败分支），不当成正常净值。
+                    val body = ResponseBodyLimits.readTextLimited(it.body)
                     if (body == null || body.length < 100) {
                         // 200 但响应过短：通常是反爬/网关拦截，归为源级响应异常
                         legacyStats.recordSourceFailure(roundId, "响应过短")

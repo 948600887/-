@@ -157,18 +157,63 @@ abstract class StockDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * 列是否已存在。
+         *
+         * 为什么需要：`ALTER TABLE ... ADD COLUMN` 在列已存在时抛 `duplicate column name`，
+         * 而迁移链没有 fallback（刻意不开 `fallbackToDestructiveMigration`）—— 老用户升级
+         * 会直接开不了 App。5~15.json 已永久缺失，无法静态证明这些列在 v7/v13 的真机库里
+         * 一定不存在，所以宁可多查一次 `PRAGMA table_info`。
+         *
+         * 注意：调用方必须**显式写出完整 ALTER 语句**，不能用字符串模板拼 DDL ——
+         * `tools/validate_migration.py` 会静态解析本文件里的 SQL 字面量并执行，
+         * 带 `$` 插值的语句会让它语法错误（门禁直接红）。
+         */
+        private fun SupportSQLiteDatabase.hasColumn(table: String, column: String): Boolean =
+            query("PRAGMA table_info(`$table`)").use { cursor ->
+                val nameIndex = cursor.getColumnIndex("name")
+                var found = false
+                while (cursor.moveToNext()) {
+                    if (cursor.getString(nameIndex).equals(column, ignoreCase = true)) {
+                        found = true
+                        break
+                    }
+                }
+                found
+            }
+
         private val MIGRATION_7_8 = object : Migration(7, 8) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE asset_snapshots ADD COLUMN totalCost REAL NOT NULL DEFAULT 0.0")
-                db.execSQL("ALTER TABLE asset_snapshots ADD COLUMN totalProfit REAL NOT NULL DEFAULT 0.0")
-                db.execSQL("ALTER TABLE asset_snapshots ADD COLUMN yieldRate REAL NOT NULL DEFAULT 0.0")
-                db.execSQL("ALTER TABLE asset_snapshots ADD COLUMN stockCost REAL NOT NULL DEFAULT 0.0")
-                db.execSQL("ALTER TABLE asset_snapshots ADD COLUMN fundCost REAL NOT NULL DEFAULT 0.0")
-                db.execSQL("ALTER TABLE asset_snapshots ADD COLUMN cryptoCost REAL NOT NULL DEFAULT 0.0")
-                db.execSQL("ALTER TABLE asset_snapshots ADD COLUMN bankDepositCost REAL NOT NULL DEFAULT 0.0")
-                db.execSQL("ALTER TABLE asset_snapshot_details ADD COLUMN cost REAL NOT NULL DEFAULT 0.0")
-                db.execSQL("ALTER TABLE asset_snapshot_details ADD COLUMN profit REAL NOT NULL DEFAULT 0.0")
-                db.execSQL("ALTER TABLE asset_snapshot_details ADD COLUMN yieldRate REAL NOT NULL DEFAULT 0.0")
+                if (!db.hasColumn("asset_snapshots", "totalCost")) {
+                    db.execSQL("ALTER TABLE asset_snapshots ADD COLUMN totalCost REAL NOT NULL DEFAULT 0.0")
+                }
+                if (!db.hasColumn("asset_snapshots", "totalProfit")) {
+                    db.execSQL("ALTER TABLE asset_snapshots ADD COLUMN totalProfit REAL NOT NULL DEFAULT 0.0")
+                }
+                if (!db.hasColumn("asset_snapshots", "yieldRate")) {
+                    db.execSQL("ALTER TABLE asset_snapshots ADD COLUMN yieldRate REAL NOT NULL DEFAULT 0.0")
+                }
+                if (!db.hasColumn("asset_snapshots", "stockCost")) {
+                    db.execSQL("ALTER TABLE asset_snapshots ADD COLUMN stockCost REAL NOT NULL DEFAULT 0.0")
+                }
+                if (!db.hasColumn("asset_snapshots", "fundCost")) {
+                    db.execSQL("ALTER TABLE asset_snapshots ADD COLUMN fundCost REAL NOT NULL DEFAULT 0.0")
+                }
+                if (!db.hasColumn("asset_snapshots", "cryptoCost")) {
+                    db.execSQL("ALTER TABLE asset_snapshots ADD COLUMN cryptoCost REAL NOT NULL DEFAULT 0.0")
+                }
+                if (!db.hasColumn("asset_snapshots", "bankDepositCost")) {
+                    db.execSQL("ALTER TABLE asset_snapshots ADD COLUMN bankDepositCost REAL NOT NULL DEFAULT 0.0")
+                }
+                if (!db.hasColumn("asset_snapshot_details", "cost")) {
+                    db.execSQL("ALTER TABLE asset_snapshot_details ADD COLUMN cost REAL NOT NULL DEFAULT 0.0")
+                }
+                if (!db.hasColumn("asset_snapshot_details", "profit")) {
+                    db.execSQL("ALTER TABLE asset_snapshot_details ADD COLUMN profit REAL NOT NULL DEFAULT 0.0")
+                }
+                if (!db.hasColumn("asset_snapshot_details", "yieldRate")) {
+                    db.execSQL("ALTER TABLE asset_snapshot_details ADD COLUMN yieldRate REAL NOT NULL DEFAULT 0.0")
+                }
             }
         }
 
@@ -268,7 +313,9 @@ abstract class StockDatabase : RoomDatabase() {
 
         private val MIGRATION_14_15 = object : Migration(14, 15) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL("ALTER TABLE assets ADD COLUMN millionCopiesIncome REAL")
+                if (!db.hasColumn("assets", "millionCopiesIncome")) {
+                    db.execSQL("ALTER TABLE assets ADD COLUMN millionCopiesIncome REAL")
+                }
                 AppLogger.d("资产表 millionCopiesIncome 字段迁移完成", "StockDatabase")
             }
         }

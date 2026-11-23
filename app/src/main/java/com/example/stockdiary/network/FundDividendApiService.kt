@@ -407,7 +407,13 @@ class FundDividendApiService {
             client.newCall(request).execute().use { response ->
                 AppLogger.d("天天基金响应: code=${response.code}, isSuccessful=${response.isSuccessful}, contentType=${response.header("Content-Type")}", TAG)
                 if (response.isSuccessful) {
-                    val html = response.body?.string() ?: ""
+                    // 限量读：反爬页/异常服务端可能返回超大 HTML（拦截器只能拦声明了
+                    // Content-Length 的）。超限按「源未应答」处理，绝不能当成空页面 →
+                    // 那会被上层写成「确实没有分红」并加 7 天负缓存。
+                    val html = ResponseBodyLimits.readTextLimited(response.body)
+                        ?: return Result.failure(
+                            java.io.IOException("天天基金响应体过大，按源未应答处理: $fundCode")
+                        )
                     AppLogger.d("天天基金HTML长度: ${html.length}, 是否包含分红表格: ${html.contains("每10份分红") || html.contains("每份分红")}", TAG)
                     val parsed = parseDividendHtmlDetailed(html, fundCode)
                     val records = parsed.records

@@ -76,6 +76,13 @@ object NetworkClient {
         // 排障最需要的「哪次请求慢、哪个接口 403」在 release 包里同样必须可见。
         builder.addInterceptor(networkLogInterceptor)
 
+        // 响应体大小闸：所有派生客户端自动继承。放在日志拦截器**之后**，
+        // 这样「响应过大被放弃」这件事本身也会被记一行（否则排障时只看到 IOException）。
+        // 详见 [ResponseSizeGuard] 的 KDoc：全层 16 处 body.string() 都无上限，
+        // 而 legacy 基金净值单份就 0.5~2MB，异常响应足以把进程压死（OOM 是 Error，
+        // catch (Exception) 接不住）。
+        builder.addInterceptor(ResponseSizeGuard())
+
         builder.build()
     }
 

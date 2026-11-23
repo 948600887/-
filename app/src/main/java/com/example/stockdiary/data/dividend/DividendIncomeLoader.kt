@@ -42,7 +42,14 @@ class DividendIncomeLoader(
         /** 原始分红记录，供「收息进度 / 月度现金流 / 下一笔倒计时」使用 */
         val recordsBySymbol: Map<String, List<DividendRecord>> = emptyMap(),
         val totalAnnualIncome: Double,
-        val hasDividendData: Boolean
+        val hasDividendData: Boolean,
+        /**
+         * 本次抓取失败、按「未知」处理（而非「0 分红」）的标的。
+         *
+         * 数值上它们与按 0 计入相同，但界面必须据此提示「N 个标的未更新」——
+         * 否则用户看到年收入变小，会误以为分红真的降了。
+         */
+        val failedSymbols: Set<String> = emptySet()
     )
 
     /**
@@ -125,6 +132,11 @@ class DividendIncomeLoader(
         val dividendsBySymbol = ConcurrentHashMap<String, Double>()
         val recordsBySymbol = ConcurrentHashMap<String, List<DividendRecord>>()
         val hasDividendFlag = AtomicBoolean(false)
+        // 抓取「失败」的标的（不是「确实没有分红」）。全源未应答时 getDividendsBySymbol
+        // 返回的也是空列表，与「抓过、确实没有」同形，区别只在抓取状态簿记里记了 markFailed。
+        // 这些标的不能按 0 静默计入 —— 一次限流就会让「预计年收入」无故变小，
+        // 而用户看不出是数据没取到、还是分红真的降了。
+        val failedSymbols = ConcurrentHashMap.newKeySet<String>()
         val doneCount = AtomicInteger(0)
         val semaphore = Semaphore(MAX_CONCURRENT_FETCH)
 
@@ -149,6 +161,7 @@ class DividendIncomeLoader(
                 stockAssets.map { asset ->
                     async {
                         val symbol = asset.symbol ?: return@async
+                        var fetchFailed = false
                         val dividends = try {
                             semaphore.withPermit {
                                 dividendRepository.getDividendsBySymbol(symbol, forceRefresh, batchResults)
@@ -157,8 +170,15 @@ class DividendIncomeLoader(
                             throw e
                         } catch (e: Exception) {
                             AppLogger.e("获取${symbol}分红失败: ${e.message}", e, tag)
+                            fetchFailed = true
                             emptyList()
                         }
+                        // 空列表有两种含义：「确实没分红」与「全源未应答且无旧值」。
+                        // 后者在 repository 里不抛异常（直接返回空），只能靠抓取状态簿记区分。
+                        if (dividends.isEmpty() && dividendRepository.wasLastFetchFailed(symbol)) {
+                            fetchFailed = true
+                        }
+                        if (fetchFailed) failedSymbols.add(symbol)
                         val ttmDividend = DividendYieldCalculator.getTTMDividend(dividends)
                         dividendsBySymbol[symbol] = ttmDividend
                         recordsBySymbol[symbol] = dividends
@@ -175,7 +195,8 @@ class DividendIncomeLoader(
             dividendsBySymbol = dividendsBySymbol,
             recordsBySymbol = recordsBySymbol,
             totalAnnualIncome = totalAnnualIncome,
-            hasDividendData = hasDividendFlag.get()
+            hasDividendData = hasDividendFlag.get(),
+            failedSymbols = failedSymbols.toSet()
         )
 
         // 落盘：仅当注入了缓存层。date=今天、dataHash=本次 records + 持仓的哈希，

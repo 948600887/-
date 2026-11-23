@@ -62,6 +62,9 @@ class DividendIncomeLoaderTest {
      */
     @Before
     fun adaptBatchCacheStub() {
+        // 默认「没失败过」：绝大多数用例关心的是「确实没分红」这条语义。
+        // 需要验证「抓取失败被标成未知」的用例自己 coEvery 覆盖成 true。
+        every { repository.wasLastFetchFailed(any()) } returns false
         coEvery { repository.getCachedAllowingStaleBatch(any()) } coAnswers {
             @Suppress("UNCHECKED_CAST")
             val symbols = invocation.args[0] as List<String>
@@ -137,6 +140,39 @@ class DividendIncomeLoaderTest {
         coVerify(exactly = 1) { repository.getDividendsBySymbol("sh600519", false, any()) }
         coVerify(exactly = 1) { repository.getDividendsBySymbol("sh000001", false, any()) }
         assertEquals(50.0, result.totalAnnualIncome, 1e-6)
+    }
+
+    @Test
+    fun `抓取失败且无旧值时标为未知而不是按零计入`() = runBlocking {
+        // 全源未应答 + 内存/库都没旧值 → getDividendsBySymbol 返回空列表，
+        // 与「抓过、确实没有分红」同形。此时必须靠 wasLastFetchFailed 区分，
+        // 否则「预计年收入」会静默变小，用户以为分红真的降了。
+        val assets = listOf(stock("sh600519"))
+        coEvery { repository.getCachedAllowingStale("sh600519") } returns null
+        coEvery { repository.getCachedAllowingStaleBatch(any()) } returns emptyMap()
+        coEvery { repository.prefetchDividendsBatch(any(), any()) } returns emptyMap()
+        coEvery { repository.getDividendsBySymbol("sh600519", false, any()) } returns emptyList()
+        every { repository.wasLastFetchFailed("sh600519") } returns true
+
+        val result = loader.loadIncome(assets, cacheOnly = true)
+
+        assertEquals(setOf("sh600519"), result.failedSymbols)
+        assertEquals(0.0, result.totalAnnualIncome, 1e-6)
+    }
+
+    @Test
+    fun `确实没有分红时不进 failedSymbols`() = runBlocking {
+        // 与上一条成对：空列表 + 没失败过 = 真的没有分红，不应打扰用户
+        val assets = listOf(stock("sh600519"))
+        coEvery { repository.getCachedAllowingStale("sh600519") } returns null
+        coEvery { repository.getCachedAllowingStaleBatch(any()) } returns emptyMap()
+        coEvery { repository.prefetchDividendsBatch(any(), any()) } returns emptyMap()
+        coEvery { repository.getDividendsBySymbol("sh600519", false, any()) } returns emptyList()
+        every { repository.wasLastFetchFailed("sh600519") } returns false
+
+        val result = loader.loadIncome(assets, cacheOnly = true)
+
+        assertTrue(result.failedSymbols.isEmpty())
     }
 
     @Test

@@ -80,6 +80,10 @@ abstract class ImportWizardViewModel<S>(initialState: S) : ViewModel() {
         onCancel: () -> Unit = {},
         block: suspend () -> Unit,
     ) {
+        // 代际号：cancelActiveJob 递增它，用来作废「上一轮在途 IO」的回调。
+        // 没有它的话，「IO 进行中关掉对话框」会先 reset 状态、随后被取消的协程
+        // 才执行 onCancel 把 step 改回 PREVIEW —— 用户立刻重开就看到一个空白预览页。
+        val myEpoch = resetEpoch.get()
         activeJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 block()
@@ -87,17 +91,29 @@ abstract class ImportWizardViewModel<S>(initialState: S) : ViewModel() {
                 // 必须第一个 catch：吞掉取消会出诡异的跨线程 bug（项目铁律）
                 // 取消时先复位进度态再原样重抛——复位避免弹窗卡在转圈，
                 // 重抛则不吞取消（调用方仍感知到取消）。
-                onCancel()
+                // 但若这一轮已被 reset 作废（代际不符），就不要再改状态。
+                if (resetEpoch.get() == myEpoch) onCancel()
                 throw e
             } catch (e: Exception) {
                 AppLogger.e(logMessage(e), e, logTag)
-                onError(e)
+                if (resetEpoch.get() == myEpoch) onError(e)
             }
         }
     }
 
+    /**
+     * 作废在途 IO 的回调代际号。
+     *
+     * 取消是**异步**的：`cancel()` 返回时被取消的协程还没跑完 catch 块。
+     * 若 reset 先复位了状态、该协程随后执行 `onCancel` 又写一遍，
+     * 重开的对话框就会落在上一轮的中间态（币安空白预览页 / 交割单 0 行）。
+     */
+    protected val resetEpoch = java.util.concurrent.atomic.AtomicInteger(0)
+
     /** 取消当前在途 IO 协程。关弹窗/离开时调用，避免陈旧结果回头覆盖 [reset]。 */
     protected fun cancelActiveJob() {
+        // 先递增代际：让被取消协程的 onCancel/onError 全部作废
+        resetEpoch.incrementAndGet()
         activeJob?.cancel()
         activeJob = null
     }

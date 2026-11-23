@@ -272,6 +272,23 @@ class DividendRepository private constructor(
      * @param batchResults 同一批 [prefetchDividendsBatch] 的结果，key 是**标准化后**的 symbol。
      *        命中就跳过逐条级联；为 null 时行为与从前完全一致（单标的查询传 null）。
      */
+    /**
+     * 上一次抓取是「失败」还是「确实没有分红」。
+     *
+     * 全源未应答、且内存与库里都没有旧值时，[getDividendsBySymbol] 返回的是**空列表**，
+     * 与「抓过、确实没有分红」完全同形；区别只在 [DividendFetchStateStore] 里记了一笔
+     * markFailed。收入计算据此把这类标的标成「未知」而不是按 0 计入 ——
+     * 否则一次限流/抽风就会让「预计年度收入」静默变小，而用户会以为分红真的降了。
+     *
+     * 成功抓取会 clearFailure 清掉失败标记，所以「失败过、后来又成功了」返回 false。
+     */
+    internal fun wasLastFetchFailed(symbol: String): Boolean {
+        val normalized = StockCodeManager.normalizeSymbol(symbol)
+        val failedAt = fetchStateStore.lastFailedAt(normalized) ?: return false
+        val fetchedAt = fetchStateStore.lastFetchedAt(normalized)
+        return fetchedAt == null || failedAt > fetchedAt
+    }
+
     suspend fun getDividendsBySymbol(
         symbol: String,
         forceRefresh: Boolean = false,

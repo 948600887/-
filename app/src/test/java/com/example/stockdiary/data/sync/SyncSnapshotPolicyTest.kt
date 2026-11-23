@@ -57,6 +57,20 @@ class SyncSnapshotPolicyTest {
     }
 
     @Test
+    fun `大面积失败时即便有少数成功也不落点`() {
+        // 真实场景：300 只里只成功 3 只（网络抖动/源熔断）。把「3 个新价 + 27 个旧价」
+        // 固化成当日净值，会让净值曲线出现一个用户无法解释的假尖峰/凹陷，
+        // 而他只会以为当天真的这样，无从发现是同步失败。
+        assertFalse(shouldSaveSnapshotAfterSync(result(success = 3, failed = 27)))
+    }
+
+    @Test
+    fun `成功过半仍落点_门槛看比例不看绝对数`() {
+        // 小组合 3 成 2 败（60%）信息量够用，不该被拦
+        assertTrue(shouldSaveSnapshotAfterSync(result(success = 3, failed = 2)))
+    }
+
+    @Test
     fun `无失败即存_含部分成功`() {
         // failedCount=0（有成功、无失败）
         assertTrue(shouldSaveSnapshotAfterSync(result(success = 5, failed = 0)))

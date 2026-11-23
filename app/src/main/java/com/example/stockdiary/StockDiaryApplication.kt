@@ -248,7 +248,8 @@ class StockDiaryApplication : Application() {
             // 刚导入、刚改过持仓而行情还没刷时，当前价可能是 0/旧的——无条件建今日快照
             // 会把这组值固化进历史，而 SnapshotWorker 见「今天已有」又会跳过修正。
             val assets = repository.getAllAssets().first()
-            if (assets.none { !it.type.isLiability }) {
+            // 与 AssetRepository 同口径：用 isDebt（含负余额加密借币），不能用 type.isLiability
+            if (assets.none { !it.isDebt }) {
                 AppLogger.i("无持仓，跳过补快照", "StockDiaryApplication")
                 return
             }
@@ -270,8 +271,20 @@ class StockDiaryApplication : Application() {
                 return
             }
 
-            val latestDate = LocalDate.parse(latestSnapshot.date)
+            // 脏日期（非 yyyy-MM-dd）不能让整条「冷启动补今日快照」永久失效：
+            // 从前这里直接 parse，一抛就被外层 catch 吞成一行日志，每次启动都失败、
+            // 要等 Worker 跑一轮才自愈，期间当天净值为空。按「没有可用历史快照」处理。
+            val latestDate = runCatching { LocalDate.parse(latestSnapshot.date) }.getOrNull()
             val today = LocalDate.now()
+
+            if (latestDate == null) {
+                AppLogger.w(
+                    "最新快照日期不可解析（${latestSnapshot.date}），按无历史快照处理",
+                    "StockDiaryApplication"
+                )
+                repository.createSnapshot(today.toString())
+                return
+            }
 
             if (latestDate.isBefore(today)) {
                 // 只补今天一条，绝不逐日回填缺口。

@@ -324,6 +324,10 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
                             )
                         },
                         incomeCalculationStatus = when {
+                            // 抓取失败优先于「暂无数据」：数字偏小是「没取到」造成的，
+                            // 不能让用户以为分红真的降了（failedSymbols 与「确实无分红」是两回事）
+                            result.failedSymbols.isNotEmpty() ->
+                                "${result.failedSymbols.size} 个标的未取到分红，收入按已有数据估算"
                             result.totalAnnualIncome == 0.0 && !result.hasDividendData && !state.hasInterestData -> "暂无分红/利息数据"
                             result.totalAnnualIncome == 0.0 && assetsOnly.none { it.type == AssetType.STOCK || it.type == AssetType.FUND } -> "暂无计息资产"
                             else -> null

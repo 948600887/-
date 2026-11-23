@@ -42,6 +42,13 @@ fun shouldSaveSnapshotAfterSync(result: SyncResult): Boolean {
     if (result.truncatedByTimeLimit) return false
     // 仅当「有跳过且零成功」时返回 false；skipped 为空的全 0 极端保持原语义（返回 true）。
     if (result.successCount == 0 && result.skippedCount > 0) return false
+    // 大面积失败时不落点：把「少数新价 + 多数旧价」固化成当日净值，会让净值曲线
+    // 出现一个用户无法解释的假尖峰/凹陷 —— 他只会以为当天真的这样，无从发现是同步失败。
+    // 门槛取「成功不足一半」：1 成 1 败（50%）仍落点（信息量够用）；3 只成功 1 只（33%）
+    // 则不落，那种比例已接近噪声。skipped 不计入分母 —— 它是刻意跳过（如加密未开自动同步），
+    // 不代表「应该同步却没同步」。
+    val attempted = result.successCount + result.failedCount
+    if (attempted > 0 && result.successCount * 2 < attempted) return false
     return result.successCount > 0 || result.failedCount == 0
 }
 

@@ -461,7 +461,7 @@ class AssetRepository private constructor(
                     val oldSymbol = asset.symbol ?: continue
                     assetDao.updateAsset(asset.copy(symbol = newSymbol))
                     // 分红与交易流水按 symbol 关联，必须跟着改名，否则整段失联
-                    db.dividendDao().renameSymbol(oldSymbol, newSymbol)
+                    db.dividendDao().renameSymbolMerging(oldSymbol, newSymbol)
                     db.transactionDao().renameSymbol(oldSymbol, newSymbol)
                 }
             }
@@ -537,7 +537,7 @@ class AssetRepository private constructor(
                     val oldSymbol = asset.symbol ?: continue
                     assetDao.updateAsset(asset.copy(symbol = newSymbol))
                     // 分红与交易流水按 symbol 关联，必须跟着改名，否则整段失联
-                    db.dividendDao().renameSymbol(oldSymbol, newSymbol)
+                    db.dividendDao().renameSymbolMerging(oldSymbol, newSymbol)
                     db.transactionDao().renameSymbol(oldSymbol, newSymbol)
                 }
             }
@@ -582,7 +582,11 @@ class AssetRepository private constructor(
                 // —— 于是清仓后点「保存快照」，当天原本正常的快照被静默抹掉，用户只看到
                 // 「创建快照失败」，历史曲线白白少一个点。
                 val assets = assetDao.getAllAssets().first()
-                if (assets.none { !it.type.isLiability }) {
+                // 用 isDebt 而不是 type.isLiability：后者只看类型，而「余额为负的加密借币」
+                // 是 CRYPTO 类型 + balance<0，也算负债。只按类型判的话，组合里只剩负余额残行时
+                // 守卫仍认为「有资产」→ 落一条 totalAssets=0 / netAssets<0 的假快照，
+                // 而快照汇总本身用的是 isDebt —— 两套口径会让最大回撤被打成 100%。
+                if (assets.none { !it.isDebt }) {
                     AppLogger.i("无持仓，跳过创建快照（不删当天已有行）: $date", "AssetRepository")
                     return@withTransaction null
                 }

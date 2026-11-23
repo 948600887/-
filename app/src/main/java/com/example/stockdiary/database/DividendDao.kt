@@ -55,6 +55,29 @@ interface DividendDao {
      */
     @Query("UPDATE dividend SET symbol = :newSymbol WHERE symbol = :oldSymbol")
     suspend fun renameSymbol(oldSymbol: String, newSymbol: String)
+
+    /**
+     * 整表改 symbol，**先清掉与新 symbol 撞 `(symbol,date)` 唯一索引的行**。
+     *
+     * 裸 UPDATE 在「新 symbol 已有同一除息日的记录」时会抛约束错误 —— 而调用方
+     * （场外基金形态归一）跑在一个事务里，一旦抛就整个事务回滚、守卫不置位，
+     * 于是每次冷启动都重试、每次都失败，且只留一行日志。
+     *
+     * 冲突时保留**新 symbol 的原有记录**（它是规范形态，且通常内容相同）：
+     * 分红表不被快照明细引用，删任一侧都不影响账目，留规范侧更好排查。
+     */
+    @androidx.room.Transaction
+    suspend fun renameSymbolMerging(oldSymbol: String, newSymbol: String) {
+        deleteDatesConflictingWithTarget(oldSymbol, newSymbol)
+        renameSymbol(oldSymbol, newSymbol)
+    }
+
+    /** 删掉 [oldSymbol] 中「与 [newSymbol] 同日」的行，为改名让路。 */
+    @Query(
+        "DELETE FROM dividend WHERE symbol = :oldSymbol " +
+            "AND date IN (SELECT date FROM dividend WHERE symbol = :newSymbol)"
+    )
+    suspend fun deleteDatesConflictingWithTarget(oldSymbol: String, newSymbol: String)
     
     @Query("SELECT * FROM dividend ORDER BY date DESC")
     suspend fun getAllSync(): List<Dividend>

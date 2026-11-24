@@ -97,28 +97,46 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
     var levelFilter by remember { mutableStateOf(LogLevelFilter.ALL) }
     var keyword by remember { mutableStateOf("") }
     var roundFilter by remember { mutableStateOf<Int?>(null) }
+    /**
+     * 轮次索引：先给「哪一轮有多少失败/跳过」，再让用户点某一轮过滤，
+     * 比在几千行里 grep 快得多。
+     *
+     * 它是**状态**而不是 `remember { buildRoundIndex(rawLog) }` 的原因：算出它要先
+     * `joinToString` 最多 12MB 的日志再逐行跑正则，从前这段在**组合期（主线程）**跑，
+     * 每次重组（切 chip、keyword 逐字输入、loading 变化、父级刷状态）都重扫一遍。
+     * 现在跟着 [reload] 一起在 `Dispatchers.IO` 里算，组合期只读这个状态。
+     */
+    var roundIndex by remember { mutableStateOf<List<LogDiagnostics.RoundIndexEntry>>(emptyList()) }
 
     fun reload() {
         scope.launch {
             loading = true
             try {
-                // 读文件 + 拼装都在 IO：app.log 被截到 5000 行，字符串处理在主线程会掉帧。
-                // 环境信息（版本/机型/系统）也在这里取——界面上看到的和分享出去的都带它
-                val collected = withContext(Dispatchers.IO) { LogDiagnostics.collect(context) }
-                val composed = withContext(Dispatchers.IO) {
-                    LogDiagnostics.composeReport(
+                val loaded = withContext(Dispatchers.IO) {
+                    // 读文件 + 拼装都在 IO：app.log 被截到 5000 行，字符串处理在主线程会掉帧。
+                    // 环境信息（版本/机型/系统）也在这里取——界面上看到的和分享出去的都带它
+                    val collected = LogDiagnostics.collect(context)
+                    // join + 逐行正则一并留在这里：上限 12MB，绝不能回组合期
+                    val source = LogDiagnostics.buildViewerSource(collected)
+                    val composed = LogDiagnostics.composeReport(
                         collected,
                         envInfo = LogDiagnostics.environmentInfo(context),
                         // 界面只显示崩溃堆栈尾部，避免长堆栈拖垮渲染；分享出口传 MAX_VALUE 给完整版
                         crashMaxLines = LogDiagnostics.DISPLAY_CRASH_STACK_LINES
                     )
+                    LoadedLogReport(collected, source.roundIndex, composed)
                 }
-                report = collected
-                text = composed
+                // 先落索引、再落正文：正文由 null 变非空才触发内容区从转圈切成正文，
+                // 顺序反过来会先渲染出正文、再补上轮次条，出现一次可见的跳变
+                roundIndex = loaded.roundIndex
+                report = loaded.report
+                text = loaded.text
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                // 读文件失败（权限 / 存储不可用）不能让界面永远停在转圈：给出可读的错误
+                // 读文件失败（权限 / 存储不可用）不能让界面永远停在转圈：给出可读的错误。
+                // 索引同时清空：留着上一轮的索引去过滤「读取失败」这一行没有意义
+                roundIndex = emptyList()
                 text = "读取日志失败：${e.message ?: e::class.java.simpleName}"
             } finally {
                 loading = false
@@ -127,13 +145,6 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
     }
 
     LaunchedEffect(Unit) { reload() }
-
-    // 轮次索引基于原始日志（多份轮转文件拼起来）：先给「哪一轮有多少失败/跳过」，
-    // 再让用户点某一轮过滤，比在几千行里 grep 快得多
-    val rawLog = remember(report) {
-        report?.logFiles?.joinToString("\n") { it.content } ?: report?.appLog.orEmpty()
-    }
-    val roundIndex = remember(rawLog) { LogDiagnostics.buildRoundIndex(rawLog) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -383,6 +394,22 @@ private fun roundIdOf(line: String): Int? =
     LOG_LINE_ROUND_REGEX.find(line)?.groupValues?.get(1)?.toIntOrNull()
 
 private val LOG_LINE_ROUND_REGEX = Regex("\\[轮次#(\\d+)]")
+
+/**
+ * [LogViewerDialog] 一次 `reload()` 在 IO 线程算出来的三个状态值。
+ *
+ * 打成一个对象是为了「算完再一次性落盘」：读文件、join + 轮次索引、拼报告都在 IO 里
+ * 跑完才回来写状态，中途不会出现「正文有了、索引还没算好」这类中间态。
+ *
+ * @param report 原始收集结果（分享出口要用）
+ * @param roundIndex 基于拼好的原始日志算出的轮次索引
+ * @param text 界面显示的正文（含环境信息头，崩溃堆栈只留尾部）
+ */
+private data class LoadedLogReport(
+    val report: LogDiagnostics.Report,
+    val roundIndex: List<LogDiagnostics.RoundIndexEntry>,
+    val text: String
+)
 
 /** 匹配 app.log 行的 `[LEVEL/TAG]` 前缀，提取 LEVEL。 */
 private val LOG_LINE_LEVEL_REGEX = Regex("^\\[[^\\]]*\\]\\[([A-Z]+)/")

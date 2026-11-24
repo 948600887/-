@@ -451,6 +451,42 @@ object LogDiagnostics {
     }
 
     /**
+     * 诊断界面一次渲染要用到的两份派生数据：拼好的原始日志 + 基于它的轮次索引。
+     *
+     * 为什么要单独抽这一步（而不是在 Composable 里 `remember { ... }`）：
+     * 两个步骤都是 O(字节数) 的活 —— `joinToString` 要复制最多 [EXPORT_MAX_BYTES]（12MB）
+     * 的文本，[buildRoundIndex] 还要逐行跑正则。放在组合期（主线程）就是每次重组都重扫
+     * 一遍，切个级别 chip 都会掉帧。抽成纯函数后，界面在 `Dispatchers.IO` 里调一次、
+     * 结果存进 `mutableStateOf`，组合期只读状态。
+     *
+     * 两步**共用同一份文本**是刻意的：索引必须描述界面上显示的那份日志，
+     * 否则「点某一轮过滤」会给出与索引不符的结果（见 `LogDiagnosticsTest` 的
+     * `buildViewerSource_` 用例：多份轮转文件的同一轮次被合并计数）。
+     *
+     * @param report 为 null（还没加载完）时返回空文本与空索引，绝不返回 null 让界面判空
+     */
+    fun buildViewerSource(report: Report?): ViewerSource {
+        if (report == null) return ViewerSource(rawLog = "", roundIndex = emptyList())
+        val rawLog = if (report.logFiles.isNotEmpty()) {
+            report.logFiles.joinToString("\n") { it.content }
+        } else {
+            report.appLog.orEmpty()
+        }
+        return ViewerSource(rawLog = rawLog, roundIndex = buildRoundIndex(rawLog))
+    }
+
+    /**
+     * [buildViewerSource] 的产出。
+     *
+     * @param rawLog 多份轮转文件拼成的原始日志（没有轮转文件时退化成 [Report.appLog]）
+     * @param roundIndex 基于 [rawLog] 算出的轮次索引，供界面「按轮次过滤」
+     */
+    data class ViewerSource(
+        val rawLog: String,
+        val roundIndex: List<RoundIndexEntry>
+    )
+
+    /**
      * 按级别 / 关键词 / 轮次过滤日志行（**纯函数**）。
      *
      * @param levels 级别集合（DEBUG/INFO/WARN/ERROR/API/DB）；空集合 = 不按级别过滤

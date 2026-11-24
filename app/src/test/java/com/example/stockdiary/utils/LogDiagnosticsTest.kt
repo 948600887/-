@@ -23,12 +23,14 @@ class LogDiagnosticsTest {
     private fun report(
         crashes: List<Pair<String, String>> = emptyList(),
         appLog: String? = null,
-        crashFileCount: Int = crashes.size
+        crashFileCount: Int = crashes.size,
+        logFiles: List<LogDiagnostics.LogFile> = emptyList()
     ) = LogDiagnostics.Report(
         crashes = crashes,
         appLog = appLog,
         appLogPath = "/sdcard/Android/data/com.example.stockdiary/files/GoldVault/app.log",
-        crashFileCount = crashFileCount
+        crashFileCount = crashFileCount,
+        logFiles = logFiles
     )
 
     /** 造一份足够长的日志，能触发截断 */
@@ -430,5 +432,85 @@ class LogDiagnosticsTest {
         every { context.getExternalFilesDir(null) } returns null
         AppLogger.init(context, debug = false)
         assertFalse(LogDiagnostics.clear(context))
+    }
+
+    // ---------- buildViewerSource：日志页的「原始文本 + 轮次索引」 ----------
+
+    /**
+     * 多份轮转文件必须**拼成一份**再算索引。
+     *
+     * 这是日志页那次改造（join + buildRoundIndex 从组合期搬进 IO）的等价性依据：
+     * 改成调 [LogDiagnostics.buildViewerSource] 之后，同一轮次的日志分散在两份文件里
+     * 仍然要合并计数 —— 若哪天有人改成「每份文件各算一次索引再拼」，轮次就会重复出现。
+     */
+    @Test
+    fun buildViewerSource_多份轮转文件拼成一份再算索引() {
+        val report = report(logFiles = listOf(
+            LogDiagnostics.LogFile(
+                name = "app.log",
+                content = "[轮次#12] 开始\n[轮次#12] 失败: 3 条"
+            ),
+            LogDiagnostics.LogFile(
+                name = "app.log.1",
+                content = "[轮次#12] 跳过: 2 条\n[轮次#11] 失败: 1 条"
+            )
+        ))
+        val source = LogDiagnostics.buildViewerSource(report)
+        // 拼接口径：文件之间用单个换行连接，顺序即 report.logFiles 的顺序（新的在前）
+        assertEquals(
+            "[轮次#12] 开始\n[轮次#12] 失败: 3 条\n" +
+                "[轮次#12] 跳过: 2 条\n[轮次#11] 失败: 1 条",
+            source.rawLog
+        )
+        // 同一轮次跨文件合并：12 轮共 3 行（1 失败 + 1 跳过 + 1 普通），11 轮 1 行（1 失败）
+        assertEquals(2, source.roundIndex.size)
+        val r12 = source.roundIndex.first { it.roundId == 12 }
+        assertEquals(3, r12.lines)
+        assertEquals(1, r12.failures)
+        assertEquals(1, r12.skips)
+        val r11 = source.roundIndex.first { it.roundId == 11 }
+        assertEquals(1, r11.lines)
+        assertEquals(1, r11.failures)
+        assertEquals(0, r11.skips)
+    }
+
+    @Test
+    fun buildViewerSource_没有轮转文件时退化成appLog() {
+        // 旧版 Report 只有 appLog（logFiles 默认空）：界面仍要能给出轮次索引
+        val source = LogDiagnostics.buildViewerSource(report(appLog = "[轮次#7] 失败: 1 条"))
+        assertEquals("[轮次#7] 失败: 1 条", source.rawLog)
+        assertEquals(7, source.roundIndex.single().roundId)
+        assertEquals(1, source.roundIndex.single().failures)
+    }
+
+    @Test
+    fun buildViewerSource_report为null时返回空且不抛() {
+        // 首次进入还没加载完：给空文本与空索引，界面按「无轮次」渲染（不显示轮次条），
+        // 而不是让调用方去判空 report
+        val source = LogDiagnostics.buildViewerSource(null)
+        assertEquals("", source.rawLog)
+        assertTrue(source.roundIndex.isEmpty())
+    }
+
+    @Test
+    fun buildViewerSource_索引与原文一致_点某一轮过滤能对上() {
+        // 索引必须描述「界面上显示的那份文本」：用 buildViewerSource 的 rawLog 反查
+        // 索引里的轮次号，每一行的轮次必须真的出现在那份文本里
+        val report = report(logFiles = listOf(
+            LogDiagnostics.LogFile(name = "app.log", content = "[轮次#3] 失败: 1 条"),
+            LogDiagnostics.LogFile(name = "app.log.1", content = "[轮次#9] 跳过: 1 条")
+        ))
+        val source = LogDiagnostics.buildViewerSource(report)
+        source.roundIndex.forEach { entry ->
+            assertTrue(
+                "索引里的轮次 #${entry.roundId} 必须在 rawLog 里出现",
+                source.rawLog.contains("[轮次#${entry.roundId}]")
+            )
+            assertEquals(
+                "按该轮次过滤出的行数必须与索引里的 lines 一致",
+                entry.lines,
+                source.rawLog.lineSequence().count { it.contains("[轮次#${entry.roundId}]") }
+            )
+        }
     }
 }

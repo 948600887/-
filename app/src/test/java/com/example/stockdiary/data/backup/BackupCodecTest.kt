@@ -790,6 +790,12 @@ class BackupCodecTest {
                 put("assetId", 1L)
                 put("assetName", "x")
                 put("assetType", "STOCK")
+                // balance/price/totalValue 现在是必填项（见 decodeSnapshotDetail）：
+                // 不填的话这条用例会因为「缺 balance」而不是「缺 snapshotId/assetId」
+                // 变红——那就测不到本用例真正想钉的东西了。
+                put("balance", 1.0)
+                put("price", 1.0)
+                put("totalValue", 1.0)
                 remove(missing)
             }
             val json = JSONObject().apply {
@@ -798,11 +804,141 @@ class BackupCodecTest {
                     put("id", 1L)
                     put("timestamp", 1L)
                     put("date", "2025-01-01")
+                    // 同上：快照的三个合计字段现在必填，缺了会在解析快照时就抛错
+                    put("totalAssets", 1.0)
+                    put("totalLiabilities", 0.0)
+                    put("netAssets", 1.0)
                 }))
                 put("snapshotDetails", JSONArray().put(row))
             }.toString()
-            assertThrows(InvalidBackupException::class.java) { BackupCodec.decode(json) }
+            // 必须指名缺的字段，不能只是「随便抛了个东西」
+            val e = assertThrows(InvalidBackupException::class.java) { BackupCodec.decode(json) }
+            assertTrue("错误信息应指出缺 $missing，实际：${e.message}", e.message?.contains(missing) == true)
         }
+    }
+
+    // ------------------------------------------------------------------
+    // 快照字段的必填 / 宽容边界（与 decodeAsset 的严格口径对齐）
+    // ------------------------------------------------------------------
+
+    /**
+     * 一份只有快照两张表有内容的合法 v1 备份。
+     *
+     * 7 张表键必须齐全（[BackupCodec.decode] 末尾的 requireAllTables 会拒绝缺表），
+     * 所以其余 5 张一律给空数组。
+     */
+    private fun snapshotOnlyJson(
+        snapshotExtra: JSONObject.() -> Unit = {},
+        detailExtra: JSONObject.() -> Unit = {}
+    ): String = JSONObject().apply {
+        put("formatVersion", BACKUP_FORMAT_VERSION)
+        put("assets", JSONArray())
+        put("snapshots", JSONArray().put(JSONObject().apply {
+            put("id", 1L)
+            put("timestamp", 1L)
+            put("date", "2025-01-01")
+            put("totalAssets", 100.0)
+            put("totalLiabilities", 0.0)
+            put("netAssets", 100.0)
+            snapshotExtra()
+        }))
+        put("snapshotDetails", JSONArray().put(JSONObject().apply {
+            put("id", 7L)
+            put("snapshotId", 1L)
+            put("assetId", 1L)
+            put("assetName", "x")
+            put("assetType", "STOCK")
+            put("balance", 1.0)
+            put("price", 10.0)
+            put("totalValue", 10.0)
+            detailExtra()
+        }))
+        put("dividends", JSONArray())
+        put("transactions", JSONArray())
+        put("stockBasics", JSONArray())
+        put("fundNavCaches", JSONArray())
+    }.toString()
+
+    @Test
+    fun `decode_快照缺netAssets_抛InvalidBackupException而不是静默变0`() {
+        // 缺 netAssets 若按 0 兜底，恢复后整段净值曲线归零，用户却以为恢复成功
+        listOf("totalAssets", "totalLiabilities", "netAssets").forEach { missing ->
+            val json = JSONObject().apply {
+                put("formatVersion", BACKUP_FORMAT_VERSION)
+                put("snapshots", JSONArray().put(JSONObject().apply {
+                    put("id", 1L)
+                    put("timestamp", 1L)
+                    put("date", "2025-01-01")
+                    put("totalAssets", 100.0)
+                    put("totalLiabilities", 0.0)
+                    put("netAssets", 100.0)
+                    remove(missing)
+                }))
+                put("snapshotDetails", JSONArray())
+            }.toString()
+            val e = assertThrows(InvalidBackupException::class.java) { BackupCodec.decode(json) }
+            assertTrue("应指名缺 $missing，实际：${e.message}", e.message?.contains(missing) == true)
+        }
+    }
+
+    @Test
+    fun `decode_快照明细缺balance_price_totalValue_抛InvalidBackupException`() {
+        listOf("balance", "price", "totalValue").forEach { missing ->
+            val json = JSONObject().apply {
+                put("formatVersion", BACKUP_FORMAT_VERSION)
+                put("snapshots", JSONArray().put(JSONObject().apply {
+                    put("id", 1L)
+                    put("timestamp", 1L)
+                    put("date", "2025-01-01")
+                    put("totalAssets", 100.0)
+                    put("totalLiabilities", 0.0)
+                    put("netAssets", 100.0)
+                }))
+                put("snapshotDetails", JSONArray().put(JSONObject().apply {
+                    put("id", 7L)
+                    put("snapshotId", 1L)
+                    put("assetId", 1L)
+                    put("assetName", "x")
+                    put("assetType", "STOCK")
+                    put("balance", 1.0)
+                    put("price", 10.0)
+                    put("totalValue", 10.0)
+                    remove(missing)
+                }))
+            }.toString()
+            val e = assertThrows(InvalidBackupException::class.java) { BackupCodec.decode(json) }
+            assertTrue("应指名缺 $missing，实际：${e.message}", e.message?.contains(missing) == true)
+        }
+    }
+
+    @Test
+    fun `decode_快照缺分类小计与遗留成本字段_仍可解码且按0处理`() {
+        // 分类小计（stock/fund/crypto/bankDeposit 的 value/cost）与遗留成本字段
+        // （totalCost/totalProfit/yieldRate 及明细的 cost/profit/yieldRate）**必须保持宽容**：
+        // 加密/银行理财这些分类不是首版就有的，老备份里真的没有对应字段，
+        // 那时 0 就是正确语义。强制必填会把一份合法的老备份判成损坏。
+        val decoded = BackupCodec.decode(snapshotOnlyJson())
+        val s = decoded.snapshots.single()
+        assertEquals(100.0, s.netAssets, 1e-9)
+        assertEquals(0.0, s.stockValue, 1e-9)
+        assertEquals(0.0, s.cryptoValue, 1e-9)
+        assertEquals(0.0, s.bankDepositCost, 1e-9)
+        assertEquals(0.0, s.yieldRate, 1e-9)
+        val d = decoded.snapshotDetails.single()
+        assertEquals(10.0, d.totalValue, 1e-9)
+        assertEquals(0.0, d.cost, 1e-9)
+        assertEquals(0.0, d.profit, 1e-9)
+        assertEquals(0.0, d.yieldRate, 1e-9)
+    }
+
+    @Test
+    fun `decode_快照必填字段_本App导出的备份一定带着它们`() {
+        // 向后兼容依据（与 decodeAsset 同一条推理链）：导出侧 encodeSnapshot/encodeSnapshotDetail
+        // 对这三个字段是无条件 put（没有 if、没有 putDoubleOrNull），且 encode 的输出必须能被
+        // decode 原样读回 —— 这条用例就是那半句的机器证明。
+        val p = samplePayload()
+        assertEquals(p.snapshots, BackupCodec.decode(BackupCodec.encode(p)).snapshots)
+        assertEquals(p.snapshotDetails, BackupCodec.decode(BackupCodec.encode(p)).snapshotDetails)
     }
 
     @Test

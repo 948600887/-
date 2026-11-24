@@ -685,13 +685,32 @@ object BackupCodec {
         isEarnLocked = o.boolField("isEarnLocked")
     )
 
+    /**
+     * 解码一条历史快照。
+     *
+     * `totalAssets` / `totalLiabilities` / `netAssets` 是**必填**（[requiredDouble]），
+     * 不是「缺失按 0 兜底」。这三个字段就是历史曲线本身：缺 `netAssets` 会让该日净资产
+     * 变成 0，恢复后整段净值曲线归零、区间收益/最大回撤/年化全是垃圾，而恢复过程一路
+     * 「成功」，用户以为数据都在。与 [decodeAsset] 的 balance/purchasePrice 同一口径：
+     * 宁可拒绝恢复（提示备份文件损坏），也不要塞 0 进去让用户拿到一份钱数不对的库。
+     *
+     * 其余字段**保持宽容**（[doubleField] 缺失回退 0），理由分两类：
+     * 1. 分类小计（`stockValue` / `fundValue` / `cryptoValue` / `bankDepositValue` 及对应的
+     *    `*Cost`）：它们是按资产类型切片的细分，随版本演进才逐类补齐（加密、银行理财都不是
+     *    首版就有的），老备份里可能真的没有这一类字段——那时 0 是**正确**语义（该类资产当时
+     *    为 0），强制必填会把一合法老备份判成损坏；
+     * 2. `totalCost` / `totalProfit` / `yieldRate`：实体注释已写明是历史遗留列
+     *    （见 [AssetSnapshot]），界面不再展示、也不参与历史曲线的金额计算。
+     *
+     * 一句话：**能改变用户钱数的三个合计字段必填，切片与遗留字段按「缺失=当时为 0」处理。**
+     */
     private fun decodeSnapshot(o: JSONObject): AssetSnapshot = AssetSnapshot(
         id = o.requiredLong("id"),
         timestamp = o.longField("timestamp"),
         date = o.requiredString("date"),
-        totalAssets = o.doubleField("totalAssets"),
-        totalLiabilities = o.doubleField("totalLiabilities"),
-        netAssets = o.doubleField("netAssets"),
+        totalAssets = o.requiredDouble("totalAssets"),
+        totalLiabilities = o.requiredDouble("totalLiabilities"),
+        netAssets = o.requiredDouble("netAssets"),
         totalCost = o.doubleField("totalCost"),
         totalProfit = o.doubleField("totalProfit"),
         yieldRate = o.doubleField("yieldRate"),
@@ -705,15 +724,25 @@ object BackupCodec {
         bankDepositCost = o.doubleField("bankDepositCost")
     )
 
+    /**
+     * 解码一条快照明细。
+     *
+     * `balance` / `price` / `totalValue` 必填（理由同 [decodeSnapshot]）：这三个字段决定了
+     * 这条明细「值多少钱」，缺任一都只能按 0 计——市值 0 的明细行与「这只票当天真的清零了」
+     * 完全同形，用户在快照明细里看不出差别。
+     *
+     * `cost` / `profit` / `yieldRate` 保持宽容：它们是遗留的成本/收益率列（[AssetSnapshotDetail]），
+     * 与 [decodeSnapshot] 的遗留字段同口径，缺失按 0 处理不影响任何金额合计。
+     */
     private fun decodeSnapshotDetail(o: JSONObject): AssetSnapshotDetail = AssetSnapshotDetail(
         id = o.requiredLong("id"),
         snapshotId = o.requiredLong("snapshotId"),
         assetId = o.requiredLong("assetId"),
         assetName = o.requiredString("assetName"),
         assetType = o.assetTypeField("assetType"),
-        balance = o.doubleField("balance"),
-        price = o.doubleField("price"),
-        totalValue = o.doubleField("totalValue"),
+        balance = o.requiredDouble("balance"),
+        price = o.requiredDouble("price"),
+        totalValue = o.requiredDouble("totalValue"),
         cost = o.doubleField("cost"),
         profit = o.doubleField("profit"),
         yieldRate = o.doubleField("yieldRate")

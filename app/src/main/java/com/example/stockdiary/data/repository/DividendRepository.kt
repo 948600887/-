@@ -417,6 +417,12 @@ class DividendRepository private constructor(
      * 退避、空结果 vs 无数据等语义与逐 symbol 完全一致。
      *
      * 返回的 key 是调用方传入的原始 symbol，方便直接按 `asset.symbol` 取值。
+     *
+     * ⚠️ **「这个 symbol 没出现在返回值里」与「它出现在返回值里但是空列表」都不代表
+     * 「它真的没有分红」**：前者是本方法 catch 住了单只异常，后者最常见的原因是
+     * [getDividendsBySymbol] 内所有数据源都没应答（它不抛异常，直接返回空并 markFailed）。
+     * 要区分「没问到」与「确实没有」，调用方必须再调 [batchFailedSymbols] —— 它把这两类
+     * 都算进「没问到」，与 [wasLastFetchFailed] 同一口径。
      */
     suspend fun getDividendRecordsBatch(symbols: List<String>): Map<String, List<DividendRecord>> {
         val distinct = symbols.distinct()
@@ -435,7 +441,9 @@ class DividendRepository private constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                // 单只失败只影响它自己：与逐 symbol 循环里的 try/catch 行为一致
+                // 单只失败只影响它自己：与逐 symbol 循环里的 try/catch 行为一致。
+                // 刻意**不**往 out 里塞 emptyList() 冒充成功 —— 那会和「真的没分红」
+                // 混回一起；失败的标的由 batchFailedSymbols 按「缺席」判出来
                 AppLogger.w("批量读取分红失败[$symbol]，按无记录处理: ${e.message}", "DividendRepository")
             }
         }
@@ -813,6 +821,55 @@ data class DividendDataFreshness(
     val lastDataAt: Long?,
     val lastMissedAt: Long?
 )
+
+/**
+ * 从一次 [DividendRepository.getDividendRecordsBatch] 的结果里挑出「**没问到**」的标的。
+ *
+ * ## 为什么需要它
+ *
+ * 批量读的分红结果里，「单只失败」和「确实没有分红」是**同形**的：
+ * - 本方法 catch 到单只异常 → 该 symbol 干脆不出现在 map 里；
+ * - 更常见的是 [DividendRepository.getDividendsBySymbol] 内部所有数据源都没应答，
+ *   它不抛异常、直接返回空列表（只 markFailed），于是 map 里是 `symbol -> []`。
+ *
+ * 消费端若直接 `recordsBySymbol[symbol].orEmpty()` 按 0 条渲染，就等于把「没问到」
+ * 说成「该标的没有分红」—— 日历上那几格分红静默消失，而仓库口径（见
+ * [DividendSourceUnavailableException]）明确区分这两件事。
+ *
+ * ## 判据（与 [DividendRepository.wasLastFetchFailed] 同一口径）
+ *
+ * 一个 symbol 算「没问到」，当且仅当：
+ * - 它**不在** map 里（批量读的 catch 分支），或
+ * - 它在 map 里是空列表 **且** [wasLastFetchFailed] 为真（全源未应答 / 退避中）。
+ *
+ * 空列表但上一轮抓成功过（确实没分红）不会入选，所以「真的没有分红」不会被误报成失败。
+ *
+ * @param wasLastFetchFailed 通常传 `dividendRepository::wasLastFetchFailed`；
+ *   做成入参是为了让本函数保持**纯函数**，便于单测直接钉住三个分支
+ */
+internal fun batchFailedSymbols(
+    symbols: List<String>,
+    recordsBySymbol: Map<String, List<DividendRecord>>,
+    wasLastFetchFailed: (String) -> Boolean
+): Set<String> = symbols.distinct()
+    .filter { symbol ->
+        val records = recordsBySymbol[symbol]
+        records == null || (records.isEmpty() && wasLastFetchFailed(symbol))
+    }
+    .toSet()
+
+/**
+ * 分红覆盖不全的提示文案（纯函数，便于单测钉死措辞）。
+ *
+ * 措辞与首页「N 个标的未取到分红，收入按已有数据估算」保持同一套口径
+ * （只把后半句换成日历语境，不另造第二套说法）。
+ *
+ * @param failedCount 本轮「没问到」的标的数；<= 0 时不提示（返回 null）
+ */
+internal fun dividendCoverageHint(failedCount: Int): String? {
+    if (failedCount <= 0) return null
+    return "$failedCount 个标的未取到分红，日历按已有数据展示"
+}
 
 private const val DAY_MS = 24L * 60 * 60 * 1000
 

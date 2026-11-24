@@ -316,6 +316,37 @@ class CalendarViewModelTest {
     }
 
     @Test
+    fun `分红有标的没问到时给出覆盖不全提示`() = runBlocking {
+        // 批量读里「单只失败」与「确实没分红」产物同形（都是空/缺席），
+        // 消费端按 0 条渲染就会把一次限流说成「这只票今年没分红」。
+        // 这里钉住：失败标的必须变成一条可见提示，且措辞与首页同一口径。
+        coEvery { divRepo.getDividendRecordsBatch(any()) } returns emptyMap()
+        every { divRepo.wasLastFetchFailed(any()) } returns true
+        val vm = buildVm()
+        waitUntil { vm.uiState.value.assets.isNotEmpty() }
+        waitUntil(timeoutMs = 3000) { vm.uiState.value.dividendCoverageHint != null }
+        // 只有一只持仓（长江电力 600900），所以是「1 个标的」
+        assertEquals("1 个标的未取到分红，日历按已有数据展示", vm.uiState.value.dividendCoverageHint)
+    }
+
+    @Test
+    fun `分红全部取到或确实没有分时不给覆盖不全提示`() = runBlocking {
+        // 反向：抓取成功（哪怕结论是空）不该报「未取到」，否则用户会以为数据不全反复刷新
+        coEvery { divRepo.getDividendRecordsBatch(any()) } returns mapOf("sh600900" to emptyList())
+        every { divRepo.wasLastFetchFailed(any()) } returns false
+        val vm = buildVm()
+        waitUntil { vm.uiState.value.assets.isNotEmpty() }
+        // 切到收支日历：它会把当月每一天都写进 calendarData（0.0），
+        // 等到「31 天全在」才算这一轮生成真的落地，避免在生成开始前就断言 null
+        vm.selectTab("收支日历")
+        val month = vm.uiState.value.currentMonth
+        waitUntil(timeoutMs = 3000) {
+            !vm.uiState.value.isLoading && vm.uiState.value.calendarData.size == month.lengthOfMonth()
+        }
+        assertNull(vm.uiState.value.dividendCoverageHint)
+    }
+
+    @Test
     fun `无分红记录的月份不产生分红日期也不报错`() = runBlocking {
         coEvery { divRepo.getDividendRecordsBatch(any()) } returns emptyMap()
         val vm = buildVm()

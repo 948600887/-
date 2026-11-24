@@ -1,6 +1,7 @@
 package com.example.stockdiary.ui.screens
 
 import com.example.stockdiary.data.dividend.DividendRecord
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Calculate
 import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -221,6 +223,12 @@ fun CalendarScreen(
                     message = errorMessage,
                     onDismiss = { viewModel.clearError() }
                 )
+            }
+
+            // 分红覆盖不全（有标的「没问到」）时给一条非阻塞提示：
+            // 那几格分红静默偏少是「没取到」，不是「这些票今年没分红」，两者不能混
+            uiState.dividendCoverageHint?.let { hint ->
+                DividendCoverageHint(text = hint)
             }
         }
     }
@@ -626,5 +634,39 @@ private fun ErrorMessageCard(
                 Text("关闭", color = MaterialTheme.colorScheme.onErrorContainer)
             }
         }
+    }
+}
+
+/**
+ * 分红覆盖不全的提示（「N 个标的未取到分红，日历按已有数据展示」）。
+ *
+ * 与 [ErrorMessageCard] 分开：那条是**失败**（要用户处理、可关闭），这条是**数据不全的
+ * 说明**（不需要操作，数据本身是能用的）。样式对齐首页收息卡的 `StatusHint`。
+ *
+ * 文案由 `CalendarViewModel` 侧的 `dividendCoverageHint`（纯函数）生成，与首页
+ * 「N 个标的未取到分红，收入按已有数据估算」同一套口径，这里只管显示。
+ */
+@Composable
+private fun DividendCoverageHint(text: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .background(AppTheme.colors.warning.copy(alpha = 0.1f), RoundedCornerShape(8.dp))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = Icons.Default.Info,
+            contentDescription = null,
+            tint = AppTheme.colors.warning,
+            modifier = Modifier.size(14.dp)
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = text,
+            fontSize = 11.sp,
+            color = AppTheme.colors.onSurfaceVariant
+        )
     }
 }

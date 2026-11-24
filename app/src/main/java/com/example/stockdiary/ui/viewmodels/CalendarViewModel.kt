@@ -12,6 +12,8 @@ import com.example.stockdiary.data.dividend.DividendIncomeUseCase
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.dividend.cashDateOrNull
 import com.example.stockdiary.data.repository.DividendRepository
+import com.example.stockdiary.data.repository.batchFailedSymbols
+import com.example.stockdiary.data.repository.dividendCoverageHint
 import com.example.stockdiary.data.sync.SyncBudget
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
@@ -75,6 +77,16 @@ class CalendarViewModel(
          */
         val isRefreshing: Boolean = false,
         val errorMessage: String? = null,
+        /**
+         * 「本轮有几个标的的分红没问到」的提示文案；null = 全部问到，不显示。
+         *
+         * 存在理由：批量读分红时单只失败（限流 / 退避中）返回的是空列表，与「确实没分红」
+         * 完全同形，日历上那几格就静默少了一笔钱。文案与首页
+         * 「N 个标的未取到分红，收入按已有数据估算」同一套口径
+         * （由 [com.example.stockdiary.data.repository.dividendCoverageHint] 生成），
+         * 不另造第二套说法。
+         */
+        val dividendCoverageHint: String? = null,
         val monthlyExpense: String = DEFAULT_MONTHLY_EXPENSE,
         val realAnnualIncome: Double = 0.0
     )
@@ -464,6 +476,9 @@ class CalendarViewModel(
                 calendarData = emptyMap(),
                 dividendDates = emptySet(),
                 dividends = emptyList(),
+                // 没有标的就没有「没问到」的问题：提示必须跟着一起清掉，
+                // 否则删光持仓后旧提示会一直挂在页面上
+                dividendCoverageHint = null,
                 errorMessage = null
             ) }
             return
@@ -491,6 +506,9 @@ class CalendarViewModel(
                 ),
                 dividendDates = cached.dividendDates,
                 dividends = cached.dividends,
+                // 缓存里也带着这一轮的失败标的：命中缓存不是「这次都问到了」，
+                // 提示必须跟着缓存一起还原，否则切月/切 Tab 回来后提示会莫名消失
+                dividendCoverageHint = dividendCoverageHint(cached.failedSymbols.size),
                 errorMessage = null
             ) }
             return
@@ -543,6 +561,8 @@ class CalendarViewModel(
                 ),
                 dividendDates = calendarResult.dividendDates,
                 dividends = calendarResult.dividends,
+                // 分红覆盖不全时给一条非阻塞提示：这几格的金额可能偏低，但**不是**数据错了
+                dividendCoverageHint = dividendCoverageHint(calendarResult.failedSymbols.size),
                 errorMessage = null
             ) }
         }.onFailure { e ->
@@ -578,6 +598,13 @@ class CalendarViewModel(
         val calendarData: Map<LocalDate, Double>,
         val dividendDates: Set<LocalDate>,
         val dividends: List<Pair<String, List<DividendRecord>>>,
+        /**
+         * 本轮「分红没问到」的标的（判据见 [batchFailedSymbols]）。
+         *
+         * 与 [dividends] 里「有空列表的标的」是两件事：这里的是**未知**，不是「确定没有」。
+         * 界面据此提示「N 个标的未取到分红」，避免把一次限流说成「这些票今年没分红」。
+         */
+        val failedSymbols: Set<String> = emptySet(),
         /** 生成/缓存时对应的实时快照序号，缓存命中时用于判断实时值是否更新 */
         val generatedLiveSeq: Long = 0L
     )
@@ -679,8 +706,14 @@ class CalendarViewModel(
             val mergedAssets = prepareMergedAssets(assets, forceRefresh)
             // 一次批量读取代逐 symbol 查询：缓存命中的标的一次拿齐，只有确实没数据的才在
             // 批量方法里回落到逐符号抓取（与原来的取数语义完全一致）。
-            val recordsBySymbol = dividendRepository.getDividendRecordsBatch(
-                mergedAssets.mapNotNull { it.symbol }
+            val symbols = mergedAssets.mapNotNull { it.symbol }
+            val recordsBySymbol = dividendRepository.getDividendRecordsBatch(symbols)
+            // 「没问到」的标的：不能当成「它没有分红」按 0 条渲染（见 batchFailedSymbols 的 KDoc）。
+            // 判据就在这里定，界面只负责把数量显示出来
+            val failedSymbols = batchFailedSymbols(
+                symbols,
+                recordsBySymbol,
+                dividendRepository::wasLastFetchFailed
             )
 
             val dividendDates = mutableSetOf<LocalDate>()
@@ -723,7 +756,7 @@ class CalendarViewModel(
                 "CalendarViewModel"
             )
 
-            CalendarResult(data, dividendDates, dividends)
+            CalendarResult(data, dividendDates, dividends, failedSymbols = failedSymbols)
         })
     } catch (e: CancellationException) {
         throw e
@@ -746,8 +779,13 @@ class CalendarViewModel(
             // 合并同代码多账户 + 预热/补抓分红缓存（与资产日历共用，见 prepareMergedAssets，B③）
             val mergedAssets = prepareMergedAssets(assets, forceRefresh)
             // 同资产日历：一次批量读取代逐 symbol 查询（语义一致，见 getDividendRecordsBatch）
-            val recordsBySymbol = dividendRepository.getDividendRecordsBatch(
-                mergedAssets.mapNotNull { it.symbol }
+            val symbols = mergedAssets.mapNotNull { it.symbol }
+            val recordsBySymbol = dividendRepository.getDividendRecordsBatch(symbols)
+            // 与资产日历同口径：没问到的标的单独记下来，不能按「没有分红」算 0
+            val failedSymbols = batchFailedSymbols(
+                symbols,
+                recordsBySymbol,
+                dividendRepository::wasLastFetchFailed
             )
 
             val dividendDates = mutableSetOf<LocalDate>()
@@ -799,7 +837,7 @@ class CalendarViewModel(
                 "CalendarViewModel"
             )
 
-            CalendarResult(data, dividendDates, dividends)
+            CalendarResult(data, dividendDates, dividends, failedSymbols = failedSymbols)
         })
     } catch (e: CancellationException) {
         throw e

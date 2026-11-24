@@ -16,7 +16,7 @@
 | 后台任务 | WorkManager `2.9.0`（资产快照） |
 | OCR | ML Kit 中文文字识别 `16.0.1`（模型内置，无需联网） |
 | HTML 解析 | Jsoup `1.17.2`（天天基金分红页） |
-| 环境 | `compileSdk`/`targetSdk` 35，`minSdk` 26，Java 17 |
+| 环境 | `compileSdk`/`targetSdk` 35，`minSdk` 29（Android 10+，不再支持 8.0–9.0），Java 17 |
 
 ## 快速开始
 

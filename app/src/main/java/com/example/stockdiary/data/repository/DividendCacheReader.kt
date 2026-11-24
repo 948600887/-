@@ -21,7 +21,7 @@ internal const val STALE_CEILING_MS = 30L * 24 * 60 * 60 * 1000
  * `IN (:symbols)` 的分片大小。
  *
  * SQLite 的 IN 子句变量个数有上限：Android ≤11 编译默认 **999**，Android 12+（SQLite ≥3.32）
- * 为 32766。本项目 `minSdk = 26`，所以 999 那条是真会发生在真实设备上的。
+ * 为 32766。本项目 `minSdk = 29`，所以 999 那条是真会发生在真实设备上的。
  *
  * 从前这里只有一句注释「240 个远低于 999 上限」，没有分片——标的过千时整批抛
  * `SQLiteException: too many SQL variables`，而这条链路上三层调用都没有 try/catch，

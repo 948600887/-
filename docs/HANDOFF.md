@@ -525,3 +525,36 @@ CODE_ARCHITECTURE.md 部分过时），一律以实际代码 + git log 为准。
 - `dividend`/`transaction`/`stock_basic`/`fund_nav_cache` 四张表里，`amount`/`quantity`/`price`/`nav` 均已处理（前三改必填、`nav` 刻意宽容）；`stock_basic` 无金额字段，安全。
 - 日志页换 level/round 时 `visibleLines` 有约一帧的旧结果残留（改前无此窗口），可接受未修。
 - 整批一个大事务期间持有写锁，后台 priceSync Worker 并发写理论上可能 `SQLITE_BUSY`（WAL 只读不受影响；导入已变快，风险低）。
+
+## 2026-11-24 再续：放弃 Android 8.0–9.0（minSdk 26 → 29），方案 B
+
+用户拍板方案 B：不再兼容 API 26–28，`minSdk` 提到 **29（Android 10）**，交割单
+行级事务只留一套路径。**仍未 push。**
+
+**为什么必须二选一**：`BrokerageImportService.commit` 用 `SAVEPOINT imp_row_<n>` +
+`ROLLBACK TO` 做行级原子性。API 26–28 的 `DatabaseUtils.getSqlStatementType` 对
+`ROLLBACK … TO` 没有特判，返回 `STATEMENT_ABORT(6)`；`SQLiteSession.executeSpecial`
+对 6 直接 `endTransaction()`，**SQL 根本不下发** —— 失败行回滚实际变成整批回滚。
+（依据：反编译 `android-all:8.0.0_r4-robolectric-r1` 与 `android-all:Q-robolectric-5283294`。）
+
+**API 29+ 为什么成立**（本次再次复核字节码）：
+- `getSqlStatementType("ROLLBACK … TO …")` → `STATEMENT_OTHER(99)`（Q 新增 `" TO"` 分支；
+  会附带一条 `may not work on API levels 16-27` 的框架警告，属噪音）；
+- `executeSpecial` 的 `tableswitch` 只处理 4/5/6，99 走 `default: return false`，
+  调用方随即把 SQL 交给 SQLite 引擎 —— `ROLLBACK TO` 真正回到 savepoint；
+- `SAVEPOINT` / `RELEASE` 在 26 和 29 都落到 99、一直由引擎执行，本来就没问题。
+
+**代码侧**：`BrokerageImportService` 没有 `SDK_INT` 判断或第二套路径，本次**零行为代码改动**，
+只改 `minSdk` 与文档。
+
+**因 minSdk 提高而变成死代码的分支（只登记，未删，等用户定）**：
+- `WorkDiagnostics.kt`：`SDK_INT >= M(23)` 恒真、`SDK_INT >= P(28)` 恒真，两处 else 分支不可达；
+- `GlobalExceptionHandler.kt`：`SDK_INT >= P(28)` 恒真，`packageInfo.versionCode` 旧路径不可达。
+- 其余 `TIRAMISU(33)` 判断不受影响（33 > 29，仍需运行时分支）。
+
+**验证与用例**：纯配置变更，行为代码零改动，门禁 1923 例全绿，**无新增用例**；
+真实 SQLite 回滚仍需按 `RELEASE_CHECKLIST` ②-b 在 **API 29+ 真机**上导入含坏行的交割单验证。
+
+**文档同步**：`README.md` 环境行改为 minSdk 29；本文件记录决定；`RELEASE_CHECKLIST`
+②-b 补「设备必须 API 29+」。`docs/system_design.md`、`诊断报告-20260930.md`、
+`final_comprehensive_check_report.md` 都是标注过日期的历史快照，不回改。

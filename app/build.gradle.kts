@@ -12,7 +12,10 @@ android {
 
     defaultConfig {
         applicationId = "com.example.stockdiary"
-        minSdk = 26
+        // 29 = Android 10。刻意放弃 8.0/8.1/9.0（26–28）：交割单行级原子性依赖
+        // `ROLLBACK TO`，而 API 26–28 的 DatabaseUtils 把它误判成 STATEMENT_ABORT
+        // 并直接 endTransaction（SQL 不下发），行级回滚失效；29+ 才交给 SQLite 执行。
+        minSdk = 29
         targetSdk = 35
         versionCode = 11
         versionName = "1.0.0"

@@ -769,7 +769,9 @@ object BackupCodec {
      * 补充证据：BackupCodec.kt 的**全部历史版本**（首版 `d3825c4` 起，逐版核对过）都是无条件
      * `put("amount", d.amount)`，没有任何一版漏过它——「v1 但缺 amount」不可能由本 App 导出。
      * （刻意不写死版本数：`git log --oneline -- app/src/main/java/com/example/stockdiary/data/backup/BackupCodec.kt`
-     * 自己数即可；写死的数字每多一个提交就失真一次，本条注释已经因此错过一次。）
+     * 自己数即可；写死的数字每多一个提交就失真一次，本条注释已经因此错过一次。
+     * 注意别和 `app/schemas/` 下的 schema json 混起来——那里现在是 7 个（1/2/3/4/16/17/18），
+     * 说的是数据库版本；本条说的是**本文件的提交版本数**，两件事。）
      */
     private fun decodeDividend(o: JSONObject): Dividend = Dividend(
         id = o.requiredInt("id"),

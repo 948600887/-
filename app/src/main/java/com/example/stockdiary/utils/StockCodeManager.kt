@@ -10,28 +10,66 @@ import com.example.stockdiary.database.AssetType
 object StockCodeManager {
 
     /**
-     * 场外份额的显式标记前缀（`fund_400030`）。
+     * 场外份额的显式标记前缀的**规范形态**（`fund_400030`）。落库/缓存键一律用它。
      *
      * 基金E账户导出与天天基金份额都用它标「场外份额」，与场内代码**可以同号**：
      * 场外基金跟深市股票共用 00xxxx 号段，跟老三板共用 400xxx / 420xxx 号段。
      * 所以只按数字推类别必然出错，凡是要判类别的地方都得**先看这个前缀**。
+     *
+     * 注意：**输入**侧的识别比这一个常量宽 —— 分隔符还接受连字符与空格
+     * （`fund-400030` / `fund 400030`，用户手输的常见写法），见 [hasFundPrefix]。
+     * 但归一化的**输出**永远是本常量这一个形态。
      */
     const val FUND_PREFIX = "fund_"
 
+    /** 前缀的字母部分（归一成小写比较，即大小写不敏感） */
+    private const val FUND_PREFIX_WORD = "fund"
+
     /**
-     * 是否带场外份额标记前缀（大小写不敏感，容忍 `FUND_` / ` Fund_`）。
+     * 前缀与代码之间允许的分隔符。
+     *
+     * `_` 是规范写法（[FUND_PREFIX]）；`-` 与空格是用户手输的常见变体。
+     * 三者长度都是 1，所以 [stripFundPrefix] 可以统一 `drop(FUND_PREFIX.length)`。
+     */
+    private val FUND_PREFIX_SEPARATORS = charArrayOf('_', '-', ' ')
+
+    /**
+     * 是否带场外份额标记前缀。
+     *
+     * 识别口径：`fund` + **一个**分隔符（`_` / `-` / 空格），大小写不敏感，
+     * 两端空白忽略。即 `fund_400030`、`FUND-400030`、`Fund 400030` 都算。
+     *
+     * 为什么要接受 `-` 和空格：`fund-400030`（东方添益债券）从前判不出前缀，
+     * 于是落到号段推断 —— 4 开头 → `bj400030`，被 [isDelisted] 判成退市，
+     * 同步走退市兜底只问 `fetchLastClose`，价格永久冻结；分红还会按东财股票口径
+     * 查成空结果并写 7 天负缓存。前缀识别的宽松度直接决定这些金额对不对。
+     *
+     * 刻意**不**接受「无分隔符」（`fund400030`）：那会与真实代码 / 交易对撞名。
+     * 多写的分隔符（`fund__400030`、`fund -400030`）不影响判定 —— 只看 `fund` 后的
+     * 第一个字符，归一化时多余的字符由 [extractDigits] 一并吃掉。这两条边界都由
+     * `StockCodeManagerTest` 的 `hasFundPrefix` 用例逐个断言（见 AI_GUIDE §7 第 15 条）。
      *
      * 判定类函数一律先问它，再 fallback 到代码号段。
      */
-    fun hasFundPrefix(symbol: String?): Boolean =
-        !symbol.isNullOrBlank() && symbol.trim().startsWith(FUND_PREFIX, ignoreCase = true)
+    fun hasFundPrefix(symbol: String?): Boolean {
+        if (symbol.isNullOrBlank()) return false
+        val trimmed = symbol.trim()
+        // 至少要有「fund + 分隔符 + 至少一个字符」；不够长直接 false，避免下标越界，
+        // 也让光秃秃的 `fund` / `fund-` 不算前缀
+        if (trimmed.length <= FUND_PREFIX_WORD.length + 1) return false
+        if (!trimmed.startsWith(FUND_PREFIX_WORD, ignoreCase = true)) return false
+        return trimmed[FUND_PREFIX_WORD.length] in FUND_PREFIX_SEPARATORS
+    }
 
     /**
-     * 剥掉场外份额前缀（大小写不敏感），没带前缀时原样返回。
+     * 剥掉场外份额前缀（大小写 / 分隔符不敏感），没带前缀时原样返回。
      *
-     * 比 `removePrefix("fund_")` 稳：normalizeSymbol 会**原样保留**前缀的大小写，
-     * 于是 `FUND_400030` 也能入库，而大小写敏感的 removePrefix 剥不掉它，
-     * 后面拿着带前缀的字符串去判号段 / 请求接口，失败还是静默的。
+     * 比 `removePrefix("fund_")` 稳：`removePrefix` 大小写敏感且只认下划线，
+     * 于是 `FUND_400030`、`fund-400030` 都剥不掉，后面拿着带前缀的字符串去判号段 /
+     * 请求接口，失败还是静默的。
+     *
+     * 三种分隔符都是 1 个字符，所以统一 `drop(FUND_PREFIX.length)`；
+     * 前缀后可能还有空白（`fund_ 400030`），交给调用方的 [extractDigits] 归一。
      */
     fun stripFundPrefix(symbol: String): String =
         if (hasFundPrefix(symbol)) symbol.trim().drop(FUND_PREFIX.length) else symbol
@@ -316,9 +354,10 @@ object StockCodeManager {
         // 前缀统一小写、代码剥掉任何非数字字符（顺手兼容 `fund_ 400030` 这种前缀后带空格/
         // 分隔符的写法 —— 它靠 extractDigits 归一，确实成立）。
         //
-        // 注意：`fund-400030` **不在此列**。hasFundPrefix 只认 `fund_` 前缀，
-        // 连字符写法进不来这里，会落到下面的「纯数字代码」分支推市场前缀
-        // （`400030` → `bj400030`）。要支持它得先放宽 hasFundPrefix，那是另一件事。
+        // `fund-400030` / `fund 400030` 也走这里：hasFundPrefix 接受 `_` `-` 空格三种
+        // 分隔符，所以三种写法都归一到 `fund_400030`。从前只认下划线时它们落到下面的
+        // 「纯数字代码」分支推市场前缀（`400030` → `bj400030`），被 isDelisted 判成退市，
+        // 同步只问 fetchLastClose、价格永久冻结，分红还会按股票口径查空并写 7 天负缓存。
         if (hasFundPrefix(trimmed)) {
             val digits = extractDigits(trimmed)
             // 前缀后面连一个数字都没有（脏数据 `fund_abc`）：保持原样，别把它归一成

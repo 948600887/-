@@ -440,16 +440,72 @@ class StockCodeManagerTest {
     // ========== fund_ 前缀（场外份额） ==========
 
     @Test
-    fun `hasFundPrefix 只认 fund_ 前缀且大小写不敏感`() {
+    fun `hasFundPrefix 认下划线连字符空格三种分隔符且大小写不敏感`() {
         assertTrue(StockCodeManager.hasFundPrefix("fund_400030"))
         assertTrue(StockCodeManager.hasFundPrefix("FUND_400030"))
         assertTrue(StockCodeManager.hasFundPrefix("Fund_420102"))
         assertTrue(StockCodeManager.hasFundPrefix(" fund_400030 "))
+        // 连字符 / 空格（用户手输的常见写法）：从前只认下划线，于是 fund-400030
+        // 落到号段推断变成 bj400030 —— 价格冻结、分红负缓存，本条钉住这个修复
+        assertTrue(StockCodeManager.hasFundPrefix("fund-400030"))
+        assertTrue(StockCodeManager.hasFundPrefix("FUND-400030"))
+        assertTrue(StockCodeManager.hasFundPrefix("fund 400030"))
+        assertTrue(StockCodeManager.hasFundPrefix("Fund 420102"))
+        assertTrue(StockCodeManager.hasFundPrefix("  FUND-004502  "))
+        // 刻意不接受「无分隔符」：`fund400030` 会与真实代码/交易对撞名
+        assertFalse(StockCodeManager.hasFundPrefix("fund400030"))
+        assertFalse(StockCodeManager.hasFundPrefix("fund1"))
+        // 只看 `fund` 后的**第一个**字符是不是分隔符；多写的分隔符/空格不影响判定，
+        // 归一化时由 extractDigits 一并吃掉（见下一条用例）
+        assertTrue(StockCodeManager.hasFundPrefix("fund__400030"))
+        // 前缀本身不构成前缀（`fund` / `fund-` / `fund_` 都没有代码）；普通代码/交易对也不带前缀
+        assertFalse(StockCodeManager.hasFundPrefix("fund"))
+        assertFalse(StockCodeManager.hasFundPrefix("fund-"))
+        assertFalse(StockCodeManager.hasFundPrefix("fund_"))
+        assertFalse(StockCodeManager.hasFundPrefix("fundamental"))
         assertFalse(StockCodeManager.hasFundPrefix("400030"))
         assertFalse(StockCodeManager.hasFundPrefix("sh600519"))
         assertFalse(StockCodeManager.hasFundPrefix(null))
         assertFalse(StockCodeManager.hasFundPrefix(""))
         assertFalse(StockCodeManager.hasFundPrefix("   "))
+    }
+
+    @Test
+    fun `normalizeSymbol 把连字符与空格写法的场外基金归一到 fund_ 前缀`() {
+        // 高危静默错数：`fund-400030`（东方添益债券）在归一前判不出前缀，走号段推断 ——
+        // 4 开头 → `bj400030`，被 isDelisted 判成退市，同步只问 fetchLastClose、
+        // 价格永久冻结；分红又会按东财股票口径问成空结果并写 7 天负缓存。
+        // 归一后必须与下划线写法**完全同形**，否则快照对齐按 symbol 精确分组还会分裂。
+        listOf("fund-400030", "FUND-400030", "fund 400030", " Fund-400030 ")
+            .forEach { raw ->
+                assertEquals(
+                    "$raw 应归一成 fund_ + 纯数字",
+                    "fund_400030",
+                    StockCodeManager.normalizeSymbol(raw)
+                )
+            }
+        assertEquals("fund_420102", StockCodeManager.normalizeSymbol("fund-420102"))
+        // 幂等：归一后的规范形态再归一一次不变（存储边界会二次归一，见
+        // AssetRepository.addOrUpdateStockAsset 的兜底）
+        val once = StockCodeManager.normalizeSymbol("fund-400030")
+        assertEquals(once, StockCodeManager.normalizeSymbol(once))
+    }
+
+    @Test
+    fun `连字符写法的场外基金按场外口径判定_不再被当成退市股票`() {
+        // 逐条钉住 normalizeSymbol 修复后**下游**三个判定的结论，避免只有字符串对、
+        // 判定仍走老路（AI_GUIDE §7 第 15 条：注释/结论都要能被一条测试证实）
+        listOf("fund-400030", "FUND-400030", "fund 400030").forEach { raw ->
+            assertEquals("$raw 应判为场外基金", CodeCategory.OTC_FUND, StockCodeManager.classifyCode(raw))
+            assertTrue("$raw 应判为场外基金", StockCodeManager.isOTCFund(raw))
+            assertFalse("$raw 不是股票", StockCodeManager.isStock(raw))
+            assertFalse("$raw 不得被判为退市（同步退市兜底会冻结价格）",
+                StockCodeManager.isDelistedForSync(raw))
+            assertEquals("$raw 剥前缀后是纯数字代码", "400030", StockCodeManager.stripFundPrefix(raw))
+        }
+        // 对照组：不带前缀的 400030 仍是老三板口径（刻意保持两态，老坑别踩回去）
+        assertTrue(StockCodeManager.isDelistedForSync("bj400030"))
+        assertTrue(StockCodeManager.isStock("bj400030"))
     }
 
     @Test
@@ -500,6 +556,10 @@ class StockCodeManagerTest {
         assertEquals("400030", StockCodeManager.stripFundPrefix("fund_400030"))
         assertEquals("400030", StockCodeManager.stripFundPrefix("FUND_400030"))
         assertEquals("400030", StockCodeManager.stripFundPrefix(" fund_400030 "))
+        // 连字符 / 空格分隔符同样剥得掉：三种分隔符都是 1 个字符，走同一个 drop(5)
+        assertEquals("400030", StockCodeManager.stripFundPrefix("fund-400030"))
+        assertEquals("400030", StockCodeManager.stripFundPrefix("FUND-400030"))
+        assertEquals("400030", StockCodeManager.stripFundPrefix("fund 400030"))
         assertEquals("400030", StockCodeManager.stripFundPrefix("400030"))
         assertEquals("sh600519", StockCodeManager.stripFundPrefix("sh600519"))
     }

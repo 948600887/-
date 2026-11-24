@@ -416,12 +416,8 @@ internal fun readAppVersionLabel(context: Context?): String? {
             @Suppress("DEPRECATION")
             ctx.packageManager.getPackageInfo(ctx.packageName, 0)
         }
-        val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            packageInfo.longVersionCode.toInt()
-        } else {
-            @Suppress("DEPRECATION")
-            packageInfo.versionCode
-        }
+        // minSdk = 29，longVersionCode（28+）恒可用，旧 versionCode 分支已删。
+        val versionCode = packageInfo.longVersionCode.toInt()
         "${packageInfo.versionName}($versionCode)"
     } catch (e: CancellationException) {
         throw e

@@ -2,7 +2,6 @@ package com.example.stockdiary.data.sync
 
 import android.app.ActivityManager
 import android.content.Context
-import android.os.Build
 import android.os.PowerManager
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
@@ -30,16 +29,11 @@ internal object WorkDiagnostics {
     fun logSystemState(context: Context, stage: String) {
         val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val ignoringOptimizations = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        // minSdk = 29，isIgnoringBatteryOptimizations（23+）与 isBackgroundRestricted（28+）
+        // 恒可用，不再保留低版本兜底分支。
+        val ignoringOptimizations =
             powerManager?.isIgnoringBatteryOptimizations(context.packageName) ?: false
-        } else {
-            true
-        }
-        val backgroundRestricted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            activityManager?.isBackgroundRestricted ?: false
-        } else {
-            false
-        }
+        val backgroundRestricted = activityManager?.isBackgroundRestricted ?: false
         AppLogger.i(
             "[分红补齐诊断][$stage] 忽略省电优化=$ignoringOptimizations" +
                 " 后台受限=$backgroundRestricted" +

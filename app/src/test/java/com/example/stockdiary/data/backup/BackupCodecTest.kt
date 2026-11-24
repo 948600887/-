@@ -914,9 +914,15 @@ class BackupCodecTest {
     @Test
     fun `decode_快照缺分类小计与遗留成本字段_仍可解码且按0处理`() {
         // 分类小计（stock/fund/crypto/bankDeposit 的 value/cost）与遗留成本字段
-        // （totalCost/totalProfit/yieldRate 及明细的 cost/profit/yieldRate）**必须保持宽容**：
-        // 加密/银行理财这些分类不是首版就有的，老备份里真的没有对应字段，
-        // 那时 0 就是正确语义。强制必填会把一份合法的老备份判成损坏。
+        // （totalCost/totalProfit/yieldRate 及明细的 cost/profit/yieldRate）**保持宽容**。
+        //
+        // 注意这里的理由**不是**「老备份里可能没有这类字段」——那是错的：encodeSnapshot 自
+        // 备份功能首版（d3825c4）起就无条件 put 了全部 17 个字段，BACKUP_FORMAT_VERSION 至今
+        // 仍是 1 且 parseRoot 拒绝 >1 / <1，所以本 App 任何一版导出的备份都带着它们。
+        // 宽容的正当理由是「代价取舍」：能改变钱数的三个合计字段（totalAssets /
+        // totalLiabilities / netAssets）已经必填，历史曲线只从它们取值；切片字段仅用于
+        // 按类型占比的饼图，缺失按 0 处理不改变任何金额合计，而成必填只会把「少一个不参与
+        // 计算的字段」升级成整包拒绝恢复。
         val decoded = BackupCodec.decode(snapshotOnlyJson())
         val s = decoded.snapshots.single()
         assertEquals(100.0, s.netAssets, 1e-9)

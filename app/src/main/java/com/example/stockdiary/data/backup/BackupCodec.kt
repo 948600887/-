@@ -696,13 +696,20 @@ object BackupCodec {
      *
      * 其余字段**保持宽容**（[doubleField] 缺失回退 0），理由分两类：
      * 1. 分类小计（`stockValue` / `fundValue` / `cryptoValue` / `bankDepositValue` 及对应的
-     *    `*Cost`）：它们是按资产类型切片的细分，随版本演进才逐类补齐（加密、银行理财都不是
-     *    首版就有的），老备份里可能真的没有这一类字段——那时 0 是**正确**语义（该类资产当时
-     *    为 0），强制必填会把一合法老备份判成损坏；
+     *    `*Cost`）：**注意，这不是「老备份可能没有」**——[encodeSnapshot] 自备份功能首版
+     *    （`d3825c4`）起就无条件 `put` 了全部 17 个字段（没有 `if`、也没有 `putDoubleOrNull`），
+     *    而 `BACKUP_FORMAT_VERSION` 至今仍是 1 且 [parseRoot] 拒绝 `>1` / `<1`，
+     *    所以本 App 任何一版导出的备份都必然带着它们；缺字段的文件不是本 App 导出的。
+     *    这里保持宽容是**取舍而非兼容包袱**：能改变用户钱数的三个合计字段
+     *    （`totalAssets` / `totalLiabilities` / `netAssets`）已经必填，历史曲线、区间收益、
+     *    最大回撤都是从那三个字段算的；切片字段只在「按类型占比」的饼图上展示，
+     *    缺失按 0 处理不会改变任何金额合计。反过来，把它改必填只会让「文件里少一个
+     *    不参与计算的字段」升级成整包拒绝恢复，代价大于收益。
      * 2. `totalCost` / `totalProfit` / `yieldRate`：实体注释已写明是历史遗留列
      *    （见 [AssetSnapshot]），界面不再展示、也不参与历史曲线的金额计算。
      *
      * 一句话：**能改变用户钱数的三个合计字段必填，切片与遗留字段按「缺失=当时为 0」处理。**
+     * 后半句的「当时为 0」只是**回退值**，不要误读成「老版本导不出这个字段」——后者是错的。
      */
     private fun decodeSnapshot(o: JSONObject): AssetSnapshot = AssetSnapshot(
         id = o.requiredLong("id"),

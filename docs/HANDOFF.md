@@ -446,3 +446,82 @@ CODE_ARCHITECTURE.md 部分过时），一律以实际代码 + git log 为准。
 **探查误报清单**见记忆 `p3-scan-2026-11-24.md`（含 12 条已排除项，例如 `GlobalScope`/`runBlocking` 全仓 0 处、各缓存都有上限、`asset_snapshots` 索引齐全）。
 
 **出包**：梦瑶 2026-11-24 明确「不用出包」。`releases/` 仍是 `a0bd20c` 旧包，不含以上任何一笔。
+
+
+## 2026-11-24 交割单行级 savepoint：测试真覆盖 + 注释纠偏（`6c46952` / `41acae8` + 本轮补记，未推）
+
+上一笔 `5b3fb1b` 给交割单导入加了「整批一个事务 + 每行一个 savepoint」，QA 复核结论是
+「方案成立，但**测试是假绿**」：把 savepoint 整段删掉，那条「单行失败→该行零残留」的用例照样绿。
+两个根因都修掉了，本轮还补了注释纠偏。
+
+**假绿的两个根因（别再踩）**
+1. **失败注入点错位**：旧用例只让 `transactionDao.insert` 抛异常，而 `insert` 在
+   `commitTransactionOutcome` 里**先于** `applyBuy`/`executeSellPlan`。异常发生时持仓根本没被改过，
+   不靠 savepoint 也是「零残留」。「insert 成功 → 持仓写入失败」这个方向**一个用例都没覆盖**，
+   而它才是 savepoint 唯一能救的场景。
+2. **桩没有回滚语义**：`FakeStore` 的持仓是 `AtomicReference` 直接赋值，`ROLLBACK TO` 只在 mock 上
+   记一次 `execSQL` 字符串，不会把持仓改回去 → 任何「回滚真的发生了」的断言都不可能成立。
+
+**修法**
+- 生产侧新增 `BrokerageImportService.holdingWriteHook`（`internal var`、默认 `null`），调用点就在
+  `insert` 与持仓写入**之间**；生产路径只多一次 null 判断，写库顺序与异常处理一字未动。
+- 单测桩改成**有事务语义**：`SAVEPOINT` 压快照（Asset 值 + ledger 长度）、`ROLLBACK TO` 真的还原
+  两个面（目标 savepoint 保留、其后的丢弃 = SQLite 语义）、`RELEASE` 丢弃快照、找不到同名快照时
+  no-op（好让变异后「什么都没回滚」如实表现为断言变红）。
+- 新增 2 条验收用例并做了变异验证：注释掉生产 `SAVEPOINT` / `ROLLBACK TO` → 必红
+  （`expected:<[1.0, 3.0]> but was:<[1.0, 2.0, 3.0]>`；`expected:<4.0> but was:<6.0>`），恢复 → 绿。
+
+**覆盖边界（重要，别夸大）**
+- 上面两条钉住的是**指令层**：时机正确、成对（`SAVEPOINT`↔`RELEASE`）、名字唯一、语义解释正确。
+- **真实 SQLite 回滚没有被覆盖**：JVM 单测没有连接、没有 session，回滚是桩按 SQLite 规则**人造**
+  还原的。要真验证得写 `androidTest`（真 SQLite + 真 `SupportSQLiteDatabase`），**当前无设备，未覆盖**。
+- 结论口径：本轮把「假绿」变成了「诚实标注 + 指令层有覆盖」，**不是**把真机行为闭环了。
+
+**已知项（接受，不修）**：`RELEASE` 抛异常时计数会偏保守（数据干净、`successCount` 少报 1 笔），
+两个方向都写进了 `rollbackRow` 的 KDoc。要精确区分得在 catch 里再 stat 一次持仓/流水，
+为一次极端存储错误在失败路径加读写 + 多一条可能与真实状态不一致的分支，不划算。
+
+**注释纠偏（顺带）**
+- `BackupCodec` 两处「全部 7 个历史版本」失真（实际 `git log` 已 9 个）→ 改成「全部历史版本」+
+  给可自己数的命令，不写死数字。注意 `app/schemas/` 下现有 **7 个** schema json（1/2/3/4/16/17/18），
+  和「本文件的提交版本数」是两件事，QA 给的「9 个 schema」是数错对象了。
+- `withTransaction` 的线程模型：`room-ktx 2.6.1` 实际是 `startTransactionCoroutine` →
+  `transactionExecutor.execute { runBlocking(callerContext - ContinuationInterceptor) { … } }`，
+  事务块跑在**那个 executor 线程**上（不是调用线程；调用线程只挂起等结果）。事务内 suspend DAO 走
+  `CoroutinesRoom.execute` 的 `isOpen && inTransaction` 快速路径，直接在当前线程 `call()`，
+  才保证「同一线程 = 同一 session = 同一连接」。**推论：事务块里不许 `withContext` 切线程**，
+  切了就换到别的连接，`SAVEPOINT`/`ROLLBACK TO` 作用不到这一行。单测里 `transactionExecutor` 换成
+  就地跑 Runnable 的 mockk（并有 `verify` 断言它确实被调用 1 次），别把它当「无用遗留桩」删掉。
+
+## 2026-11-24 续：又 7 笔（1787607 → 41acae8），门禁 1919 例
+
+上一节记的 11 笔之后，梦瑶「继续优化」，又做两轮。**仍未 push**。
+
+**本段 7 笔**
+1. `056c435` 交割单导入整批一个事务 + 内存去重（去掉逐行 fsync 与逐行五字段全表扫）。
+2. `2a3115b` 恢复时快照 6 个字段改必填（缺字段静默变 0 会让历史曲线全零）。
+3. `cf8da43` 日志页正文过滤搬进 IO。
+4. `2c5fe91` 快照管理列表 `itemsIndexed + key=date`。
+5. `1787607` 币安全行解析失败说「解析失败」而不是「账户里没有持仓」。
+6. `5b3fb1b` **交割单每行一个 SQLite savepoint** —— 上一笔 `056c435` 引入了真 bug：`insert` 在 `applyBuy` 之前，单行 `insert` 失败被 catch 后整批仍提交，于是「持仓改了、流水没写」。现在每行 `SAVEPOINT imp_row_<n>` → 成功 `RELEASE` / 失败 `ROLLBACK TO` + `RELEASE`。
+7. `4d3f6b9` **`parseNumber` 拒绝 `Infinity`/`1e999`/`NaN`** —— 从前 `"1e999"` 能通过 `<=0` 检查变成 `Infinity` 落进 `assets.balance`，后续所有汇总被污染、备份被 `isFinite` 永久拒绝。这是 `7944ace` 给数量/参考价补过 `isFinite` 但**导入路径漏掉**的那一处。
+8. `f92c739` 分红 `amount` 与流水 `quantity`/`price` 改必填（`decodeFundNavCache.nav` 刻意保持宽容：派生缓存可从网络重建，为它整包拒绝不划算）。
+9. `6c46952` 修两处失真注释（版本数、`withTransaction` 的线程模型）+ 记 `RELEASE` 抛异常的已知项。
+10. `41acae8` **让 savepoint 的有效性真的被测试覆盖**。
+
+**关于 savepoint 的测试（重要，别退回去）**
+第一版测试是**假绿**：把 `SAVEPOINT`/`ROLLBACK TO` 整段删掉照样绿。两个根因：
+1. 失败注入点在 `insert` 之前 —— 而 `insert` 先于持仓写入，异常发生时持仓本来就没动过；
+2. `FakeStore` 用 `AtomicReference` 直接赋值，`ROLLBACK TO` 只在 mock 上记一次字符串，没有回滚语义。
+
+现在：生产侧加 `internal var holdingWriteHook`（默认 null，生产路径只多一次 `null` 判断）；测试的 mock `execSQL` 按 SQLite 语义应答（`SAVEPOINT` 压快照 / `ROLLBACK TO` 真还原持仓+流水 / `RELEASE` 丢快照）。变异验证有红态证据：注释掉生产侧 savepoint → `expected:<[1.0, 3.0]> but was:<[1.0, 2.0, 3.0]>`（无 savepoint 时第 2 行永久留下一条无持仓对应的流水）。
+
+**仍然没覆盖的**：真 SQLite 回滚。JVM 单测里 `mockk<SupportSQLiteDatabase>` 没有连接、没有 session，测住的是「代码发出了正确的 `ROLLBACK` 指令并被正确解释」。真机/仪器测试（`connectedDebugAndroidTest`）本机**跑不了**（adb 无设备、无 Robolectric）。所以：
+- savepoint 方案的**有效性依据**是静态证据而非运行证据 —— room-ktx 2.6.1 `startTransactionCoroutine` 把事务块交给 `transactionExecutor.execute { runBlocking(callerContext - ContinuationInterceptor) { … } }`，即「那个 executor 线程上的 runBlocking 驱动」；事务内 suspend DAO 走 `CoroutinesRoom.execute` 的快速路径 `db.isOpen && db.inTransaction() → 直接在当前线程 call`。两者合起来才有「同线程 → 同连接 → 同 session」。
+- **待真机验证**：导入一份含坏行（例如数量为负/超长文本）的交割单，检查「持仓数量」与「流水合计」是否一致。
+
+**QA 三轮复核里值得记住的判断**
+- `getDividendsBySymbol` 的通用 `catch` 仍「返回空、不 markFailed」→ DB 读失败仍会被当「没有分红」。要修需动两个调用方 + 给单标的路径配失败退避窗（行为变更），**留待拍板**。
+- `dividend`/`transaction`/`stock_basic`/`fund_nav_cache` 四张表里，`amount`/`quantity`/`price`/`nav` 均已处理（前三改必填、`nav` 刻意宽容）；`stock_basic` 无金额字段，安全。
+- 日志页换 level/round 时 `visibleLines` 有约一帧的旧结果残留（改前无此窗口），可接受未修。
+- 整批一个大事务期间持有写锁，后台 priceSync Worker 并发写理论上可能 `SQLITE_BUSY`（WAL 只读不受影响；导入已变快，风险低）。

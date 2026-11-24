@@ -169,6 +169,21 @@ class BrokerageImportService internal constructor(private val context: Context) 
     private val aliasStore get() = SymbolAliasStore.getInstance(context)
 
     /**
+     * **仅测试用**的失败注入点：在「流水已落库、持仓即将变动」这一刻被调用，默认 `null`。
+     *
+     * 存在的唯一理由是给 [commit] 的行级 savepoint 一个**能落在两个写操作之间**的失败位置。
+     * 测试若只能让 `transactionDao.insert` 抛异常，异常发生时持仓根本还没被动过，
+     * 「该行零残留」这类断言**删掉 savepoint 也照样成立**（假绿，见
+     * `BrokerageImportServiceTest` 里 `commit 流水写成功后持仓写入失败_*` 的说明）。
+     * 只有把异常注入在 `insert` 之后、`applyBuy`/`executeSellPlan` 之前，
+     * `ROLLBACK TO` 才是消除那一行流水残留的唯一机制 —— 删掉 savepoint 该用例必红。
+     *
+     * 生产路径从不设值 → 每次单笔提交只多一次 `?.invoke` 的 null 判断，
+     * 不改变任何行为（[commitTransactionOutcome] 的写库顺序、异常处理一字未动）。
+     */
+    internal var holdingWriteHook: ((ParsedTransaction) -> Unit)? = null
+
+    /**
      * 自动回填缺失的证券代码（截图导入专用）。
      *
      * 银河对账单只有证券名称没有代码，过去每行都得用户手填。
@@ -865,6 +880,10 @@ class BrokerageImportService internal constructor(private val context: Context) 
                 fee = t.fee
             )
         )
+
+        // ②.5 测试注入点（默认 null，生产零行为变化）：失败恰好落在「流水已落库、持仓待改」
+        // 之间 —— 这是行级 savepoint 唯一能消除残留的方向，也是它存在的全部理由。
+        holdingWriteHook?.invoke(t)
 
         // ③ 再改持仓（加权成本 / 减仓 / 清仓）
         if (isBuy) {

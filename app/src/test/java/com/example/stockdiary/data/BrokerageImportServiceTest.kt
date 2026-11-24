@@ -46,12 +46,33 @@ import java.util.concurrent.atomic.AtomicReference
  *  - 卖出减仓 / 卖光清仓（[applySell]）
  *  - commit 去重（同标的+同方向+同数量+同价格+同日期 → 跳过）与异常行/用户跳过计数
  *  - 编码 / BOM 探测（[BrokerageImportService.detectCharset]）
- *  - 行级原子性：单行写流水失败时该行持仓零残留（savepoint 边界，见 [commit] 的「事务粒度」）
+ *  - 行级原子性：[commit] 的行级 savepoint（详见下一条）
  *
- * `[commit]` 用 `withTransaction` 包住整批、再用 SQLite savepoint 给**每一行**划原子边界；
- * 这里把 mock 库的 `transactionExecutor` 指到 `Dispatchers.Unconfined.asExecutor()`，让事务块
- * 同步执行，并把 `openHelper.writableDatabase` 换成可断言的 mock，从而能在 JVM 单测里跑通
- * 真实的 commit 路径（不依赖真机 / 真 Room），也能验证 savepoint 的开关顺序。
+ * ## 行级 savepoint 是怎么被真正测住的（别再退回假绿）
+ *
+ * [commit] 用 `withTransaction` 包住整批、再用 SQLite savepoint 给**每一行**划原子边界。
+ * 要证明这套机制**有效**，光断言「某行失败后该行零残留」是不够的：失败点若落在
+ * `transactionDao.insert` 之前/之中，持仓本来就还没被动过，「零残留」不靠 savepoint 也成立
+ * —— 删掉 savepoint 那段代码，用例照样绿（这就是上一版的假绿）。
+ *
+ * 本文件现在用两个补丁让这条机制真的钉住：
+ *  1. 生产侧留了 `BrokerageImportService.holdingWriteHook`（`internal`、默认 null），
+ *     能把异常注入在「流水已落库、持仓待改」**之间**——这是 savepoint 唯一能救的方向；
+ *  2. [installStatefulStore] 的桩**有事务语义**：`SAVEPOINT` 时快照持仓与流水长度，
+ *     `ROLLBACK TO` 时**真的还原**（不是只记录一次 execSQL 字符串），`RELEASE` 时丢弃快照。
+ *     没有这一步，任何「回滚真的发生了」的断言在 JVM 里都不可能成立。
+ *
+ * 验收用例是 `commit 流水写成功后持仓写入失败_*` 与 `commit 持仓写入已落地后报错_*`：
+ * 把生产代码里的 `SAVEPOINT` / `ROLLBACK TO` 注释掉，它们**必红**（期望 vs 实际见各用例注释）；
+ * 恢复后必绿。改这两个用例的断言前请先做一遍这个变异验证。
+ *
+ * ## 桩与线程
+ *
+ * `withTransaction`（room-ktx 2.6.1）把事务块交给 `transactionExecutor` 执行，并在**那个线程**上
+ * 用 `runBlocking` 跑完（不是调用线程）。这里把 `transactionExecutor` 换成
+ * `Dispatchers.Unconfined.asExecutor()`，于是 `runBlocking` 在调用线程内联跑完，JVM 单测才能
+ * 同步走完整批路径；`openHelper.writableDatabase` 则换成可断言的 mock，
+ * 让 savepoint 的三条语句都能被记录/应答（不依赖真机 / 真 Room）。
  */
 class BrokerageImportServiceTest {
 
@@ -73,12 +94,16 @@ class BrokerageImportServiceTest {
         every { mockDb.transactionDao() } returns txDao
         // commit 在事务里用 SQLite 原生 savepoint 给每行划原子边界（见 commit 的 KDoc），
         // 走的是 db.openHelper.writableDatabase.execSQL。这里给一条可断言的链路：
-        // 真实 Room 会把这些语句打到同一个连接上，桩只需记录调用顺序/内容。
+        // 真实 Room 会把这些语句打到事务所用的那一条连接上，桩只需记录调用顺序/内容。
+        // 注意：这里**只**建链路，真正让 SAVEPOINT/ROLLBACK TO 有语义的应答在
+        // installStatefulStore 里（它会把 mockWritableDb.execSQL 换成「快照 + 还原」）。
         every { mockHelper.writableDatabase } returns mockWritableDb
         every { mockDb.openHelper } returns mockHelper
         mockkObject(StockDataManager)
         every { StockDataManager.getInstance(any()) } returns stockDataManager
-        // 让 withTransaction 的区块同步执行，便于在 JVM 单测里跑通真实 commit 路径
+        // withTransaction（room-ktx 2.6.1）把事务块交给 transactionExecutor 执行、并在该线程上
+        // runBlocking 跑完；换成 Unconfined 后这段 runBlocking 在调用线程内联跑完，
+        // JVM 单测才能同步走通真实 commit 路径（生产仍是 transactionExecutor 线程，别反过来推）。
         every { mockDb.transactionExecutor } returns Dispatchers.Unconfined.asExecutor()
         service = BrokerageImportService(ctx)
     }
@@ -139,9 +164,13 @@ class BrokerageImportServiceTest {
         val parsed = service.parseCsvText(csv)
         assertEquals(listOf("a", "b", "c"), parsed.headers)
         // 第三行：第一个字段 "x,y"（含逗号），第二个字段 "q""z" → 转义成 q"z
-        val row = parsed.rows.last()
-        assertEquals("x,y", row[0])
-        assertEquals("q\"z", row[1])
+        //
+        // 原来的写法是 `rows.last()` 之后只比 row[0] / row[1] 两格，两个洞：
+        // 1）解析器多吐一列（例如把末尾换行当成第 3 格）不会红；2）行数错了也不会有损
+        // —— `.last()` 永远只挑最后一行。这里改成「行数 + 整行等值」，两个洞一起堵上。
+        assertEquals("表头之外应有 2 行数据（引号行不能被吞或被拆成多行）", 2, parsed.rows.size)
+        assertEquals(listOf("1", "2", "3"), parsed.rows.first())
+        assertEquals(listOf("x,y", "q\"z"), parsed.rows.last())
     }
 
     @Test
@@ -328,6 +357,12 @@ class BrokerageImportServiceTest {
         val ledger: MutableList<Transaction>
     )
 
+    /**
+     * 进入某个 savepoint 那一刻的「库」快照：`ROLLBACK TO` 就是按它把两个面还原回去。
+     * 只记流水**长度**就够——[FakeStore.ledger] 只会在尾部追加，回滚等于截断。
+     */
+    private class SavepointSnapshot(val asset: Asset?, val ledgerSize: Int)
+
     /** 只要持仓句柄的旧签名，保留给不关心流水内容的用例。 */
     private fun installStatefulAsset(seed: List<Transaction> = emptyList()): AtomicReference<Asset?> =
         installStatefulStore(seed).asset
@@ -345,6 +380,22 @@ class BrokerageImportServiceTest {
      * @param seed 视为「库内已存在」的流水（用于验证跨批次去重）
      * @param beforeInsert 写流水**之前**的钩子，用来模拟「这一行写库失败 / 被取消」：
      *        抛异常时不会落进 [FakeStore.ledger]，与真实 Room 里 insert 抛异常一致。
+     *
+     * ## 返回的桩**有事务语义**（这是「savepoint 有效性」能被测住的前提）
+     *
+     * 真实 SQLite 里 `SAVEPOINT` / `ROLLBACK TO` / `RELEASE` 是**改数据**的语句。上一版只在
+     * mock 上记录一次 `execSQL` 字符串，`ROLLBACK TO` 不会把 `AtomicReference` 改回去，
+     * 于是任何「回滚真的发生了」的断言都不可能成立（也因为如此，那条「单行失败零残留」的用例
+     * 在删掉 savepoint 后照样绿）。这里按 SQLite 语义实现三层：
+     *  - `SAVEPOINT x`：把当前持仓 + 流水长度压栈；
+     *  - `ROLLBACK TO x`：把两个面**真的还原**到 x 的快照（x 自身保留，嵌套在其后的丢弃，
+     *    与 SQLite 一致：`ROLLBACK TO` 不释放目标 savepoint）；
+     *  - `RELEASE x`：丢弃 x 及其后的快照（数据不动）。
+     *
+     * 找不到同名快照时按 **no-op** 处理（真实 SQLite 会报错）。这是刻意选的：
+     * 变异验证时把生产代码的 `SAVEPOINT` 行注释掉，桩不应该替生产代码抛异常，
+     * 而应如实表现为「什么都没有被回滚」——于是用例变红，正是我们要的证据。
+     * savepoint 名字写错这类问题由 `commit 每行一个 savepoint_*` 的 execSQL 断言兜住。
      */
     private fun installStatefulStore(
         seed: List<Transaction> = emptyList(),
@@ -353,6 +404,7 @@ class BrokerageImportServiceTest {
         val current = AtomicReference<Asset?>(null)
         val stored = mutableListOf<Transaction>()
         stored.addAll(seed)
+        val store = FakeStore(current, stored)
         coEvery { txDao.getAll() } coAnswers { stored.toList() }
         coEvery { assetDao.getAssetBySymbolAndAccount(any(), any()) } coAnswers { current.get() }
         coEvery { assetDao.insertAsset(any()) } coAnswers {
@@ -388,7 +440,41 @@ class BrokerageImportServiceTest {
                     it.quantity == quantity && it.price == price && it.date == date
             }
         }
-        return FakeStore(current, stored)
+
+        // savepoint 栈：SQLite 的 savepoint 是嵌套/覆盖语义，用有序列表模拟。
+        val savepoints = mutableListOf<Pair<String, SavepointSnapshot>>()
+        fun dropAbove(keepCount: Int) {
+            while (savepoints.size > keepCount) savepoints.removeAt(savepoints.size - 1)
+        }
+        every { mockWritableDb.execSQL(any()) } answers {
+            val sql = firstArg<String>().trim()
+            when {
+                sql.startsWith("SAVEPOINT ") -> savepoints.add(
+                    sql.removePrefix("SAVEPOINT ").trim() to
+                        SavepointSnapshot(store.asset.get(), store.ledger.size)
+                )
+                sql.startsWith("ROLLBACK TO ") -> {
+                    val name = sql.removePrefix("ROLLBACK TO ").trim()
+                    val idx = savepoints.indexOfLast { it.first == name }
+                    if (idx >= 0) {
+                        val snap = savepoints[idx].second
+                        // 两个面一起还原 —— 这正是 savepoint 与「只写流水」/「只改持仓」的区别
+                        store.asset.set(snap.asset)
+                        while (store.ledger.size > snap.ledgerSize) {
+                            store.ledger.removeAt(store.ledger.size - 1)
+                        }
+                        dropAbove(idx + 1) // 目标 savepoint 本身保留（SQLite 语义）
+                    }
+                }
+                sql.startsWith("RELEASE ") -> {
+                    val name = sql.removePrefix("RELEASE ").trim()
+                    val idx = savepoints.indexOfLast { it.first == name }
+                    if (idx >= 0) dropAbove(idx)
+                }
+                else -> Unit
+            }
+        }
+        return store
     }
 
     @Test
@@ -550,15 +636,15 @@ class BrokerageImportServiceTest {
     // ============================================================
 
     /**
-     * 本笔修复的验收用例（修前是红的）。
+     * 钉的是**行内写库顺序**：可失败的那一步（写流水）先落，于是失败行的残留方向只剩
+     * 「流水已写、持仓未改」一个（另一个方向在上一版是真实存在的：先改持仓再写流水，
+     * insert 抛异常被逐行 catch 之后，持仓把这一行算进去了、流水里却没有它，
+     * 用户看到 6 股而台账只有 1 + 3 = 4 股）。
      *
-     * 旧实现的顺序是「先 `applyBuy`/`applySell` 改持仓 → 再 `transactionDao.insert` 写流水」，
-     * 单行内的两步不在同一个原子边界里：第 2 行 insert 抛异常被 `catch` 之后，整批事务仍然
-     * 提交，于是**持仓把第 2 行算进去了，流水里却没有它** —— 用户看到的持仓 6 股，
-     * 台账只有 1 + 3 = 4 股，差的那 2 股永远追不回来。
-     *
-     * 修后：每行由 SQLite savepoint 圈成原子单元，且**可失败的那一步（写流水）先落**，
-     * 因此失败行在持仓与流水两个面上都零残留。
+     * **这条用例不能证明 savepoint 有效**，别再当它是验收：失败注入点在 `insert` 之中，
+     * 异常发生持仓本来就还没动过，把生产的 `SAVEPOINT` / `ROLLBACK TO` 整段删掉它照样绿。
+     * 真正盯住 savepoint 的是下面两条
+     * `commit 流水写成功后持仓写入失败_*` 与 `commit 持仓写入已落地后报错_*`。
      */
     @Test
     fun `commit 单行写流水失败_该行零残留_持仓不含失败行数量`() = runBlocking {
@@ -584,6 +670,104 @@ class BrokerageImportServiceTest {
         assertEquals(4.0, store.asset.get()!!.balance, 1e-9)
     }
 
+    /**
+     * **savepoint 有效性的验收用例 ①**：失败落在 `insert` 之后、持仓写入之前。
+     *
+     * 这正是上一版一个用例都没覆盖的方向：「流水已经写进库了、持仓还没改」。没有行级
+     * savepoint 时，第 2 行会永久留下**一条流水却没有对应持仓**（台账 1+2+3 股、持仓只有
+     * 1+3 股，用户拿流水对持仓永远对不上）。
+     *
+     * 失败通过 [BrokerageImportService.holdingWriteHook] 注入（`internal`、生产默认 null），
+     * 位置就是 `commitTransactionOutcome` 里 `transactionDao.insert` 与 `applyBuy` 之间。
+     *
+     * 变异验证（本用例唯一的存在理由，改断言前必须重做）：
+     * 把 `commit` 里的 `SAVEPOINT` 与 `rollbackRow` 里的 `ROLLBACK TO` 两行注释掉 →
+     * **必红**，红在流水那条断言：
+     * `expected:<[1.0, 3.0]> but was:<[1.0, 2.0, 3.0]>`（第 2 行的流水留下来了）；
+     * 恢复后必绿。持仓那条断言在两种情况下都是 4.0（第 2 行的持仓写入压根没执行），
+     * 所以真正咬住 savepoint 的是流水断言 —— 见下一条用例，那条连持仓一侧也能咬住。
+     */
+    @Test
+    fun `commit 流水写成功后持仓写入失败_该行流水被savepoint回滚_持仓不含该行`() = runBlocking {
+        val store = installStatefulStore()
+        // 注入点：流水已落库、持仓即将变动。
+        service.holdingWriteHook = { t ->
+            if (t.quantity == 2.0) throw IllegalStateException("模拟持仓写入失败")
+        }
+
+        val result = service.commit(
+            listOf(
+                tx(date = "2024-01-01", quantity = 1.0, price = 10.0, rowNumber = 1),
+                tx(date = "2024-01-02", quantity = 2.0, price = 10.0, rowNumber = 2),
+                tx(date = "2024-01-03", quantity = 3.0, price = 10.0, rowNumber = 3)
+            )
+        )
+
+        assertEquals(2, result.successCount)
+        assertEquals(1, result.failedCount)
+        assertEquals(2, result.failures.single().rowNumber)
+        assertTrue(result.failures.single().reason.contains("模拟持仓写入失败"))
+
+        // ① 流水：第 2 行 insert 成功过，必须被 ROLLBACK TO 撤销。
+        //    断言写成完整列表而不只是 size —— 值错了同样要红。
+        assertEquals(listOf(1.0, 3.0), store.ledger.map { it.quantity })
+        // ② 持仓：第 1、3 行之和。
+        assertEquals(4.0, store.asset.get()!!.balance, 1e-9)
+        // ③ 结构上确认回滚的是第 2 行自己的 savepoint
+        verify(exactly = 1) { mockWritableDb.execSQL("ROLLBACK TO imp_row_2") }
+    }
+
+    /**
+     * **savepoint 有效性的验收用例 ②**：持仓写入「先落地、再报错」。
+     *
+     * 用例 ① 的失败点在持仓写入**之前**，所以它只能咬住流水一侧。这条把失败点放到持仓写入
+     * **之后**（存储层错误在语句已生效之后才浮出来，真实存在：写成功但提交/连接层报错），
+     * 于是第 2 行在**两个面**上都留下了痕迹，只有 `ROLLBACK TO` 能把它们一起还原：
+     *  - 流水多了第 2 笔 → 需要把 ledger 截断回行前；
+     *  - 持仓余额已被改成 3.0（1+2）→ 需要把 Asset 还原回行前（1.0）。
+     * 桩的 savepoint 快照必须同时管住这两面，否则这条会红 —— 这也是「桩要有事务语义」的由来。
+     *
+     * 变异验证：注释掉 `SAVEPOINT` / `ROLLBACK TO` → **必红**，
+     * 流水断言 `expected:<[1.0, 3.0]> but was:<[1.0, 2.0, 3.0]>`，
+     * 持仓断言 `expected:<4.0> but was:<6.0>`（第 2 行把余额推到 3.0，第 3 行继续累加到 6.0）；
+     * 恢复后必绿。
+     */
+    @Test
+    fun `commit 持仓写入已落地后报错_该行流水与持仓一起被savepoint还原`() = runBlocking {
+        val store = installStatefulStore()
+        // 覆盖持仓写入桩：先落地、再抛异常（第 2 行会让余额从 1.0 变成 3.0）
+        coEvery { assetDao.updateBalanceAndPrice(any(), any(), any(), any()) } coAnswers {
+            store.asset.set(
+                store.asset.get()!!.copy(balance = secondArg(), purchasePrice = thirdArg())
+            )
+            if (secondArg<Double>() == 3.0) throw IllegalStateException("模拟持仓写入已落地后报错")
+            Unit
+        }
+
+        val result = service.commit(
+            listOf(
+                tx(date = "2024-01-01", quantity = 1.0, price = 10.0, rowNumber = 1),
+                tx(date = "2024-01-02", quantity = 2.0, price = 10.0, rowNumber = 2),
+                tx(date = "2024-01-03", quantity = 3.0, price = 10.0, rowNumber = 3)
+            )
+        )
+
+        assertEquals(2, result.successCount)
+        assertEquals(1, result.failedCount)
+        assertEquals(2, result.failures.single().rowNumber)
+
+        // 持仓先断言：这条用例相对用例①多出来的价值就是「持仓一侧也被还原」，
+        // 放在前面，变异验证时红的正是这一条（expected:<4.0> but was:<6.0>）。
+        assertEquals(4.0, store.asset.get()!!.balance, 1e-9)
+        assertEquals(listOf(1.0, 3.0), store.ledger.map { it.quantity })
+    }
+
+    /**
+     * 结构检查（**不是**语义验收）：savepoint 的三条语句是否按「每行一个、名字唯一」发出去。
+     *
+     * 它只能证明生产代码发了正确的 SQL 序列，证明不了「回滚真的把数据退回去了」——
+     * 后者由上面两条用例负责。两者互补：这条管「名字/顺序写错」，上面两条管「机制真的有效」。
+     */
     @Test
     fun `commit 每行一个 savepoint_失败行回滚到行前并继续下一行`() = runBlocking {
         installStatefulStore(beforeInsert = {

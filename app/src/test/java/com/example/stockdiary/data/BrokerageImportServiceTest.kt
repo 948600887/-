@@ -17,12 +17,14 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkAll
+import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -307,13 +309,20 @@ class BrokerageImportServiceTest {
     /**
      * 安装一组「状态化」DAO 桩：持仓余额随写入累积，交易流水记进一个内部集合。
      *
-     * `findDuplicate` 不再恒返回 null（旧桩是假绿来源）：按 [TransactionDao] 的真实 SQL
-     * 只比 symbol|type|quantity|price|date 五字段，从本测试已插入的流水里查命中。
-     * 这样「同文件内不同账户 / 不同手续费的第二笔」会如实复现库内去重跳过，而不是被桩放过。
+     * `getAll` / `findDuplicate` 都不再恒返回空/null（旧桩是假绿来源）：
+     *  - `getAll` 返回 [seed] + 本测试已插入的流水 —— [BrokerageImportService.commit] 现在
+     *    就用它**一次**读出全表的去重键，之后全程内存判断（见 commit 的 KDoc）；
+     *  - `findDuplicate` 按 [TransactionDao] 的真实 SQL 只比 symbol|type|quantity|price|date
+     *    五字段，从同一个集合里查命中 —— 单笔路径（`commitTransaction`）仍走它，
+     *    两个口径由 `duplicateKeyOf` 统一，桩必须同时喂饱两条路径才不会假绿。
+     *
+     * @param seed 视为「库内已存在」的流水（用于验证跨批次去重）
      */
-    private fun installStatefulAsset(): AtomicReference<Asset?> {
+    private fun installStatefulAsset(seed: List<Transaction> = emptyList()): AtomicReference<Asset?> {
         val current = AtomicReference<Asset?>(null)
         val stored = mutableListOf<Transaction>()
+        stored.addAll(seed)
+        coEvery { txDao.getAll() } coAnswers { stored.toList() }
         coEvery { assetDao.getAssetBySymbolAndAccount(any(), any()) } coAnswers { current.get() }
         coEvery { assetDao.insertAsset(any()) } coAnswers {
             val a = firstArg<Asset>()
@@ -366,11 +375,21 @@ class BrokerageImportServiceTest {
 
     @Test
     fun `commit 异常行与用户跳过分别计数_去重行单独计数`() = runBlocking {
-        installStatefulAsset()
-        // 仅对去重行（数量 999）让 findDuplicate 命中
-        coEvery { txDao.findDuplicate(any(), any(), any(), any(), any()) } coAnswers {
-            if (thirdArg<Double>() == 999.0) duplicateTx() else null
-        }
+        // 库里已存在「2024-01-05 / 999 股 / 1 元」这笔 → dup 行必须被去重跳过。
+        // commit 现在从 getAll() 一次性读全表建去重键集合，所以种子走 getAll 的桩，
+        // 而不是再对 findDuplicate 单独打桩（那条路径 commit 已经不再调用）。
+        installStatefulAsset(
+            seed = listOf(
+                Transaction(
+                    symbol = "sh600519",
+                    name = "贵州茅台",
+                    type = TransactionType.BUY.value,
+                    quantity = 999.0,
+                    price = 1.0,
+                    date = "2024-01-05"
+                )
+            )
+        )
 
         val buy = tx(date = "2024-01-01", type = TransactionType.BUY.value, quantity = 10.0, price = 1.0)
         val sell = tx(date = "2024-01-02", type = TransactionType.SELL.value, quantity = 5.0, price = 1.0)
@@ -412,10 +431,84 @@ class BrokerageImportServiceTest {
         val result = service.commit(listOf(accountA, accountB))
 
         // 当前限制（不升 Room v19、不给 transactions 加 account 列）：seenInFile 的 7 字段键
-        // 放行两笔，但 commitTransaction 的库内 findDuplicate 只比 5 字段（无 account/fee），
-        // 第一笔落库后第二笔被误判为重复。状态化桩如实复现真实 Room 行为，不再是假绿。
+        // 放行两笔，但库内去重只比 5 字段（无 account/fee），第一笔落库后第二笔被误判为重复。
+        // 状态化桩如实复现真实 Room 行为，不再是假绿。
         assertEquals(1, result.successCount)
         assertEquals(1, result.skippedDuplicate)
         assertEquals(100.0, current.get()!!.balance, 1e-9)
+    }
+
+    // ============================================================
+    // commit 的 N+1 消除：一次全表读 + 内存去重 + 整批一个事务
+    // ============================================================
+
+    @Test
+    fun `duplicateKeyOf 与 findDuplicate 同为五字段口径_不含name与fee`() {
+        // 口径跑偏就会让「批量路径」和「单笔路径」给出不同去重结论，这条把两者钉在一起：
+        // name / fee 不同 → 键必须相同（TransactionDao.findDuplicate 的 SQL 里没有这两列）。
+        val a = service.duplicateKeyOf("sh600519", "BUY", 100.0, 10.0, "2024-01-01")
+        val b = service.duplicateKeyOf("sh600519", "BUY", 100.0, 10.0, "2024-01-01")
+        assertEquals(a, b)
+        // 五个字段中任一不同 → 键必须不同（数量/价格是小数，不能取整比较）
+        assertNotEquals(a, service.duplicateKeyOf("sh600520", "BUY", 100.0, 10.0, "2024-01-01"))
+        assertNotEquals(a, service.duplicateKeyOf("sh600519", "SELL", 100.0, 10.0, "2024-01-01"))
+        assertNotEquals(a, service.duplicateKeyOf("sh600519", "BUY", 100.4, 10.0, "2024-01-01"))
+        assertNotEquals(a, service.duplicateKeyOf("sh600519", "BUY", 100.0, 10.5, "2024-01-01"))
+        assertNotEquals(a, service.duplicateKeyOf("sh600519", "BUY", 100.0, 10.0, "2024-01-02"))
+    }
+
+    @Test
+    fun `commit 批量路径不再逐行查库_只读一次全表且只开一个事务`() = runBlocking {
+        installStatefulAsset()
+
+        val rows = (1..50).map {
+            tx(
+                date = "2024-01-${(it % 28 + 1).toString().padStart(2, '0')}",
+                quantity = it.toDouble(),
+                price = 10.0,
+                rowNumber = it
+            )
+        }
+        val result = service.commit(rows)
+
+        assertEquals(50, result.successCount)
+        // N+1 的两个来源都必须消失：
+        //  1) 逐行 findDuplicate（transactions 表无索引 → 每行一次全表扫）；
+        //  2) 逐行 withTransaction（每行一次 fsync）。
+        coVerify(exactly = 0) { txDao.findDuplicate(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 1) { txDao.getAll() }
+        // Room 的 withTransaction 就是 beginTransaction/endTransaction 包一层：
+        // 整批只 begin 一次 = 整批一个事务。
+        verify(exactly = 1) { mockDb.beginTransaction() }
+    }
+
+    @Test
+    fun `commit 单行抛异常不影响其余行_已写行不回滚计数继续`() = runBlocking {
+        installStatefulAsset()
+        // 第 2 行（数量 2.0）在写流水时炸掉，模拟单行写库失败
+        val inserted = mutableListOf<Transaction>()
+        coEvery { txDao.insert(any()) } coAnswers {
+            val t = firstArg<Transaction>()
+            if (t.quantity == 2.0) throw IllegalStateException("模拟单行写库失败")
+            inserted.add(t)
+            1L
+        }
+
+        val result = service.commit(
+            listOf(
+                tx(date = "2024-01-01", quantity = 1.0, price = 10.0, rowNumber = 1),
+                tx(date = "2024-01-02", quantity = 2.0, price = 10.0, rowNumber = 2),
+                tx(date = "2024-01-03", quantity = 3.0, price = 10.0, rowNumber = 3)
+            )
+        )
+
+        // 大事务内逐行 try/catch：坏行计入 failures，好行照常成功（不是整批回滚）
+        assertEquals(2, result.successCount)
+        assertEquals(1, result.failedCount)
+        assertEquals(2, result.failures.first().rowNumber)
+        assertTrue(result.failures.first().reason.contains("模拟单行写库失败"))
+        // 只有坏行没写流水；好行两笔都落了库
+        assertEquals(2, inserted.size)
+        assertEquals(listOf(1.0, 3.0), inserted.map { it.quantity })
     }
 }

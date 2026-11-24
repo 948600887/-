@@ -469,9 +469,11 @@ class BrokerageImportService internal constructor(private val context: Context) 
         val csv = parsed.csv
         val mapping = parsed.mapping
 
-        // 一次性拉取已有交易记录构造去重键集合（避免逐行查库）
+        // 一次性拉取已有交易记录构造去重键集合（避免逐行查库）。
+        // 键的口径与 [commit] / [TransactionDao.findDuplicate] 共用 [duplicateKeyOf]，
+        // 预览页的「重复」标记与提交时的实际去重不可能各算一套。
         val existingKeys: Set<String> = transactionDao.getAll().map {
-            "${normalizedSymbol(it.symbol)}|${it.type}|${it.quantity}|${it.price}|${it.date}"
+            duplicateKeyOf(normalizedSymbol(it.symbol), it.type, it.quantity, it.price, it.date)
         }.toSet()
 
         csv.rows.mapIndexed { idx, row ->
@@ -515,7 +517,7 @@ class BrokerageImportService internal constructor(private val context: Context) 
             val account = get(mapping.accountCol).ifEmpty { "默认账户" }
 
             val isDup = if (date != null && type != null && quantity != null && price != null) {
-                "${normalizedSymbol(symbol)}|${type}|${quantity}|${price}|${date}" in existingKeys
+                duplicateKeyOf(normalizedSymbol(symbol), type, quantity, price, date) in existingKeys
             } else false
 
             ParsedTransaction(
@@ -538,6 +540,39 @@ class BrokerageImportService internal constructor(private val context: Context) 
     /**
      * 第四步：回放提交。按日期升序，买入合并加权成本、卖出减仓，同事务写交易记录（带真实日期）。
      * 跳过用户取消勾选的行与库内重复行，失败行收集成报告。
+     *
+     * ## 为什么整批放在**一个**事务里（性能）
+     *
+     * 从前是「每行一个 `withTransaction`」：几千行交割单就是几千次事务提交
+     * （每次一次 fsync + 一次 WAL 落盘），每行还要做一次
+     * [com.example.stockdiary.database.TransactionDao.findDuplicate] —— 而 `transactions`
+     * 表**没有任何索引**，那条五字段查询是全表扫。实测几千行的导入因此从秒级变成分钟级。
+     * 现在：整段循环一个事务（一次 fsync），去重改用一次性全表读出的键集合做内存判断。
+     *
+     * ## 事务粒度取舍（改大事务后的失败回滚语义）
+     *
+     * 大事务**不是**「一行失败整批回滚」——逐行的 `try/catch` 仍在事务内部：
+     *
+     * - 单行抛 `Exception`：就地捕获、计入 `failures`、继续下一行，**已写的前几行不回滚**
+     *   （与改前一致，已由测试 `commit 单行抛异常不影响其余行` 钉住）；
+     * - `CancellationException`（用户取消 / 作用域销毁）：原样重抛 → 整个事务回滚。
+     *   这是本笔**唯一**的语义变化：从前取消会留下「已提交的前 N 行」的半份导入，
+     *   现在要么全进要么全不进。对用户更安全（不会留下算了一半的持仓与流水），
+     *   也与界面语义一致（取消 = 这次导入没发生）；
+     * - SQLite 级致命错误（磁盘满 / IO 错 / 数据库被关闭）：事务已不可继续，
+     *   异常穿透 `withTransaction` → 整批回滚。
+     *
+     * **为什么没有逐行 savepoint（保留单行原子性）**：`withTransaction` 是 coroutine 感知的
+     * 事务上下文，在里面再套一层嵌套事务要赌 Room 的嵌套行为；而**能触发单行异常的现实
+     * 原因只有一个——存储级错误**：`transactions` 表除自增主键外**没有任何约束/索引**
+     * （见 [Transaction] 实体），所以 `insert` 不会因唯一键/NOT NULL 冲突而失败；一旦是
+     * 磁盘/IO 级失败，SQLite 本身已在事务层失效，外层 `withTransaction` 会整批回滚。
+     * 因此「某行写到一半（持仓改了、流水没写）」的残留窗口在真实 Room 下不存在，
+     * 而为了它去引入嵌套事务反而要冒「取消/线程切换把事务上下文搞坏」的风险。
+     *
+     * 换句话说：**「某一行数据有问题」不回滚整批，「存储层坏了 / 用户取消」才整批回滚。**
+     * 没有选择「保留逐行开事务」的原因是它正是本笔要修的性能问题本身（几千行 = 几千次
+     * fsync）；而逐行 `try/catch` 已经保住了「一行坏数据不拖累其余行」这个真正重要的语义。
      */
     suspend fun commit(transactions: List<ParsedTransaction>): CommitResult = withContext(Dispatchers.IO) {
         val db = StockDatabase.getInstance(context)
@@ -560,45 +595,67 @@ class BrokerageImportService internal constructor(private val context: Context) 
         // 真实成交不应被合并。
         //
         // 已知残余限制（2026-11-11 勘误，勿再写「同文件内已正常入账」）：
-        // TransactionDao.findDuplicate 只比 symbol|type|quantity|price|date 五字段，
-        // 不含 account / fee（transactions 表无 account 列，加列需升 Room v19 并改 A7 锁，
-        // 本轮按约定不动）。seenInFile 的键虽含 fee/account，但它只挡「同一文件内完全重复
-        // 的行」；一旦两笔同日同价同量、仅账户或手续费不同的合法成交被 seenInFile 判为不同
-        // key 放行，第一笔落库后第二笔仍会在 commitTransaction 的库内 findDuplicate 命中，
-        // 被当成重复跳过。因此这类成交**无论同文件还是跨文件，都会被库内去重跳过**。
+        // 库内去重只比 symbol|type|quantity|price|date 五字段（[duplicateKeyOf]，
+        // 与 TransactionDao.findDuplicate 的 SQL 同一口径），不含 account / fee
+        // （transactions 表无 account 列，加列需升 Room v19 并改 A7 锁，本轮按约定不动）。
+        // seenInFile 的键虽含 fee/account，但它只挡「同一文件内完全重复的行」；一旦两笔
+        // 同日同价同量、仅账户或手续费不同的合法成交被 seenInFile 判为不同 key 放行，
+        // 第一笔落库后第二笔仍会在库内去重命中（见下方 [knownDuplicateKeys]），被当成重复
+        // 跳过。因此这类成交**无论同文件还是跨文件，都会被库内去重跳过**。
         // ba2e195 / HANDOFF:234 原先写的「同一文件内的这类成交已正常入账」与实现不符。
         val seenInFile = HashSet<String>()
 
-        for (t in valid) {
-            val fileKey = "${t.date}|${t.symbol}|${t.type}|${t.quantity}|${t.price}|${t.fee}|${t.account}"
-            if (!seenInFile.add(fileKey)) {
-                skippedDup++
-                continue
+        // 库内去重键集合：**一次**全表读（[TransactionDao.getAll]），之后全程内存判断。
+        // 口径与 [TransactionDao.findDuplicate] 的五字段 SQL 完全一致；本轮 APPLIED 的行
+        // 会即时把键加进来，于是「本批次内部重复」与「跨批次重复」仍是同一套判断，
+        // 逐行全表扫（transactions 表无索引）被彻底去掉。
+        val knownDuplicateKeys: MutableSet<String> = transactionDao.getAll()
+            .mapTo(HashSet()) {
+                // symbol 先归一化再进键：库里可能存着旧形态（如未带 sh/sz 前缀的裸 6 位数），
+                // 与 [mapRows] 构造预览去重键时的口径保持一致，两边不能各算一套。
+                duplicateKeyOf(normalizedSymbol(it.symbol), it.type, it.quantity, it.price, it.date)
             }
-            try {
-                // 事务内处理单笔：先去重，再写持仓 + 写流水。
-                // 三态返回：APPLIED 计入成功、DUPLICATE 计入跳过、REJECTED（卖超）进 failures。
-                // 从前 Boolean 把后两者并成一个 false 全算「跳过重复」，卖超那笔既不写流水、
-                // 也不报错，用户以为是导入过，实际永久丢失。
-                when (db.withTransaction { commitTransactionOutcome(t) }) {
-                    CommitOutcome.APPLIED -> success++
-                    CommitOutcome.DUPLICATE -> skippedDup++
-                    CommitOutcome.REJECTED -> {
-                        failures.add(
-                            RowFailure(
-                                t.rowNumber,
-                                "卖出数量超过当前持仓，已跳过（请检查是否有漏导的买入）"
-                            )
-                        )
-                        failed++
-                    }
+
+        db.withTransaction {
+            for (t in valid) {
+                val fileKey = "${t.date}|${t.symbol}|${t.type}|${t.quantity}|${t.price}|${t.fee}|${t.account}"
+                if (!seenInFile.add(fileKey)) {
+                    skippedDup++
+                    continue
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                AppLogger.e("交割单导入第 ${t.rowNumber} 行失败: ${e.message}", e, "BrokerageImport")
-                failures.add(RowFailure(t.rowNumber, e.message ?: "未知错误"))
-                failed++
+                try {
+                    // 事务内处理单笔：先去重，再写持仓 + 写流水。
+                    // 三态返回：APPLIED 计入成功、DUPLICATE 计入跳过、REJECTED（卖超）进 failures。
+                    // 从前 Boolean 把后两者并成一个 false 全算「跳过重复」，卖超那笔既不写流水、
+                    // 也不报错，用户以为是导入过，实际永久丢失。
+                    when (commitTransactionOutcome(t, knownDuplicateKeys)) {
+                        CommitOutcome.APPLIED -> {
+                            success++
+                            // 落库成功 → 键立即进集合，后续同键行按「库内已存在」处理。
+                            // 只在 APPLIED 时加：REJECTED（卖超）什么都没写，不能污染集合。
+                            knownDuplicateKeys.add(
+                                duplicateKeyOf(t.symbol, t.type, t.quantity, t.price, t.date)
+                            )
+                        }
+                        CommitOutcome.DUPLICATE -> skippedDup++
+                        CommitOutcome.REJECTED -> {
+                            failures.add(
+                                RowFailure(
+                                    t.rowNumber,
+                                    "卖出数量超过当前持仓，已跳过（请检查是否有漏导的买入）"
+                                )
+                            )
+                            failed++
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    // 取消 → 重抛 → 整个事务回滚（见 [commit] 的「事务粒度取舍」）
+                    throw e
+                } catch (e: Exception) {
+                    AppLogger.e("交割单导入第 ${t.rowNumber} 行失败: ${e.message}", e, "BrokerageImport")
+                    failures.add(RowFailure(t.rowNumber, e.message ?: "未知错误"))
+                    failed++
+                }
             }
         }
         // 导入改变了持仓与流水，清空行情/价格缓存，避免界面继续展示导入前的旧数据
@@ -633,11 +690,34 @@ class BrokerageImportService internal constructor(private val context: Context) 
         commitTransactionOutcome(t) == CommitOutcome.APPLIED
 
     /** 同 [commitTransaction]，但返回三态结局，供 [commit] 区分「重复」与「拒绝」。 */
-    internal suspend fun commitTransactionOutcome(t: ParsedTransaction): CommitOutcome {
-        // 事务内二次确认去重（防止预览后库内新增同记录）
-        if (transactionDao.findDuplicate(t.symbol, t.type, t.quantity, t.price, t.date) != null) {
-            return CommitOutcome.DUPLICATE
+    internal suspend fun commitTransactionOutcome(t: ParsedTransaction): CommitOutcome =
+        commitTransactionOutcome(t, knownDuplicateKeys = null)
+
+    /**
+     * 同 [commitTransactionOutcome]，但去重判断可以走**内存键集合**而不是逐行查库。
+     *
+     * @param knownDuplicateKeys 非 null 时用它做去重判断（[commit] 的批量路径：
+     *        一次全表读建集合，之后每行 O(1)，不再触发 transactions 表的全表扫）；
+     *        传 null 则退回逐行 [TransactionDao.findDuplicate]（单笔路径
+     *        [commitTransaction] / 截图导入的 [isDuplicate] 仍走它）。
+     *
+     * 两种判断的**口径必须完全一致**（symbol|type|quantity|price|date 五字段），
+     * 否则批量路径会与单笔路径给出不同的去重结论——见 [duplicateKeyOf]。
+     * **本方法不负责往集合里加键**：只有真正落库成功的那一行才该进集合，
+     * 由调用方（[commit]）在 APPLIED 分支添加。
+     */
+    internal suspend fun commitTransactionOutcome(
+        t: ParsedTransaction,
+        knownDuplicateKeys: MutableSet<String>?
+    ): CommitOutcome {
+        // 二次确认去重（防止预览后库内新增同记录）。
+        // 批量路径：判断本轮已写入 + 库内原有的键；单笔路径：查库。
+        val isDuplicate = if (knownDuplicateKeys == null) {
+            transactionDao.findDuplicate(t.symbol, t.type, t.quantity, t.price, t.date) != null
+        } else {
+            duplicateKeyOf(t.symbol, t.type, t.quantity, t.price, t.date) in knownDuplicateKeys
         }
+        if (isDuplicate) return CommitOutcome.DUPLICATE
         val now = System.currentTimeMillis()
         val applied = if (t.type == TransactionType.BUY.value) {
             applyBuy(t, now)
@@ -660,6 +740,27 @@ class BrokerageImportService internal constructor(private val context: Context) 
         )
         return CommitOutcome.APPLIED
     }
+
+    /**
+     * 库内去重键。
+     *
+     * **口径必须与 [com.example.stockdiary.database.TransactionDao.findDuplicate] 的 SQL
+     * 逐字段一致**：`symbol = ? AND type = ? AND quantity = ? AND price = ? AND date = ?`，
+     * 五字段，不含 name / fee / account（transactions 表没有 account 列）。
+     * 批量导入用它把「逐行全表扫」换成一次全表读 + O(1) 内存判断，
+     * 口径一旦跑偏，就会与单笔路径（[isDuplicate] / [commitTransaction]）给出不同结论。
+     *
+     * 数值用 `toString()` 参与拼接：SQLite 的 REAL 与 Kotlin `Double` 都是 IEEE-754，
+     * 同一 `Double` 值的字符串表示因此一一对应；不要改成 `toInt()` 之类的取整，
+     * 那会把 100.0 与 100.4 判成同一笔（数量、价格本来就是小数）。
+     */
+    internal fun duplicateKeyOf(
+        symbol: String,
+        type: String,
+        quantity: Double,
+        price: Double,
+        date: String
+    ): String = "$symbol|$type|$quantity|$price|$date"
 
     /** 买入：同 symbol 且同 account 的已有持仓则合并加权成本（含手续费摊入），否则新建资产 */
     internal suspend fun applyBuy(t: ParsedTransaction, now: Long) {

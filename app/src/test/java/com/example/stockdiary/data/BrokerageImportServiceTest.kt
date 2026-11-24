@@ -46,10 +46,12 @@ import java.util.concurrent.atomic.AtomicReference
  *  - 卖出减仓 / 卖光清仓（[applySell]）
  *  - commit 去重（同标的+同方向+同数量+同价格+同日期 → 跳过）与异常行/用户跳过计数
  *  - 编码 / BOM 探测（[BrokerageImportService.detectCharset]）
+ *  - 行级原子性：单行写流水失败时该行持仓零残留（savepoint 边界，见 [commit] 的「事务粒度」）
  *
- * `[commit]` 内部用 `withTransaction` 包裹单笔处理；这里把 mock 库的 `transactionExecutor`
- * 指到 `Dispatchers.Unconfined.asExecutor()`，让事务块同步执行，从而能在 JVM 单测里跑通真实
- * 的 commit 路径（不依赖真机 / 真 Room）。
+ * `[commit]` 用 `withTransaction` 包住整批、再用 SQLite savepoint 给**每一行**划原子边界；
+ * 这里把 mock 库的 `transactionExecutor` 指到 `Dispatchers.Unconfined.asExecutor()`，让事务块
+ * 同步执行，并把 `openHelper.writableDatabase` 换成可断言的 mock，从而能在 JVM 单测里跑通
+ * 真实的 commit 路径（不依赖真机 / 真 Room），也能验证 savepoint 的开关顺序。
  */
 class BrokerageImportServiceTest {
 

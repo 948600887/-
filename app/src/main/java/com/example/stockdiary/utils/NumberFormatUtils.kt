@@ -20,6 +20,18 @@ object NumberFormatUtils {
      * - 括号负数：(5.00) → -5.00（海外券商账单常见写法）
      * - 全角 / 异体负号归一：－ — ー 一 −（OCR 与部分导出会把 - 认成这些字形）
      *
+     * 失败语义：**解析不出来一律返回 null**（空串、乱码、以及下面的非有限值）。调用方必须
+     * 把 null 当成「读不出来」报给用户，不能当成 0——`BrokerageImportService.mapRows` 就是
+     * `quantity == null → errors.add("数量无法解析")`，`GalaxyStatementParser` 走 `?: 0.0`
+     * 之后再 `if (price <= 0) errors.add(...)`，两条路径都接得住 null。
+     *
+     * **非有限值（`Infinity` / `-Infinity` / `NaN` / 超出 Double 范围的 `1e999`）返回 null**。
+     * `String.toDoubleOrNull()` 认得这几个字面量，从前它们会被原样放出去：
+     * `"1e999"` → `Double.POSITIVE_INFINITY` 能通过导入侧的 `<= 0` 检查，于是持仓 `balance`
+     * 落成 Infinity，之后总资产/收益率全部污染，备份还会被 `isFinite` 校验永久拒绝
+     * （数量与参考价的 `isFinite` 校验：`7944ace`，但当时漏了导入这条路径）。
+     * 这类输入在任何真实账单里都不是合法金额，拒绝比接受安全。
+     *
      * [com.example.stockdiary.data.importer.GalaxyStatementParser.toNumber]、
      * [com.example.stockdiary.data.importer.BrokerageImportService.parseNumber]、
      * [com.example.stockdiary.data.importer.FundEStatementParser.parseNumber]
@@ -39,6 +51,8 @@ object NumberFormatUtils {
             s = s.replace(dash, '-')
         }
         val value = s.toDoubleOrNull() ?: return null
+        // 非有限值在这里就挡掉（放在取负之前：-Infinity 取负仍是 Infinity）
+        if (!value.isFinite()) return null
         return if (parenthesized) -value else value
     }
 }

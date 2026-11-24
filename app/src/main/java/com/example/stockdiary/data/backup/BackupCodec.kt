@@ -755,23 +755,55 @@ object BackupCodec {
         yieldRate = o.doubleField("yieldRate")
     )
 
+    /**
+     * 解码一条分红记录。
+     *
+     * `amount` 是**必填**（[requiredDouble]）：它就是分红收入本身，缺失回退 0 会让这笔收入
+     * 凭空消失——收息进度、累计分红、年化收益一起少算，而恢复过程一路「成功」，
+     * 用户在界面上看不出任何差别。
+     *
+     * 向后兼容依据与 [decodeAsset] 是同一套链（已逐条核对）：
+     * 1. [encodeDividend] 对 `amount` 是**无条件** `put`（没有 `if`，也没有 `putDoubleOrNull`）；
+     * 2. `BACKUP_FORMAT_VERSION` 自备份功能引入起一直是 1，[parseRoot] 拒绝 `>1` / `<1` / 缺失；
+     * 3. v1 的编码器只有 [encodeDividend] 一处（导出侧只此一条写 JSON 的路径）。
+     * 补充证据：BackupCodec.kt 的**全部 7 个历史版本**（首版 `d3825c4` 起）都是无条件
+     * `put("amount", d.amount)`，没有任何一版漏过它——「v1 但缺 amount」不可能由本 App 导出。
+     */
     private fun decodeDividend(o: JSONObject): Dividend = Dividend(
         id = o.requiredInt("id"),
         symbol = o.requiredString("symbol"),
         name = o.requiredString("name"),
-        amount = o.doubleField("amount"),
+        amount = o.requiredDouble("amount"),
         date = o.requiredString("date"),
         payDate = o.optionalString("payDate"),
         isManual = o.boolField("isManual")
     )
 
+    /**
+     * 解码一条交易流水。
+     *
+     * `quantity` / `price` 是**必填**（[requiredDouble]）。缺失回退 0 的后果是三重错：
+     * - **成本算错**：0 价买入让成本变 0，盈亏直接变成全额浮盈；
+     * - **去重键全错**：去重键是 `symbol|type|quantity|price|date`（与
+     *   [com.example.stockdiary.database.TransactionDao.findDuplicate] 同一口径），
+     *   0 值键与任何真实流水都不匹配，同一条记录之后会被当成新记录重复导入；
+     * - **污染持仓回放**：0 量 0 价的行被 `BrokerageImportService.applyBuy` 读到，
+     *   会把它记成一笔 0 成本持仓。
+     *
+     * 向后兼容依据同 [decodeDividend] / [decodeAsset]：[encodeTransaction] 对这两个字段
+     * 无条件 `put`、`BACKUP_FORMAT_VERSION` 至今只有 1、v1 编码器唯一，且全部 7 个历史版本
+     * （首版 `d3825c4` 起）都带着它们。
+     *
+     * `fee` 保持宽容（[doubleField]）：它只是成本的**加项**，缺失按 0 处理不会改变数量与价格
+     * 这两个结构性字段；而真实账单里「没有手续费列」本就是合法情况（导入侧同样按 0 处理）。
+     */
     private fun decodeTransaction(o: JSONObject): Transaction = Transaction(
         id = o.requiredLong("id"),
         symbol = o.requiredString("symbol"),
         name = o.requiredString("name"),
         type = o.requiredString("type"),
-        quantity = o.doubleField("quantity"),
-        price = o.doubleField("price"),
+        quantity = o.requiredDouble("quantity"),
+        price = o.requiredDouble("price"),
         date = o.requiredString("date"),
         fee = o.doubleField("fee")
     )
@@ -784,6 +816,20 @@ object BackupCodec {
         isETF = o.boolField("isETF")
     )
 
+    /**
+     * 解码一条基金净值缓存。
+     *
+     * `nav` **保持宽容**（[doubleField] 缺失回退 0），这是刻意的取舍，与 [decodeDividend] /
+     * [decodeTransaction] 的严格口径**故意不同**。理由不在兼容性——编码器同样无条件
+     * `put("nav", f.nav)`、版本同样只有 1——而在**代价不对称**：
+     *
+     * - `fund_nav_cache` 是**派生缓存**，不是用户数据：净值随时能从网络重新拉。缺一条 `nav`
+     *   的后果只是「这只场外基金当天估值偏低一次」，下次刷新即自愈；
+     * - 一旦改必填，一行坏掉的缓存就能让**整包拒绝恢复**——用户真正的资产、流水、分红、
+     *   快照全都恢复不了。用「一次估值偏低」换「整份备份无法恢复」并不划算。
+     *
+     * 一句话：**用户数据缺失 → 拒绝（宁可报损坏）；派生缓存损坏 → 按重建处理。**
+     */
     private fun decodeFundNavCache(o: JSONObject): FundNavCache = FundNavCache(
         code = o.requiredString("code"),
         name = o.requiredString("name"),

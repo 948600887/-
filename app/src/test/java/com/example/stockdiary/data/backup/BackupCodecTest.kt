@@ -947,6 +947,109 @@ class BackupCodecTest {
         assertEquals(p.snapshotDetails, BackupCodec.decode(BackupCodec.encode(p)).snapshotDetails)
     }
 
+    // ------------------------------------------------------------------
+    // 分红 / 流水 / 基金净值缓存的必填边界
+    // （QA 点出的 4 个「会让用户钱数错」的字段）
+    // ------------------------------------------------------------------
+
+    /**
+     * 一份只有 [table] 有内容的合法 v1 备份。
+     *
+     * 7 张表键必须齐全（`BackupCodec.decode` 末尾的 requireAllTables 会拒绝缺表），
+     * 所以其余 6 张一律给空数组。
+     */
+    private fun singleRowJson(table: String, row: JSONObject): String = JSONObject().apply {
+        put("formatVersion", BACKUP_FORMAT_VERSION)
+        listOf(
+            "assets", "snapshots", "snapshotDetails", "dividends",
+            "transactions", "stockBasics", "fundNavCaches"
+        ).forEach { key ->
+            put(key, if (key == table) JSONArray().put(row) else JSONArray())
+        }
+    }.toString()
+
+    @Test
+    fun `decode_分红缺amount_抛InvalidBackupException`() {
+        // amount 缺失回退 0 = 这笔分红收入凭空消失（收息进度/累计分红一起少算），
+        // 而恢复过程一路「成功」，用户看不出差别。encodeDividend 无条件 put 它、
+        // 版本恒为 1、编码器唯一 → 缺它不可能是本 App 导出的文件。
+        val e = assertThrows(InvalidBackupException::class.java) {
+            BackupCodec.decode(
+                singleRowJson(
+                    "dividends",
+                    JSONObject().apply {
+                        put("id", 1)
+                        put("symbol", "sh600519")
+                        put("name", "贵州茅台")
+                        put("date", "2025-01-01")
+                        put("isManual", false)
+                    }
+                )
+            )
+        }
+        assertTrue("错误信息应指出缺 amount，实际：${e.message}", e.message?.contains("amount") == true)
+    }
+
+    @Test
+    fun `decode_交易缺quantity或price_抛InvalidBackupException`() {
+        // 回退 0 的三重后果：成本算错、去重键（symbol|type|quantity|price|date）全错、
+        // 0 量 0 价的行被 applyBuy 读成 0 成本持仓。
+        listOf("quantity", "price").forEach { missing ->
+            val row = JSONObject().apply {
+                put("id", 1L)
+                put("symbol", "sh600519")
+                put("name", "贵州茅台")
+                put("type", "BUY")
+                put("quantity", 100.0)
+                put("price", 10.0)
+                put("date", "2025-01-01")
+                put("fee", 5.0)
+                remove(missing)
+            }
+            val e = assertThrows(InvalidBackupException::class.java) {
+                BackupCodec.decode(singleRowJson("transactions", row))
+            }
+            assertTrue("错误信息应指出缺 $missing，实际：${e.message}", e.message?.contains(missing) == true)
+        }
+    }
+
+    @Test
+    fun `decode_交易缺fee_仍可解码且按0处理`() {
+        // fee 只是成本的加项：缺它不会改变数量/价格这两个结构性字段，
+        // 且真实账单里「没有手续费列」本就是合法情况（导入侧同样按 0 处理）。
+        val json = singleRowJson(
+            "transactions",
+            JSONObject().apply {
+                put("id", 1L)
+                put("symbol", "sh600519")
+                put("name", "贵州茅台")
+                put("type", "BUY")
+                put("quantity", 100.0)
+                put("price", 10.0)
+                put("date", "2025-01-01")
+            }
+        )
+        assertEquals(0.0, BackupCodec.decode(json).transactions.single().fee, 1e-9)
+    }
+
+    @Test
+    fun `decode_基金净值缓存缺nav_仍可解码且按0处理_派生缓存不阻断整包恢复`() {
+        // fund_nav_cache 是派生缓存（净值可从网络重建）：缺 nav 的代价是「一次估值偏低」，
+        // 改成必填的代价却是「一行坏缓存让整包拒绝恢复」。两者不对称，这里保持宽容，
+        // 理由见 BackupCodec.decodeFundNavCache 的 KDoc。
+        val json = singleRowJson(
+            "fundNavCaches",
+            JSONObject().apply {
+                put("code", "f000001")
+                put("name", "华夏成长")
+                put("navDate", "2025-01-01")
+                put("fetchedAt", 1L)
+            }
+        )
+        val decoded = BackupCodec.decode(json)
+        assertEquals(0.0, decoded.fundNavCaches.single().nav, 1e-9)
+    }
+
     @Test
     fun `decode_重复主键_抛InvalidBackupException`() {
         val p = samplePayload()

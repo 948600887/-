@@ -12,9 +12,23 @@ import java.io.IOException
  * 全层 16 处 `body.string()` 都无上限。逐处加判断既容易漏（新增一处就回落），
  * 也会把「限流」这件事散到各 API 里。放在共享 baseClient 上，所有派生客户端自动继承。
  *
- * ## 已知边界
- * 只拦**声明了 Content-Length** 的响应。chunked（无长度）传输拦不住 ——
- * 那条路靠调用方用 [ResponseBodyLimits.readTextLimited] 限量读。
+ * ## 已知边界（这不是「全量兜底」，只是第一层快拒）
+ *
+ * ### 1. chunked（无 Content-Length）拦不住
+ * 此时 `contentLength()` 为 -1，本闸不触发；这条路由调用方用
+ * [ResponseBodyLimits.readTextLimited] 边读边计数兜底。
+ *
+ * ### 2. gzip 等压缩响应实际拦不住
+ * 服务端启用 gzip 且客户端带了 `Accept-Encoding` 时，OkHttp 会在本拦截器**之后**
+ * 透明解压，并剥掉 `Content-Encoding` / `Content-Length`；前面那个判断读到的
+ * `contentLength()` 通常是 -1，超限分支不会走到。也就是说：本闸真正生效的只有
+ * 「未压缩且准确声明了长度」的响应。
+ *
+ * 为什么不在无长度时按流读到上限为止：那要把 `ResponseBody.source()` 包一层计数
+ * 流，属于网络层结构性改动（还会与透明解压的时序纠缠）；而真正可能很大的文本响应
+ * （分块传输、已知 MB 级路径）已经由 [ResponseBodyLimits.readTextLimited] 兜底。
+ * 这里写明边界，避免后人
+ * 误以为 gzip 也被拦，从而删掉/放松第二层。
  *
  * 抛 [IOException] 而不是返回空响应：让调用方走既有的失败路径（重试/熔断/降级），
  * 而不是拿到一个「成功但空」的结果 —— 那种会被当成「确实没有数据」写进缓存。

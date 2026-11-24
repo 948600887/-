@@ -169,7 +169,16 @@ class BinanceImportService(
             val priceMap: Map<String, Double>,
             val earnWarning: String?,
             val loanWarning: String?,
-            val loanNote: String?
+            val loanNote: String?,
+            /**
+             * 现货余额里「有响应但解析失败被整行跳过」的行数（0 = 全部解析成功）。
+             *
+             * 只用来区分「账户真的空了」与「账户数据一行都没解析出来」：
+             * 两者都会让 [preview] 为空，但后者是数据/协议问题、要说「解析失败，请重试或导出
+             * 诊断日志」，而不是让用户去币安账户里找本不存在的持仓。
+             * 逐行警告由 `BinanceAccountAPI.parseBalancesPage` 打，这里只负责把计数带上来。
+             */
+            val skippedBalanceRows: Int = 0
         ) : FetchOutcome
     }
 
@@ -186,11 +195,14 @@ class BinanceImportService(
      * @param apiSecret 用户填的 API Secret
      */
     suspend fun fetchAccount(apiKey: String, apiSecret: String): FetchOutcome {
-        val accountResult = BinanceAccountAPI.getAccount(apiKey, apiSecret)
+        // 走 getAccountDetailed 而不是 getAccount：多一个「解析失败被跳过的行数」，
+        // 调用方才能区分「账户空了」与「一行都没解析出来」（见 FetchOutcome.Ok.skippedBalanceRows）
+        val accountResult = BinanceAccountAPI.getAccountDetailed(apiKey, apiSecret)
         val balances = accountResult.getOrElse { err ->
             // 币安的拒绝原因（密钥无效/IP 不在白名单/权限不足）就在 message 里，原样带回用户
             return FetchOutcome.AccountError(err.message ?: "拉取失败")
-        }
+        }.items
+        val skippedBalanceRows = accountResult.getOrNull()?.skippedRows ?: 0
 
         // 理财持仓单拉：官方对账单证实钱可能在 Earn 里而不在现货余额里，只导现货会少算。
         // 失败（含 API Key 未开通权限）内部降级为空列表，绝不中断导入。
@@ -285,7 +297,8 @@ class BinanceImportService(
         val preview = buildPreview(mergedBalances, existing)
 
         AppLogger.i(
-            "币安账户拉取：${balances.size} 项 → 合并后 ${preview.items.size} 条",
+            "币安账户拉取：${balances.size} 项 → 合并后 ${preview.items.size} 条" +
+                if (skippedBalanceRows > 0) "（解析失败跳过 $skippedBalanceRows 行）" else "",
             "BinanceImport"
         )
 
@@ -294,7 +307,8 @@ class BinanceImportService(
             priceMap = priceMap,
             earnWarning = earnWarning,
             loanWarning = loanWarning,
-            loanNote = loanNote
+            loanNote = loanNote,
+            skippedBalanceRows = skippedBalanceRows
         )
     }
 

@@ -68,6 +68,24 @@ data class BinanceBalance(
 }
 
 /**
+ * 一次「现货余额」解析的结果。
+ *
+ * 存在的唯一理由：**空列表有两种完全不同的原因**，而调用方必须能区分——
+ * 1. 账户真的没有持仓（币安全部返回 `0.00000000`，dust 过滤后为空）→ 提示「账户里没有可导入的持仓」；
+ * 2. 有响应但每一行都解析失败（字段缺失 / 非数字）→ 提示「账户数据解析失败，请重试或导出诊断日志」。
+ *
+ * 只看 `List<BinanceBalance>` 的话两者都是空列表，用户会被指到错误的方向去排查
+ * （去币安账户里找钱，而真因在解析）。所以把跳过行数一起带出来。
+ *
+ * @param items 解析成功的余额（未过滤 dust）
+ * @param skippedRows 因解析失败被整行跳过的行数（每行都已在日志里记了一条警告）
+ */
+data class BalancesPage(
+    val items: List<BinanceBalance>,
+    val skippedRows: Int
+)
+
+/**
  * 简单理财（Simple Earn）的一条持仓。
  *
  * 币安的 Earn 持仓**不等于**现货余额：官方对账单实测（账户 1040426493，2026-10-22）
@@ -623,6 +641,32 @@ object BinanceAccountAPI {
         apiSecret: String,
         httpClient: OkHttpClient
     ): Result<List<BinanceBalance>> =
+        getAccountDetailed(apiKey, apiSecret, httpClient).map { it.items }
+
+    /**
+     * 同 [getAccount]，但同时把「因解析失败被跳过的行数」带出来。
+     *
+     * 为什么要多这一个入口（而不是改 [getAccount] 的返回类型）：`Result<List<BinanceBalance>>`
+     * 是既有公开签名，改它会牵动所有调用方与既有单测；而「账户里没有可导入的持仓」与
+     * 「有响应但全部解析失败」在调用方看来是一模一样的空列表，只能靠这个计数区分。
+     * 于是保留旧签名（委托本方法并 `.map { it.items }`），把计数放在返回值里
+     * （[BalancesPage.skippedRows]），只有需要区分的调用方（[BinanceImportService.fetchAccount]）走这里。
+     *
+     * `skippedRows > 0` 且 `items` 为空 ⇒ 响应**有内容但一行都没解析出来**，
+     * 这是数据/协议问题（要重试或看日志），绝不是「账户为空」。逐行警告仍由
+     * [parseBalancesPage] 打（每条跳过一行记一条，含资产名与失败的字段名，不记金额）。
+     */
+    suspend fun getAccountDetailed(
+        apiKey: String,
+        apiSecret: String
+    ): Result<BalancesPage> = getAccountDetailed(apiKey, apiSecret, client)
+
+    /** 见 [getAccountDetailed(apiKey, apiSecret)]，本重载允许单测注入假 client。 */
+    internal suspend fun getAccountDetailed(
+        apiKey: String,
+        apiSecret: String,
+        httpClient: OkHttpClient
+    ): Result<BalancesPage> =
         withContext(Dispatchers.IO) {
             try {
                 // timestamp 用本地时钟：币安按它判断请求是否在 recvWindow 内。
@@ -660,7 +704,7 @@ object BinanceAccountAPI {
                     }
 
                     // 2xx：解析余额并返回。账户路径刻意不碰熔断器（理由见上方 451 注释）。
-                    return@withContext Result.success(parseBalances(body))
+                    return@withContext Result.success(parseBalancesPage(body))
                 }
             } catch (e: CancellationException) {
                 // 协程取消必须原样抛回，不能被 catch(Exception) 吞成失败结果
@@ -1585,10 +1629,15 @@ object BinanceAccountAPI {
      * 0（"0.00000000"），把 0 也当异常会把正常持仓整行丢掉 —— 那是另一个方向的错数。
      *
      * 日志只记资产名与失败的字段名，不记金额：日志文件可被一键分享出去。
+     *
+     * @return [BalancesPage]：`items` 是解析成功的行，`skippedRows` 是被整行跳过的行数。
+     *         调用方靠这个计数区分「账户真的空了」与「有响应但全解析失败」——
+     *         只看 `items` 为空的话，这两种情况的返回值一模一样。
      */
-    private fun parseBalances(body: String): List<BinanceBalance> {
+    private fun parseBalancesPage(body: String): BalancesPage {
         val arr = JSONObject(body).getJSONArray("balances")
         val result = mutableListOf<BinanceBalance>()
+        var skipped = 0
         for (i in 0 until arr.length()) {
             val obj = arr.getJSONObject(i)
             val asset = obj.optString("asset")
@@ -1605,11 +1654,12 @@ object BinanceAccountAPI {
                         "无法解析的字段：${badFields.joinToString("/")}）",
                     "BinanceAccountAPI"
                 )
+                skipped++
                 continue
             }
             result.add(BinanceBalance(asset = asset, free = free, locked = locked))
         }
-        return result
+        return BalancesPage(items = result, skippedRows = skipped)
     }
 
     /**

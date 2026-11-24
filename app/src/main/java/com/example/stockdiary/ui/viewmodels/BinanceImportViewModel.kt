@@ -182,20 +182,18 @@ open class BinanceImportViewModel(
                     }
 
                     if (outcome.preview.items.isEmpty()) {
-                        // 一条不剩：账户为空或只剩 dust 零头。
-                        // 停在 INPUT 说清楚原因，别给个空预览页让用户以为出错了
-                        val hint = buildString {
-                            append("可能账户为空或只剩dust零头。")
-                            // 理财没拉全时，'账户为空' 很可能只是现货为空（钱都在 Earn 里），必须点明
-                            if (outcome.earnWarning != null) append(outcome.earnWarning)
-                            // 借币没拉到时，净资产会比真实偏低（没扣负债），同样要点明
-                            if (outcome.loanWarning != null) append(outcome.loanWarning)
-                        }
+                        // 一条不剩。两种原因必须分开说，否则用户在币安账户里找根本不存在的持仓：
+                        //  - 有响应但每行都解析失败 → 数据/协议问题，要重试或导出诊断日志；
+                        //  - 真的没有持仓（账户空 / 只剩 dust 零头）→ 才是「没有可导入的持仓」。
                         updateState { state ->
                             state.copy(
                                 fetching = false,
                                 step = Step.INPUT,
-                                error = "账户里没有可导入的持仓。$hint",
+                                error = binanceEmptyResultError(
+                                    skippedRows = outcome.skippedBalanceRows,
+                                    earnWarning = outcome.earnWarning,
+                                    loanWarning = outcome.loanWarning
+                                ),
                                 prices = emptyMap(),
                                 credentialWarning = saveWarning
                             )
@@ -328,4 +326,39 @@ open class BinanceImportViewModel(
             }
         }
     }
+}
+
+/**
+ * 币安拉取回来「一条持仓都没有」时的提示文案。
+ *
+ * 为什么要有这个函数（而不是在 ViewModel 里拼字符串）：这里有一条**必须被测试钉住的判断**——
+ * 空结果有两种完全不同的原因，说错了会把用户指去查错的地方：
+ *
+ * - [skippedRows] > 0：币安**有响应**，但每一行都解析失败（字段缺失 / 非数字）。
+ *   这是数据或协议问题，用户能做的是「重试」或「导出诊断日志给我们」，
+ *   去币安账户页里翻是找不到原因的。逐行警告已经写进 AppLogger（见
+ *   `BinanceAccountAPI.parseBalancesPage`），所以提示里点明「导出诊断日志」有实际去处。
+ * - [skippedRows] == 0：确实没有可导入的持仓（账户为空 / 只剩 dust 零头）。
+ *   这时才说「没有可导入的持仓」，并把理财、借币两条降级警告接上去——
+ *   现货为空而钱都在 Earn 里是最常见的误判场景，必须点明。
+ *
+ * @param skippedRows 现货余额里因解析失败被整行跳过的行数
+ * @param earnWarning 理财持仓没拉全时的提示（可空）
+ * @param loanWarning 借币负债没拉全时的提示（可空）
+ */
+internal fun binanceEmptyResultError(
+    skippedRows: Int,
+    earnWarning: String?,
+    loanWarning: String?
+): String {
+    // 理财/借币的降级警告两种情况下都值得带上：它们解释的是「看到的数为什么可能偏少」
+    val extra = buildString {
+        if (earnWarning != null) append(earnWarning)
+        if (loanWarning != null) append(loanWarning)
+    }
+    if (skippedRows > 0) {
+        return "账户数据解析失败（$skippedRows 行余额无法解析），本次没有可导入的数据。" +
+            "请重试；若反复出现，请在「设置 → 运行日志与崩溃报告」里导出诊断日志。" + extra
+    }
+    return "账户里没有可导入的持仓。可能账户为空或只剩dust零头。$extra"
 }

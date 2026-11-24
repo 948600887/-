@@ -139,7 +139,8 @@ internal class SyncRoundStats(
             truncatedByTimeLimit = truncated,
             skippedByReason = skipReasonsSnapshot(),
             sourceStats = sourceStats,
-            elapsedMs = elapsedMs
+            elapsedMs = elapsedMs,
+            roundId = roundId
         )
     }
 

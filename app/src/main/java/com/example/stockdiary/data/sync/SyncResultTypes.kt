@@ -41,7 +41,15 @@ data class SyncResult(
      */
     val sourceStats: List<SourceStats> = emptyList(),
     /** 本轮同步总耗时（毫秒），用于和下一轮对比判断是否变慢 */
-    val elapsedMs: Long = 0L
+    val elapsedMs: Long = 0L,
+    /**
+     * 本轮同步的轮次 ID（进程内自增，见 `AssetSyncManager.runSync`）。
+     *
+     * 只用于日志排障：快照策略等「同步的附属动作」在跳过/失败时补的 WARN 必须能
+     * 对上具体是哪一轮，否则几轮混在同一份日志里无法归因。
+     * 0 表示不属于任何同步轮次（如资产为空的短路返回）。
+     */
+    val roundId: Int = 0
 ) {
     val hasRetryableErrors: Boolean
         get() = networkErrorCount > 0 || serverErrorCount > 0 || unknownErrorCount > 0

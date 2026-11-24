@@ -38,18 +38,31 @@ private val SNAPSHOT_DATE_FORMATTER: DateTimeFormatter = DateFormats.ISO_DATE_FO
  * - `failedCount == 0` → true（含全 0 的极端：全退市组合一个都没同步、但也没失败、
  *   **skipped 也为空**，覆盖一次同日快照无害——本来就是同一批价）。
  */
-fun shouldSaveSnapshotAfterSync(result: SyncResult): Boolean {
-    if (result.truncatedByTimeLimit) return false
-    // 仅当「有跳过且零成功」时返回 false；skipped 为空的全 0 极端保持原语义（返回 true）。
-    if (result.successCount == 0 && result.skippedCount > 0) return false
+fun shouldSaveSnapshotAfterSync(result: SyncResult): Boolean =
+    snapshotSkipReason(result) == SnapshotSkipReason.NONE
+
+/** 当日快照被跳过的原因（供日志归因与单测，[NONE] 表示可以存） */
+internal enum class SnapshotSkipReason { NONE, TRUNCATED, NO_EFFECTIVE_UPDATE, FAILURE_RATE }
+
+/**
+ * 把「不存快照」逐条归因，判定与 [shouldSaveSnapshotAfterSync] 共用同一套分支。
+ *
+ * 抽出来的原因只有一条：**失败率过半**这条分支从前静默返回，日志里完全看不出
+ * 「今天为什么没有快照」。判定与日志若各写一遍条件，日后调整门槛必然漂移，
+ * 所以让两边都走这里。
+ */
+internal fun snapshotSkipReason(result: SyncResult): SnapshotSkipReason {
+    if (result.truncatedByTimeLimit) return SnapshotSkipReason.TRUNCATED
+    // 仅当「有跳过且零成功」时跳过；skipped 为空的全 0 极端保持原语义（保存）。
+    if (result.successCount == 0 && result.skippedCount > 0) return SnapshotSkipReason.NO_EFFECTIVE_UPDATE
     // 大面积失败时不落点：把「少数新价 + 多数旧价」固化成当日净值，会让净值曲线
     // 出现一个用户无法解释的假尖峰/凹陷 —— 他只会以为当天真的这样，无从发现是同步失败。
     // 门槛取「成功不足一半」：1 成 1 败（50%）仍落点（信息量够用）；3 只成功 1 只（33%）
     // 则不落，那种比例已接近噪声。skipped 不计入分母 —— 它是刻意跳过（如加密未开自动同步），
     // 不代表「应该同步却没同步」。
     val attempted = result.successCount + result.failedCount
-    if (attempted > 0 && result.successCount * 2 < attempted) return false
-    return result.successCount > 0 || result.failedCount == 0
+    if (attempted > 0 && result.successCount * 2 < attempted) return SnapshotSkipReason.FAILURE_RATE
+    return SnapshotSkipReason.NONE
 }
 
 /**
@@ -63,7 +76,7 @@ fun shouldSaveSnapshotAfterSync(result: SyncResult): Boolean {
  * CancellationException 照旧重抛（项目铁律：取消不吞）。
  *
  * @param repository 资产仓库（VM 里现成的 container.assetRepository）
- * @param result 本轮同步结果，仅用于 [shouldSaveSnapshotAfterSync] 判定
+ * @param result 本轮同步结果，用于 [shouldSaveSnapshotAfterSync] 判定与跳过日志
  * @param tag 日志 tag（调用方 VM 名）
  */
 suspend fun saveTodaySnapshotIfEligible(
@@ -71,7 +84,21 @@ suspend fun saveTodaySnapshotIfEligible(
     result: SyncResult,
     tag: String
 ) {
-    if (!shouldSaveSnapshotAfterSync(result)) return
+    val skipReason = snapshotSkipReason(result)
+    if (skipReason != SnapshotSkipReason.NONE) {
+        // 失败率过半（或全失败）是唯一「本该有快照却没有」的静默分支：补一条 WARN，
+        // 带上轮次与三项计数，事后能从日志判断当天净值为什么停在前一天，
+        // 而不是只能猜「是不是刷新根本没跑」。
+        if (skipReason == SnapshotSkipReason.FAILURE_RATE) {
+            AppLogger.w(
+                "[轮次#${result.roundId}] 失败率过半，跳过当日快照：" +
+                    "success=${result.successCount}, failed=${result.failedCount}, " +
+                    "skipped=${result.skippedCount}",
+                tag
+            )
+        }
+        return
+    }
     try {
         val today = LocalDate.now().format(SNAPSHOT_DATE_FORMATTER)
         val snapshot = repository.replaceSnapshotForDate(today)

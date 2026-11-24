@@ -1,5 +1,6 @@
 package com.example.stockdiary.data.sync
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -111,5 +112,26 @@ class SyncSnapshotPolicyTest {
     @Test
     fun `全失败且带跳过不存`() {
         assertFalse(shouldSaveSnapshotAfterSync(resultWithSkips(0, 3, mapOf("停牌" to 1))))
+    }
+
+    // ---------- 失败率过半分支：WARN 的触发依赖这里的分支归因 ----------
+
+    @Test
+    fun `失败率过半归因为FAILURE_RATE_只有它补WARN`() {
+        // 3 成 27 败：落点是这个分支，日志必须能说清「成功/失败/跳过各多少」
+        assertEquals(SnapshotSkipReason.FAILURE_RATE, snapshotSkipReason(result(success = 3, failed = 27)))
+    }
+
+    @Test
+    fun `全跳过与截断各自归因_不抢失败率的WARN`() {
+        assertEquals(
+            SnapshotSkipReason.NO_EFFECTIVE_UPDATE,
+            snapshotSkipReason(resultWithSkips(0, 3, mapOf("停牌" to 1)))
+        )
+        assertEquals(
+            SnapshotSkipReason.TRUNCATED,
+            snapshotSkipReason(resultWithSkips(3, 27, mapOf("退市" to 1), truncated = true))
+        )
+        assertEquals(SnapshotSkipReason.NONE, snapshotSkipReason(result(success = 3, failed = 2)))
     }
 }

@@ -46,7 +46,8 @@ object StockCodeManager {
      *
      * 刻意**不**接受「无分隔符」（`fund400030`）：那会与真实代码 / 交易对撞名。
      * 多写的分隔符（`fund__400030`、`fund -400030`）不影响判定 —— 只看 `fund` 后的
-     * 第一个字符，归一化时多余的字符由 [extractDigits] 一并吃掉。这两条边界都由
+     * 第一个字符；归一化（[normalizeSymbol]）时多余的字符由 [extractDigits] 一并吃掉
+     * （注意这不是 [stripFundPrefix] 的职责，见其 KDoc）。这两条边界都由
      * `StockCodeManagerTest` 的 `hasFundPrefix` 用例逐个断言（见 AI_GUIDE §7 第 15 条）。
      *
      * 判定类函数一律先问它，再 fallback 到代码号段。
@@ -68,8 +69,21 @@ object StockCodeManager {
      * 于是 `FUND_400030`、`fund-400030` 都剥不掉，后面拿着带前缀的字符串去判号段 /
      * 请求接口，失败还是静默的。
      *
-     * 三种分隔符都是 1 个字符，所以统一 `drop(FUND_PREFIX.length)`；
-     * 前缀后可能还有空白（`fund_ 400030`），交给调用方的 [extractDigits] 归一。
+     * 三种分隔符都是 1 个字符，所以统一 `drop(FUND_PREFIX.length)`。
+     *
+     * ⚠️ **本函数只剥「前缀 + 1 个分隔符」，不做任何字符清理**，所以返回值未必是纯数字：
+     * - `fund__400030` → `_400030`（多余的分隔符还在）
+     * - `fund_ 400030` → ` 400030`（前缀后的空白还在）
+     *
+     * 调用方必须自己负责清洗，而这恰恰是**两条不同口径**的分水岭：
+     * - 走 [extractDigits] 的调用方（[normalizeSymbol] / [isETF] / [classifyCode] 等）会
+     *   过滤掉所有非数字字符，`_400030` / ` 400030` 都能洗干净；
+     * - 走 [extractPureCode] 的调用方（`DividendBatchPrefetcher` / `DividendRepository` 里的
+     *   场外基金分支）**只剥 sh/sz/bj 前缀、不过滤数字**，`_400030` 会原样留下。
+     *   这些调用点喂进来的都是**已归一化入库的 symbol**（`normalizeSymbol` 保证是
+     *   `fund_` + 纯数字），所以实际不会碰到多余分隔符；但不要据此认为本函数能兜底。
+     *
+     * 真实行为由 `StockCodeManagerTest` 的 `stripFundPrefix 只剥前缀不清理分隔符` 用例钉住。
      */
     fun stripFundPrefix(symbol: String): String =
         if (hasFundPrefix(symbol)) symbol.trim().drop(FUND_PREFIX.length) else symbol

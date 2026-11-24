@@ -565,6 +565,29 @@ class StockCodeManagerTest {
     }
 
     @Test
+    fun `stripFundPrefix 只剥前缀不清理分隔符`() {
+        // 钉住真实行为（QA 指出 KDoc 曾写成「多余分隔符由 extractDigits 吃掉」，
+        // 读起来像本函数自己会兜底 —— 它不是）：
+        //   stripFundPrefix = drop(FUND_PREFIX.length)，只吃「fund + 1 个分隔符」，
+        //   多出来的分隔符 / 空白原样留在返回值里。
+        assertEquals("_400030", StockCodeManager.stripFundPrefix("fund__400030"))
+        assertEquals(" 400030", StockCodeManager.stripFundPrefix("fund_ 400030"))
+        assertEquals("-400030", StockCodeManager.stripFundPrefix("fund--400030"))
+
+        // 清洗是调用方的责任，而两条调用链口径不同：
+        //  - extractDigits 过滤所有非数字 → 洗得干净
+        assertEquals("400030", StockCodeManager.extractDigits(StockCodeManager.stripFundPrefix("fund__400030")))
+        //  - extractPureCode 只剥 sh/sz/bj 前缀、**不过滤数字** → 多余分隔符会留下。
+        //    这条不是要修的行为（改了会动到分红链路的取码口径），只是把它钉住：
+        //    走这条链路的调用点喂进来的都是 normalizeSymbol 归一后的
+        //    `fund_` + 纯数字，实际不会出现多余分隔符。
+        assertEquals("_400030", StockCodeManager.extractPureCode(StockCodeManager.stripFundPrefix("fund__400030")))
+
+        // 而归一化入口本身仍然是干净的（它对 fund 前缀用 extractDigits）
+        assertEquals("fund_400030", StockCodeManager.normalizeSymbol("fund__400030"))
+    }
+
+    @Test
     fun `isOTCFund 认 fund_ 前缀_而 isOTCFundCode 认不出`() {
         // 「是不是场外标的」与「属不属于场外号段」不是一回事：分红链路正是靠这个结论
         // 选数据源（天天基金 vs 东财 + 新浪），用错就会拿股票接口去问一只基金。

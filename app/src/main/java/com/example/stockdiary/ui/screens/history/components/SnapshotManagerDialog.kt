@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -91,12 +92,27 @@ fun SnapshotManagerDialog(
                         )
                     }
                 } else {
-                    // normalizeForDisplay 是升序；展示反转为倒序，涨跌仍用升序里的前一条
+                    // normalizeForDisplay 是升序；展示反转为倒序，涨跌仍用升序里的前一条。
+                    //
+                    // 用 `asReversed()`（List 的**视图**，不拷贝）+ `key = { it.date }`：
+                    //  - 原来的 `items(ascending.indices.reversed().toList())` 每次重组都新建
+                    //    一个 List<Int>，且删掉一条后下标整体前移 → 可见区整段重建（行内
+                    //    的展开态/编辑态全部丢）;
+                    //  - date 是业务唯一键：managerSnapshots 走 SnapshotAnalyzer.normalizeForDisplay，
+                    //    里面 `distinctBy { it.date }` 已保证同日只有一条（同日多行的存量数据由
+                    //    AssetRepository.repairDuplicateSnapshots 清掉），所以不会撞 key。
+                    //
+                    // `previous`（涨跌的基准）在**倒序视图**里是当前行的下一条：
+                    // 原逻辑 `ascending[index - 1]` 等价于 `descending[i + 1]`。
+                    // 用 itemsIndexed 只为取这个邻位，不再依赖下标做 key。
                     val ascending = snapshots
+                    val descending = ascending.asReversed()
                     LazyColumn(modifier = Modifier.heightIn(max = 420.dp)) {
-                        items(ascending.indices.reversed().toList()) { index ->
-                            val snapshot = ascending[index]
-                            val previous = if (index > 0) ascending[index - 1] else null
+                        itemsIndexed(
+                            items = descending,
+                            key = { _, snapshot -> snapshot.date }
+                        ) { index, snapshot ->
+                            val previous = descending.getOrNull(index + 1)
                             SnapshotManagerRow(
                                 snapshot = snapshot,
                                 previous = previous,

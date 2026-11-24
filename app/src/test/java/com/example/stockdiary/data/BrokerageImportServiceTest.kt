@@ -20,9 +20,7 @@ import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkAll
 import io.mockk.verify
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -34,6 +32,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.nio.charset.Charset
+import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -46,16 +45,17 @@ import java.util.concurrent.atomic.AtomicReference
  *  - 卖出减仓 / 卖光清仓（[applySell]）
  *  - commit 去重（同标的+同方向+同数量+同价格+同日期 → 跳过）与异常行/用户跳过计数
  *  - 编码 / BOM 探测（[BrokerageImportService.detectCharset]）
- *  - 行级原子性：[commit] 的行级 savepoint（详见下一条）
+ *  - 行级原子性：savepoint 的**语句顺序与成对性**由测试钉住；**真回滚需仪器测试**
+ *    （JVM 单测无连接/无 session，当前无设备、未覆盖 —— 见下一条「覆盖边界」）
  *
- * ## 行级 savepoint 是怎么被真正测住的（别再退回假绿）
+ * ## 行级 savepoint 在 JVM 层能做到什么（别再退回假绿）
  *
  * [commit] 用 `withTransaction` 包住整批、再用 SQLite savepoint 给**每一行**划原子边界。
- * 要证明这套机制**有效**，光断言「某行失败后该行零残留」是不够的：失败点若落在
- * `transactionDao.insert` 之前/之中，持仓本来就还没被动过，「零残留」不靠 savepoint 也成立
- * —— 删掉 savepoint 那段代码，用例照样绿（这就是上一版的假绿）。
+ * 光断言「某行失败后该行零残留」证明不了它：失败点若落在 `transactionDao.insert` 之前/之中，
+ * 持仓本来就还没被动过，「零残留」不靠 savepoint 也成立 —— 删掉 savepoint 那段代码，
+ * 用例照样绿（这就是上一版的假绿）。
  *
- * 本文件现在用两个补丁让这条机制真的钉住：
+ * 本文件现在用两个补丁把**指令层**钉住：
  *  1. 生产侧留了 `BrokerageImportService.holdingWriteHook`（`internal`、默认 null），
  *     能把异常注入在「流水已落库、持仓待改」**之间**——这是 savepoint 唯一能救的方向；
  *  2. [installStatefulStore] 的桩**有事务语义**：`SAVEPOINT` 时快照持仓与流水长度，
@@ -66,12 +66,24 @@ import java.util.concurrent.atomic.AtomicReference
  * 把生产代码里的 `SAVEPOINT` / `ROLLBACK TO` 注释掉，它们**必红**（期望 vs 实际见各用例注释）；
  * 恢复后必绿。改这两个用例的断言前请先做一遍这个变异验证。
  *
+ * ## 覆盖边界（AI_GUIDE §7-15：注释不得比实现强）
+ *
+ * 上面那两条用例证明的是「生产代码在正确的时机发出了 `SAVEPOINT` / `ROLLBACK TO`，
+ * 且该指令被按 SQLite 语义正确解释」—— 也就是**人造回滚语义**：`FakeStore` 按 SQLite 语义
+ * 还原了持仓与流水。它**不等于**真实 SQLite 的事务回滚：JVM 单测里没有连接、没有 session，
+ * 真正的 `ROLLBACK TO` 由 SQLite 引擎执行这件事**没有被覆盖**，需要仪器测试（`androidTest` +
+ * 真设备/模拟器），当前无设备、**未覆盖**，见 `docs/HANDOFF.md`。
+ * 换句话说：本文件钉住「指令正确 + 成对 + 名字唯一 + 语义解释正确」，
+ * 钉不住「SQLite 真的把那一行退回去了」。
+ *
  * ## 桩与线程
  *
- * `withTransaction`（room-ktx 2.6.1）把事务块交给 `transactionExecutor` 执行，并在**那个线程**上
- * 用 `runBlocking` 跑完（不是调用线程）。这里把 `transactionExecutor` 换成
- * `Dispatchers.Unconfined.asExecutor()`，于是 `runBlocking` 在调用线程内联跑完，JVM 单测才能
- * 同步走完整批路径；`openHelper.writableDatabase` 则换成可断言的 mock，
+ * `withTransaction`（room-ktx 2.6.1）把事务块交给 `transactionExecutor` 执行，由
+ * `startTransactionCoroutine` 里 `transactionExecutor.execute { runBlocking(...) }` 那个
+ * `runBlocking` 在**那个 executor 线程**上跑完（不是调用线程，调用线程只是挂起等结果）。
+ * 这里把 `transactionExecutor` 换成一个「就地跑 Runnable」的 mockk Executor：既让事务块同步执行，
+ * 又能被 `verify` 断言它确实被调用（`commit 批量路径…` 那条），避免它退化成「删了也不影响、
+ * 却能误导后人」的无用桩。`openHelper.writableDatabase` 则换成可断言的 mock，
  * 让 savepoint 的三条语句都能被记录/应答（不依赖真机 / 真 Room）。
  */
 class BrokerageImportServiceTest {
@@ -83,6 +95,14 @@ class BrokerageImportServiceTest {
     private val assetDao = mockk<AssetDao>(relaxed = true)
     private val txDao = mockk<TransactionDao>(relaxed = true)
     private val stockDataManager = mockk<com.example.stockdiary.data.price.StockDataManager>(relaxed = true)
+
+    /**
+     * `withTransaction` 用的 `transactionExecutor`：不是 relaxed mock，而是**就地跑 Runnable**
+     * 的真桩 —— 事务块由它 execute 的那个 `runBlocking` 跑完，跑在调用线程上只是因为我们让它
+     * 就地执行（生产是 executor 自己的线程）。留成可 verify 的对象，是为了让
+     * 「这个桩到底有没有参与」有一条断言兜住，而不是靠注释说故事。
+     */
+    private val txExecutor = mockk<Executor>()
     private lateinit var service: BrokerageImportService
 
     @Before
@@ -101,10 +121,13 @@ class BrokerageImportServiceTest {
         every { mockDb.openHelper } returns mockHelper
         mockkObject(StockDataManager)
         every { StockDataManager.getInstance(any()) } returns stockDataManager
-        // withTransaction（room-ktx 2.6.1）把事务块交给 transactionExecutor 执行、并在该线程上
-        // runBlocking 跑完；换成 Unconfined 后这段 runBlocking 在调用线程内联跑完，
-        // JVM 单测才能同步走通真实 commit 路径（生产仍是 transactionExecutor 线程，别反过来推）。
-        every { mockDb.transactionExecutor } returns Dispatchers.Unconfined.asExecutor()
+        // withTransaction（room-ktx 2.6.1）把事务块交给 transactionExecutor：
+        // startTransactionCoroutine 里 `transactionExecutor.execute { runBlocking(…) { … } }`。
+        // 桩把它执行成「就地跑」，于是事务块同步跑完、JVM 单测能走通整批路径。
+        // 它是**必需的**桩（去掉它事务块根本不会开始执行），`commit 批量路径…` 那条
+        // 用 verify 把「它确实被调用了 1 次」钉住，免得后人以为这里可以删。
+        every { txExecutor.execute(any()) } answers { firstArg<Runnable>().run() }
+        every { mockDb.transactionExecutor } returns txExecutor
         service = BrokerageImportService(ctx)
     }
 
@@ -386,7 +409,8 @@ class BrokerageImportServiceTest {
      * 真实 SQLite 里 `SAVEPOINT` / `ROLLBACK TO` / `RELEASE` 是**改数据**的语句。上一版只在
      * mock 上记录一次 `execSQL` 字符串，`ROLLBACK TO` 不会把 `AtomicReference` 改回去，
      * 于是任何「回滚真的发生了」的断言都不可能成立（也因为如此，那条「单行失败零残留」的用例
-     * 在删掉 savepoint 后照样绿）。这里按 SQLite 语义实现三层：
+     * 在删掉 savepoint 后照样绿）。这里按 SQLite 语义实现三层（**人造语义**：由桩自己按 SQLite
+     * 的规则还原数据，**不是** SQLite 引擎执行 —— 真回滚需仪器测试，见类 KDoc「覆盖边界」）：
      *  - `SAVEPOINT x`：把当前持仓 + 流水长度压栈；
      *  - `ROLLBACK TO x`：把两个面**真的还原**到 x 的快照（x 自身保留，嵌套在其后的丢弃，
      *    与 SQLite 一致：`ROLLBACK TO` 不释放目标 savepoint）；
@@ -599,6 +623,9 @@ class BrokerageImportServiceTest {
         // Room 的 withTransaction 就是 beginTransaction/endTransaction 包一层：
         // 整批只 begin 一次 = 整批一个事务。
         verify(exactly = 1) { mockDb.beginTransaction() }
+        // 事务块是被 transactionExecutor execute 出去的那个 Runnable 里跑的（见类 KDoc「桩与线程」）。
+        // 这条同时防止后人把这个桩当成「无用遗留」删掉 —— 删了事务块不会开始执行，用例会挂死。
+        verify(exactly = 1) { txExecutor.execute(any()) }
     }
 
     @Test
@@ -686,6 +713,11 @@ class BrokerageImportServiceTest {
      * `expected:<[1.0, 3.0]> but was:<[1.0, 2.0, 3.0]>`（第 2 行的流水留下来了）；
      * 恢复后必绿。持仓那条断言在两种情况下都是 4.0（第 2 行的持仓写入压根没执行），
      * 所以真正咬住 savepoint 的是流水断言 —— 见下一条用例，那条连持仓一侧也能咬住。
+     *
+     * **覆盖边界（别把它当闭环）**：这里证明的是「生产在正确的时机发出了正确的 `ROLLBACK TO`，
+     * 且 `FakeStore` 按 SQLite 语义解释了它」——**人造回滚语义**，不等于真实 SQLite 事务回滚
+     * （JVM 单测里没有连接、没有 session）。真回滚需仪器测试，当前无设备、未覆盖，
+     * 见本类「覆盖边界」一节与 `docs/HANDOFF.md`。
      */
     @Test
     fun `commit 流水写成功后持仓写入失败_该行流水被savepoint回滚_持仓不含该行`() = runBlocking {
@@ -731,6 +763,9 @@ class BrokerageImportServiceTest {
      * 流水断言 `expected:<[1.0, 3.0]> but was:<[1.0, 2.0, 3.0]>`，
      * 持仓断言 `expected:<4.0> but was:<6.0>`（第 2 行把余额推到 3.0，第 3 行继续累加到 6.0）；
      * 恢复后必绿。
+     *
+     * **覆盖边界（别把它当闭环）**：同上一条 —— 桩的回滚是**人造语义**（按 SQLite 语义实现，
+     * 不是 SQLite 自己执行），证明的是「指令正确 + 语义解释正确」，真回滚需仪器测试（未覆盖）。
      */
     @Test
     fun `commit 持仓写入已落地后报错_该行流水与持仓一起被savepoint还原`() = runBlocking {

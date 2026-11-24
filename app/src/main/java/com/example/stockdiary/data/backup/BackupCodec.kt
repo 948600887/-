@@ -419,7 +419,7 @@ object BackupCodec {
     }
 
     // ---------------------------------------------------------------------
-    // 读取端：缺失字段安全回退，类型错/关键字段缺失抛 InvalidBackupException
+    // 读取端：可空/可选字段缺失安全回退，必填字段缺失或类型错抛 InvalidBackupException
     // ---------------------------------------------------------------------
 
     /** 取原始值；缺失或显式 null 统一返回 null，交给各 field helper 决定回退还是报错。 */
@@ -438,9 +438,6 @@ object BackupCodec {
         return value as? String
             ?: throw InvalidBackupException("备份字段 $key 应为字符串或 null，实际 ${value.javaClass.simpleName}")
     }
-
-    private fun JSONObject.stringField(key: String, default: String): String =
-        optionalString(key) ?: default
 
     private fun JSONObject.longField(key: String, default: Long = 0L): Long {
         val value = raw(key) ?: return default
@@ -491,6 +488,22 @@ object BackupCodec {
             throw InvalidBackupException("备份字段 $key 含非有限数值：$value")
         }
         return result
+    }
+
+    /**
+     * 必填的数值字段：缺失或显式 null 一律拒绝，**绝不**回退 0。
+     *
+     * 回退 0 是静默错数：资产 `balance` 缺失会让持仓市值归零、`purchasePrice` 缺失会让
+     * 成本与盈亏全错，而恢复过程一路「成功」，用户拿到一份看起来完整、钱数不对的库。
+     *
+     * 为什么可以要求必填（向后兼容依据，见 [decodeAsset] 的说明）：
+     * [encodeAsset] 对这三个字段是**无条件** `put`，而 `BACKUP_FORMAT_VERSION` 自引入
+     * 备份起一直是 1（[parseRoot] 拒绝 >1 与 <1），所以本 App 任何一版导出的备份都必然
+     * 带着它们。缺字段的文件不是本 App 导出的，拒绝才是正确反应。
+     */
+    private fun JSONObject.requiredDouble(key: String): Double {
+        raw(key) ?: throw InvalidBackupException("备份缺少必填字段 $key")
+        return doubleField(key)
     }
 
     private fun JSONObject.optionalDouble(key: String): Double? {
@@ -633,16 +646,36 @@ object BackupCodec {
     // 逐表解码
     // ---------------------------------------------------------------------
 
+    /**
+     * 解码一条资产。
+     *
+     * `balance` / `purchasePrice` / `currency` 是**必填**（[requiredDouble] / [requiredString]），
+     * 不是「缺失按 0 / CNY 兜底」。兜底的后果全是静默错数：
+     *
+     * - `balance` 缺失 → 这条资产的持仓市值直接归零（资产总数、净资产、年化收益一起变小）；
+     * - `purchasePrice` 缺失 → 成本与盈亏全错；
+     * - `currency` 缺失 → 外币按 1:1 人民币汇总（`ExchangeRateManager` 明确拒绝这种
+     *   静默兜底），美元/港币持仓被凭空放大或缩小一个汇率倍数。
+     *
+     * 向后兼容的依据（不是猜的，可逐条核对）：
+     * 1. [encodeAsset] 对这三个字段是**无条件** `put`（没有 `if`，也没有 `putXxxOrNull`）；
+     * 2. `BACKUP_FORMAT_VERSION` 自备份功能引入起就是 1，[parseRoot] 拒绝 `>1`（未支持）
+     *    与 `<1`（非法）、缺失也拒绝，所以能走到本函数的文件必然声称自己是 v1；
+     * 3. v1 的编码器只有 [encodeAsset] 这一处（导出侧只此一条写 JSON 的路径）。
+     *
+     * 因此「v1 但缺这三个字段」的文件不可能由本 App 导出 → 拒绝并指名缺哪个字段，
+     * 比塞 0 进去让用户拿到一份钱数不对的库要好。
+     */
     private fun decodeAsset(o: JSONObject): Asset = Asset(
         id = o.requiredLong("id"),
         name = o.requiredString("name"),
         type = o.assetTypeField("type"),
         symbol = o.optionalString("symbol"),
         account = o.requiredString("account"),
-        balance = o.doubleField("balance"),
-        purchasePrice = o.doubleField("purchasePrice"),
+        balance = o.requiredDouble("balance"),
+        purchasePrice = o.requiredDouble("purchasePrice"),
         currentPrice = o.optionalDouble("currentPrice"),
-        currency = o.stringField("currency", "CNY"),
+        currency = o.requiredString("currency"),
         lastSyncTime = o.longField("lastSyncTime"),
         lastUpdateTime = o.longField("lastUpdateTime"),
         notes = o.optionalString("notes"),

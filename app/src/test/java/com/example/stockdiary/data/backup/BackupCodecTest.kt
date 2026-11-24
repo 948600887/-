@@ -357,6 +357,11 @@ class BackupCodecTest {
             put("name", "最简资产")
             put("type", "FUND")
             put("account", "默认账户")
+            // balance / purchasePrice / currency 是必填（见下方 `缺资产必填字段` 用例）：
+            // 本用例验证的是**可空**字段缺失时的回退，所以这三个必须显式给上
+            put("balance", 12.5)
+            put("purchasePrice", 3.25)
+            put("currency", "CNY")
             put("futureFieldFromV2", 12345)
         }
         val json = JSONObject().apply {
@@ -380,6 +385,9 @@ class BackupCodecTest {
         assertNull(asset.symbol)
         assertNull(asset.currentPrice)
         assertNull(asset.notes)
+        // 必填字段按文件里的值解出，不是「缺了给默认值」
+        assertEquals(12.5, asset.balance, 0.0)
+        assertEquals(3.25, asset.purchasePrice, 0.0)
         assertEquals("CNY", asset.currency)
         assertFalse(asset.isEarnLocked)
         // 其余 6 张表是合法空表，解码为空列表
@@ -389,6 +397,66 @@ class BackupCodecTest {
         assertTrue(decoded.transactions.isEmpty())
         assertTrue(decoded.stockBasics.isEmpty())
         assertTrue(decoded.fundNavCaches.isEmpty())
+    }
+
+    @Test
+    fun `缺资产必填字段_拒绝恢复而不是静默填0或CNY`() {
+        // 一条「其余字段齐全、只少一个必填字段」的资产行。三个字段各测一次：
+        // 从前用 doubleField / stringField 的默认值，缺 balance → 持仓市值归零、
+        // 缺 currency → 外币按 1:1 人民币汇总，两个都是静默错数（恢复过程一路「成功」）。
+        val baseRow = {
+            JSONObject().apply {
+                put("id", 1L)
+                put("name", "美元基金")
+                put("type", "FUND")
+                put("account", "默认账户")
+                put("balance", 100.0)
+                put("purchasePrice", 1.0)
+                put("currency", "USD")
+            }
+        }
+        fun decodeWith(outKey: String): String {
+            val row = baseRow()
+            row.remove(outKey)
+            return JSONObject().apply {
+                put("formatVersion", BACKUP_FORMAT_VERSION)
+                put("assets", JSONArray().put(row))
+                put("snapshots", JSONArray())
+                put("snapshotDetails", JSONArray())
+                put("dividends", JSONArray())
+                put("transactions", JSONArray())
+                put("stockBasics", JSONArray())
+                put("fundNavCaches", JSONArray())
+            }.toString()
+        }
+
+        listOf("balance", "purchasePrice", "currency").forEach { key ->
+            val e = assertThrows(InvalidBackupException::class.java) { BackupCodec.decode(decodeWith(key)) }
+            // 文案必须指名缺的是哪个字段：用户拿到「恢复失败」才知道去查哪一行
+            assertTrue("缺 $key 的异常文案应指名该字段，实际：${e.message}", e.message!!.contains(key))
+        }
+    }
+
+    @Test
+    fun `导出必然包含资产的balance_purchasePrice_currency`() {
+        // 上面那条「缺字段即拒绝」的**向后兼容依据**：本仓库导出侧无条件写这三个字段。
+        // 这是一次 grep 之外的可执行证法（AI_GUIDE §7 第 15 条）：
+        // encodeAsset 一旦改成条件写（putXxxOrNull），本条立刻红。
+        val json = BackupCodec.encode(samplePayload())
+        val row = JSONObject(json).getJSONArray("assets").getJSONObject(0)
+        assertTrue("导出必须写 balance", row.has("balance"))
+        assertTrue("导出必须写 purchasePrice", row.has("purchasePrice"))
+        assertTrue("导出必须写 currency", row.has("currency"))
+        // 且必须是数值/字符串本体，不是 null（null 同样会被必填校验拒绝）
+        assertFalse(row.isNull("balance"))
+        assertFalse(row.isNull("purchasePrice"))
+        assertFalse(row.isNull("currency"))
+        // 样本里的第二条是非人民币资产（USDT）：往返后币种必须原样保留。
+        // 这条同时钉住「不再有 CNY 兜底」——从前 currency 缺失才兜底，现在必填
+        assertEquals(
+            "USDT",
+            BackupCodec.decode(json).assets.single { it.id == 2L }.currency
+        )
     }
 
     @Test

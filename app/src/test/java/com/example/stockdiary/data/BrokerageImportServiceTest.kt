@@ -11,6 +11,8 @@ import com.example.stockdiary.database.Transaction
 import com.example.stockdiary.database.TransactionDao
 import com.example.stockdiary.database.TransactionType
 import com.example.stockdiary.utils.StockCodeManager
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -19,12 +21,14 @@ import io.mockk.mockkObject
 import io.mockk.unmockkAll
 import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -51,6 +55,8 @@ class BrokerageImportServiceTest {
 
     private val ctx = mockk<Context>(relaxed = true)
     private val mockDb = mockk<StockDatabase>(relaxed = true)
+    private val mockHelper = mockk<SupportSQLiteOpenHelper>(relaxed = true)
+    private val mockWritableDb = mockk<SupportSQLiteDatabase>(relaxed = true)
     private val assetDao = mockk<AssetDao>(relaxed = true)
     private val txDao = mockk<TransactionDao>(relaxed = true)
     private val stockDataManager = mockk<com.example.stockdiary.data.price.StockDataManager>(relaxed = true)
@@ -63,6 +69,11 @@ class BrokerageImportServiceTest {
         every { StockDatabase.getInstance(any()) } returns mockDb
         every { mockDb.assetDao() } returns assetDao
         every { mockDb.transactionDao() } returns txDao
+        // commit 在事务里用 SQLite 原生 savepoint 给每行划原子边界（见 commit 的 KDoc），
+        // 走的是 db.openHelper.writableDatabase.execSQL。这里给一条可断言的链路：
+        // 真实 Room 会把这些语句打到同一个连接上，桩只需记录调用顺序/内容。
+        every { mockHelper.writableDatabase } returns mockWritableDb
+        every { mockDb.openHelper } returns mockHelper
         mockkObject(StockDataManager)
         every { StockDataManager.getInstance(any()) } returns stockDataManager
         // 让 withTransaction 的区块同步执行，便于在 JVM 单测里跑通真实 commit 路径
@@ -307,6 +318,19 @@ class BrokerageImportServiceTest {
     // ============================================================
 
     /**
+     * 状态化桩的「库」：[asset] 是唯一的持仓行（本服务对一个 symbol+account 只维护一行），
+     * [ledger] 是已落库的流水。断言「这一行零残留」时要同时看这两个面。
+     */
+    private class FakeStore(
+        val asset: AtomicReference<Asset?>,
+        val ledger: MutableList<Transaction>
+    )
+
+    /** 只要持仓句柄的旧签名，保留给不关心流水内容的用例。 */
+    private fun installStatefulAsset(seed: List<Transaction> = emptyList()): AtomicReference<Asset?> =
+        installStatefulStore(seed).asset
+
+    /**
      * 安装一组「状态化」DAO 桩：持仓余额随写入累积，交易流水记进一个内部集合。
      *
      * `getAll` / `findDuplicate` 都不再恒返回空/null（旧桩是假绿来源）：
@@ -317,8 +341,13 @@ class BrokerageImportServiceTest {
      *    两个口径由 `duplicateKeyOf` 统一，桩必须同时喂饱两条路径才不会假绿。
      *
      * @param seed 视为「库内已存在」的流水（用于验证跨批次去重）
+     * @param beforeInsert 写流水**之前**的钩子，用来模拟「这一行写库失败 / 被取消」：
+     *        抛异常时不会落进 [FakeStore.ledger]，与真实 Room 里 insert 抛异常一致。
      */
-    private fun installStatefulAsset(seed: List<Transaction> = emptyList()): AtomicReference<Asset?> {
+    private fun installStatefulStore(
+        seed: List<Transaction> = emptyList(),
+        beforeInsert: (Transaction) -> Unit = {}
+    ): FakeStore {
         val current = AtomicReference<Asset?>(null)
         val stored = mutableListOf<Transaction>()
         stored.addAll(seed)
@@ -339,7 +368,9 @@ class BrokerageImportServiceTest {
         }
         coEvery { assetDao.deleteAsset(any()) } coAnswers { current.set(null) }
         coEvery { txDao.insert(any()) } coAnswers {
-            stored.add(firstArg<Transaction>())
+            val row = firstArg<Transaction>()
+            beforeInsert(row)
+            stored.add(row)
             1L
         }
         coEvery { txDao.findDuplicate(any(), any(), any(), any(), any()) } coAnswers {
@@ -355,7 +386,7 @@ class BrokerageImportServiceTest {
                     it.quantity == quantity && it.price == price && it.date == date
             }
         }
-        return current
+        return FakeStore(current, stored)
     }
 
     @Test
@@ -510,5 +541,108 @@ class BrokerageImportServiceTest {
         // 只有坏行没写流水；好行两笔都落了库
         assertEquals(2, inserted.size)
         assertEquals(listOf(1.0, 3.0), inserted.map { it.quantity })
+    }
+
+    // ============================================================
+    // 行级原子性：单行失败 = 该行零残留（持仓与流水一起不留痕）
+    // ============================================================
+
+    /**
+     * 本笔修复的验收用例（修前是红的）。
+     *
+     * 旧实现的顺序是「先 `applyBuy`/`applySell` 改持仓 → 再 `transactionDao.insert` 写流水」，
+     * 单行内的两步不在同一个原子边界里：第 2 行 insert 抛异常被 `catch` 之后，整批事务仍然
+     * 提交，于是**持仓把第 2 行算进去了，流水里却没有它** —— 用户看到的持仓 6 股，
+     * 台账只有 1 + 3 = 4 股，差的那 2 股永远追不回来。
+     *
+     * 修后：每行由 SQLite savepoint 圈成原子单元，且**可失败的那一步（写流水）先落**，
+     * 因此失败行在持仓与流水两个面上都零残留。
+     */
+    @Test
+    fun `commit 单行写流水失败_该行零残留_持仓不含失败行数量`() = runBlocking {
+        val store = installStatefulStore(beforeInsert = {
+            if (it.quantity == 2.0) throw IllegalStateException("模拟单行写库失败")
+        })
+
+        val result = service.commit(
+            listOf(
+                tx(date = "2024-01-01", quantity = 1.0, price = 10.0, rowNumber = 1),
+                tx(date = "2024-01-02", quantity = 2.0, price = 10.0, rowNumber = 2),
+                tx(date = "2024-01-03", quantity = 3.0, price = 10.0, rowNumber = 3)
+            )
+        )
+
+        assertEquals(2, result.successCount)
+        assertEquals(1, result.failedCount)
+        assertEquals(2, result.failures.single().rowNumber)
+
+        // ① 流水只有成功那两笔
+        assertEquals(listOf(1.0, 3.0), store.ledger.map { it.quantity })
+        // ② 持仓 = 第 1、3 行之和；含第 2 行就会是 6.0（修前正是 6.0）
+        assertEquals(4.0, store.asset.get()!!.balance, 1e-9)
+    }
+
+    @Test
+    fun `commit 每行一个 savepoint_失败行回滚到行前并继续下一行`() = runBlocking {
+        installStatefulStore(beforeInsert = {
+            if (it.quantity == 2.0) throw IllegalStateException("模拟单行写库失败")
+        })
+
+        service.commit(
+            listOf(
+                tx(date = "2024-01-01", quantity = 1.0, price = 10.0, rowNumber = 1),
+                tx(date = "2024-01-02", quantity = 2.0, price = 10.0, rowNumber = 2),
+                tx(date = "2024-01-03", quantity = 3.0, price = 10.0, rowNumber = 3)
+            )
+        )
+
+        // 每行都开了自己的 savepoint，成功行 RELEASE、失败行 ROLLBACK TO + RELEASE。
+        // savepoint 名按行序号唯一：同名嵌套在 SQLite 里是「覆盖」语义，串了就会回滚错行。
+        verify(exactly = 1) { mockWritableDb.execSQL("SAVEPOINT imp_row_1") }
+        verify(exactly = 1) { mockWritableDb.execSQL("RELEASE imp_row_1") }
+        verify(exactly = 1) { mockWritableDb.execSQL("SAVEPOINT imp_row_2") }
+        verify(exactly = 1) { mockWritableDb.execSQL("ROLLBACK TO imp_row_2") }
+        verify(exactly = 1) { mockWritableDb.execSQL("RELEASE imp_row_2") }
+        verify(exactly = 1) { mockWritableDb.execSQL("SAVEPOINT imp_row_3") }
+        verify(exactly = 1) { mockWritableDb.execSQL("RELEASE imp_row_3") }
+        // 失败行只有一个；成功行绝不能被回滚
+        verify(exactly = 0) { mockWritableDb.execSQL("ROLLBACK TO imp_row_1") }
+        verify(exactly = 0) { mockWritableDb.execSQL("ROLLBACK TO imp_row_3") }
+    }
+
+    /**
+     * 取消（[CancellationException]）= 整批回滚，不能用「逐行 catch」把它吃掉。
+     *
+     * 这正是「整批一个事务」相对「逐行一个事务」唯一且有益的语义变化：从前取消会留下
+     * 「已提交的前 N 行」，现在要么全进要么全不进。用 `setTransactionSuccessful` 是否被调用
+     * 来钉：它一旦被调用，`endTransaction` 就是提交而不是回滚。
+     */
+    @Test
+    fun `commit 取消时整批回滚_不调用setTransactionSuccessful且异常继续上抛`() = runBlocking {
+        installStatefulStore(beforeInsert = {
+            if (it.quantity == 2.0) throw CancellationException("用户取消导入")
+        })
+
+        var thrown: CancellationException? = null
+        try {
+            service.commit(
+                listOf(
+                    tx(date = "2024-01-01", quantity = 1.0, price = 10.0, rowNumber = 1),
+                    tx(date = "2024-01-02", quantity = 2.0, price = 10.0, rowNumber = 2),
+                    tx(date = "2024-01-03", quantity = 3.0, price = 10.0, rowNumber = 3)
+                )
+            )
+        } catch (e: CancellationException) {
+            thrown = e
+        }
+
+        // ② 异常没被 `catch (e: Exception)` 吞掉，继续向上抛给调用方
+        assertNotNull("取消必须继续上抛，不能被逐行 catch 吞掉", thrown)
+        assertEquals("用户取消导入", thrown!!.message)
+        // ① 事务没有被标记成功 → endTransaction 走回滚
+        verify(exactly = 0) { mockDb.setTransactionSuccessful() }
+        verify(exactly = 1) { mockDb.endTransaction() }
+        // 取消发生在第 2 行，第 3 行不该再跑
+        verify(exactly = 0) { mockWritableDb.execSQL("SAVEPOINT imp_row_3") }
     }
 }

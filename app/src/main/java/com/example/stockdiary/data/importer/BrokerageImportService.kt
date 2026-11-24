@@ -595,8 +595,10 @@ class BrokerageImportService internal constructor(private val context: Context) 
      *
      * 注意 `transactions` 表并非「除自增主键外没有任何约束」：`symbol` / `name` / `type` /
      * `quantity` / `price` / `date` / `fee` **全部是 NOT NULL**
-     * （见 `app/schemas/com.example.stockdiary.database.StockDatabase/18.json` 里 `transactions`
-     * 的 createSql：`quantity REAL NOT NULL, price REAL NOT NULL, date TEXT NOT NULL`）。
+     * （核实方式：`app/schemas/com.example.stockdiary.database.StockDatabase/18.json` 里
+     * `transactions` 的 createSql 逐字含 `` `quantity` REAL NOT NULL ``、
+     * `` `price` REAL NOT NULL ``、`` `date` TEXT NOT NULL ``，
+     * 一条 `grep -c "\`quantity\` REAL NOT NULL"` 即可证实）。
      * 有约束就意味着 `insert` 真的可能失败（NOT NULL 校验 / 存储级错误），这正是行级边界
      * 必须存在的理由；旧注释说「除自增主键外没有任何约束/索引」是错的，别再引用。
      *

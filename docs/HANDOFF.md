@@ -404,3 +404,45 @@ CODE_ARCHITECTURE.md 部分过时），一律以实际代码 + git log 为准。
 
 **流程教训**：门禁失败先确认快照干净（HEAD 未变 + 工作区无未提交改动）再判红——本轮 QA 首轮撞上工程师「写到一半的测试文件」，2 例红属快照问题，隔离实验（单类 16/16、子集 320 全绿）后才定性。
 
+
+## 2026-11-24 P3 收尾（d0d328b → 1787607，11 笔，未推）
+
+梦瑶「还有什么问题吗」→ 列出 8 条 → 「可以」→ 修完后又「继续优化」，共 11 笔。**全部只 commit，未 push**（11-23 起的约定）。门禁 **1902 例 / 0 失败 / 0 错误 / 0 跳过**。
+
+**11 笔**
+1. `39f376f` 响应体大小闸：`ResponseBodyLimits`（限量读）+ `ResponseSizeGuard`（挂 baseClient，对声明了 Content-Length 的响应快拒）；`MIGRATION_7_8`/`14_15` 加 `PRAGMA table_info` 列守卫。
+2. `99aca8b` 四份文档（AI_GUIDE ×2 / AGENTS / README / PROJECT_MEMORY）仍写「默认直接 commit + push」→ 全改「默认只 commit；推完必须 `git status -sb` 核实无 ahead」。
+3. `21c95ab` 给大小闸补 9 例：超限必须抛 `IOException`（不能返回空响应，空的 200 会被当「确实没数据」写负缓存）。
+4. `d0d328b` 诊断导出与崩溃报告文件名加毫秒+序号（`fileNameStamp` / `dedupedFileName` 抽成唯一实现）。从前秒级时间戳同秒覆盖；**崩溃报告更危险**——启动即崩循环里后一次会盖掉第一次。
+5. `b42b57e` `fund-400030` 不再归一成 `bj400030`：`hasFundPrefix` 接受 `_` `-` 空格三种分隔符。从前连字符写法落号段推断 → 被判老三板退市 → 价格永久冻结且不计失败、分红写 7 天负缓存。
+6. `5140056` 恢复时资产 `balance`/`purchasePrice`/`currency` 改必填。兼容性依据：`encodeAsset` 无条件 put + `BACKUP_FORMAT_VERSION` 恒 1 + 编码器唯一。
+7. `259e911` 币安余额 `free`/`locked` 解析失败整行跳过 + WARN（不落 0；日志只写资产名不写金额）。
+8. `efa3e87` 日志页 join + 轮次索引搬进 `Dispatchers.IO`（原在组合期扫 12MB）。
+9. `64edb26` 批量分红把「单只没问到」标出来（判据与 `DividendIncomeLoader` 的 `wasLastFetchFailed` 同源），日历不再当「该标的没有分红」。
+10. `056c435` 交割单导入整批一个事务 + 内存去重（原逐行 `withTransaction` = 逐行 fsync + 逐行五字段全表扫，几千行导入从分钟级到秒级）。取舍：取消 = 全有或全无；单行业务异常 catch 范围不含 `CancellationException`。
+11. `2a3115b` 恢复时快照的 `totalAssets`/`totalLiabilities`/`netAssets` + 明细 `balance`/`price`/`totalValue` 改必填（从前缺字段静默变 0 → 历史曲线全 0 而用户以为恢复成功）。分类小计 `*Value`/`*Cost` 保持宽容。
+12. `cf8da43` 日志页正文过滤搬进 IO（`snapshotFlow` + `collectLatest`，最后一次输入赢）。
+13. `2c5fe91` 快照管理列表改 `itemsIndexed + key = date`（删一条不再整段重建）。
+14. `1787607` 币安全行解析失败时说「解析失败」而不是「账户里没有持仓」（新增 `FetchOutcome.Ok.skippedBalanceRows`，旧签名零变化）。
+
+**四条行为变化（跨会话仍有效）**
+1. **恢复备份变严格**：资产 `balance`/`purchasePrice`/`currency` 与快照 6 个字段缺失即拒绝恢复并指名字段。依据是「v1 导出必然含这些字段」，手改或来路不明的备份会被拒——**这是有意的**，别改回宽容。
+2. **交割单导入取消 = 全有或全无**（从前取消会留下已提交的前 N 行）。
+3. **币安导入全行解析失败**提示语从「账户里没有可导入的持仓」改为「解析失败，请重试或导出诊断」。
+4. **`fund-` / `fund空格` 写法现在归一到 `fund_`**；已存的 `bj400030` 脏数据不会自动修，需手动改一次代码。
+
+**明确留着没修（下次别重复查）**
+- `dividend` / `transaction` / `stock_basic` / `fund_nav_cache` 四张表解码仍宽容。其中 **`Transaction.price`/`quantity` 缺失静默变 0 会让人均成本与持仓市值算错**——这是真待办，但需逐表确认 `encode*` 是否无条件 put，属下一轮。
+- `AssetSnapshot.cryptoValue`/`bankDepositValue` 从首版就有 → 其实可改必填，工程师选了保守（「宁少改」），可接受。
+- `getDividendsBySymbol` 的通用 `catch` 仍返回空列表且不 `markFailed` → DB 读失败时仍会被当「没有分红」。要修需动两个调用方 + 给单标的路径配失败退避窗（引擎侧），行为变更，**留待拍板**。
+- `DividendCacheReader` 批量路径「无分红」有效期 30 天 vs 逐标的 7 天 → 日历页在 8~30 天窗口内不重抓。改它要先定「日历允许多旧」，属产品口径。
+- OCR 原文对话框（`ImportRawTextDialog:66`）组合期拼两份，几 KB~几十 KB，未修。
+- 约 90 条注释精度类 P3（不修，边际收益低）。
+
+**候选待办（探查已确认、未派工）**
+- `SnapshotManagerDialog` 之外的次要列表项 key、`DashboardComponents` 分组排序无 `remember`（单次 <1ms，不值得）。
+- 门禁缺「用例数下限」断言（`verify_test_count` 只查新生成与跳过，建议加 `MIN_TESTS`）。
+
+**探查误报清单**见记忆 `p3-scan-2026-11-24.md`（含 12 条已排除项，例如 `GlobalScope`/`runBlocking` 全仓 0 处、各缓存都有上限、`asset_snapshots` 索引齐全）。
+
+**出包**：梦瑶 2026-11-24 明确「不用出包」。`releases/` 仍是 `a0bd20c` 旧包，不含以上任何一笔。

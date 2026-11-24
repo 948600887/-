@@ -766,8 +766,10 @@ object BackupCodec {
      * 1. [encodeDividend] 对 `amount` 是**无条件** `put`（没有 `if`，也没有 `putDoubleOrNull`）；
      * 2. `BACKUP_FORMAT_VERSION` 自备份功能引入起一直是 1，[parseRoot] 拒绝 `>1` / `<1` / 缺失；
      * 3. v1 的编码器只有 [encodeDividend] 一处（导出侧只此一条写 JSON 的路径）。
-     * 补充证据：BackupCodec.kt 的**全部 7 个历史版本**（首版 `d3825c4` 起）都是无条件
+     * 补充证据：BackupCodec.kt 的**全部历史版本**（首版 `d3825c4` 起，逐版核对过）都是无条件
      * `put("amount", d.amount)`，没有任何一版漏过它——「v1 但缺 amount」不可能由本 App 导出。
+     * （刻意不写死版本数：`git log --oneline -- app/src/main/java/com/example/stockdiary/data/backup/BackupCodec.kt`
+     * 自己数即可；写死的数字每多一个提交就失真一次，本条注释已经因此错过一次。）
      */
     private fun decodeDividend(o: JSONObject): Dividend = Dividend(
         id = o.requiredInt("id"),
@@ -791,8 +793,8 @@ object BackupCodec {
      *   会把它记成一笔 0 成本持仓。
      *
      * 向后兼容依据同 [decodeDividend] / [decodeAsset]：[encodeTransaction] 对这两个字段
-     * 无条件 `put`、`BACKUP_FORMAT_VERSION` 至今只有 1、v1 编码器唯一，且全部 7 个历史版本
-     * （首版 `d3825c4` 起）都带着它们。
+     * 无条件 `put`、`BACKUP_FORMAT_VERSION` 至今只有 1、v1 编码器唯一，且**全部历史版本**
+     * （首版 `d3825c4` 起，逐版核对过）都带着它们（同样不写死版本数，理由见 [decodeDividend]）。
      *
      * `fee` 保持宽容（[doubleField]）：它只是成本的**加项**，缺失按 0 处理不会改变数量与价格
      * 这两个结构性字段；而真实账单里「没有手续费列」本就是合法情况（导入侧同样按 0 处理）。

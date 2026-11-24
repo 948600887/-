@@ -591,7 +591,13 @@ class BrokerageImportService internal constructor(private val context: Context) 
      * **持仓把这一行算进去了、流水里却没有它**——用户看到 6 股、台账只有 1 + 3 = 4 股，差的数量
      * 永远追不回来。**把顺序反过来同样会错**（「流水有、持仓没改」），所以本笔不是靠换顺序解决，
      * 而是靠**行级 savepoint** 让两个方向都不成立；换顺序只是把「可失败的那一步」提到最前，
-     * 把残留窗口进一步压小，并让单测在不起真实 SQLite 的情况下也能验证到这一点。
+     * 让残留方向只剩「流水已写、持仓未改」这一个。
+     *
+     * 注意换顺序**并不能**证明 savepoint 有效：失败点若在 `insert` 之前/之中，持仓本来就没动过，
+     * 「该行零残留」不靠 savepoint 也成立。真正盯住 savepoint 的是
+     * `BrokerageImportServiceTest.commit 流水写成功后持仓写入失败_*`
+     * （失败注入在 `insert` 与持仓写入**之间**，删掉 savepoint 该用例必红），
+     * 以及 `commit 持仓写入已落地后报错_*`（同时验证流水与持仓两侧都被还原）。
      *
      * 注意 `transactions` 表并非「除自增主键外没有任何约束」：`symbol` / `name` / `type` /
      * `quantity` / `price` / `date` / `fee` **全部是 NOT NULL**
@@ -607,9 +613,20 @@ class BrokerageImportService internal constructor(private val context: Context) 
      * 1. `SupportSQLiteDatabase.execSQL` 在 Room 的 `withTransaction` 内合法：`withTransaction`
      *    本质是 `beginTransaction()` / `setTransactionSuccessful()` / `endTransaction()` 的协程封装，
      *    而 savepoint 是同一事务内的子边界，SQLite 原生支持；
-     * 2. 所有 DAO 调用都落在同一线程：`withTransaction` 把整段跑在 `transactionExecutor` 上，
-     *    Room 的 suspend DAO 在「已处于事务中」时不再切线程，因此 savepoint 与随后的写操作
-     *    在同一个连接/session 上；
+     * 2. 所有 DAO 调用都落在同一线程：`withTransaction` 把这整段交给 **`transactionExecutor`**
+     *    执行 —— `core/ktx`（room-ktx 2.6.1，`RoomDatabaseExt.kt`）的 `withTransaction` 在
+     *    context 里没有 `TransactionElement` 时走 `startTransactionCoroutine`：
+     *    `db.transactionExecutor.execute { runBlocking(callerContext - ContinuationInterceptor) { … } }`。
+     *    也就是说事务块由**那个 executor 线程**上的 `runBlocking` 驱动（**不是**调用线程；
+     *    调用线程只是挂起等结果）。事务内的 suspend DAO 走 `CoroutinesRoom.execute`，
+     *    它的快速路径是 `if (db.isOpen && db.inTransaction()) callable.call()` ——
+     *    **直接在当前线程调**，不再切到 queryExecutor。两者合起来才是本机制成立的前提：
+     *    savepoint 与随后的写操作在同一条线程 → 同一个连接 → 同一个 session。
+     *    （单测把 `transactionExecutor` 换成 `Dispatchers.Unconfined.asExecutor()`，
+     *    于是 `runBlocking` 在调用线程内联跑完，这才让 JVM 单测能同步走完整批路径 ——
+     *    不要由此反推生产是「跑在调用线程上」。
+     *    **推论：不要在事务块里 `withContext(Dispatchers.IO)` 切线程**，那会换到别的连接上，
+     *    `SAVEPOINT` / `ROLLBACK TO` 就作用不到这一行的写操作了。）
      * 3. **savepoint 名按行序号唯一**（`imp_row_1`、`imp_row_2`…），且本方法不递归、同一时刻
      *    只有一层 savepoint——同名 savepoint 在 SQLite 里的语义是「覆盖」，串名会回滚错行；
      * 4. `ROLLBACK TO` **不会**释放 savepoint，回滚后必须再 `RELEASE`，否则 savepoint 会在
@@ -744,6 +761,26 @@ class BrokerageImportService internal constructor(private val context: Context) 
      * 失败只记日志不抛：走到这里说明本行已经失败了，回滚再失败通常是存储层已经坏掉
      * （磁盘满 / 数据库被关闭），此时抛出去会打断整批并丢掉已累计的 `failures` 报告；
      * 真正不可继续时，后续行的写操作会继续失败，最终由外层 `withTransaction` 整批回滚。
+     *
+     * ## 已知项（接受，不修）：`RELEASE` 失败时的「计数偏保守」窗口
+     *
+     * 两个方向，都只影响计数、不影响钱数：
+     *
+     * 1. **成功路径的 `RELEASE` 抛异常**（[commit] 里 `writableDb.execSQL("RELEASE $savepoint")`
+     *    那一行）：这一行的流水与持仓其实已经写完，但异常落进 `catch (e: Exception)` →
+     *    调用本方法把**整行**退回行前状态 → 计入 `failed`。数据是干净的（零残留），
+     *    只是 `successCount` 少报 1 笔、`failedCount` 多报 1 笔。若那次失败只是一次性
+     *    存储抖动，用户看到的就是「这行没导进去」，重试一次即可（库内去重保证不会重复入账）。
+     * 2. **本方法内 `ROLLBACK TO` 成功、紧随的 `RELEASE` 抛异常**：两处都被下面的
+     *    `runCatching` 吞掉、只记日志，**不影响计数**（该行已因自身异常计入 `failed`）。
+     *    唯一后果是这个名字的 savepoint 没被释放，挂在事务里直到外层事务结束
+     *    （SQLite 在 `BEGIN…COMMIT/ROLLBACK` 结束时一并丢弃所有 savepoint，不会泄漏连接）。
+     *
+     * 为什么接受不修：要精确区分「回滚已生效但释放失败」与「回滚根本没生效」，
+     * 必须在 `catch` 里**再 stat 一次**该行的持仓/流水（本轮就为了省掉逐行查库才把去重改成
+     * 一次性全表读）。为一次极端存储错误在失败路径上加额外读写、并多一个可能与真实状态
+     * 不一致的判断分支，代价大于「计数可能少报 1 笔」——后者用户重试一次就自愈，
+     * 而且钱数始终是对的（这一行要么整行在，要么整行不在）。
      */
     private fun rollbackRow(db: SupportSQLiteDatabase, savepoint: String) {
         runCatching { db.execSQL("ROLLBACK TO $savepoint") }

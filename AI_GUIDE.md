@@ -267,9 +267,11 @@ app/src/main/java/com/example/stockdiary/
 
 ## 9. 提交约定
 
-- 改动做完**默认直接 commit + push**，无需逐次确认。
+- 改动做完**默认只 commit，不 push**（2026-11-23 用户改的口径，此前是"直接 commit + push"）。
 - **按主题分批提交**（"修 Bug"与"加功能"分开），一笔一个主题。
+- 需要推送时**等用户明确说"推"**，或交付时问一句"要不要推"。
 - **push 前必须编译 + 全量测试通过**，不带红灯推。
+- **推完必须核实**：`git status -sb` 无 `ahead`，或 `git ls-remote origin refs/heads/main` 等于 HEAD。**不得只凭 push 退出码宣布"已推送"**——曾因 push 返回非零、被当成成功上报。
 - 提交信息用中文：标题 `type(scope): 简述`，正文写清**为什么改**、已知取舍、验证结果。
 - 远端：`https://github.com/948600887/-`（公开，分支 `main`）。
 
@@ -287,8 +289,8 @@ app/src/main/java/com/example/stockdiary/
 
 ### 长期约定
 
-- 改动做完**默认直接 commit + push**，无需逐次确认。
-- 但：**按主题分批提交**，且 **push 前必须编译 + 全量测试通过**，不带红灯推。
+- 改动做完**默认只 commit，不 push**（2026-11-23 改的；此前是"直接 commit + push"）。要推时等用户说，或交付时问一句。
+- 但：**按主题分批提交**，且 **push 前必须编译 + 全量测试通过**，不带红灯推。推完用 `git status -sb` 核实无 `ahead`。
 
 ### 仍未解决 / 外部限制（别再试图"修复"）
 

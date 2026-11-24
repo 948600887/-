@@ -84,4 +84,4 @@ app/src/main/java/com/example/stockdiary/
 1. **先读 `AI_GUIDE.md`**（最新、路径均已核实），再看 `docs/PROJECT_MEMORY.md`（别推翻既有决策）。
 2. 然后看 `app/src`，从 `MainActivity` → `GoldVaultNavHost` → 各 `Screen` / `ViewModel` / `Repository` 顺下来。
 3. 改完请跑 `bash tools/check_gate.sh`，保证全量单测不回归（当前用例数以 `tools/check_gate.sh` 的 `verify_test_count` 输出为准）；新增逻辑请配套单测（网络路径可用注入假 `OkHttpClient` 的方式测试，仓库已有先例）。
-4. 改动做完默认直接 commit + push，但**按主题分批**，且 push 前必须编译 + 全量测试通过。
+4. 改动做完默认只 **commit、不 push**（要推时等维护者明确说，或交付时问一句），且**按主题分批**，push 前必须编译 + 全量测试通过。

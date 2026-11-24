@@ -1574,20 +1574,40 @@ object BinanceAccountAPI {
      * 解析 `balances` 数组。
      *
      * free/locked 在币安响应里是**字符串**（如 "0.00000000"），不是数字，
-     * 按字符串取出再 toDoubleOrNull，解析不到记 0（不影响其它行）。
+     * 按字符串取出再 toDoubleOrNull。
+     *
+     * 解析不出来（字段缺失 / 非数字 / NaN / Infinity）→ **整行跳过**并记一条警告，
+     * 绝不落 0。0 与「这个币一枚都没有」完全同形：静默落 0 会让该币按 0 计市值，
+     * 而界面上仍显示「导入成功」，用户只是觉得钱少了（对照 [parsePrices] 对价格
+     * 做 `price > 0` 拦截的同一口径）。
+     *
+     * 只拦「解析不出来」，**不拦「解析出来是 0」**：币全在现货账户时 `locked` 本来就是
+     * 0（"0.00000000"），把 0 也当异常会把正常持仓整行丢掉 —— 那是另一个方向的错数。
+     *
+     * 日志只记资产名与失败的字段名，不记金额：日志文件可被一键分享出去。
      */
     private fun parseBalances(body: String): List<BinanceBalance> {
         val arr = JSONObject(body).getJSONArray("balances")
         val result = mutableListOf<BinanceBalance>()
         for (i in 0 until arr.length()) {
             val obj = arr.getJSONObject(i)
-            result.add(
-                BinanceBalance(
-                    asset = obj.getString("asset"),
-                    free = obj.optString("free").toDoubleOrNull() ?: 0.0,
-                    locked = obj.optString("locked").toDoubleOrNull() ?: 0.0
+            val asset = obj.optString("asset")
+            val free = obj.optString("free").toDoubleOrNull()?.takeIf { it.isFinite() }
+            val locked = obj.optString("locked").toDoubleOrNull()?.takeIf { it.isFinite() }
+            if (asset.isBlank() || free == null || locked == null) {
+                val badFields = buildList {
+                    if (asset.isBlank()) add("asset")
+                    if (free == null) add("free")
+                    if (locked == null) add("locked")
+                }
+                AppLogger.w(
+                    "币安余额解析失败，整行跳过（asset=${asset.ifBlank { "空" }}，" +
+                        "无法解析的字段：${badFields.joinToString("/")}）",
+                    "BinanceAccountAPI"
                 )
-            )
+                continue
+            }
+            result.add(BinanceBalance(asset = asset, free = free, locked = locked))
         }
         return result
     }

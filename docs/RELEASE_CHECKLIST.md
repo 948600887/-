@@ -57,6 +57,25 @@ bash tools/check_gate.sh
 把完整输出留档（例如 `docs/release-evidence/<日期>-connectedAndroidTest.log`），
 发版记录里注明设备型号 / API 级别与执行结果。
 
+### ②-b 交割单导入的行级原子性（2026-11-24 新增，**必须有设备，单测覆盖不到**）
+
+导入一份**故意含坏行**的交割单（建议：3 行，第 2 行数量填 `-1` 或超长非法文本），
+然后核对两件事：
+
+1. **持仓数量** = 第 1、3 行之和（**不含**第 2 行）；
+2. **交易流水**恰好 2 笔，且与第 1、3 行对应。
+
+两者都要对，不能只看一个：只看流水会漏掉「持仓改了流水没写」，只看持仓会漏掉反向。
+
+**为什么单测替代不了**：`BrokerageImportService.commit` 用 SQLite savepoint 做行级边界，
+而 JVM 单测里 `SupportSQLiteDatabase` 是 mock —— 没有连接、没有 session，真正的
+`ROLLBACK TO` 由 SQLite 引擎执行这件事**没有被验证**。单测钉住的是「指令发得对、成对、
+名字唯一、语义解释正确」（`BrokerageImportServiceTest` 的
+`commit 流水写成功后持仓写入失败_*` / `commit 持仓写入已落地后报错_*`，两条都做过变异验证：
+注释掉生产侧 savepoint 必红）；**钉不住**「SQLite 真的把那一行退回去了」。
+若这一步失败，说明 savepoint 没打到同一个连接上，行级原子性不成立——那时应退回
+「先写流水、后改持仓」的单向顺序（只保证不出现「持仓改了流水没写」）。
+
 ---
 
 ## ③ release 包构建 + 签名 + 安装冒烟

@@ -43,6 +43,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -56,6 +57,7 @@ import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.LogDiagnostics
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -107,6 +109,14 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
      * 现在跟着 [reload] 一起在 `Dispatchers.IO` 里算，组合期只读这个状态。
      */
     var roundIndex by remember { mutableStateOf<List<LogDiagnostics.RoundIndexEntry>>(emptyList()) }
+    /**
+     * 过滤后的可见行。由下方 `LaunchedEffect` 在 `Dispatchers.IO` 里算出来。
+     *
+     * 它是**状态**而不是 `remember(text, levelFilter, keyword, roundFilter) { ... }` 的原因：
+     * 后者会在**组合期（主线程）**跑一遍 `split('\n') + 逐行正则过滤`（几千行 / 12MB 上限），
+     * 切 chip、loading 变化、父级刷状态、关键词每敲一个字都要重跑一次。
+     */
+    var visibleLines by remember { mutableStateOf<List<String>>(emptyList()) }
 
     fun reload() {
         scope.launch {
@@ -145,6 +155,35 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
     }
 
     LaunchedEffect(Unit) { reload() }
+
+    /**
+     * 正文过滤下移到 IO。
+     *
+     * 三个**实体**过滤条件（正文 / 级别 / 轮次）作为 effect 的重启键：它们变化时立刻重算，
+     * 不会等到下次 `reload()`（否则点了「ERROR」chip 却还是旧列表）。
+     *
+     * 关键词走 `snapshotFlow` + `collectLatest`：逐字输入时**上一次计算被取消**，
+     * 只有最后一次输入的结果会落进 [visibleLines]（不会出现两个协程互相覆盖、
+     * 也不会出现先到的旧关键词结果把新结果盖掉）。这里刻意不用 `Flow.debounce`：
+     * 它在本项目钉住的 coroutines 1.7.3 里仍标 `@FlowPreview`，为一个可选的小优化
+     * 引入 opt-in 不划算；`collectLatest` 已满足「最后一次输入赢」。
+     *
+     * 语义与从前逐字一致：级别过滤 → 关键词（忽略大小写、trim 后为空视为不过滤）→
+     * 轮次过滤，顺序与短路条件都没变（[filterLogLines]）。
+     */
+    LaunchedEffect(text, levelFilter, roundFilter) {
+        val source = text ?: run {
+            // 还在读文件 / 读取失败：没有正文可过滤
+            visibleLines = emptyList()
+            return@LaunchedEffect
+        }
+        snapshotFlow { keyword.trim() }
+            .collectLatest { kw ->
+                visibleLines = withContext(Dispatchers.IO) {
+                    filterLogLines(source, levelFilter, kw, roundFilter)
+                }
+            }
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -247,19 +286,10 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
                             }
 
                             else -> {
-                                // 用 remember 缓存解析结果：split + 逐行正则过滤是 O(行数) 的全量扫描，
-                                // 放在组合期直接跑的话，每次重组（切 chip、loading 变化、父级刷状态）
-                                // 都会把几千行重扫一遍。只有文本或过滤级别变化时才需要重算。
-                                val visibleLines = remember(text, levelFilter, keyword, roundFilter) {
-                                    val kw = keyword.trim()
-                                    text.orEmpty().split('\n').filter { line ->
-                                        isLogLineVisible(line, levelFilter) &&
-                                            (kw.isEmpty() || line.contains(kw, ignoreCase = true)) &&
-                                            (roundFilter == null || roundIdOf(line) == roundFilter)
-                                    }
-                                }
-                                // 用 LazyColumn 替代单个巨型 Text：只布局可见项，
-                                // 几千行日志 / 长崩溃堆栈也不会一次性卡掉主线程
+                                // 过滤结果由下方 LaunchedEffect 在 Dispatchers.IO 里算好放进这个状态。
+                                // **不能**写成 remember(...) { text.split('\n').filter { ... } }：那是
+                                // 主线程上的 O(行数) 扫描，关键词每敲一个字都要把几千行重扫一遍。
+                                // LazyColumn 只布局可见项，几千行日志 / 长崩溃堆栈也不会一次性卡掉主线程
                                 SelectionContainer {
                                     LazyColumn(
                                         modifier = Modifier.fillMaxSize().padding(12.dp)
@@ -414,7 +444,7 @@ private data class LoadedLogReport(
 /** 匹配 app.log 行的 `[LEVEL/TAG]` 前缀，提取 LEVEL。 */
 private val LOG_LINE_LEVEL_REGEX = Regex("^\\[[^\\]]*\\]\\[([A-Z]+)/")
 
-private enum class LogLevelFilter(val label: String, val minPriority: Int) {
+internal enum class LogLevelFilter(val label: String, val minPriority: Int) {
     ALL("全部", 0),
     INFO("INFO+", 1),
     WARN("WARN+", 2),
@@ -431,4 +461,31 @@ private fun isLogLineVisible(line: String, filter: LogLevelFilter): Boolean {
     val m = LOG_LINE_LEVEL_REGEX.find(line) ?: return true
     val prio = LOG_LEVEL_PRIORITY[m.groupValues[1]] ?: return true
     return prio >= filter.minPriority
+}
+
+/**
+ * 日志正文 → 可见行列表。
+ *
+ * 纯函数（不碰 Compose、不碰文件），所以能直接在 JVM 单测里钉住过滤语义；
+ * 调用方 [LogViewerDialog] 负责把它放进 `Dispatchers.IO`（整段是 O(行数) 的扫描，
+ * 上限 12MB，**绝不能**回组合期跑）。
+ *
+ * 三级过滤的**顺序与短路条件**必须与改造前逐字一致：
+ * 1. 级别：[isLogLineVisible]（无 `[LEVEL/TAG]` 前缀的行始终可见）；
+ * 2. 关键词：[keyword] 已由调用方 trim；空串表示不过滤，忽略大小写做包含匹配；
+ * 3. 轮次：[roundId] 为 null 表示不过滤；否则只留 `[轮次#N]` 前缀里 N 匹配的行。
+ *
+ * @param text 已是「界面正文」（含环境信息头 + 崩溃堆栈尾部）
+ * @param keyword 已 trim 的关键词，空串 = 不过滤
+ * @param roundId 选中的轮次号，null = 全部轮次
+ */
+internal fun filterLogLines(
+    text: String,
+    levelFilter: LogLevelFilter,
+    keyword: String,
+    roundId: Int?
+): List<String> = text.split('\n').filter { line ->
+    isLogLineVisible(line, levelFilter) &&
+        (keyword.isEmpty() || line.contains(keyword, ignoreCase = true)) &&
+        (roundId == null || roundIdOf(line) == roundId)
 }

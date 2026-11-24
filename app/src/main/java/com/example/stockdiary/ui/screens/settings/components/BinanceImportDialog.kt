@@ -400,6 +400,29 @@ private fun BinancePreviewStep(
             }
         }
 
+        // 部分行解析失败：列表非空时也要说，否则用户以为导入完整，少掉的仓位无从发现
+        state.balanceSkipWarning?.let { warning ->
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
+                    )
+                ) {
+                    Row(modifier = Modifier.padding(12.dp)) {
+                        Icon(
+                            Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(warning, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
+
         // 理财没拉全时明确告知：否则用户只会看到总资产比对账单少一块，却找不到原因
         state.earnWarning?.let { warning ->
             item {

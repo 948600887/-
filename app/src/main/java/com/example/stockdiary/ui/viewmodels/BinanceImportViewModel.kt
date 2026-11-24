@@ -83,6 +83,14 @@ open class BinanceImportViewModel(
          */
         val loanWarning: String? = null,
         /**
+         * 现货余额里**部分行**解析失败、但仍有可导入项时的提示。
+         *
+         * 只在预览页出现。空列表时由 [binanceEmptyResultError] 单独说明；这里是
+         * 「列表非空、但那几行被静默吞掉」的场景——不提示的话，用户核对持仓时
+         * 会以为导入是完整的，少掉的仓位无从发现。
+         */
+        val balanceSkipWarning: String? = null,
+        /**
          * 借币（含抵押资产）成功拉到时的提示。
          *
          * 与 [loanWarning] 互斥：借币接口成功且有在途订单时设置，预览页用信息卡片明示
@@ -210,6 +218,7 @@ open class BinanceImportViewModel(
                             earnWarning = outcome.earnWarning,
                             loanWarning = outcome.loanWarning,
                             loanNote = outcome.loanNote,
+                            balanceSkipWarning = binanceSkippedRowsWarning(outcome.skippedBalanceRows),
                             credentialWarning = saveWarning
                         )
                     }
@@ -362,3 +371,19 @@ internal fun binanceEmptyResultError(
     }
     return "账户里没有可导入的持仓。可能账户为空或只剩dust零头。$extra"
 }
+
+/**
+ * 现货余额「部分行解析失败」的预览提示；没有跳过行时返回 null（不占提示篇幅）。
+ *
+ * 与 [binanceEmptyResultError] 的分工：那个回答「为什么一条都没有」，这个回答
+ * 「列表是有的，但被吞掉了几行」。预览页必须把这件事说清，否则用户核对时会
+ * 以为看到的就是全部持仓，少掉的仓位既不显示也不会再出现。
+ *
+ * @param skippedRows 现货余额里因解析失败被整行跳过的行数
+ */
+internal fun binanceSkippedRowsWarning(skippedRows: Int): String? =
+    if (skippedRows > 0) {
+        "$skippedRows 行余额解析失败，已跳过（这几项仓位不会出现在本次导入中）"
+    } else {
+        null
+    }

@@ -2,6 +2,8 @@ package com.example.stockdiary.ui.viewmodels
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -60,5 +62,24 @@ class BinanceEmptyResultErrorTest {
         // 「解析失败（-1 行）」这种明显错乱的文案
         val msg = binanceEmptyResultError(skippedRows = -1, earnWarning = null, loanWarning = null)
         assertTrue(msg.startsWith("账户里没有可导入的持仓。"))
+    }
+
+    // ---------- 预览页：列表非空、但部分行被跳过 ----------
+
+    @Test
+    fun `预览页有跳过行时给出跳过提示`() {
+        // items 非空时从前完全没有提示，用户会以为预览就是全部持仓
+        val msg = binanceSkippedRowsWarning(skippedRows = 4)
+
+        assertNotNull(msg)
+        assertTrue("必须给出跳过行数，实际：$msg", msg!!.contains("4"))
+        assertTrue("必须说明已跳过，实际：$msg", msg.contains("跳过"))
+        assertTrue("必须说明这些仓位不会导入，实际：$msg", msg.contains("不会"))
+    }
+
+    @Test
+    fun `预览页没有跳过行时不出提示`() {
+        assertNull(binanceSkippedRowsWarning(skippedRows = 0))
+        assertNull(binanceSkippedRowsWarning(skippedRows = -1))
     }
 }

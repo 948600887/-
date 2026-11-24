@@ -278,11 +278,22 @@ class StockDiaryApplication : Application() {
             val today = LocalDate.now()
 
             if (latestDate == null) {
+                val todayKey = today.toString()
+                // 今日已有快照就绝不动它：createSnapshot 是「同日覆盖」语义，会删掉当日旧行
+                // 并清掉「手动修正」标记——用户刚改过的金额会被机器重算值顶掉。
+                // 脏日期只影响「最后一条是哪天」的判断，不该成为覆盖用户修正的理由。
+                if (repository.getSnapshotByDate(todayKey) != null) {
+                    AppLogger.w(
+                        "最新快照日期不可解析（${latestSnapshot.date}），但今日已有快照，跳过重建以保留手动修正",
+                        "StockDiaryApplication"
+                    )
+                    return
+                }
                 AppLogger.w(
                     "最新快照日期不可解析（${latestSnapshot.date}），按无历史快照处理",
                     "StockDiaryApplication"
                 )
-                repository.createSnapshot(today.toString())
+                repository.createSnapshot(todayKey)
                 return
             }
 

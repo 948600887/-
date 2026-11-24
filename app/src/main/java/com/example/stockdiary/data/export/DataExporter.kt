@@ -125,13 +125,70 @@ internal fun exportRetentionGroup(name: String): String {
 private val CSV_TIMESTAMP_SUFFIX = Regex("_\\d{8}_\\d{6}(?:_\\d+(?:_\\d+)*)?$")
 
 /**
+ * 文件名里的「秒级时间戳 + 3 位毫秒」段，形如 `20261123_101500_123`。
+ *
+ * 秒级时间戳部分固定来自 `toFileTimestamp()`（`yyyyMMdd_HHmmss`），毫秒段固定补足 3 位：
+ * **定长**是给字典序用的 —— 崩溃报告目录按文件名倒序取最近几份
+ * （`GlobalExceptionHandler.pruneCrashFiles` / `LogDiagnostics.collect`），
+ * 位数一旦不固定（`_5` 与 `_100` 混排），字典序就不再等于时间序。
+ *
+ * 这里是「秒 + 毫秒」格式的**唯一实现**：归口在此处，避免诊断导出、崩溃报告
+ * 各自再拼一遍又漂移（这条 P3 的成因就是两处各自 `toFileTimestamp()` 拼一次）。
+ *
+ * @param timestampMillis 时间点，注入以便单测
+ */
+internal fun fileNameStamp(timestampMillis: Long): String {
+    val millis = (timestampMillis % 1000L).toString().padStart(3, '0')
+    return "${timestampMillis.toFileTimestamp()}_$millis"
+}
+
+/**
+ * 「撞名就递增序号」的**唯一实现**（纯函数，`exists` 由调用方注入，便于单测）。
+ *
+ * 依次探测 `<base>.<ext>`、`<base>_2.<ext>`、`<base>_3.<ext>`…，返回第一个
+ * [exists] 判为不存在的名字。这是「同一时刻写两次不许互相覆盖」这条规则的公共核心：
+ * 导出 CSV / 诊断报告 / 崩溃报告三处都必须走这里，否则又是多份实现各自漂移。
+ *
+ * [maxAttempts] 是**硬上限**，不是性能优化：崩溃现场传的是 1000（`catch (Throwable)`
+ * 里不允许存在理论上的死循环），导出路径用默认的不设上限（导出是人工低频操作，
+ * 目录里不可能堆到 40 亿个候选名字）。探测次数耗尽返回 null，**由调用方决定**
+ * 是放弃落盘还是报错 —— 本函数不替调用方选「随便给个名字然后覆盖掉」。
+ *
+ * @param base 不含扩展名的候选基名（已含时间戳段）
+ * @param extension 不带点的扩展名（`csv` / `txt` / `log`）
+ * @param exists 判断同目录下该文件名是否已存在
+ * @param maxAttempts 最多探测多少个候选名字（含第一个不带序号的）
+ * @return 可用的文件名；探测 [maxAttempts] 次全部撞名时返 null
+ */
+internal fun dedupedFileName(
+    base: String,
+    extension: String,
+    exists: (String) -> Boolean,
+    maxAttempts: Int = Int.MAX_VALUE
+): String? {
+    if (maxAttempts <= 0) return null
+    val first = "$base.$extension"
+    if (!exists(first)) return first
+    // 从 `_2` 开始递增（`_1` 没有意义，第一位就是无序号的那个）。
+    // 用 attempt 计数而不是直接自增 seq：seq 涨到 Int.MAX_VALUE 再 +1 会溢出成负数，
+    // 配合 `while (seq <= maxAttempts)` 就成了死循环 —— 崩溃现场绝不能有这种可能。
+    var attempt = 1
+    while (attempt < maxAttempts) {
+        val name = "${base}_${attempt + 1}.$extension"
+        if (!exists(name)) return name
+        attempt++
+    }
+    return null
+}
+
+/**
  * 生成**不会互相覆盖**的导出文件名（纯函数，`exists` 由调用方注入，便于单测）。
  *
  * 旧命名只精确到秒（`yyyyMMdd_HHmmss`）。同一秒内连发两次导出（批量「全选导出」、
  * 手快连点）会算出同一个绝对路径：第二次写入覆盖第一次的文件，而第一次已经
  * 分享出去的 URI 指向的**还是同一个路径**——用户点开看到的是第二次的内容。
  * 所以文件名在秒级时间戳后再追加 3 位毫秒；极端到同一毫秒仍撞名（理论上可能，
- * 例如批量循环里连续调用）时再递增序号。
+ * 例如批量循环里连续调用）时再由 [dedupedFileName] 递增序号。
  *
  * 毫秒段与序号段都在 [CSV_TIMESTAMP_SUFFIX] 的剥离范围内，[exportRetentionGroup]
  * 仍能把它们归到同一个导出类型分组，保留策略不受影响。
@@ -151,17 +208,39 @@ internal fun exportFileName(
     timestampMillis: Long,
     exists: (String) -> Boolean = { false }
 ): String {
-    val stamp = timestampMillis.toFileTimestamp()
-    val millis = (timestampMillis % 1000L).toString().padStart(3, '0')
-    val base = "${prefix}_${stamp}_$millis"
-    var name = "$base.$extension"
-    var seq = 2
-    while (exists(name)) {
-        name = "${base}_$seq.$extension"
-        seq++
-    }
-    return name
+    val base = "${prefix}_${fileNameStamp(timestampMillis)}"
+    // 这里不传 maxAttempts（用满 Int.MAX_VALUE）：导出路径宁可一直探下去也不能
+    // 静默覆盖用户已经分享出去的那份。null 分支实际不可达——要走到它，目标目录里
+    // 得先存在 40 亿个同名候选文件。真到那一步就**大声失败**（调用方都包了
+    // try/catch，会如实报「导出失败」），而不是悄悄退回一个会覆盖别人的名字。
+    return dedupedFileName(base, extension, exists)
+        ?: error("导出文件名探测次数耗尽，拒绝覆盖已有文件: $base")
 }
+
+/**
+ * 诊断报告的文件名（薄封装，**不含目录**）。
+ *
+ * 前缀仍只由 [DIAGNOSTICS_FILE_PREFIX] 定义一处：[classifyExportFile] 靠
+ * `startsWith(DIAGNOSTICS_FILE_PREFIX)` 把诊断报告单独归组（排障唯一线索，
+ * 不能被一次批量 CSV 导出挤掉），所以这里只是去掉它结尾的下划线再交给
+ * [exportFileName]，由后者补回 `_<秒>_<毫秒>[_序号]`。**前缀字面量不许在这里重复写**。
+ *
+ * 生成的名字形如 `goldvault_diagnostics_20261123_101500_123.txt`，
+ * 追加的毫秒/序号段不影响分组：[classifyExportFile] 只看「前缀 + `.txt`」，
+ * [exportRetentionGroup] 对诊断组也只看分组名、不解析时间戳。
+ *
+ * @param timestampMillis 导出时刻，注入以便单测
+ * @param exists 判断同目录下该文件名是否已存在
+ */
+internal fun diagnosticsFileName(
+    timestampMillis: Long,
+    exists: (String) -> Boolean = { false }
+): String = exportFileName(
+    prefix = DIAGNOSTICS_FILE_PREFIX.trimEnd('_'),
+    extension = "txt",
+    timestampMillis = timestampMillis,
+    exists = exists
+)
 
 /**
  * 把 [text] **原子地**写入 [target]：先写同目录随机命名的 `.tmp`，成功后用

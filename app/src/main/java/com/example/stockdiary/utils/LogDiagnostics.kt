@@ -6,8 +6,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import androidx.core.content.FileProvider
-import com.example.stockdiary.data.export.DIAGNOSTICS_FILE_PREFIX
 import com.example.stockdiary.data.export.DataExporter
+import com.example.stockdiary.data.export.diagnosticsFileName
 import com.example.stockdiary.data.export.writeAtomically
 import com.example.stockdiary.data.price.PriceCacheManager
 import com.example.stockdiary.network.BinanceHostGate
@@ -25,7 +25,7 @@ import kotlinx.coroutines.CancellationException
  *
  * ```
  * Android/data/com.example.stockdiary/files/GoldVault/app.log
- * Android/data/com.example.stockdiary/files/crash_reports/crash_<ts>.log
+ * Android/data/com.example.stockdiary/files/crash_reports/crash_<ts>_<ms>[_n].log
  * ```
  *
  * 而**从 Android 11（API 30）起 `Android/data` 对用户不可见**：系统文件管理器进不去，
@@ -139,7 +139,10 @@ object LogDiagnostics {
         // 与「真的没有崩溃报告」是两件事，但报告里都只能如实呈现为空列表
         val crashFiles = (GlobalExceptionHandler.crashReportsDir(context)
             ?.let { dir -> dir.listFiles()?.toList() } ?: emptyList<File>())
-            // 文件名是 crash_<定长时间戳>.log，字典序即时间序，倒序取最近几份
+            // 文件名是 crash_<定长秒级时间戳>_<定长 3 位毫秒>[_序号].log：两段都定长，
+            // 不同毫秒之间字典序严格等于时间序；同一毫秒的第 2 份是 crash_x_123_2.log，
+            // 它在 crash_x_123 之后（'.'(0x2E) < '_'(0x5F)），倒序取到的仍是更新的那份。
+            // 所以这里按文件名倒序取最近几份仍然成立。
             .sortedByDescending { it.name }
 
         val crashes = crashFiles.take(MAX_CRASH_REPORTS).mapNotNull { file ->
@@ -652,7 +655,12 @@ object LogDiagnostics {
     fun export(context: Context, report: Report): Uri? {
         return try {
             val dir = File(context.cacheDir, "exports").apply { mkdirs() }
-            val file = File(dir, "${DIAGNOSTICS_FILE_PREFIX}${System.currentTimeMillis().toFileTimestamp()}.txt")
+            // 走 DataExporter 的文件名规则（秒 + 毫秒 + 撞名序号），**不在这里自己拼**：
+            // 从前这里只拼到秒（`toFileTimestamp()`），同一秒内连点两次「导出诊断」会算出
+            // 同一个绝对路径 —— 第二次覆盖第一次，而第一次已经分享出去的 FileProvider URI
+            // 指向的还是那条路径，接收方点开看到的是第二次的内容。
+            // exists 探测同目录：并发/连续导出时序号递增，不再互相覆盖。
+            val file = File(dir, diagnosticsFileName(System.currentTimeMillis()) { name -> File(dir, name).exists() })
             // 分享用**全文**，不截断：界面上截是为了不卡，给别人看时少一行都可能少一条线索。
             // 原子落盘（tmp + rename）：直接 writeText 中途被杀会留下半截诊断，正是排障最不该丢的东西。
             val content = composeReport(report, envInfo = environmentInfo(context), tailLines = Int.MAX_VALUE)

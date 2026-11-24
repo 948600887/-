@@ -1,6 +1,8 @@
 package com.example.stockdiary.utils
 
 import com.example.stockdiary.common.DateFormats
+import com.example.stockdiary.data.export.dedupedFileName
+import com.example.stockdiary.data.export.fileNameStamp
 import android.app.Activity
 import android.app.Application
 import android.content.Context
@@ -127,16 +129,27 @@ object GlobalExceptionHandler {
         // 只 catch Exception 的话，Error 会穿透到 handleUncaughtException，
         // 连 invokeDefaultHandler 都执行不到 —— 表现为 ANR/黑屏卡死而不是重启。
         try {
-            val timestamp = System.currentTimeMillis().toFileTimestamp()
-            val crashId = "crash_$timestamp"
-
             // 外部存储不可用时 crashReportsDir 返 null：没地方写就直接放弃，
             // 不能落到相对路径 crash_reports（那是进程 CWD，写完用户也找不到）
             val crashFile = crashReportsDir(appContext ?: return) ?: return
             if (!crashFile.exists()) crashFile.mkdirs()
 
-            val logFile = File(crashFile, "$crashId.log")
-            logFile.writeText(crashInfo)
+            // 文件名必须**不覆盖已有报告**：旧命名只到秒，而「启动即崩」的循环里
+            // App 崩 → 系统拉起 → 又崩，两次崩溃很容易落在同一秒，后一次会把前一次
+            // 的报告覆盖掉 —— 排障时最需要恰恰是「第一次崩在哪」。
+            // 探测失败（1000 个候选名全被占）就放弃本次落盘并记一条日志：
+            // 宁可少一份，也不能在崩溃现场为了写日志死循环／把更早的报告覆盖掉。
+            val name = crashFileName(System.currentTimeMillis()) { candidate ->
+                File(crashFile, candidate).exists()
+            }
+            if (name == null) {
+                AppLogger.w(
+                    "崩溃报告文件名探测 $MAX_CRASH_NAME_ATTEMPTS 次全部撞名，放弃本次落盘",
+                    "CrashHandler"
+                )
+                return
+            }
+            File(crashFile, name).writeText(crashInfo)
 
         } catch (e: CancellationException) {
             throw e
@@ -173,7 +186,15 @@ object GlobalExceptionHandler {
             val dir = crashReportsDir(appContext ?: return) ?: return
             val files = dir.listFiles() ?: return
             if (files.size <= MAX_CRASH_LOGS) return
-            // 文件名是 "crash_<timestamp>.log"，定长时间戳，字典序即时间序
+            // 文件名是 "crash_<定长秒级时间戳>_<定长 3 位毫秒>[_序号].log"：
+            // 秒级段与毫秒段都定长 → **不同毫秒**之间字典序严格等于时间序。
+            // 同一毫秒的第 2 份是 `crash_x_123_2.log`：比较走到 `crash_x_123` 之后的
+            // '.'(0x2E) 与 '_'(0x5F) 就分出胜负，'.' < '_'，所以它排在 `crash_x_123.log`
+            // 之后 —— 倒序时仍排在更前（= 更新），第一次崩溃不会被当成最新那份裁掉。
+            // 已知取舍：同一毫秒的第 10 份（`_10`）与第 2 份（`_2`）之间字典序不严格等于
+            // 序号序（'1' < '2'）。这要求**同一毫秒内崩 10 次以上**，而一次崩溃即进程终止、
+            // 系统重启必然跨毫秒，现实里不可能发生；真要收紧就得把序号补零，
+            // 但那样又会让文件名长度反向约束命名，不值得。
             files.sortByDescending { it.name }
             for (i in MAX_CRASH_LOGS until files.size) {
                 // delete() 只在抛 SecurityException 时才走异常路径，
@@ -408,3 +429,51 @@ internal fun readAppVersionLabel(context: Context?): String? {
         null
     }
 }
+
+/**
+ * 崩溃报告的文件名前缀：`<前缀><秒级时间戳>_<3 位毫秒>[_序号].log`。
+ *
+ * [LogDiagnostics.collect] 枚举整个 `crash_reports` 目录（不按前缀过滤），
+ * `pruneCrashFiles` 也只看文件名排序，所以改命名格式**不会**打断任何引用点；
+ * 但命名里的时间戳段必须定长，否则「字典序 = 时间序」这条依赖会失效。
+ */
+internal const val CRASH_FILE_PREFIX = "crash_"
+
+/**
+ * 崩溃报告文件名最多探测多少个候选名。
+ *
+ * 这不是性能调优，而是**防死循环的硬上限**：[crashFileName] 跑在
+ * `catch (Throwable)` 的崩溃现场，任何「理论上可能不结束」的循环都不能留在这里。
+ * 1000 已经远超现实（同一毫秒内崩 1000 次进程早就不在了），够用且确定有界。
+ */
+private const val MAX_CRASH_NAME_ATTEMPTS = 1000
+
+/**
+ * 生成**不会覆盖已有报告**的崩溃报告文件名（纯函数，不含目录，可直接单测）。
+ *
+ * 旧命名只到秒（`crash_<yyyyMMdd_HHmmss>.log`）。而最需要崩溃报告的场合恰恰是
+ * 「启动即崩」的循环：App 崩 → 系统拉起 → 又崩，两次崩溃很可能落在同一秒，
+ * 后一次把前一次的**文件覆盖**掉 —— 排障时最想知道的「第一次崩在哪」就此消失。
+ * 现在秒级时间戳后追加 3 位毫秒，同毫秒再撞名时递增 `_2`/`_3`…，
+ * 序号探测走与导出共用的 [dedupedFileName]（命名规则只有一份实现）。
+ *
+ * 与导出路径的不同点只有一处：探测有硬上限 [MAX_CRASH_NAME_ATTEMPTS]，
+ * 用尽返回 null 表示「这次别写了」。调用方据此放弃落盘并记日志 ——
+ * 崩溃现场宁可少一份报告，也不能死循环，更不能退回一个会覆盖旧报告的名字。
+ *
+ * 已知取舍：`exists` 判空与真正 writeText 之间不是原子的，多进程同时崩理论上
+ * 仍可能撞名；本 App 单进程，不为它引入锁或文件锁（崩溃现场加锁风险更大）。
+ *
+ * @param timestampMillis 崩溃时刻，注入以便单测
+ * @param exists 判断同目录下该文件名是否已存在
+ * @return 可用文件名（如 `crash_20261123_101500_123.log`）；候选名探测耗尽返 null
+ */
+internal fun crashFileName(
+    timestampMillis: Long,
+    exists: (String) -> Boolean = { false }
+): String? = dedupedFileName(
+    base = "$CRASH_FILE_PREFIX${fileNameStamp(timestampMillis)}",
+    extension = "log",
+    exists = exists,
+    maxAttempts = MAX_CRASH_NAME_ATTEMPTS
+)

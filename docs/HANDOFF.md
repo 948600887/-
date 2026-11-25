@@ -547,10 +547,10 @@ CODE_ARCHITECTURE.md 部分过时），一律以实际代码 + git log 为准。
 **代码侧**：`BrokerageImportService` 没有 `SDK_INT` 判断或第二套路径，本次**零行为代码改动**，
 只改 `minSdk` 与文档。
 
-**因 minSdk 提高而变成死代码的分支（只登记，未删，等用户定）**：
-- `WorkDiagnostics.kt`：`SDK_INT >= M(23)` 恒真、`SDK_INT >= P(28)` 恒真，两处 else 分支不可达；
-- `GlobalExceptionHandler.kt`：`SDK_INT >= P(28)` 恒真，`packageInfo.versionCode` 旧路径不可达。
-- 其余 `TIRAMISU(33)` 判断不受影响（33 > 29，仍需运行时分支）。
+**因 minSdk 提高而变成死代码的分支（已由 `b0328a2` 清理，行为与 API 29+ 原路径完全等价）**：
+- `WorkDiagnostics.kt`：`SDK_INT >= M(23)` 恒真、`SDK_INT >= P(28)` 恒真，两处不可达的 else 分支已删；
+- `GlobalExceptionHandler.kt`：`SDK_INT >= P(28)` 恒真，保留 `longVersionCode.toInt()`，已删弃用的 `versionCode` 旧路径。
+- 其余 `TIRAMISU(33)` 判断不受影响（33 > 29，仍需运行时分支），未动。
 
 **验证与用例**：纯配置变更，行为代码零改动，门禁 1923 例全绿，**无新增用例**；
 真实 SQLite 回滚仍需按 `RELEASE_CHECKLIST` ②-b 在 **API 29+ 真机**上导入含坏行的交割单验证。

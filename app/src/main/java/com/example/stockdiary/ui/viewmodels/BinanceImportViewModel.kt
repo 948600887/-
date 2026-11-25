@@ -152,6 +152,12 @@ open class BinanceImportViewModel(
             return
         }
 
+        // 重入占位必须在**同步段**完成：若等到 IO 协程内才置 fetching=true，
+        // 从点击到调度之间有一个窗口，极快双击会双开两个 fetch，两次都去拉取/存密钥。
+        updateState { state ->
+            state.copy(fetching = true, error = null, preview = null, result = null, step = Step.FETCHING)
+        }
+
         launchIo(
             logTag = "BinanceImportVM",
             logMessage = { e -> "拉取币安持仓失败: ${e.message}" },
@@ -164,9 +170,6 @@ open class BinanceImportViewModel(
             // 否则 fetching 永不复位、弹窗卡在「正在拉取…」。取消不吞（仍重抛）。
             onCancel = { updateState { it.copy(fetching = false, step = Step.INPUT, error = null) } }
         ) {
-            updateState { state ->
-                state.copy(fetching = true, error = null, preview = null, result = null, step = Step.FETCHING)
-            }
             val outcome = service.fetchAccount(current.apiKey, current.apiSecret)
 
             when (outcome) {
@@ -238,6 +241,10 @@ open class BinanceImportViewModel(
         val preview = _uiState.value.preview ?: return
         if (_uiState.value.step == Step.COMMITTING) return
 
+        // 同 fetch：占位必须在同步段完成，否则两次极快点击会在 IO 协程调度前
+        // 都通过 step 检查，导致同一批持仓被提交两次（UPDATE 尚幂等，NEW 会重复插入）。
+        updateState { state -> state.copy(step = Step.COMMITTING, error = null) }
+
         launchIo(
             logTag = "BinanceImportVM",
             logMessage = { e -> "币安持仓落库失败: ${e.message}" },
@@ -249,7 +256,6 @@ open class BinanceImportViewModel(
             // 写入进行中被取消时回到预览（保留 preview 让用户重试），避免停在 COMMITTING 转圈。
             onCancel = { updateState { it.copy(step = Step.PREVIEW) } }
         ) {
-            updateState { state -> state.copy(step = Step.COMMITTING, error = null) }
             val result = service.commit(preview, _uiState.value.account, _uiState.value.prices)
             updateState { state -> state.copy(step = Step.RESULT, result = result) }
             // 落库成功后自动补一轮行情：预填价只覆盖拉取时取到价的标的，
@@ -314,6 +320,9 @@ open class BinanceImportViewModel(
                 preview = null,
                 result = null,
                 error = null,
+                // 密钥保存告警属于「上一轮」的结论；不清掉的话，下次打开弹窗会在输入页
+                // 直接显示过期的「密钥没保存」提示，与本次是否保存成功无关。
+                credentialWarning = null,
                 prices = emptyMap()
             )
         }

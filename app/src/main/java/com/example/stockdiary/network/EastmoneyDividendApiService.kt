@@ -95,17 +95,26 @@ class EastmoneyDividendApiService(private val context: Context) {
                         .build()
                     
                     val response = client.newCall(request).execute()
-                    if (!response.isSuccessful) {
-                        val httpCode = response.code
-                        response.close()
-                        // 非 2xx 一律当「源未应答」。绝不能落成「成功且无分红」：
-                        // 上层据此写 markFetched + 7 天负缓存，一次接口抽风就让这只票停更一周。
-                        AppLogger.w("HTTP $httpCode，按源未应答处理", "EastmoneyDividend")
-                        return@withContext Result.failure(IOException("东财分红接口 HTTP $httpCode"))
+                    // use：body 读取抛异常（连接中断 / 解压失败）时也必须关闭连接，
+                    // 原先是 string() 之后再 close()，异常路径会漏关、把连接池拖垮。
+                    // readTextLimited：不信任声明长度、边读边计数，超 16MB 当本次失败——
+                    // 一次异常响应就能把整个进程压到 OOM（Error，catch(Exception) 接不住）。
+                    val responseText = response.use { resp ->
+                        if (!resp.isSuccessful) {
+                            val httpCode = resp.code
+                            // 非 2xx 一律当「源未应答」。绝不能落成「成功且无分红」：
+                            // 上层据此写 markFetched + 7 天负缓存，一次接口抽风就让这只票停更一周。
+                            AppLogger.w("HTTP $httpCode，按源未应答处理", "EastmoneyDividend")
+                            return@withContext Result.failure(IOException("东财分红接口 HTTP $httpCode"))
+                        }
+                        ResponseBodyLimits.readTextLimited(resp.body)
                     }
-                    val responseText = response.body?.string() ?: ""
-                    response.close()
-                    
+
+                    if (responseText == null) {
+                        AppLogger.w("响应体为空或超过读取上限，按源未应答处理", "EastmoneyDividend")
+                        return@withContext Result.failure(IOException("东财分红接口响应体为空或超限"))
+                    }
+
                     if (responseText.isEmpty()) {
                         AppLogger.w("响应为空，按源未应答处理", "EastmoneyDividend")
                         return@withContext Result.failure(IOException("东财分红接口返回空响应"))
@@ -245,16 +254,22 @@ class EastmoneyDividendApiService(private val context: Context) {
                         .build()
 
                     val response = client.newCall(request).execute()
-                    if (!response.isSuccessful) {
-                        val httpCode = response.code
-                        response.close()
-                        // 非 2xx 一律当「源未应答」。绝不能落成「成功且无分红」：
-                        // 上层据此写 markFetched + 7 天负缓存，一次接口抽风就让这只票停更一周。
-                        AppLogger.w("HTTP $httpCode，按源未应答处理", "EastmoneyDividend")
-                        return@withContext Result.failure(IOException("东财分红接口 HTTP $httpCode"))
+                    // 同逐条路径：use 保证读取异常时也关连接，readTextLimited 给读取封顶
+                    val responseText = response.use { resp ->
+                        if (!resp.isSuccessful) {
+                            val httpCode = resp.code
+                            // 非 2xx 一律当「源未应答」。绝不能落成「成功且无分红」：
+                            // 上层据此写 markFetched + 7 天负缓存，一次接口抽风就让这只票停更一周。
+                            AppLogger.w("HTTP $httpCode，按源未应答处理", "EastmoneyDividend")
+                            return@withContext Result.failure(IOException("东财分红接口 HTTP $httpCode"))
+                        }
+                        ResponseBodyLimits.readTextLimited(resp.body)
                     }
-                    val responseText = response.body?.string() ?: ""
-                    response.close()
+
+                    if (responseText == null) {
+                        AppLogger.w("批量响应体为空或超过读取上限", "EastmoneyDividendBatch")
+                        break
+                    }
 
                     if (responseText.isEmpty()) {
                         AppLogger.w("批量响应为空", "EastmoneyDividendBatch")

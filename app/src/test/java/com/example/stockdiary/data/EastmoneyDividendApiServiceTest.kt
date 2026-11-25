@@ -2,6 +2,7 @@ package com.example.stockdiary.data
 
 import android.content.Context
 import com.example.stockdiary.network.EastmoneyDividendApiService
+import com.example.stockdiary.network.ResponseBodyLimits
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
@@ -14,6 +15,11 @@ import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody
+import okio.Buffer
+import okio.BufferedSource
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -265,5 +271,107 @@ class EastmoneyDividendApiServiceTest {
         assertTrue(result.isFailure)
         assertTrue(result.exceptionOrNull() is IOException)
         assertEquals("network down", result.exceptionOrNull()!!.message)
+    }
+
+    // ---------- 响应体读取：异常也必须关连接、读取必须有上限 ----------
+
+    /** 读取即抛错、可观测是否被 close 的响应体（模拟连接中断 / 解压失败） */
+    private class ThrowingBody : ResponseBody() {
+        var closed = false
+
+        override fun contentType() = "application/json".toMediaTypeOrNull()
+
+        override fun contentLength(): Long = 128L
+
+        override fun source(): BufferedSource = object : Source {
+            override fun read(sink: Buffer, byteCount: Long): Long = throw IOException("read boom")
+            override fun timeout(): Timeout = Timeout.NONE
+            override fun close() {}
+        }.buffer()
+
+        override fun close() {
+            closed = true
+        }
+    }
+
+    @Test
+    fun `getDividendHistory body 读取抛异常时仍关闭响应`() = runBlocking {
+        val body = ThrowingBody()
+        val resp = Response.Builder()
+            .request(Request.Builder().url("https://datacenter-web.eastmoney.com/api/data/v1/get").build())
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body(body)
+            .build()
+        val call = mockk<Call>()
+        every { call.execute() } returns resp
+        val client = mockk<OkHttpClient>(relaxed = true)
+        every { client.newCall(any()) } returns call
+        service.client = client
+
+        val result = service.getDividendHistory("600519")
+
+        assertTrue("读取异常应按失败处理", result.isFailure)
+        // 原实现是 string() 之后再 close()：读取抛异常时 close 被跳过、连接泄漏
+        assertTrue("读取抛异常时也必须关闭响应体", body.closed)
+    }
+
+    /**
+     * 声明长度超上限的响应体。`source()` 抛错是哨兵：上限判定必须在**读之前**完成，
+     * 真去读就说明限流被绕过了。`close()` 必须显式空实现——`ResponseBody` 默认 close
+     * 会去取 `source()`，否则收尾时也会撞到哨兵。
+     */
+    private class OversizedBody : ResponseBody() {
+        override fun contentType() = "application/json".toMediaTypeOrNull()
+
+        override fun contentLength(): Long = ResponseBodyLimits.MAX_BYTES + 1
+
+        override fun source(): BufferedSource = throw AssertionError("超限应在读之前快拒")
+
+        override fun close() {}
+    }
+
+    @Test
+    fun `getDividendHistory 响应体超过读取上限按源未应答处理`() = runBlocking {
+        val resp = Response.Builder()
+            .request(Request.Builder().url("https://datacenter-web.eastmoney.com/api/data/v1/get").build())
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body(OversizedBody())
+            .build()
+        val call = mockk<Call>()
+        every { call.execute() } returns resp
+        val client = mockk<OkHttpClient>(relaxed = true)
+        every { client.newCall(any()) } returns call
+        service.client = client
+
+        val result = service.getDividendHistory("600519")
+
+        // 超限不能落成「成功且无分红」：上层会写 markFetched + 7 天负缓存
+        assertTrue("响应体超限必须报失败", result.isFailure)
+    }
+
+    @Test
+    fun `批量 响应体超过读取上限停止翻页且不崩`() = runBlocking {
+        val resp = Response.Builder()
+            .request(Request.Builder().url("https://datacenter-web.eastmoney.com/api/data/v1/get").build())
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body(OversizedBody())
+            .build()
+        val call = mockk<Call>()
+        every { call.execute() } returns resp
+        val client = mockk<OkHttpClient>(relaxed = true)
+        every { client.newCall(any()) } returns call
+        service.client = client
+
+        val result = service.getDividendHistoryBySecurityCodes(listOf("600519"))
+
+        // 批量路径沿用「空响应则停止翻页」的既有降级：不崩溃、不抛异常
+        assertTrue("批量响应体超限应安全停止翻页；实际=$result", result.isSuccess)
+        assertTrue(result.getOrNull()!!.isEmpty())
     }
 }

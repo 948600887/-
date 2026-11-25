@@ -309,7 +309,7 @@ object SinaStockAPI : StockAPI {
             batchPendingRequests[batchKey] = request
 
             try {
-                val codeString = batch.joinToString(",")
+                val codeString = batch.joinToString(",") { StockCodeManager.formatToSinaCode(it) }
                 val url = buildRealtimeUrl(codeString)
 
                 val httpRequest = Request.Builder()
@@ -438,10 +438,16 @@ object SinaStockAPI : StockAPI {
      */
     internal fun parseRealtimeData(
         text: String,
-        @Suppress("UNUSED_PARAMETER") codes: List<String>,
+        codes: List<String>,
         suspended: MutableSet<String> = mutableSetOf()
     ): Map<String, SinaStockData> {
         val result = mutableMapOf<String, SinaStockData>()
+
+        // 请求侧对美股用了新浪的 `gb_` 形态，响应里的变量名也是 `gb_spy`；
+        // 而调用方（缓存键、批量回填、库内 symbol）用的是内部规范形态 `usSPY`。
+        // 这里按「请求码 → 响应变量名」建别名表，把结果键换回调用方的码，
+        // 否则 `map[stockCode]` 永远查不到，逐只路径会被判成取价失败。
+        val wireToCode = codes.associateBy { StockCodeManager.formatToSinaCode(it) }
         
         try {
             val lines = text.split("\n").filter { it.isNotBlank() }
@@ -449,9 +455,56 @@ object SinaStockAPI : StockAPI {
             for (line in lines) {
                 val dataMatch = Regex("""var hq_str_(\w+)="([^"]+)"""").find(line)
                 if (dataMatch != null) {
-                    val code = dataMatch.groupValues[1]
+                    val wireCode = dataMatch.groupValues[1]
+                    val code = wireToCode[wireCode] ?: wireCode
                     val dataStr = dataMatch.groupValues[2]
                     val fields = dataStr.split(",")
+
+                    // 美股（新浪 gb_ 形态）字段布局与 A 股完全不同，必须单独解析：
+                    // 0=名称 1=现价 2=涨跌幅% 3=时间 4=涨跌额 5=开盘 6=最高 7=最低
+                    // 10=成交量 26=昨收 30=成交额（实测 2026-11-25，38 个字段）
+                    if (wireCode.startsWith("gb_", ignoreCase = true)) {
+                        if (fields.size >= 31) {
+                            val name = fields[0].removeSurrounding("\"")
+                            val current = fields[1].toDoubleOrNull() ?: 0.0
+                            val prevClose = fields[26].toDoubleOrNull() ?: 0.0
+                            val hasValidPrice = current > 0
+                            val effectivePrice = if (hasValidPrice) current else prevClose
+                            val change = if (hasValidPrice) fields[4].toDoubleOrNull() ?: 0.0 else 0.0
+                            val changePercent = if (hasValidPrice) fields[2].toDoubleOrNull() ?: 0.0 else 0.0
+                            val dateTime = fields[3].trim()
+                            val date = dateTime.substringBefore(' ')
+                            val timeStr = dateTime.substringAfter(' ', "")
+
+                            if (effectivePrice > 0) {
+                                result[code] = SinaStockData(
+                                    name = name,
+                                    code = code,
+                                    price = effectivePrice,
+                                    change = change,
+                                    changePercent = changePercent,
+                                    open = fields[5].toDoubleOrNull() ?: 0.0,
+                                    prevClose = prevClose,
+                                    high = fields[6].toDoubleOrNull() ?: 0.0,
+                                    low = fields[7].toDoubleOrNull() ?: 0.0,
+                                    volume = fields[10].toLongOrNull() ?: 0L,
+                                    amount = fields[30].toDoubleOrNull() ?: 0.0,
+                                    date = date,
+                                    time = timeStr
+                                )
+                            } else {
+                                suspended.add(code)
+                                AppLogger.i(
+                                    FailureLogFormat.skipLine(
+                                        FailureLogFormat.NO_ROUND, code, "新浪",
+                                        "无有效报价（疑似停牌，现价=$current 昨收=$prevClose）"
+                                    ),
+                                    TAG
+                                )
+                            }
+                        }
+                        continue
+                    }
                     
                     if (fields.size >= 32) {
                         val name = fields[0].removeSurrounding("\"")

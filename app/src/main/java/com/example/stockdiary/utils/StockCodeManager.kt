@@ -89,6 +89,46 @@ object StockCodeManager {
         if (hasFundPrefix(symbol)) symbol.trim().drop(FUND_PREFIX.length) else symbol
 
     /**
+     * 美股代码的内部规范前缀：`us` + 大写 ticker，如 `usSPY`。
+     *
+     * 新浪与腾讯都要求市场前缀，但写法不同（新浪 `gb_spy`、腾讯 `usSPY`）。
+     * 库里统一存 `usSPY`，由 [formatToSinaCode] 在请求前转成新浪形态；
+     * 不归一的话 `SPY` 会被 [normalizeSymbol] 原样返回，两个源都只会当成
+     * 不存在的 A 股代码，价格永远取不到。
+     */
+    const val US_PREFIX = "us"
+
+    /** 美股 ticker：1~5 个字母（SPY / QQQ / AAPL / GOOGL）。带点/连字符的类别股暂不支持。 */
+    private val US_TICKER_REGEX = Regex("^[A-Za-z]{1,5}$")
+
+    /**
+     * 是否美股代码：`usSPY` / `usspy` / 裸 `SPY` 都算。
+     *
+     * 只认纯字母，避免与 A 股（数字）、场外基金（`fund_`）、加密货币交易对
+     * （`BTCUSDT` 这类超过 5 位）撞车。加密资产有独立的归一分支
+     * （[normalizeSymbolForType]），不会被这里改写。
+     */
+    fun isUsSymbol(input: String?): Boolean {
+        if (input.isNullOrBlank()) return false
+        val trimmed = input.trim()
+        if (trimmed.equals(US_PREFIX, ignoreCase = true)) return false
+        return US_TICKER_REGEX.matches(usTickerBody(trimmed))
+    }
+
+    /** 转成内部规范形态 `us` + 大写 ticker；调用前应先用 [isUsSymbol] 判定。 */
+    fun toUsSymbol(input: String): String = US_PREFIX + usTickerBody(input.trim()).uppercase()
+
+    /** 去掉可能存在的 `us` 前缀，取出 ticker 本体。 */
+    private fun usTickerBody(trimmed: String): String =
+        if (trimmed.length > US_PREFIX.length &&
+            trimmed.startsWith(US_PREFIX, ignoreCase = true)
+        ) {
+            trimmed.substring(US_PREFIX.length)
+        } else {
+            trimmed
+        }
+
+    /**
      * ETF代码前缀
      * - 沪市ETF：510, 511, 512, 513, 515, 516, 517, 518, 588
      * - 深市ETF：159
@@ -117,6 +157,8 @@ object StockCodeManager {
      */
     fun isStock(symbol: String?): Boolean {
         if (symbol.isNullOrBlank()) return false
+        // 美股没有数字，必须在前缀判定之前单独认出，否则会被下面的「不足 6 位」挡掉。
+        if (isUsSymbol(symbol)) return true
         if (hasFundPrefix(symbol)) return false
         val code = extractDigits(symbol)
         if (code.length < 6) return false
@@ -166,6 +208,7 @@ object StockCodeManager {
      */
     enum class CodeCategory(val label: String, val colorDark: Color) {
         STOCK("股票", Color(0xFF64B5F6)),
+        US_STOCK("美股", Color(0xFF7986CB)),
         ETF("ETF", Color(0xFF81C784)),
         LOF("LOF基金", Color(0xFFFFB74D)),
         EXCHANGE_FUND("场内基金", Color(0xFFCE93D8)),
@@ -174,6 +217,7 @@ object StockCodeManager {
 
         val color: Color get() = when (this) {
             STOCK -> Color(0xFF1565C0)
+            US_STOCK -> Color(0xFF3949AB)
             ETF -> Color(0xFF2E7D32)
             LOF -> Color(0xFFE65100)
             EXCHANGE_FUND -> Color(0xFF6A1B9A)
@@ -183,7 +227,7 @@ object StockCodeManager {
         
         /** 映射到 AssetType（STOCK 或 FUND） */
         fun toAssetType(): AssetType = when (this) {
-            STOCK -> AssetType.STOCK
+            STOCK, US_STOCK -> AssetType.STOCK
             ETF, LOF, EXCHANGE_FUND, OTC_FUND -> AssetType.FUND
             UNKNOWN -> AssetType.STOCK
         }
@@ -200,6 +244,8 @@ object StockCodeManager {
      */
     fun classifyCode(input: String): CodeCategory {
         if (hasFundPrefix(input)) return CodeCategory.OTC_FUND
+        // 美股全是字母，必须在「不足 6 位数字 → UNKNOWN」之前判，否则永远识别不出来。
+        if (isUsSymbol(input)) return CodeCategory.US_STOCK
 
         val code = extractDigits(input)
         if (code.length < 6) return CodeCategory.UNKNOWN
@@ -303,6 +349,10 @@ object StockCodeManager {
      * - "159919" -> "sz159919" (深市ETF)
      */
     fun formatToSinaCode(input: String): String {
+        // 美股：内部规范形态 `usSPY` → 新浪 `gb_spy`。必须放在最前面，
+        // 否则会落到「原样返回」，`usSPY` 被当成 A 股代码请求，永远无报价。
+        if (isUsSymbol(input)) return "gb_" + usTickerBody(input.trim()).lowercase()
+
         var code = input.trim().lowercase()
 
         // 如果已经是新浪格式，直接返回
@@ -407,6 +457,10 @@ object StockCodeManager {
         }
         
         // 其他情况返回原始值
+        // 美股：`SPY` / `usspy` / `usSPY` 统一落成 `usSPY`，让缓存键、库内 symbol 与
+        // 腾讯请求码（usSPY）一致；新浪形态由 [formatToSinaCode] 在请求前转换。
+        if (isUsSymbol(trimmed)) return toUsSymbol(trimmed)
+
         return trimmed
     }
 
@@ -446,6 +500,8 @@ object StockCodeManager {
      * "000001" -> "sz" (根据规则推断)
      */
     fun getMarketPrefix(code: String): String {
+        // 美股的新浪形态是 `gb_spy`，前两位不是市场前缀，这里显式返回 `us`。
+        if (isUsSymbol(code)) return US_PREFIX
         val sinaCode = formatToSinaCode(code)
         return if (sinaCode.length >= 2) {
             sinaCode.substring(0, 2)

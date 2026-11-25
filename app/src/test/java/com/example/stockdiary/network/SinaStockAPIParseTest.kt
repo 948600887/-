@@ -67,6 +67,43 @@ class SinaStockAPIParseTest {
     }
 
     @Test
+    fun `美股 gb_ 响应按独立字段布局解析并映射回 us 形态`() {
+        // 实测 2026-11-25 hq.sinajs.cn/list=gb_spy 的字段顺序（38 个字段）：
+        // 0 名称 / 1 现价 / 2 涨跌幅% / 3 日期时间 / 4 涨跌额 / 5 开 / 6 高 / 7 低
+        // 10 成交量 / 26 昨收 / 30 成交额
+        val fields = MutableList(38) { "0" }
+        fields[0] = "标普500ETF"
+        fields[1] = "718.78"
+        fields[2] = "-0.49"
+        fields[3] = "2026-11-24 16:00:01"
+        fields[4] = "-3.51"
+        fields[5] = "715.148"
+        fields[6] = "720.93"
+        fields[7] = "712.14"
+        fields[10] = "64343213"
+        fields[26] = "722.29"
+        fields[30] = "46123945922.92"
+        val text = line("gb_spy", fields)
+
+        val result = SinaStockAPI.parseRealtimeData(text, listOf("usSPY"))
+
+        assertEquals(1, result.size)
+        val d = result["usSPY"]!!
+        assertEquals("标普500ETF", d.name)
+        assertEquals("usSPY", d.code)
+        assertEquals(718.78, d.price, 1e-9)
+        assertEquals(722.29, d.prevClose, 1e-9)
+        assertEquals(-3.51, d.change, 1e-9)
+        assertEquals(-0.49, d.changePercent, 1e-9)
+        assertEquals(715.148, d.open, 1e-9)
+        assertEquals(720.93, d.high, 1e-9)
+        assertEquals(712.14, d.low, 1e-9)
+        assertEquals(64343213L, d.volume)
+        assertEquals("2026-11-24", d.date)
+        assertEquals("16:00:01", d.time)
+    }
+
+    @Test
     fun `多只股票一次解析`() {
         val a = line("sh600519", List(32) { i -> if (i == 0) "茅台" else if (i == 2) "100" else if (i == 3) "110" else "0" })
         val b = line("sz000858", List(32) { i -> if (i == 0) "五粮液" else if (i == 2) "200" else if (i == 3) "210" else "0" })

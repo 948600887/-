@@ -666,7 +666,12 @@ object AssetSyncManager {
             // 还省掉白占的批槽位。reportBatchTotalMiss 的 hasPlainStock 检查仍只看到纯股票
             // 代码，语义正确（不会把「整批都是场内基金」误判成源级故障）。
             val batchStockCodes = orderedAssets.mapNotNull { batchStockCode(it) }
-                .filter { StockCodeManager.classifyCode(it) == StockCodeManager.CodeCategory.STOCK }
+                .filter {
+                    // 美股也走新浪批量：SinaStockAPI 会在请求前转成 gb_ 形态。
+                    val category = StockCodeManager.classifyCode(it)
+                    category == StockCodeManager.CodeCategory.STOCK ||
+                        category == StockCodeManager.CodeCategory.US_STOCK
+                }
                 .distinct()
             val stockManager = StockDataManager.getInstance(context)
             val networkAvailable = stockManager.isNetworkAvailableNow()

@@ -56,6 +56,58 @@ class StockCodeManagerTest {
         assertFalse(StockCodeManager.isStock("007467"))
     }
 
+    // ========== 美股 ==========
+
+    @Test
+    fun `美股代码识别与大小写归一`() {
+        assertTrue(StockCodeManager.isUsSymbol("SPY"))
+        assertTrue(StockCodeManager.isUsSymbol("spy"))
+        assertTrue(StockCodeManager.isUsSymbol("usSPY"))
+        assertTrue(StockCodeManager.isUsSymbol("usspy"))
+        assertTrue(StockCodeManager.isUsSymbol("GOOGL"))
+
+        assertFalse(StockCodeManager.isUsSymbol("BTCUSDT"))
+        assertFalse(StockCodeManager.isUsSymbol("sh600519"))
+        assertFalse(StockCodeManager.isUsSymbol("fund_400030"))
+        assertFalse(StockCodeManager.isUsSymbol("us"))
+        assertFalse(StockCodeManager.isUsSymbol(null))
+    }
+
+    @Test
+    fun `美股 symbol 落成 us 前缀大写形态`() {
+        assertEquals("usSPY", StockCodeManager.normalizeSymbol("SPY"))
+        assertEquals("usSPY", StockCodeManager.normalizeSymbol("spy"))
+        assertEquals("usSPY", StockCodeManager.normalizeSymbol("usspy"))
+        assertEquals("usSPY", StockCodeManager.normalizeSymbol(" usSPY "))
+        // A 股现有口径不受影响
+        assertEquals("sh600519", StockCodeManager.normalizeSymbol("600519"))
+    }
+
+    @Test
+    fun `美股在新浪请求码里转成 gb_ 小写形态`() {
+        assertEquals("gb_spy", StockCodeManager.formatToSinaCode("usSPY"))
+        assertEquals("gb_spy", StockCodeManager.formatToSinaCode("SPY"))
+        // A 股保持原样
+        assertEquals("sh600519", StockCodeManager.formatToSinaCode("sh600519"))
+    }
+
+    @Test
+    fun `美股分类为 US_STOCK 且属于股票类型`() {
+        assertEquals(CodeCategory.US_STOCK, StockCodeManager.classifyCode("SPY"))
+        assertEquals(CodeCategory.US_STOCK, StockCodeManager.classifyCode("usSPY"))
+        assertTrue(StockCodeManager.isStock("usSPY"))
+        assertEquals("美股", CodeCategory.US_STOCK.label)
+        assertEquals(
+            com.example.stockdiary.database.AssetType.STOCK,
+            CodeCategory.US_STOCK.toAssetType()
+        )
+    }
+
+    @Test
+    fun `美股市场前缀为 us 而不是 gb`() {
+        assertEquals("us", StockCodeManager.getMarketPrefix("usSPY"))
+    }
+
     // ========== isOTCFundCode ==========
 
     @Test

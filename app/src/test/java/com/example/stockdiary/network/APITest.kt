@@ -38,8 +38,10 @@ class StockCodeFormatTest {
     }
     
     @Test
-    fun `formatStockCode returns original for invalid length`() {
-        assertEquals("abc", SinaStockAPI.formatStockCode("abc"))
+    fun `formatStockCode 短字母按美股处理，非法数字长度原样返回`() {
+        // 纯字母 1~5 位现在按美股处理（内部规范形态 us + 大写 ticker，
+        // 请求时再由各源转成自己的写法）；数字长度不合法仍保持原样。
+        assertEquals("usABC", SinaStockAPI.formatStockCode("abc"))
         assertEquals("60051", SinaStockAPI.formatStockCode("60051"))
         assertEquals("6005191", SinaStockAPI.formatStockCode("6005191"))
     }

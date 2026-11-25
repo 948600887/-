@@ -189,8 +189,21 @@ object TencentStockAPI : StockAPI {
                     val low = fields[34].toDoubleOrNull() ?: fields[6].toDoubleOrNull() ?: 0.0
                     val volume = fields[6].toLongOrNull() ?: 0L
                     val amount = fields[37].toDoubleOrNull() ?: fields[8].toDoubleOrNull() ?: 0.0
-                    val date = fields.getOrNull(30) ?: ""
-                    val time = fields.getOrNull(30) ?: ""
+                    // 腾讯 A 股是紧凑时间戳（20261125161439），美股是
+                    // "2026-11-24 16:00:01"。美股拆成日期/时间两段，避免界面把
+                    // 整串日期时间同时当日期和当时间显示。
+                    val rawDateTime = fields.getOrNull(30) ?: ""
+                    val isUsCode = code.startsWith("us", ignoreCase = true)
+                    val date = if (isUsCode && rawDateTime.contains(' ')) {
+                        rawDateTime.substringBefore(' ')
+                    } else {
+                        rawDateTime
+                    }
+                    val time = if (isUsCode && rawDateTime.contains(' ')) {
+                        rawDateTime.substringAfter(' ', "")
+                    } else {
+                        rawDateTime
+                    }
                     
                     // 新增字段：市盈率、总市值、流通市值、换手率、市净率
                     val peRatio = fields.getOrNull(39)?.toDoubleOrNull() ?: 0.0  // 市盈率

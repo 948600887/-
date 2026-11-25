@@ -2,6 +2,7 @@ package com.example.stockdiary.ui.dialogs
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,9 +24,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -63,12 +66,15 @@ fun AddAssetDialog(
 ) {
     // 行情/基金查询收口层（审计 H1：UI 不再直接调 network 层）
     val quotes = LocalAppContainer.current.assetQuoteRepository
+    // 账户默认值：上次录入用过的账户（SharedPreferences 单键，不参与任何金额口径）
+    val prefs = LocalAppContainer.current.dashboardPreferencesManager
+    val lastUsedAccount = remember { prefs.loadLastAssetAccount() }
 
     var selectedType by remember { mutableStateOf(AssetType.STOCK) }
     var name by remember { mutableStateOf("") }
     var symbol by remember { mutableStateOf("") }
     var accountExpanded by remember { mutableStateOf(false) }
-    var account by remember { mutableStateOf("") }
+    var account by remember { mutableStateOf(lastUsedAccount) }
     var balance by remember { mutableStateOf("") }
     var purchasePrice by remember { mutableStateOf("") }
     var notes by remember { mutableStateOf("") }
@@ -93,6 +99,10 @@ fun AddAssetDialog(
     var autoFilledPrice by remember { mutableStateOf<String?>(null) }
     // 退出确认：表单非空时误触关闭要先确认，避免十几项白填（#8）。
     var showExitConfirm by remember { mutableStateOf(false) }
+    // 名称默认由行情带出，只有用户点「自定义」才展开输入框；
+    // 备注同样收成一行，点开才展开。
+    var nameExpanded by remember { mutableStateOf(false) }
+    var notesExpanded by remember { mutableStateOf(false) }
 
     // 焦点链：让键盘「下一步」能一路走到最后一个字段，而不是每填一项都要手点屏幕。
     val nameFocus = remember { FocusRequester() }
@@ -122,15 +132,20 @@ fun AddAssetDialog(
     /** 下一个该聚焦的字段：跳过当前类型下不可见的那些 */
     fun focusAfter(field: String) {
         when (field) {
-            "name" -> if (symbolVisible) symbolFocus else accountFocus
+            // 名称排在代码之后，「下一步」直接去账户，不要反向跳回代码
+            "name" -> accountFocus
             "symbol" -> accountFocus
             "account" -> balanceFocus
             "balance" -> when {
                 showPrice -> priceFocus
                 showRate -> rateFocus
-                else -> notesFocus
+                // 备注收成一行时输入框不在组合里，requestFocus 会抛「未初始化」，这里直接收键盘
+                notesExpanded -> notesFocus
+                else -> { focusManager.clearFocus(); return }
             }
-            "price", "rate" -> notesFocus
+            "price", "rate" -> {
+                if (notesExpanded) notesFocus else { focusManager.clearFocus(); return }
+            }
             else -> return
         }.requestFocus()
     }
@@ -138,7 +153,14 @@ fun AddAssetDialog(
     /** 聚焦到指定字段本身（校验失败时用来定位到出错的那一项） */
     fun focusField(field: String) {
         when (field) {
-            "name" -> nameFocus
+            // 名称默认收起；此时输入框还没进组合，直接 requestFocus 会抛「未初始化」。
+            // 展开后本次不聚焦（下一帧才组合出来），底部仍有错误汇总。
+            "name" -> if (symbolVisible && !nameExpanded) {
+                nameExpanded = true
+                return
+            } else {
+                nameFocus
+            }
             "symbol" -> symbolFocus
             "account" -> accountFocus
             "balance" -> balanceFocus
@@ -150,7 +172,9 @@ fun AddAssetDialog(
 
     /** 表单是否已填过内容：决定是否在关闭时弹「放弃填写」确认（#8） */
     fun isFormDirty(): Boolean =
-        name.isNotBlank() || symbol.isNotBlank() || account.isNotBlank() ||
+        name.isNotBlank() || symbol.isNotBlank() ||
+            // 账户是上次值的预填，不算“用户填过”；只有改动过才算脏
+            (account.isNotBlank() && account.trim() != lastUsedAccount) ||
             balance.isNotBlank() || purchasePrice.isNotBlank() || notes.isNotBlank() ||
             interestRate.isNotBlank() || dueDate != null
 
@@ -328,12 +352,14 @@ fun AddAssetDialog(
         }
     }
 
-    // 校验结果由纯函数统一出，字段红字与「能否提交」读同一份，不可能互相打架
+    // 校验结果由纯函数统一出，字段红字与「能否提交」读同一份，不可能互相打架。
+    // 名称留空时用代码兜底（行情取不到也能保存），校验规则本身不变：
+    // 存款/负债没有代码，名称仍按原规则必填。
     val errors by remember {
         derivedStateOf {
             validateAssetInput(
                 selectedType = selectedType,
-                name = name,
+                name = name.trim().ifBlank { symbol.trim().uppercase() },
                 symbol = symbol,
                 account = account,
                 balance = balance,
@@ -440,21 +466,8 @@ fun AddAssetDialog(
                         }
                     )
 
-                    // 基本信息
+                    // 基本信息：先填代码（行情自动带出名称/单价），名称默认收起
                     DialogSectionHeader("基本信息")
-
-                    AssetNameField(
-                        name = name,
-                        onNameChange = {
-                            name = it
-                            markTouched("name")
-                            // 用户手动改了名称 → 不再是行情自动填的
-                            if (name != autoFilledName) autoFilledName = null
-                        },
-                        error = errorFor("name", errors.name),
-                        focusRequester = nameFocus,
-                        onNext = { focusAfter("name") }
-                    )
 
                     if (symbolVisible) {
                         AssetSymbolField(
@@ -493,13 +506,68 @@ fun AddAssetDialog(
                             loadError = loadError,
                             category = detectedCategory
                         )
+
+                        // 名称：默认只读展示行情带出的值（兜底显示代码），点「自定义」才展开输入框。
+                        // 这样一进来不会先要求用户手打名称，也不会因为行情失败而卡住。
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "资产名称",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = name.trim().ifBlank { symbol.trim().uppercase() }
+                                        .ifBlank { "填写代码后自动带出" },
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            TextButton(onClick = { nameExpanded = !nameExpanded }) {
+                                Text(if (nameExpanded) "收起" else "自定义")
+                            }
+                        }
+                        if (nameExpanded) {
+                            AssetNameField(
+                                name = name,
+                                onNameChange = {
+                                    name = it
+                                    markTouched("name")
+                                    // 用户手动改了名称 → 不再是行情自动填的
+                                    if (name != autoFilledName) autoFilledName = null
+                                },
+                                error = errorFor("name", errors.name),
+                                focusRequester = nameFocus,
+                                onNext = { focusAfter("name") }
+                            )
+                        }
+                    } else {
+                        // 存款 / 负债没有代码可带出名称，保持原来的必填输入框
+                        AssetNameField(
+                            name = name,
+                            onNameChange = {
+                                name = it
+                                markTouched("name")
+                                if (name != autoFilledName) autoFilledName = null
+                            },
+                            error = errorFor("name", errors.name),
+                            focusRequester = nameFocus,
+                            onNext = { focusAfter("name") }
+                        )
                     }
 
                     val filteredAccounts = remember(account, existingAccounts) {
-                        if (account.isBlank()) {
-                            existingAccounts
-                        } else {
-                            existingAccounts.filter { it.contains(account, ignoreCase = true) }
+                        when {
+                            account.isBlank() -> existingAccounts
+                            // 已预填成某个完整账户名时，下拉要展示全部账户方便切换；
+                            // 否则按输入内容过滤（新账户名还是靠手输）。
+                            existingAccounts.any { it.equals(account.trim(), ignoreCase = true) } ->
+                                existingAccounts
+                            else -> existingAccounts.filter { it.contains(account, ignoreCase = true) }
                         }
                     }
 
@@ -511,7 +579,9 @@ fun AddAssetDialog(
                         filteredAccounts = filteredAccounts,
                         error = errorFor("account", errors.account),
                         focusRequester = accountFocus,
-                        onNext = { focusAfter("account") }
+                        onNext = { focusAfter("account") },
+                        // 账户已预填上次值 / 手输时，明确告诉用户这笔会记到哪
+                        hint = if (account.isNotBlank()) "将记入该账户，可直接修改或下拉更换" else null
                     )
 
                     // 重复持仓提醒（#2）：填完代码+账户即可看到
@@ -532,18 +602,62 @@ fun AddAssetDialog(
                     // 交易信息
                     DialogSectionHeader("交易信息")
 
-                    AssetBalanceField(
-                        balance = balance,
-                        onBalanceChange = {
-                            // 加密货币允许负余额（借币/欠币，Asset.kt 已放开），其它类型不允许（#12）
-                            balance = sanitizeDecimalInput(it, selectedType == AssetType.CRYPTO)
-                            markTouched("balance")
-                        },
-                        selectedType = selectedType,
-                        error = errorFor("balance", errors.balance),
-                        focusRequester = balanceFocus,
-                        onNext = { focusAfter("balance") }
-                    )
+                    // 数量与单价并排一行；存款/负债没有单价，数量独占一行。
+                    if (showPrice) {
+                        val autoPrice = when {
+                            fundInfo?.price != null && (fundInfo?.price ?: 0.0) > 0 -> fundInfo?.price
+                            stockInfo?.price != null -> stockInfo?.price
+                            else -> null
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            AssetBalanceField(
+                                balance = balance,
+                                onBalanceChange = {
+                                    // 加密货币允许负余额（借币/欠币，Asset.kt 已放开），其它类型不允许（#12）
+                                    balance = sanitizeDecimalInput(it, selectedType == AssetType.CRYPTO)
+                                    markTouched("balance")
+                                },
+                                selectedType = selectedType,
+                                error = errorFor("balance", errors.balance),
+                                focusRequester = balanceFocus,
+                                onNext = { focusAfter("balance") },
+                                modifier = Modifier.weight(1f)
+                            )
+                            AssetPriceField(
+                                purchasePrice = purchasePrice,
+                                onPriceChange = {
+                                    purchasePrice = sanitizeDecimalInput(it)
+                                    markTouched("price")
+                                    // 用户手动改了价格 → 不再是自动填，提示撤掉（#10）
+                                    if (purchasePrice != autoFilledPrice) autoFilledPrice = null
+                                },
+                                autoPrice = autoPrice,
+                                // 仅当价格仍等于行情自动填值时才显示"已按行情价自动填充"（#10）
+                                isAutoFilled = autoFilledPrice != null && purchasePrice == autoFilledPrice,
+                                error = errorFor("price", errors.price),
+                                focusRequester = priceFocus,
+                                onNext = { focusAfter("price") },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    } else {
+                        AssetBalanceField(
+                            balance = balance,
+                            onBalanceChange = {
+                                // 加密货币允许负余额（借币/欠币，Asset.kt 已放开），其它类型不允许（#12）
+                                balance = sanitizeDecimalInput(it, selectedType == AssetType.CRYPTO)
+                                markTouched("balance")
+                            },
+                            selectedType = selectedType,
+                            error = errorFor("balance", errors.balance),
+                            focusRequester = balanceFocus,
+                            onNext = { focusAfter("balance") }
+                        )
+                    }
 
                     // 币种：所有类型都显示（决定市值换算口径，加密默认 USD）
                     AssetCurrencyField(
@@ -553,29 +667,6 @@ fun AddAssetDialog(
                             currencyTouched = true
                         }
                     )
-
-                    if (showPrice) {
-                        val autoPrice = when {
-                            fundInfo?.price != null && (fundInfo?.price ?: 0.0) > 0 -> fundInfo?.price
-                            stockInfo?.price != null -> stockInfo?.price
-                            else -> null
-                        }
-                        AssetPriceField(
-                            purchasePrice = purchasePrice,
-                            onPriceChange = {
-                                purchasePrice = sanitizeDecimalInput(it)
-                                markTouched("price")
-                                // 用户手动改了价格 → 不再是自动填，提示撤掉（#10）
-                                if (purchasePrice != autoFilledPrice) autoFilledPrice = null
-                            },
-                            autoPrice = autoPrice,
-                            // 仅当价格仍等于行情自动填值时才显示"已按行情价自动填充"（#10）
-                            isAutoFilled = autoFilledPrice != null && purchasePrice == autoFilledPrice,
-                            error = errorFor("price", errors.price),
-                            focusRequester = priceFocus,
-                            onNext = { focusAfter("price") }
-                        )
-                    }
 
                     if (showRate) {
                         AssetInterestRateField(
@@ -597,14 +688,29 @@ fun AddAssetDialog(
                         )
                     }
 
-                    // 备注
-                    DialogSectionHeader("备注")
-                    AssetNotesField(
-                        notes = notes,
-                        onNotesChange = { notes = it },
-                        focusRequester = notesFocus,
-                        onDone = { focusManager.clearFocus() }
-                    )
+                    // 备注：默认收成一行，点开才展开输入框
+                    if (notesExpanded) {
+                        DialogSectionHeader("备注")
+                        AssetNotesField(
+                            notes = notes,
+                            onNotesChange = { notes = it },
+                            focusRequester = notesFocus,
+                            onDone = { focusManager.clearFocus() }
+                        )
+                    } else {
+                        TextButton(
+                            onClick = { notesExpanded = true },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = notes.trim().ifBlank { "添加备注（可选）" },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text("展开")
+                        }
+                    }
                 }
 
                 // 底部按钮
@@ -629,7 +735,8 @@ fun AddAssetDialog(
                         val asset = try {
                             buildAssetFromInput(
                                 selectedType = selectedType,
-                                name = name,
+                                // 与校验同一口径：名称留空 → 用代码兜底
+                                name = name.trim().ifBlank { symbol.trim().uppercase() },
                                 symbol = symbol,
                                 account = account,
                                 balance = balance,
@@ -647,6 +754,8 @@ fun AddAssetDialog(
                             saveError = e.message ?: "资产数据不合法"
                             return@AssetFormActions
                         }
+                        // 记住本次账户，下次打开预填。用构造后的 asset.account（已 trim）
+                        prefs.saveLastAssetAccount(asset.account)
                         onConfirm(asset)
                     },
                     isSaving = isSaving,

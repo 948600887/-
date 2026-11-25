@@ -147,6 +147,14 @@ class DashboardPreferencesManager(context: Context) {
         private const val KEY_SORT_ORDER = "sort_order"
         private const val KEY_DEFAULT_PERIOD = "default_period"
         private const val KEY_MONTHLY_EXPENSE = "monthly_expense"
+        /**
+         * 「添加资产」上次使用的账户。
+         *
+         * 只用于录入时预填，不参与任何金额口径；单独存一个键而不是塞进
+         * [DashboardPreferences]，避免为一个表单默认值给偏好 data class 加字段、
+         * 连带改它的加载/保存与测试。
+         */
+        private const val KEY_LAST_ASSET_ACCOUNT = "last_asset_account"
         private const val KEY_ANNUAL_DIVIDEND_CACHE = "annual_dividend_cache"
         /** 分红缓存的新存储：SharedPreferences 没有 putDouble，旧实现用 Float 会丢精度（约 1 分） */
         private const val KEY_ANNUAL_DIVIDEND_CACHE_V2 = "annual_dividend_cache_v2"
@@ -182,6 +190,19 @@ class DashboardPreferencesManager(context: Context) {
         }
     }
     
+    /**
+     * 上次「添加资产」用的账户；没有记录时返回空串。
+     * 只做录入预填，读写都不走 [preferences] 流，避免为一个表单默认值触发全页面重组。
+     */
+    fun loadLastAssetAccount(): String =
+        prefs.getString(KEY_LAST_ASSET_ACCOUNT, "").orEmpty()
+
+    fun saveLastAssetAccount(account: String) {
+        val trimmed = account.trim()
+        if (trimmed.isEmpty()) return
+        prefs.edit().putString(KEY_LAST_ASSET_ACCOUNT, trimmed).apply()
+    }
+
     fun loadPreferences(): DashboardPreferences {
         return DashboardPreferences(
             showTotalAssets = prefs.getBoolean(KEY_SHOW_TOTAL_ASSETS, false),

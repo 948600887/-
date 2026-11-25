@@ -336,7 +336,9 @@ internal fun AssetAccountField(
     filteredAccounts: List<String>,
     error: String?,
     focusRequester: FocusRequester,
-    onNext: () -> Unit
+    onNext: () -> Unit,
+    /** 无错误时展示的说明文案（如「将记入该账户」）。有错误时让位给错误提示。 */
+    hint: String? = null
 ) {
     ExposedDropdownMenuBox(
         expanded = expanded && filteredAccounts.isNotEmpty(),
@@ -356,7 +358,19 @@ internal fun AssetAccountField(
                 .menuAnchor(),
             singleLine = true,
             isError = error != null,
-            supportingText = error?.let { { Text(it) } },
+            supportingText = when {
+                error != null -> { { Text(error) } }
+                hint != null -> {
+                    {
+                        Text(
+                            hint,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                else -> null
+            },
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
             keyboardActions = KeyboardActions(onNext = { onNext() }),
             // 没有任何历史账户时（编辑弹窗就没有下拉数据源）不显示下拉箭头，
@@ -398,14 +412,16 @@ internal fun AssetBalanceField(
     selectedType: AssetType,
     error: String?,
     focusRequester: FocusRequester,
-    onNext: () -> Unit
+    onNext: () -> Unit,
+    /** 外部布局用（添加页把数量与单价并排时传 `Modifier.weight(1f)`）。 */
+    modifier: Modifier = Modifier
 ) {
     OutlinedTextField(
         value = balance,
         onValueChange = onBalanceChange,
         label = { Text(balanceLabel(selectedType)) },
         placeholder = { Text("请输入数字") },
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .focusRequester(focusRequester),
         keyboardOptions = KeyboardOptions(
@@ -432,14 +448,16 @@ internal fun AssetPriceField(
      * 是否真的由行情自动填充且用户还没改。仅当 [purchasePrice] 仍等于 [autoPrice] 时为 true，
      * 否则（用户手动改过 / 清空了）就不显示"已按行情价自动填充"，避免误导（#10）。
      */
-    isAutoFilled: Boolean = false
+    isAutoFilled: Boolean = false,
+    /** 外部布局用（添加页把数量与单价并排时传 `Modifier.weight(1f)`）。 */
+    modifier: Modifier = Modifier
 ) {
     OutlinedTextField(
         value = purchasePrice,
         onValueChange = onPriceChange,
         label = { Text("参考单价") },
         placeholder = { Text("可选，用于无行情时估算市值") },
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .focusRequester(focusRequester),
         keyboardOptions = KeyboardOptions(

@@ -193,6 +193,40 @@ class UnifiedPriceServiceTest {
     private fun fakeClient(interceptor: Interceptor): OkHttpClient =
         OkHttpClient.Builder().addInterceptor(interceptor).build()
 
+    // ---------- 他域取消：等待方不能被别人的取消带着一起中断 ----------
+
+    /**
+     * 单飞去重里等待方 await 的是**别人的** deferred；持有者被取消时 finally 会
+     * `deferred.cancel()`，等待方的 await 随之抛 CancellationException。
+     * 原样重抛会把等待方所在作用域（手动刷新 / 后台 Worker）的这一轮取价无故截断。
+     *
+     * 这里在去重表里放一条已取消的 deferred 模拟该时刻，断言等待方自己接手取价成功。
+     * 用 USDT（稳定币短路、不发网络）让断言只聚焦「取消隔离」本身。
+     */
+    @Test
+    fun `getPrice 等待中的同标的请求被他域取消_自己接手取价而不中断自身`() = runBlocking {
+        @Suppress("UNCHECKED_CAST")
+        val pending = UnifiedPriceService::class.java
+            .getDeclaredField("pendingRequests")
+            .apply { isAccessible = true }
+            .get(UnifiedPriceService) as java.util.concurrent.ConcurrentHashMap<
+                String,
+                kotlinx.coroutines.CompletableDeferred<Result<AssetPrice>>
+            >
+        val key = "CRYPTO_USDT"
+        val foreign = kotlinx.coroutines.CompletableDeferred<Result<AssetPrice>>()
+        pending[key] = foreign
+        foreign.cancel()
+
+        val result = UnifiedPriceService.getPrice("USDT", AssetType.CRYPTO, forceRefresh = true)
+
+        assertTrue("他域取消不应截断等待方，应自己接手取价；实际=$result", result.isSuccess)
+        val price = result.getOrNull()
+        assertTrue(price is AssetPrice.Crypto)
+        assertEquals(1.0, (price as AssetPrice.Crypto).data.price, 1e-9)
+    }
+
+
     // ---------- 契约：200 成功喂 onSuccess，451 喂 onNetworkFailure，400 喂 onSuccess ----------
 
     @Test

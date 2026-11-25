@@ -25,6 +25,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
@@ -282,13 +284,25 @@ object SinaStockAPI : StockAPI {
                 // （超时 / 连接失败 / 403 限流）误判成「代码不支持」而**永不熔禁**——
                 // 恰恰是本函数上方注释要修掉的「饿死」问题，而且在并发去重路径上
                 // （手动刷新撞上后台 Worker）必然命中。
-                val shared = existingRequest.await()
-                shared.exceptionOrNull()?.let { err ->
-                    if (lastBatchException.get() == null) {
-                        lastBatchException.compareAndSet(null, err as? Exception ?: Exception(err))
-                    }
+                //
+                // 但他域取消不能当成自己取消：持有者被取消时 finally 会 request.cancel()，
+                // 等待方的 await() 随之抛 CancellationException。原样重抛会把这**另一个**
+                // 作用域（手动刷新 / 后台 Worker）的整轮同步截断。只有本协程确实不活跃
+                // （真的被取消）才重抛；否则放掉这条复用，自己重新发一次请求。
+                val shared = try {
+                    existingRequest.await()
+                } catch (e: CancellationException) {
+                    if (!currentCoroutineContext().isActive) throw e
+                    null
                 }
-                return shared.getOrElse { emptyMap() }
+                if (shared != null) {
+                    shared.exceptionOrNull()?.let { err ->
+                        if (lastBatchException.get() == null) {
+                            lastBatchException.compareAndSet(null, err as? Exception ?: Exception(err))
+                        }
+                    }
+                    return shared.getOrElse { emptyMap() }
+                }
             }
 
             val request = CompletableDeferred<Result<Map<String, SinaStockData>>>()
@@ -379,7 +393,9 @@ object SinaStockAPI : StockAPI {
                 }
                 partialResult
             } finally {
-                batchPendingRequests.remove(batchKey)
+                // 按身份移除：等待方在持有者被取消后会登记自己的新请求，
+                // 无条件 remove(batchKey) 会把别人的新请求一起抹掉（后续调用于是重复发请求）。
+                batchPendingRequests.remove(batchKey, request)
                 // 取消路径（以及任何异常提前退出）必须把 deferred 收尾：
                 // CompletableDeferred 没有父 Job，**不会**随本协程取消而完成。
                 // 不显式 cancel，其它作用域里已经 await() 它的协程会永久挂起

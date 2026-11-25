@@ -86,6 +86,42 @@ class SinaStockApiParallelTest {
         )
     }
 
+    /**
+     * 他域取消回归：并发去重时，等待方 await 的是**别人的**在飞请求；持有者被取消时
+     * finally 会 `request.cancel()`，等待方的 `await()` 随之抛 CancellationException。
+     * 原样重抛会把等待方所在作用域（手动刷新 / 后台 Worker）的整轮同步无故截断。
+     *
+     * 这里直接在去重表里放一条**已取消**的 deferred 模拟该时刻，断言等待方不抛取消、
+     * 而是自己接手发请求并正常返回。
+     */
+    @Test
+    fun `等待中的同批请求被他域取消_自己接手取价而不中断自身`() = runBlocking {
+        val code = "sh061888"
+        startServer(0L) { reqPath ->
+            val requested = reqPath.substringAfter("list=").substringBefore(" ")
+                .split(",").filter { it.isNotBlank() }
+            requested.joinToString("\n") { c -> quoteLine(c, "名$c", "10.00", "11.00") } + "\n"
+        }
+
+        @Suppress("UNCHECKED_CAST")
+        val pending = SinaStockAPI::class.java
+            .getDeclaredField("batchPendingRequests")
+            .apply { isAccessible = true }
+            .get(SinaStockAPI) as java.util.concurrent.ConcurrentHashMap<
+                String,
+                kotlinx.coroutines.CompletableDeferred<Result<Map<String, SinaStockData>>>
+            >
+
+        val foreign = kotlinx.coroutines.CompletableDeferred<Result<Map<String, SinaStockData>>>()
+        pending[code] = foreign
+        foreign.cancel() // 持有者被取消 → 等待方的 await 抛 CancellationException
+
+        val result = SinaStockAPI.getRealtimeData(listOf(code))
+
+        assertTrue("他域取消不应截断等待方，应自己接手取价；实际=$result", result is Result.Success)
+        assertEquals(11.00, (result as Result.Success).data.getValue(code).price, 0.001)
+    }
+
     // ---- helpers ----
 
     /**

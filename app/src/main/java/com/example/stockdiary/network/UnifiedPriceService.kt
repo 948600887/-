@@ -183,13 +183,20 @@ object UnifiedPriceService {
             }
         }
 
-        // 如果已有相同请求正在进行，直接 await 其完成，避免自旋等待
-        pendingRequests[cacheKey]?.let { return@withContext it.await() }
+        // 如果已有相同请求正在进行，直接 await 其完成，避免自旋等待。
+        // 他域取消不算自己取消：持有者协程被取消时 finally 会 cancel 掉 deferred，
+        // 等待方的 await 随之抛 CancellationException；原样重抛会把另一个作用域
+        // （手动刷新 / 后台 Worker）的这轮取价无故截断。见 [awaitPendingOrNull]。
+        pendingRequests[cacheKey]?.let { pending ->
+            awaitPendingOrNull(pending)?.let { return@withContext it }
+        }
 
         val deferred = CompletableDeferred<Result<AssetPrice>>()
         val existing = pendingRequests.putIfAbsent(cacheKey, deferred)
         if (existing != null) {
-            return@withContext existing.await()
+            awaitPendingOrNull(existing)?.let { return@withContext it }
+            // 复用被持有者取消：自己接手取价。这份 deferred 没有注册进 map
+            // （putIfAbsent 返回了别人），只在下面 finally 收尾，不会影响其它调用方。
         }
 
         try {
@@ -268,6 +275,25 @@ object UnifiedPriceService {
         }
     }
     
+    /**
+     * await 一个「别人的在飞请求」，并把他域取消与自身取消区分开。
+     *
+     * 持有者协程被取消时 finally 会 `deferred.cancel()`，等待方的 `await()` 随之抛
+     * [CancellationException]。若原样重抛，会把**另一个**作用域（手动刷新 / 后台 Worker）
+     * 的整轮取价无故截断——它并没有被要求取消。
+     *
+     * 因此只在「本协程确实不活跃」时才重抛；否则返回 null，表示这条复用作废、
+     * 调用方自己接手取价（宁可多打一次网络，也不要静默失败或挂死）。
+     */
+    private suspend fun awaitPendingOrNull(
+        deferred: CompletableDeferred<Result<AssetPrice>>
+    ): Result<AssetPrice>? = try {
+        deferred.await()
+    } catch (e: CancellationException) {
+        if (!currentCoroutineContext().isActive) throw e
+        null
+    }
+
     /**
      * 股票行情：委托 [StockDataManager]（多源容错策略实现）。
      *

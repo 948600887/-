@@ -248,7 +248,7 @@ internal fun AssetSymbolField(
         placeholder = {
             when (selectedType) {
                 AssetType.CRYPTO -> Text("例如：BTC/USDT")
-                else -> Text("输入代码自动识别：600519/510050/007467...")
+                else -> Text("输入代码自动识别：600519/510050/007467/SPY")
             }
         },
         modifier = Modifier

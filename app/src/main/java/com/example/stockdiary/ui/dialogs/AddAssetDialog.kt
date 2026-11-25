@@ -151,8 +151,8 @@ fun AddAssetDialog(
     /** 表单是否已填过内容：决定是否在关闭时弹「放弃填写」确认（#8） */
     fun isFormDirty(): Boolean =
         name.isNotBlank() || symbol.isNotBlank() || account.isNotBlank() ||
-            balance.isNotBlank() || notes.isNotBlank() || interestRate.isNotBlank() ||
-            dueDate != null
+            balance.isNotBlank() || purchasePrice.isNotBlank() || notes.isNotBlank() ||
+            interestRate.isNotBlank() || dueDate != null
 
     /** 关闭请求：非空则先确认，否则直接关（#8） */
     fun requestDismiss() {
@@ -160,9 +160,19 @@ fun AddAssetDialog(
     }
 
     // 自动识别代码类别
+    // 不能再用长度门槛（从前是 >= 4）：美股 ticker 常只有 3 个字母（SPY/QQQ），
+    // 被门槛挡掉后既不识别为美股、也不会自动查行情，用户只能手填名称+价格。
     val detectedCategory by remember {
         derivedStateOf {
-            if (symbol.length >= 4) StockCodeManager.classifyCode(symbol) else null
+            if (symbol.isNotBlank()) StockCodeManager.classifyCode(symbol) else null
+        }
+    }
+
+    // 识别出美股时把币种默认切到 USD（仅在用户没手动改过币种时）。
+    // 不切的话，美元报价会被按人民币计价，市值差一个汇率倍数。
+    LaunchedEffect(detectedCategory) {
+        if (!currencyTouched && detectedCategory == CodeCategory.US_STOCK) {
+            currency = "USD"
         }
     }
 
@@ -282,7 +292,7 @@ fun AddAssetDialog(
         // 尊重用户在类型 chip 上的显式选择（#21）
         if (!userPickedType) {
             when (cat) {
-                CodeCategory.STOCK -> selectedType = AssetType.STOCK
+                CodeCategory.STOCK, CodeCategory.US_STOCK -> selectedType = AssetType.STOCK
                 CodeCategory.ETF, CodeCategory.LOF, CodeCategory.EXCHANGE_FUND, CodeCategory.OTC_FUND -> selectedType = AssetType.FUND
                 else -> {}
             }
@@ -291,7 +301,8 @@ fun AddAssetDialog(
         isLoading = true
         try {
             when (cat) {
-                CodeCategory.STOCK, CodeCategory.ETF, CodeCategory.LOF, CodeCategory.EXCHANGE_FUND -> {
+                CodeCategory.STOCK, CodeCategory.US_STOCK,
+                CodeCategory.ETF, CodeCategory.LOF, CodeCategory.EXCHANGE_FUND -> {
                     // 股票/场内基金 → 走行情门面（多源容错 + 60s TTL + 单飞）
                     if (!tryStockAPI(quotes.formatStockCode(symbol))) {
                         // 门面取价失败，尝试天天基金（可能是被误判的场外基金）
@@ -359,7 +370,17 @@ fun AddAssetDialog(
                 else -> symbol
             }
             val exists = existingAssets.any {
-                it.symbol?.equals(normalized, ignoreCase = true) == true &&
+                // 存量行的 symbol 可能是历史形态（`spy` / `SPY` / `600519`），
+                // 这里按它自己的类型再归一一次，否则新输入的 `usSPY` 会漏判重复，
+                // 保存后同一持仓变成两行。
+                val existingSymbol = when (it.type) {
+                    AssetType.STOCK, AssetType.FUND ->
+                        StockCodeManager.normalizeSymbol(it.symbol.orEmpty())
+                    AssetType.CRYPTO ->
+                        it.symbol.orEmpty().uppercase().filter { c -> c.isLetterOrDigit() }
+                    else -> it.symbol.orEmpty()
+                }
+                existingSymbol.equals(normalized, ignoreCase = true) &&
                     it.account.equals(account.trim(), ignoreCase = true) &&
                     it.type == selectedType
             }

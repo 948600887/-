@@ -67,7 +67,7 @@ internal fun isSymbolRequired(type: AssetType): Boolean =
  * - 选了「虚拟货币」却填了可识别的股票/基金代码（如 600519 / 510050）→ 矛盾；
  * - 选了「证券(STOCK)」却填了基金号段代码 → 不拦，由 [buildAssetFromInput] 校正为 FUND
  *   （「证券」chip 本就统涵盖股票与基金）；
- * - 代码无法识别（UNKNOWN，如纯字母的 BTCUSDT）→ 不拦，交由同步链路判断。
+ * - 代码无法识别（UNKNOWN，如超过 5 位字母的 BTCUSDT）→ 不拦，交由同步链路判断。
  */
 private fun typeSymbolMismatch(type: AssetType, symbol: String): FieldError? {
     if (!isSymbolRequired(type)) return null
@@ -76,7 +76,12 @@ private fun typeSymbolMismatch(type: AssetType, symbol: String): FieldError? {
     return when {
         type == AssetType.FUND && cat == StockCodeManager.CodeCategory.STOCK ->
             FieldError("代码", "该代码识别为股票，与「基金」类型不符，请确认类型或代码")
-        type == AssetType.CRYPTO && cat != StockCodeManager.CodeCategory.UNKNOWN ->
+        type == AssetType.FUND && cat == StockCodeManager.CodeCategory.US_STOCK ->
+            FieldError("代码", "该代码识别为美股，与「基金」类型不符，请确认类型或代码")
+        // 虚拟货币侧刻意放过美股分类：`BTC` / `ETH` 这类纯字母既是合法 ticker 形态，
+        // 也是用户常填的加密货币代码。真错了由同步链路按取价失败暴露，不该在这里拦。
+        type == AssetType.CRYPTO && cat != StockCodeManager.CodeCategory.UNKNOWN &&
+            cat != StockCodeManager.CodeCategory.US_STOCK ->
             FieldError("代码", "该代码识别为${cat.label}，与「虚拟货币」类型不符，请确认")
         else -> null
     }

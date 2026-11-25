@@ -47,6 +47,12 @@ class BuildAssetFromInputTest {
     }
 
     @Test
+    fun 美股代码会归一成us前缀大写形态() {
+        val asset = build(AssetType.STOCK, symbol = "spy")
+        assertEquals("usSPY", asset.symbol)
+    }
+
+    @Test
     fun 基金代码会被规范化() {
         val asset = build(AssetType.FUND, symbol = "515080")
         assertEquals("sh515080", asset.symbol)

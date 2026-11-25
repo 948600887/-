@@ -517,6 +517,9 @@ class StockDataManager(
                     TAG
                 )
                 recordSourceSkip(apiName, roundId, "停牌/退市整理期无有效报价")
+                // 探测槽释放：源已经明确作答（只是这只票停牌），不是源故障。
+                // 不释放的话半开探测槽要等 PROBE_TIMEOUT_MS 过期，期间整源被当成不可用。
+                breakerFor(apiName).onDeterministicAnswer()
                 continue
             }
 
@@ -533,6 +536,8 @@ class StockDataManager(
                     ),
                     TAG
                 )
+                // 同停牌分支：确定性应答释放半开探测槽，但不清 CLOSED 下的失败计数。
+                breakerFor(apiName).onDeterministicAnswer()
                 continue
             }
 

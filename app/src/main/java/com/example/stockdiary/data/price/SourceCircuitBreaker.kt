@@ -49,7 +49,8 @@ private data class SourceGateState(
  * - 冷却结束进 [SourcePhase.HALF_OPEN]，只放行一个探测：成功→闭路，失败→立即重开冷却。
  *
  * 注意：只有**源级**失败才喂 [onFailure]；符号级确定性失败（代码不在此源支持范围）与
- * 停牌（QuoteSuspendedException）由调用方在调本类之前就分流掉，不计入。
+ * 停牌（QuoteSuspendedException）由调用方在调本类之前就分流——不计失败，但要调
+ * [onDeterministicAnswer] 释放可能占着的半开探测槽（源已作答，说明它是活的）。
  */
 internal class SourceCircuitBreaker {
 
@@ -89,7 +90,7 @@ internal class SourceCircuitBreaker {
     fun isUnavailable(): Boolean = state.get().phase != SourcePhase.CLOSED
 
     /**
-     * 记录一次**源级**成功（拿到有效价格，或探测拿到确定性应答）。
+     * 记录一次**源级**成功（拿到有效价格）。
      *
      * - HALF_OPEN（探测成功）→ CAS 回 CLOSED，计数全清；
      * - 其它相位 → 仅把连续失败计数清零（沿用旧语义：成功即复位）。
@@ -107,6 +108,28 @@ internal class SourceCircuitBreaker {
                 SourcePhase.OPEN, SourcePhase.CLOSED -> {
                     if (state.compareAndSet(s, s.copy(failures = 0))) return
                 }
+            }
+        }
+    }
+
+    /**
+     * 记录一次**确定性应答**：源正常作答了，只是这个标的本身没有可用结果
+     * （停牌/退市整理期、代码不在此源覆盖范围）。
+     *
+     * 与 [onSuccess] 的区别：**不碰 CLOSED 下的连续失败计数**。符号级问题不能替源级故障
+     * 洗白，否则一个长期夹着零星停牌/不支持代码的源永远攒不满 [FAIL_THRESHOLD]。
+     *
+     * 唯一的副作用是**释放半开探测槽**：探测已经拿到明确答案，说明源是活的，立即闭路。
+     * 不释放的话这个槽要等 [PROBE_TIMEOUT_MS] 才自愈，期间整源被误判为不可用。
+     * 非 HALF_OPEN 相位下调用是纯 no-op。
+     */
+    fun onDeterministicAnswer() {
+        while (true) {
+            val s = state.get()
+            if (s.phase != SourcePhase.HALF_OPEN) return
+            if (state.compareAndSet(s, SourceGateState(SourcePhase.CLOSED, 0L, 0L, 0))) {
+                AppLogger.i("数据源探测获得确定性应答（标的级跳过），熔断解除", "SourceBreaker")
+                return
             }
         }
     }

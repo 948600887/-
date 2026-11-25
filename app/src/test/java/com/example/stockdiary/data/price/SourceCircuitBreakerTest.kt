@@ -132,6 +132,35 @@ class SourceCircuitBreakerTest {
     }
 
     @Test
+    fun `探测获得确定性应答_立即释放探测槽并闭路`() {
+        tripOpen()
+        assertTrue("冷却结束应放行探测", breaker.tryAcquireProbe(afterCooldown))
+        assertEquals(SourcePhase.HALF_OPEN, breaker.phaseForTesting())
+
+        // 停牌 / 代码不在此源覆盖范围：源已明确作答，不是源级故障
+        breaker.onDeterministicAnswer()
+
+        assertEquals("确定性应答应闭路", SourcePhase.CLOSED, breaker.phaseForTesting())
+        assertEquals(0L, breaker.blockedUntilForTesting())
+        // 不必等 PROBE_TIMEOUT 自愈：立刻放行，且不是「只放行一个探测」
+        assertTrue(breaker.tryAcquireProbe(afterCooldown + 1))
+        assertTrue(breaker.tryAcquireProbe(afterCooldown + 2))
+        assertFalse(breaker.isUnavailable())
+    }
+
+    @Test
+    fun `CLOSED 下确定性应答不清连续失败计数`() {
+        repeat(3) { breaker.onFailure(base) }
+        assertEquals(3, breaker.failuresForTesting())
+
+        breaker.onDeterministicAnswer()
+
+        assertEquals(SourcePhase.CLOSED, breaker.phaseForTesting())
+        // 符号级跳过不能替源级故障洗白，否则长期夹着零星停牌/不支持代码的源永远熔不了
+        assertEquals("确定性应答不应清零源级失败计数", 3, breaker.failuresForTesting())
+    }
+
+    @Test
     fun `并发 onFailure 只熔禁一次`() {
         val threads = 8
         val perThread = 5 // 共 40 次，远超阈值

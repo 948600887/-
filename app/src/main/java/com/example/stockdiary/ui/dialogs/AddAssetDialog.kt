@@ -66,9 +66,12 @@ fun AddAssetDialog(
 ) {
     // 行情/基金查询收口层（审计 H1：UI 不再直接调 network 层）
     val quotes = LocalAppContainer.current.assetQuoteRepository
-    // 账户默认值：上次录入用过的账户（SharedPreferences 单键，不参与任何金额口径）
+    // 账户默认值：上次录入**同类型**用过的账户（按 AssetType 分键，不参与任何金额口径）。
+    // 弹窗初始类型恒为 STOCK，后续自动识别/手动切换类型时由 applyAccountForType 同步刷新。
     val prefs = LocalAppContainer.current.dashboardPreferencesManager
-    val lastUsedAccount = remember { prefs.loadLastAssetAccount() }
+    var lastUsedAccount by remember {
+        mutableStateOf(prefs.loadLastAssetAccount(AssetType.STOCK))
+    }
 
     var selectedType by remember { mutableStateOf(AssetType.STOCK) }
     var name by remember { mutableStateOf("") }
@@ -93,6 +96,22 @@ fun AddAssetDialog(
     var userPickedType by remember { mutableStateOf(false) }
     // 用户是否手动改过币种：切类型时只在「没手动改过」时给币种默认值，否则保留用户选择（#14）。
     var currencyTouched by remember { mutableStateOf(false) }
+    // 用户是否手动改过账户：与 currencyTouched 同一范式。切类型时只替换「未被手动编辑」的
+    // 预填账户，用户自己敲进去的账户绝不能被类型变化冲掉。
+    var accountTouched by remember { mutableStateOf(false) }
+
+    /**
+     * 切到 [type] 后同步账户输入框与「脏表单」比较基准。
+     *
+     * 基准始终取当前类型的记忆账户：若类型切了但账户未手动改过，账户与基准一起换成新值，
+     * 不会因为「预填值变了」就误判用户填过内容、误弹放弃确认。
+     */
+    fun applyAccountForType(type: AssetType) {
+        val remembered = prefs.loadLastAssetAccount(type)
+        lastUsedAccount = remembered
+        if (!accountTouched) account = remembered
+    }
+
     // 行情自动回填标记：记录最近一次行情填进 name/purchasePrice 的值。
     // 代码变化时只清「仍等于自动填值、用户没手动改过」的那一项，保留用户手填/手改的（#1/#10）。
     var autoFilledName by remember { mutableStateOf<String?>(null) }
@@ -173,7 +192,8 @@ fun AddAssetDialog(
     /** 表单是否已填过内容：决定是否在关闭时弹「放弃填写」确认（#8） */
     fun isFormDirty(): Boolean =
         name.isNotBlank() || symbol.isNotBlank() ||
-            // 账户是上次值的预填，不算“用户填过”；只有改动过才算脏
+            // 账户是当前类型上次值的预填，不算“用户填过”；只有改动过才算脏。
+            // lastUsedAccount 随类型切换同步刷新（见 applyAccountForType），比较基准不会错位。
             (account.isNotBlank() && account.trim() != lastUsedAccount) ||
             balance.isNotBlank() || purchasePrice.isNotBlank() || notes.isNotBlank() ||
             interestRate.isNotBlank() || dueDate != null
@@ -315,10 +335,15 @@ fun AddAssetDialog(
         // 自动设置资产类型：仅当用户没手动选过类型时才根据代码自动识别，
         // 尊重用户在类型 chip 上的显式选择（#21）
         if (!userPickedType) {
-            when (cat) {
-                CodeCategory.STOCK, CodeCategory.US_STOCK -> selectedType = AssetType.STOCK
-                CodeCategory.ETF, CodeCategory.LOF, CodeCategory.EXCHANGE_FUND, CodeCategory.OTC_FUND -> selectedType = AssetType.FUND
-                else -> {}
+            val detectedType = when (cat) {
+                CodeCategory.STOCK, CodeCategory.US_STOCK -> AssetType.STOCK
+                CodeCategory.ETF, CodeCategory.LOF, CodeCategory.EXCHANGE_FUND, CodeCategory.OTC_FUND -> AssetType.FUND
+                else -> null
+            }
+            if (detectedType != null && detectedType != selectedType) {
+                selectedType = detectedType
+                // 代码自动改类型时同样按新类型换预填账户，且不动用户手填的账户
+                applyAccountForType(detectedType)
             }
         }
 
@@ -457,6 +482,8 @@ fun AddAssetDialog(
                             selectedType = type
                             // 用户手动选过类型：后续代码自动识别不再覆盖（#21）
                             userPickedType = true
+                            // 按新类型换预填账户（用户手动改过的账户保留）
+                            applyAccountForType(type)
                             // 切类型时按类型给币种一个合理默认——但只在用户没手动改过币种时
                             // 才覆盖，否则用户精心选好的 USD 点一下别的类型就被打回 CNY（#14）
                             if (!currencyTouched) currency = defaultCurrencyForType(type)
@@ -573,7 +600,11 @@ fun AddAssetDialog(
 
                     AssetAccountField(
                         account = account,
-                        onAccountChange = { account = it; markTouched("account") },
+                        onAccountChange = {
+                            account = it
+                            accountTouched = true
+                            markTouched("account")
+                        },
                         expanded = accountExpanded,
                         onExpandedChange = { accountExpanded = it },
                         filteredAccounts = filteredAccounts,
@@ -754,8 +785,10 @@ fun AddAssetDialog(
                             saveError = e.message ?: "资产数据不合法"
                             return@AssetFormActions
                         }
-                        // 记住本次账户，下次打开预填。用构造后的 asset.account（已 trim）
-                        prefs.saveLastAssetAccount(asset.account)
+                        // 记住本次账户，下次打开**同类**表单时预填。用构造后的值：
+                        // asset.type 即 buildAssetFromInput 算出的 effectiveType（STOCK + 基金代码
+                        // 会校正为 FUND），asset.account 已 trim；避免按 STOCK 读、按 FUND 存错位。
+                        prefs.saveLastAssetAccount(asset.type, asset.account)
                         onConfirm(asset)
                     },
                     isSaving = isSaving,

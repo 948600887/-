@@ -6,6 +6,7 @@ import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.dividend.dividendInputFingerprint
 import com.example.stockdiary.data.dividend.recordsDigest
 import com.example.stockdiary.database.Asset
+import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -148,13 +149,22 @@ class DashboardPreferencesManager(context: Context) {
         private const val KEY_DEFAULT_PERIOD = "default_period"
         private const val KEY_MONTHLY_EXPENSE = "monthly_expense"
         /**
-         * 「添加资产」上次使用的账户。
+         * 「添加资产」上次使用的账户（旧版全局单键，保留仅用于老用户回落）。
          *
          * 只用于录入时预填，不参与任何金额口径；单独存一个键而不是塞进
          * [DashboardPreferences]，避免为一个表单默认值给偏好 data class 加字段、
          * 连带改它的加载/保存与测试。
+         *
+         * 旧版所有资产类型共用一个键：上次以币安账户存了加密货币，下次新增基金/股票
+         * 仍预填币安，用户没留意就直接存成币安账户。现在按 [AssetType] 分键存储，
+         * 本键只在对应类型的新键为空时作为兼容回落读取，不再写入。
          */
         private const val KEY_LAST_ASSET_ACCOUNT = "last_asset_account"
+
+        /** 按资产类型隔离的账户记忆键，例如 `last_asset_account_CRYPTO`。 */
+        private fun lastAssetAccountKey(type: AssetType): String =
+            "${KEY_LAST_ASSET_ACCOUNT}_${type.name}"
+
         private const val KEY_ANNUAL_DIVIDEND_CACHE = "annual_dividend_cache"
         /** 分红缓存的新存储：SharedPreferences 没有 putDouble，旧实现用 Float 会丢精度（约 1 分） */
         private const val KEY_ANNUAL_DIVIDEND_CACHE_V2 = "annual_dividend_cache_v2"
@@ -191,16 +201,26 @@ class DashboardPreferencesManager(context: Context) {
     }
     
     /**
-     * 上次「添加资产」用的账户；没有记录时返回空串。
-     * 只做录入预填，读写都不走 [preferences] 流，避免为一个表单默认值触发全页面重组。
+     * 上次添加「[type]」用的账户；没有记录时返回空串。
+     *
+     * 按类型分键，CRYPTO 记下的币安不会再预填到 STOCK / FUND 表单（反复出现多个
+     * 「币安」账户头的根因之一）。只做录入预填，读写都不走 [preferences] 流，
+     * 避免为一个表单默认值触发全页面重组。
+     *
+     * 兼容老用户：新键为空时回落旧 [KEY_LAST_ASSET_ACCOUNT] 一次（只读，不迁移、
+     * 不清键）。写入永远只落新键，所以一旦该类型存过账户，旧值就不会再被读到，
+     * 不存在旧值反向覆盖新值的问题。
      */
-    fun loadLastAssetAccount(): String =
-        prefs.getString(KEY_LAST_ASSET_ACCOUNT, "").orEmpty()
+    fun loadLastAssetAccount(type: AssetType): String {
+        val perType = prefs.getString(lastAssetAccountKey(type), "").orEmpty()
+        return perType.ifEmpty { prefs.getString(KEY_LAST_ASSET_ACCOUNT, "").orEmpty() }
+    }
 
-    fun saveLastAssetAccount(account: String) {
+    /** 记住 [type] 的录入账户；空白账户沿用原行为不写，避免预填出一格空名字。 */
+    fun saveLastAssetAccount(type: AssetType, account: String) {
         val trimmed = account.trim()
         if (trimmed.isEmpty()) return
-        prefs.edit().putString(KEY_LAST_ASSET_ACCOUNT, trimmed).apply()
+        prefs.edit().putString(lastAssetAccountKey(type), trimmed).apply()
     }
 
     fun loadPreferences(): DashboardPreferences {

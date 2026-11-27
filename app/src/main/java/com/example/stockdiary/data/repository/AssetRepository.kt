@@ -489,6 +489,66 @@ class AssetRepository private constructor(
     }
 
     /**
+     * 一次性修复被旧版误写成场外形态的可转债：`fund_127110` → `sz127110`、FUND → STOCK。
+     *
+     * 与 [repairOtcSymbolForms] 用同一个 SharedPreferences 文件，但**另设守卫键**：
+     * 老用户的场外形态修复早已跑过，若复用旧键这次的可转债修复就永远不会执行。
+     * 纯函数 [computeConvertibleBondSymbolRepairs] 自带证据与碰撞保护，幂等且不覆盖用户数据。
+     *
+     * @return 改了几条、跳了几条、是否因守卫而跳过
+     */
+    suspend fun repairConvertibleBondSymbolForms(): OtcRepairSummary {
+        val prefs = context.getSharedPreferences(REPAIR_PREFS, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_CB_SYMBOL_REPAIR_DONE, false)) {
+            AppLogger.d("可转债 symbol 形态修复已执行过，跳过", "AssetRepository")
+            return OtcRepairSummary(updated = 0, skipped = 0, alreadyDone = true)
+        }
+
+        val assets = assetDao.getAssetsByTypes(listOf(AssetType.FUND, AssetType.STOCK))
+        val plan = computeConvertibleBondSymbolRepairs(assets)
+
+        if (plan.updates.isEmpty()) {
+            AppLogger.i("可转债 symbol 形态修复：无需修复", "AssetRepository")
+            prefs.edit().putBoolean(KEY_CB_SYMBOL_REPAIR_DONE, true).apply()
+            return OtcRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
+        }
+
+        val byId = assets.associateBy { it.id }
+        val db = StockDatabase.getInstance(context)
+        try {
+            db.withTransaction {
+                for ((id, fix) in plan.updates) {
+                    val asset = byId[id] ?: continue
+                    val oldSymbol = asset.symbol ?: continue
+                    assetDao.updateAsset(asset.copy(symbol = fix.symbol, type = fix.type))
+                    // 分红与交易流水按 symbol 关联，必须跟着改名，否则整段失联
+                    db.dividendDao().renameSymbolMerging(oldSymbol, fix.symbol)
+                    db.transactionDao().renameSymbol(oldSymbol, fix.symbol)
+                }
+            }
+            plan.skipped.forEach { id ->
+                AppLogger.w(
+                    "可转债 symbol 形态修复跳过（规范形态已存在，不覆盖）：${byId[id]?.symbol}",
+                    "AssetRepository"
+                )
+            }
+            AppLogger.i(
+                "可转债 symbol 形态修复完成：改 ${plan.updates.size} 条，跳过 ${plan.skipped.size} 条",
+                "AssetRepository"
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.e("可转债 symbol 形态修复失败: ${e.message}", e, "AssetRepository")
+            // 失败不标记已完成：下次启动可重试
+            return OtcRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
+        }
+
+        prefs.edit().putBoolean(KEY_CB_SYMBOL_REPAIR_DONE, true).apply()
+        return OtcRepairSummary(updated = plan.updates.size, skipped = plan.skipped.size, alreadyDone = false)
+    }
+
+    /**
      * 一次性修复「历史库里形态不规范的老三板（退市股）symbol」：
      * 把 `sh400030` / 裸 `400030` 统一归一成 `bj400xxx`。
      *
@@ -994,6 +1054,12 @@ class AssetRepository private constructor(
 
         /** 标记「场外基金 symbol 形态归一」已执行过的 key，保证每个安装只跑一次 */
         private const val KEY_OTC_SYMBOL_REPAIR_DONE = "otc_symbol_form_repair_done"
+
+        /**
+         * 标记「被误写成场外形态的可转债修复」已执行过的 key。
+         * 刻意与旧 key 分开：老用户早已跑过场外修复，复用旧键会永远跳过这次修复。
+         */
+        private const val KEY_CB_SYMBOL_REPAIR_DONE = "convertible_bond_symbol_repair_done"
 
         /** 标记「老三板 symbol 形态归一」已执行过的 key，保证每个安装只跑一次 */
         private const val KEY_DELISTED_SYMBOL_REPAIR_DONE = "delisted_symbol_repair_done"

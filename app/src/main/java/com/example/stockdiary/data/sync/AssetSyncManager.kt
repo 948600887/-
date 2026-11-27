@@ -481,26 +481,48 @@ object AssetSyncManager {
     internal fun activeManualSyncJobForTesting(): Job? = manualSyncJobs.firstOrNull()
 
     /**
+     * FUND 类型资产的取价源。抽成纯函数，便于无网络单测把「存量 sz127110 走股票源」
+     * 与「fund_110022 走净值源」两条钉死，也让批量预取与逐标的取价共用同一口径。
+     */
+    internal enum class FundPriceSource { STOCK_QUOTE, FUND_NAV }
+
+    /**
+     * 按 symbol 形态决定 FUND 资产走股票行情还是天天基金净值。
+     *
+     * `fund_` 前缀在 [StockCodeManager.classifyCode] 里最高优先级，必然落到 FUND_NAV；
+     * 带 sh/sz 前缀的可转债落到 STOCK_QUOTE（新浪认 sz127110），与 ETF/LOF/场内基金同源。
+     * 这里**不**做「净值取不到就回退股票源」的运行时猜源，避免把真场外基金的失败
+     * 悄悄换成另一个源的脏价格。
+     */
+    internal fun priceSourceForFundSymbol(symbol: String?): FundPriceSource {
+        if (symbol.isNullOrBlank()) return FundPriceSource.FUND_NAV
+        return when (StockCodeManager.classifyCode(symbol)) {
+            StockCodeManager.CodeCategory.ETF,
+            StockCodeManager.CodeCategory.LOF,
+            StockCodeManager.CodeCategory.EXCHANGE_FUND,
+            StockCodeManager.CodeCategory.CONVERTIBLE_BOND -> FundPriceSource.STOCK_QUOTE
+            else -> FundPriceSource.FUND_NAV
+        }
+    }
+
+    /**
      * 该资产是否走 STOCK/场内基金行情批量取价路径，返回用于批量取价的代码；
      * 不在此列（场外基金走 FundAPI、加密走币安、退市无源）返回 null。
      *
-     * 口径必须与 [syncSingleAsset] 完全一致：场内基金 = 非 `fund_` 前缀 +
-     * ETF/LOF/场内基金类别（与其中「`isExchangeTraded`」判断同源），
-     * 这样批量回填的代码与逐标的取价用的代码一一对应，命中 `batchResult` 短路时不会张冠李戴。
+     * 口径必须与 [syncSingleAsset] 完全一致：走股票行情的 FUND 资产（含带市场前缀的
+     * 可转债）由 [priceSourceForFundSymbol] 统一定，这样批量回填的代码与逐标的取价
+     * 用的代码一一对应，命中 `batchResult` 短路时不会张冠李戴。
      */
     private fun batchStockCode(asset: Asset): String? {
         val symbol = asset.symbol ?: return null
         return when (asset.type) {
             AssetType.STOCK -> if (StockCodeManager.isDelistedForSync(symbol)) null else symbol
             AssetType.FUND -> {
-                // fund_ 前缀 = 场外份额，走 FundAPI，不参与股票批量
-                if (symbol.startsWith("fund_", ignoreCase = true)) return null
-                val pureCode = StockCodeManager.extractDigits(symbol)
-                val category = StockCodeManager.classifyCode(pureCode)
-                val isExchangeTraded = category == StockCodeManager.CodeCategory.ETF ||
-                    category == StockCodeManager.CodeCategory.LOF ||
-                    category == StockCodeManager.CodeCategory.EXCHANGE_FUND
-                if (isExchangeTraded && !StockCodeManager.isDelistedForSync(symbol)) symbol else null
+                // 传原始 symbol：可转债要带 sz/sh 前缀去新浪批量，不能剥成纯数字
+                // （纯数字 127110 按旧规则是场外号段，会被判成 fund_ 形态）。
+                if (priceSourceForFundSymbol(symbol) == FundPriceSource.STOCK_QUOTE &&
+                    !StockCodeManager.isDelistedForSync(symbol)
+                ) symbol else null
             }
             else -> null
         }
@@ -668,9 +690,11 @@ object AssetSyncManager {
             val batchStockCodes = orderedAssets.mapNotNull { batchStockCode(it) }
                 .filter {
                     // 美股也走新浪批量：SinaStockAPI 会在请求前转成 gb_ 形态。
+                    // 带市场前缀的可转债同样走新浪批量，不能在这里被滤掉。
                     val category = StockCodeManager.classifyCode(it)
                     category == StockCodeManager.CodeCategory.STOCK ||
-                        category == StockCodeManager.CodeCategory.US_STOCK
+                        category == StockCodeManager.CodeCategory.US_STOCK ||
+                        category == StockCodeManager.CodeCategory.CONVERTIBLE_BOND
                 }
                 .distinct()
             val stockManager = StockDataManager.getInstance(context)
@@ -1079,22 +1103,15 @@ object AssetSyncManager {
                         stats.recordFailure(SyncErrorType.DATA)
                         return
                     }
-                    // ETF/LOF/场内基金用股票API获取价格，场外基金用基金API
+                    // 取价源只由 symbol 形态决定（[priceSourceForFundSymbol]）：
+                    // ETF/LOF/场内基金，以及带 sh/sz 前缀的可转债走股票行情；
+                    // fund_ 前缀（含 fund_163415 这类 LOF 的场外份额）与纯数字场外号段走净值。
+                    // 存量 sz127110 的 type 已是 FUND，靠这里纳入股票源，不需要用户改类型。
                     val pureCode = StockCodeManager.extractDigits(fundCode)
-                    val category = StockCodeManager.classifyCode(pureCode)
+                    val useStockQuote = priceSourceForFundSymbol(symbol) ==
+                        FundPriceSource.STOCK_QUOTE
 
-                    // fund_ 前缀是「场外份额」的**显式标记**，优先级高于代码前缀。
-                    // 基金E账户导入的 fund_163415 就是 LOF 的场外份额：
-                    // 按代码前缀判会认为是场内、去调股票 API 拿场内价，
-                    // 而场外申赎是按净值成交的，用场内价会有折溢价误差
-                    val isOffExchange = symbol.startsWith("fund_", ignoreCase = true)
-                    val isExchangeTraded = !isOffExchange && (
-                        category == StockCodeManager.CodeCategory.ETF ||
-                            category == StockCodeManager.CodeCategory.LOF ||
-                            category == StockCodeManager.CodeCategory.EXCHANGE_FUND
-                        )
-
-                    if (isExchangeTraded) {
+                    if (useStockQuote) {
                         // 场内交易基金：与股票同源走行情门面（多源容错 + 60s TTL + 单飞）。
                         // 批量预取的现成价优先（batchResult 非 null 时门面内直接短路），
                         // 网络可用性与偏好数据源也复用同步起点一次性算好的值，不再逐标的重复读。

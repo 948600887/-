@@ -1,6 +1,7 @@
 package com.example.stockdiary.data.repository
 
 import com.example.stockdiary.database.Asset
+import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.utils.StockCodeManager
 
 /**
@@ -42,6 +43,10 @@ fun computeOtcSymbolRepairs(assets: List<Asset>): OtcSymbolRepairPlan {
 
     for (asset in assets) {
         val symbol = asset.symbol ?: continue
+        // 带 sh/sz 前缀的可转债与场外号段在数学上重叠（127110 / 110059），
+        // 但它是场内品种：绝不能被改写成 fund_ 形态，否则又走回天天基金查无此码。
+        // 纯数字转债权段不带市场前缀，仍按旧号段规则归一场外（39564cbd 的三个真基金）。
+        if (StockCodeManager.isConvertibleBond(symbol)) continue
         // 已经是规范（或显式标记）形态的不用动
         if (StockCodeManager.hasFundPrefix(symbol)) continue
         val pure = StockCodeManager.extractDigits(symbol)
@@ -83,3 +88,69 @@ data class OtcRepairSummary(
     val skipped: Int,
     val alreadyDone: Boolean
 )
+
+/** 沪市可转债权段；其余转债权段（123/127/128）在深市。 */
+private val SH_CONVERTIBLE_BOND_PREFIXES = setOf("110", "111", "113", "118")
+private val SZ_CONVERTIBLE_BOND_PREFIXES = setOf("123", "127", "128")
+
+/**
+ * 一条被误写成场外形态的可转债要改回的值。
+ *
+ * @param symbol 带市场前缀的规范形态（`sz127110` / `sh110059`）
+ * @param type 场内品种按股票口径同步与分红
+ */
+data class ConvertibleBondSymbolFix(val symbol: String, val type: AssetType)
+
+/**
+ * [computeConvertibleBondSymbolRepairs] 的产出。
+ *
+ * @param updates 需要改 symbol + type 的资产 id → 修正值
+ * @param skipped 因规范形态已被另一条资产占用而跳过的 id（不覆盖、不丢数据）
+ */
+data class ConvertibleBondSymbolRepairPlan(
+    val updates: Map<Long, ConvertibleBondSymbolFix>,
+    val skipped: List<Long>
+)
+
+/**
+ * 一次性修复被旧版 OtcSymbolRepair / normalizeSymbol 误写成 `fund_` 的可转债。
+ *
+ * ## 为什么需要证据才动手
+ *
+ * 可转债权段与真场外基金号段在数学上重叠：`fund_110022` 是易方达消费（真基金），
+ * `fund_110059` 是浦发转债（被污染）。纯数字无法区分，因此：
+ * - 123/127/128 段没有已知真场外基金，凡是 `fund_` 形态就判为污染；
+ * - 110/111/113/118 段还要求资产名称含「转债」，避免把 110022 这类真基金改成股票。
+ *
+ * 这不是运行时猜源，只是修历史落库形态；修完以后 source 仍只由 symbol 前缀决定。
+ *
+ * ## 碰撞与幂等
+ *
+ * 若目标市场前缀形态已被另一条资产占用则整体跳过（不覆盖、不合并）；已修过的库
+ * 再跑一遍 [updates] 为空。
+ */
+fun computeConvertibleBondSymbolRepairs(assets: List<Asset>): ConvertibleBondSymbolRepairPlan {
+    val existingSymbols = assets.mapNotNull { it.symbol }.toSet()
+    val updates = linkedMapOf<Long, ConvertibleBondSymbolFix>()
+    val skipped = mutableListOf<Long>()
+
+    for (asset in assets) {
+        val symbol = asset.symbol ?: continue
+        if (!StockCodeManager.hasFundPrefix(symbol)) continue
+        val digits = StockCodeManager.extractDigits(symbol)
+        if (!StockCodeManager.isConvertibleBondCode(digits)) continue
+        val inShenzhen = digits.take(3) in SZ_CONVERTIBLE_BOND_PREFIXES
+        if (!inShenzhen && digits.take(3) !in SH_CONVERTIBLE_BOND_PREFIXES) continue
+        // 沪市号段与真基金重叠：没有「转债」名称证据就不动，宁可留着也不改坏用户数据
+        if (!inShenzhen && !asset.name.contains("转债")) continue
+
+        val canonical = (if (inShenzhen) "sz" else "sh") + digits
+        if (canonical == symbol) continue
+        if (existingSymbols.contains(canonical)) {
+            skipped.add(asset.id)
+            continue
+        }
+        updates[asset.id] = ConvertibleBondSymbolFix(canonical, AssetType.STOCK)
+    }
+    return ConvertibleBondSymbolRepairPlan(updates = updates, skipped = skipped)
+}

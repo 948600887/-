@@ -70,4 +70,89 @@ class OtcSymbolRepairTest {
         val plan = computeOtcSymbolRepairs(assets)
         assertEquals(mapOf(1L to "fund_007467"), plan.updates)
     }
+
+    @Test
+    fun 带市场前缀可转债不改写成fund形态() {
+        // 转债权段与场外基金号段数学上重叠，靠 sz/sh 前缀区分：
+        // 这三只如果被改写成 fund_，就又回到天天基金查无此码、价格冻结的老路
+        val assets = listOf(
+            asset(1L, "sz127110", type = AssetType.FUND),
+            asset(2L, "sh110059", type = AssetType.FUND),
+            asset(3L, "sz123456", type = AssetType.FUND),
+            asset(4L, "sz007467", type = AssetType.FUND)
+        )
+        val plan = computeOtcSymbolRepairs(assets)
+        assertEquals(mapOf(4L to "fund_007467"), plan.updates)
+        assertTrue(plan.skipped.isEmpty())
+    }
+
+    @Test
+    fun 纯数字转债权段仍按旧规则归一场外形态() {
+        // 钉死 39564cbd：纯数字 127110 不带市场前缀，必须继续按老口径落成 fund_
+        val plan = computeOtcSymbolRepairs(listOf(asset(1L, "127110", type = AssetType.FUND)))
+        assertEquals(mapOf(1L to "fund_127110"), plan.updates)
+    }
+
+    private fun pollutedBond(id: Long, symbol: String, name: String) = Asset(
+        id = id,
+        name = name,
+        type = AssetType.FUND,
+        symbol = symbol,
+        account = "默认",
+        balance = 1.0
+    )
+
+    @Test
+    fun 被污染的可转债修回市场前缀并校正为股票() {
+        val plan = computeConvertibleBondSymbolRepairs(
+            listOf(
+                pollutedBond(1L, "fund_127110", "广核转债"),
+                pollutedBond(2L, "fund_110059", "浦发转债")
+            )
+        )
+        assertEquals(
+            mapOf(
+                1L to ConvertibleBondSymbolFix("sz127110", AssetType.STOCK),
+                2L to ConvertibleBondSymbolFix("sh110059", AssetType.STOCK)
+            ),
+            plan.updates
+        )
+        assertTrue(plan.skipped.isEmpty())
+    }
+
+    @Test
+    fun 真场外基金110022不被当成污染的可转债() {
+        // 110022（易方达消费）与 110059（浦发转债）同在 110xxx：没有「转债」名称证据
+        // 就绝不能动 fund_110022，否则 39564cbd 的取价修复立刻回归
+        val plan = computeConvertibleBondSymbolRepairs(
+            listOf(
+                pollutedBond(1L, "fund_110022", "易方达消费行业股票"),
+                pollutedBond(2L, "fund_100038", "富国天惠成长混合"),
+                pollutedBond(3L, "fund_121003", "华夏成长混合")
+            )
+        )
+        assertTrue(plan.updates.isEmpty())
+        assertTrue(plan.skipped.isEmpty())
+    }
+
+    @Test
+    fun 规范形态已存在时跳过污染条目_不覆盖() {
+        val plan = computeConvertibleBondSymbolRepairs(
+            listOf(
+                pollutedBond(1L, "fund_127110", "广核转债"),
+                asset(2L, "sz127110", type = AssetType.STOCK)
+            )
+        )
+        assertTrue(plan.updates.isEmpty())
+        assertEquals(listOf(1L), plan.skipped)
+    }
+
+    @Test
+    fun 可转债修复幂等_已修过的库没有改动() {
+        val plan = computeConvertibleBondSymbolRepairs(
+            listOf(asset(1L, "sz127110", type = AssetType.STOCK))
+        )
+        assertTrue(plan.updates.isEmpty())
+        assertTrue(plan.skipped.isEmpty())
+    }
 }

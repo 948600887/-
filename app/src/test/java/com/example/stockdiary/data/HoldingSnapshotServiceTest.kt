@@ -186,6 +186,22 @@ class HoldingSnapshotServiceTest {
     }
 
     @Test
+    fun 带市场前缀的可转债导入后落STOCK并保持sz前缀() = runBlocking {
+        // 广核转债 sz127110：带市场前缀就是场内可转债，不能按 12xxxx 号段落成 fund_
+        coEvery { repo.getAssetsBySymbols(any()) } returns emptyList()
+        val captured = slot<List<Asset>>()
+        coEvery { repo.insertAssets(capture(captured)) } returns Unit
+
+        val preview = service.buildPreview(parsed(holding("sz127110", "广核转债", 10.0)))
+        val result = service.commit(preview, account = "中国结算")
+
+        assertEquals(1, result.inserted)
+        val asset = captured.captured.single()
+        assertEquals("sz127110", asset.symbol)
+        assertEquals(AssetType.STOCK, asset.type)
+    }
+
+    @Test
     fun 场外号段裸码经buildPreview落成fund_前缀且类型为基金() = runBlocking {
         // 锁死历史坑：场外号段裸码（004502）必须经由 normalizeSymbol 落成 fund_004502
         // 且资产类型为 FUND，不能误标成股票、也不能同一只基金两种形态翻倍。

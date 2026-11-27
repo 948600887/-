@@ -59,6 +59,21 @@ class BuildAssetFromInputTest {
     }
 
     @Test
+    fun 带市场前缀的可转债落STOCK且保持sz前缀() {
+        val asset = build(AssetType.STOCK, symbol = "sz127110")
+        assertEquals(AssetType.STOCK, asset.type)
+        assertEquals("sz127110", asset.symbol)
+    }
+
+    @Test
+    fun 纯数字场外基金仍落FUND加fund前缀() {
+        // 39564cbd 钉住的三只真基金不能因为新增可转债类别而回归
+        val asset = build(AssetType.STOCK, symbol = "110022")
+        assertEquals(AssetType.FUND, asset.type)
+        assertEquals("fund_110022", asset.symbol)
+    }
+
+    @Test
     fun 非股票基金类型不规范化代码() {
         // 虚拟货币的代码是 BTC 之类，走 StockCodeManager 会变成空串/错值，因此跳过
         val asset = build(AssetType.CRYPTO, symbol = "BTC")

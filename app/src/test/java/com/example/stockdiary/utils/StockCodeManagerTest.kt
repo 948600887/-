@@ -1,5 +1,6 @@
 package com.example.stockdiary.utils
 
+import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.utils.StockCodeManager.CodeCategory
 import org.junit.Assert.*
 import org.junit.Test
@@ -679,5 +680,99 @@ class StockCodeManagerTest {
     fun `normalizeSymbol returns empty for blank input`() {
         assertEquals("", StockCodeManager.normalizeSymbol(""))
         assertEquals("", StockCodeManager.normalizeSymbol("   "))
+    }
+
+    // ========== 可转债（带市场前缀 vs 纯数字） ==========
+
+    @Test
+    fun `classifyCode 带市场前缀可转债返回 CONVERTIBLE_BOND`() {
+        listOf("sz127110", "sh110059", "sz123456", "sh113537", "sh118034", "sz128456")
+            .forEach {
+                assertEquals(it, CodeCategory.CONVERTIBLE_BOND, StockCodeManager.classifyCode(it))
+            }
+        // 大小写与两端空白也按同一形态识别
+        assertEquals(CodeCategory.CONVERTIBLE_BOND, StockCodeManager.classifyCode(" SZ127110 "))
+    }
+
+    @Test
+    fun `classifyCode 纯数字转债权段仍按旧规则判场外基金`() {
+        // 钉死 39564cbd：纯数字 10/11/12xxxx 必须仍按号段走，绝不因为本次改动回归成转债
+        listOf("127110", "110059", "123456", "110022", "100038", "121003")
+            .forEach {
+                assertEquals(it, CodeCategory.OTC_FUND, StockCodeManager.classifyCode(it))
+            }
+        assertFalse(StockCodeManager.isConvertibleBond("127110"))
+        assertFalse(StockCodeManager.isConvertibleBond("110059"))
+    }
+
+    @Test
+    fun `classifyCode fund_ 前缀优先于转债权段`() {
+        listOf("fund_127110", "fund_110059", "FUND_123456", "fund-110059")
+            .forEach {
+                assertEquals(it, CodeCategory.OTC_FUND, StockCodeManager.classifyCode(it))
+                assertTrue(it, StockCodeManager.isOTCFund(it))
+                assertFalse(it, StockCodeManager.isStock(it))
+            }
+    }
+
+    @Test
+    fun `isConvertibleBond 号段边界`() {
+        listOf("sh110059", "sh111001", "sh113537", "sh118034",
+            "sz123456", "sz127110", "sz128456").forEach {
+            assertTrue(it, StockCodeManager.isConvertibleBond(it))
+            assertTrue(it, StockCodeManager.isConvertibleBondCode(StockCodeManager.extractDigits(it)))
+        }
+        // 刻意不含可交债 120/132，也不把其它场内/场外品种算进来
+        listOf("bj400264", "sh120001", "sz132001", "sz159919", "sh508085",
+            "sz200002", "bj400264", "sh600519", "fund_127110", "usSPY", "127110")
+            .forEach { assertFalse(it, StockCodeManager.isConvertibleBond(it)) }
+        // 号段函数本身只认纯 6 位数字
+        assertFalse(StockCodeManager.isConvertibleBondCode("11005"))
+        assertFalse(StockCodeManager.isConvertibleBondCode("1100597"))
+        assertFalse(StockCodeManager.isConvertibleBondCode("11abcd"))
+    }
+
+    @Test
+    fun `带市场前缀可转债 isOTCFund 为 false 且 isStock 为 true`() {
+        listOf("sz127110", "sh110059", "sz123456").forEach {
+            assertFalse("$it 不是场外基金", StockCodeManager.isOTCFund(it))
+            assertTrue("$it 按股票口径", StockCodeManager.isStock(it))
+        }
+    }
+
+    @Test
+    fun `三个真基金不回归纯数字与 fund_ 两态都判场外`() {
+        listOf("110022", "100038", "121003").forEach { code ->
+            assertEquals(code, CodeCategory.OTC_FUND, StockCodeManager.classifyCode(code))
+            assertTrue(code, StockCodeManager.isOTCFund(code))
+            assertEquals("fund_$code", StockCodeManager.normalizeSymbol(code))
+            assertEquals(CodeCategory.OTC_FUND, StockCodeManager.classifyCode("fund_$code"))
+            assertTrue(StockCodeManager.isOTCFund("fund_$code"))
+            assertFalse(StockCodeManager.isStock("fund_$code"))
+        }
+        // 39564cbd 修的就是这三只取价永久失败，钉住它们的归一落点
+        assertEquals("fund_110022", StockCodeManager.normalizeSymbol("110022"))
+        assertEquals("fund_100038", StockCodeManager.normalizeSymbol("100038"))
+        assertEquals("fund_121003", StockCodeManager.normalizeSymbol("121003"))
+    }
+
+    @Test
+    fun `normalizeSymbol 带市场前缀转债保持 sz_sh 不改 fund_`() {
+        listOf("sz127110", "sh110059", "sz123456", "SZ127110").forEach {
+            val normalized = StockCodeManager.normalizeSymbol(it)
+            assertTrue("$it 归一后仍带市场前缀: $normalized",
+                normalized.startsWith("sz") || normalized.startsWith("sh"))
+            assertEquals(it.lowercase(), normalized)
+            assertFalse(StockCodeManager.hasFundPrefix(normalized))
+        }
+    }
+
+    @Test
+    fun `可转债分类映射为股票类型且有独立标签与颜色`() {
+        assertEquals(AssetType.STOCK, CodeCategory.CONVERTIBLE_BOND.toAssetType())
+        assertEquals("可转债", CodeCategory.CONVERTIBLE_BOND.label)
+        assertNotEquals(CodeCategory.OTC_FUND.color, CodeCategory.CONVERTIBLE_BOND.color)
+        assertNotEquals(CodeCategory.STOCK.color, CodeCategory.CONVERTIBLE_BOND.color)
+        assertNotEquals(CodeCategory.OTC_FUND.colorDark, CodeCategory.CONVERTIBLE_BOND.colorDark)
     }
 }

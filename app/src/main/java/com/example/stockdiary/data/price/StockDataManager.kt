@@ -732,7 +732,13 @@ class StockDataManager(
         roundId: Int
     ): Boolean {
         val hasPlainStock = probedCodes.any { code ->
-            StockCodeManager.classifyCode(code) == StockCodeManager.CodeCategory.STOCK
+            // 可转债（sz/sh 前缀）走新浪批量，同样是新浪理应支持的场内品种，
+            // 整批 0 命中时也要计入源级故障，不能当成「批里只有不支持的基金」
+            when (StockCodeManager.classifyCode(code)) {
+                StockCodeManager.CodeCategory.STOCK,
+                StockCodeManager.CodeCategory.CONVERTIBLE_BOND -> true
+                else -> false
+            }
         }
         if (!hasPlainStock) {
             AppLogger.d(

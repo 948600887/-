@@ -338,6 +338,23 @@ class AssetInputValidationTest {
     }
 
     @Test
+    fun 基金类型填带市场前缀可转债报错_与股票品种矛盾() {
+        // sz127110 是场内可转债：选 FUND 会落成 type=FUND + sz 前缀的畸形资产，
+        // 取价走天天基金查无此码。必须在表单入口拦住
+        val e = errors(type = AssetType.FUND, symbol = "sz127110")
+        assertEquals("代码", e.symbol?.label)
+        assertFalse(e.isValid)
+        assertTrue(e.symbol!!.message!!.contains("可转债"))
+    }
+
+    @Test
+    fun 证券类型填带市场前缀可转债合法() {
+        val e = errors(type = AssetType.STOCK, symbol = "sz127110")
+        assertNull(e.symbol)
+        assertTrue(e.isValid)
+    }
+
+    @Test
     fun 证券类型填基金号段不报错_交由构造校正为FUND() {
         // 手选「证券」却填了基金号段，构造时会校正为 FUND（证券 chip 本就涵盖股票+基金），不在这里拦
         val e = errors(type = AssetType.STOCK, symbol = "007467")

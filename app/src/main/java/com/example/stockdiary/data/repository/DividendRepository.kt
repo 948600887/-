@@ -595,7 +595,9 @@ class DividendRepository private constructor(
     internal suspend fun fetchFromSina(stockCode: String, market: String): List<DividendRecord> =
         sourceFetcher.fetchFromSina(stockCode, market)
 
-    private suspend fun fetchFromFundApi(fundCode: String): List<DividendRecord> =
+    // internal（仅测试可见）：可转债路由回归要断言「真场外基金仍走天天基金」，
+    // 用 spyk 桩住本成员即可，不必构建 DividendSourceFetcher 的网络依赖。
+    internal suspend fun fetchFromFundApi(fundCode: String): List<DividendRecord> =
         sourceFetcher.fetchFromFundApi(fundCode)
 
 // ==========================================================================

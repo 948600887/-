@@ -1,0 +1,82 @@
+package com.example.stockdiary.data
+
+import android.content.Context
+import com.example.stockdiary.data.dividend.DividendRecord
+import com.example.stockdiary.data.repository.DividendRepository
+import io.mockk.coEvery
+import io.mockk.coVerify
+import io.mockk.mockk
+import io.mockk.spyk
+import io.mockk.unmockkAll
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+/**
+ * 可转债分红路由回归（仿 [ReitDividendRoutingTest] 的 spyk 桩法）。
+ *
+ * 带市场前缀的可转债（sz127110）与场外基金号段 12xxxx 数学上重叠：
+ * [com.example.stockdiary.utils.StockCodeManager.isOTCFund] 加了前缀感知之前它命中天天基金，
+ * 查无此码 → 分红静默 0。修复后必须走东财批量 + 新浪股票口径；真场外基金（fund_110022）
+ * 仍走天天基金，FundAPI 无数据也不做运行时猜源回退到股票源。
+ *
+ * 不碰 DB：[DividendRepository.fetchDividendData] 本身不读写 Room。
+ */
+class ConvertibleBondRoutingTest {
+
+    private val context = mockk<Context>(relaxed = true)
+    private val repository = spyk(DividendRepository.getInstance(context))
+
+    @After
+    fun tearDown() = unmockkAll()
+
+    private fun record() = DividendRecord(
+        exDividendDate = "2026-05-20",
+        dividendPerShare = "1.5",
+        announceDate = "2026-05-15",
+        fiscalYear = "2026",
+        paymentDate = "2026-05-22"
+    )
+
+    @Test
+    fun `可转债分红不触发天天基金_走东财批量加新浪`() = runBlocking {
+        coEvery { repository.fetchFromSina("127110", "sz") } returns listOf(record())
+
+        val result = repository.fetchDividendData(
+            "sz127110",
+            mapOf("sz127110" to emptyList())
+        )
+
+        assertEquals(listOf(record()), result)
+        // 东财批量已应答空 → 不逐条重问；随后必须走新浪股票源
+        coVerify(exactly = 1) { repository.fetchFromSina("127110", "sz") }
+        // 核心回归：绝不能拿 127110 去问天天基金
+        coVerify(exactly = 0) { repository.fetchFromFundApi(any()) }
+        coVerify(exactly = 0) { repository.fetchFromFundApiForETF(any()) }
+    }
+
+    @Test
+    fun `真场外基金分红仍走天天基金`() = runBlocking {
+        coEvery { repository.fetchFromFundApi("110022") } returns listOf(record())
+
+        val result = repository.fetchDividendData("fund_110022", null)
+
+        assertEquals(listOf(record()), result)
+        coVerify(exactly = 1) { repository.fetchFromFundApi("110022") }
+        coVerify(exactly = 0) { repository.fetchFromSina(any(), any()) }
+    }
+
+    @Test
+    fun `天天基金无数据不回退股票源_不做运行时猜源`() = runBlocking {
+        // 存量被污染成 fund_127110 的条目：修数据（OtcSymbolRepair）而不是运行时换源。
+        // 这里钉住「FundAPI no-data 不触发股票兜底」，避免真场外基金被另一源的脏价覆盖。
+        coEvery { repository.fetchFromFundApi("127110") } returns emptyList()
+
+        val result = repository.fetchDividendData("fund_127110", null)
+
+        assertEquals(emptyList<DividendRecord>(), result)
+        coVerify(exactly = 1) { repository.fetchFromFundApi("127110") }
+        coVerify(exactly = 0) { repository.fetchFromSina(any(), any()) }
+    }
+}

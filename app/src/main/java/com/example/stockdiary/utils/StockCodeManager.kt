@@ -160,6 +160,10 @@ object StockCodeManager {
         // 美股没有数字，必须在前缀判定之前单独认出，否则会被下面的「不足 6 位」挡掉。
         if (isUsSymbol(symbol)) return true
         if (hasFundPrefix(symbol)) return false
+        // 可转债按股票口径取价/分红。本函数先把 symbol 压成纯数字再交给 classifyCode，
+        // 而 127110 这类转债权段的纯数字按旧规则是场外基金（110022 易方达消费同在 110xxx），
+        // 所以必须在这里先看**原始 symbol 的市场前缀**，不能指望下游的分类结果。
+        if (isConvertibleBond(symbol)) return true
         val code = extractDigits(symbol)
         if (code.length < 6) return false
         return classifyCode(code) == CodeCategory.STOCK
@@ -213,6 +217,7 @@ object StockCodeManager {
         LOF("LOF基金", Color(0xFFFFB74D)),
         EXCHANGE_FUND("场内基金", Color(0xFFCE93D8)),
         OTC_FUND("场外基金", Color(0xFF4DD0E1)),
+        CONVERTIBLE_BOND("可转债", Color(0xFF80CBC4)),
         UNKNOWN("未知", Color(0xFF9E9E9E));
 
         val color: Color get() = when (this) {
@@ -222,12 +227,13 @@ object StockCodeManager {
             LOF -> Color(0xFFE65100)
             EXCHANGE_FUND -> Color(0xFF6A1B9A)
             OTC_FUND -> Color(0xFF00838F)
+            CONVERTIBLE_BOND -> Color(0xFF00695C)
             UNKNOWN -> Color.Gray
         }
-        
-        /** 映射到 AssetType（STOCK 或 FUND） */
+
+        /** 映射到 AssetType（STOCK 或 FUND）。可转债是场内品种，走股票行情口径。 */
         fun toAssetType(): AssetType = when (this) {
-            STOCK, US_STOCK -> AssetType.STOCK
+            STOCK, US_STOCK, CONVERTIBLE_BOND -> AssetType.STOCK
             ETF, LOF, EXCHANGE_FUND, OTC_FUND -> AssetType.FUND
             UNKNOWN -> AssetType.STOCK
         }
@@ -243,7 +249,11 @@ object StockCodeManager {
      * 纯数字不含前缀，走的还是原来的号段分支。
      */
     fun classifyCode(input: String): CodeCategory {
+        // fund_ 前缀最高优先级，转债权段与场外基金号段在数学上重叠，不能越过它
         if (hasFundPrefix(input)) return CodeCategory.OTC_FUND
+        // 带市场前缀的可转债：纯数字形态（127110 / 110059）刻意仍按旧规则走场外基金，
+        // 只有 sh/sz 形态才靠前缀这个显式标记区分（见 [isConvertibleBond]）。
+        if (isConvertibleBond(input)) return CodeCategory.CONVERTIBLE_BOND
         // 美股全是字母，必须在「不足 6 位数字 → UNKNOWN」之前判，否则永远识别不出来。
         if (isUsSymbol(input)) return CodeCategory.US_STOCK
 
@@ -275,6 +285,42 @@ object StockCodeManager {
         }
         
         return CodeCategory.UNKNOWN
+    }
+
+    /**
+     * 可转债的 6 位数字号段（仅按号段判，不看市场前缀）。
+     *
+     * - 沪市：110 / 111 / 113 / 118
+     * - 深市：123 / 127 / 128
+     *
+     * 刻意**不含** 120 / 132（可交换债）：那两段的场外基金重叠面更大，列为未来扩展，
+     * 这里不扩大口径。与 [isOTCFundCode] 的 10/11/12xxxx 重叠是客观事实
+     * （110022 易方达消费是真基金，110059 浦发转债是真转债），纯数字**无法**区分，
+     * 调用方要看 [isConvertibleBond] 的市场前缀形态。
+     */
+    val CONVERTIBLE_BOND_PREFIXES = setOf("110", "111", "113", "118", "123", "127", "128")
+
+    /**
+     * 纯 6 位数字是否落在可转债权段。**不**据此判定标的类别：号段与场外基金重叠，
+     * 必须用 [isConvertibleBond] 带上市场前缀一起判。
+     */
+    fun isConvertibleBondCode(code: String): Boolean =
+        code.length == 6 && code.all { it.isDigit() } && code.take(3) in CONVERTIBLE_BOND_PREFIXES
+
+    /**
+     * 是否带市场前缀的可转债（`sz127110` / `sh110059`）。
+     *
+     * 判据是**前缀形态**：`fund_` 前缀优先排除（真场外基金），再要求 sh/sz 市场前缀 +
+     * 6 位转债权段。纯数字（127110 / 110059）刻意返回 false —— 那是 39564cbd 以来
+     * 三个真场外基金（110022 / 100038 / 121003）赖以取到净值的旧口径，不能改。
+     */
+    fun isConvertibleBond(symbol: String?): Boolean {
+        if (symbol.isNullOrBlank()) return false
+        val trimmed = symbol.trim()
+        if (hasFundPrefix(trimmed)) return false
+        val lower = trimmed.lowercase()
+        if (!lower.startsWith("sh") && !lower.startsWith("sz")) return false
+        return isConvertibleBondCode(lower.substring(2))
     }
 
     /**
@@ -323,6 +369,9 @@ object StockCodeManager {
     fun isOTCFund(symbol: String?): Boolean {
         if (symbol.isNullOrBlank()) return false
         if (hasFundPrefix(symbol)) return true
+        // 带市场前缀的可转债与场外号段重叠，但这是场内品种：分红走东财/新浪、
+        // 行情走股票源。纯数字转债权段不带前缀，仍按旧号段规则判场外。
+        if (isConvertibleBond(symbol)) return false
         return isOTCFundCode(extractPureCode(symbol))
     }
 

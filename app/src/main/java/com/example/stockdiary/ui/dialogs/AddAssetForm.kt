@@ -771,6 +771,9 @@ fun buildAssetFromInput(
         when (StockCodeManager.classifyCode(symbol)) {
             CodeCategory.ETF, CodeCategory.LOF,
             CodeCategory.EXCHANGE_FUND, CodeCategory.OTC_FUND -> AssetType.FUND
+            // 带市场前缀的可转债（sz127110）是股票-like 场内品种，显式留在 STOCK；
+            // normalizeSymbol 保持 sz/sh 前缀，不会落成 fund_
+            CodeCategory.CONVERTIBLE_BOND -> AssetType.STOCK
             else -> selectedType
         }
     } else {

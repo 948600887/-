@@ -692,4 +692,39 @@ class AssetSyncManagerTest {
             store.failedAssetIds.value.contains(900004L)
         )
     }
+
+    // ========== FUND 资产的取价源（纯函数，无网络） ==========
+
+    @Test
+    fun `FUND类型的存量可转债走股票行情源`() {
+        listOf("sz127110", "sh110059", "sz123456", "sh113537").forEach {
+            assertEquals(
+                "$it 应走股票行情源",
+                AssetSyncManager.FundPriceSource.STOCK_QUOTE,
+                AssetSyncManager.priceSourceForFundSymbol(it)
+            )
+        }
+    }
+
+    @Test
+    fun `真场外基金与纯数字转债权段仍走净值源`() {
+        listOf("fund_110022", "fund_100038", "fund_121003", "fund_127110",
+            "110022", "127110", null, "").forEach {
+            assertEquals(
+                "$it 应走天天基金净值源",
+                AssetSyncManager.FundPriceSource.FUND_NAV,
+                AssetSyncManager.priceSourceForFundSymbol(it)
+            )
+        }
+    }
+
+    @Test
+    fun `场内基金取价源不受可转债改动影响`() {
+        listOf("sh510050", "sz159919", "sz163415", "sh508085").forEach {
+            assertEquals(
+                AssetSyncManager.FundPriceSource.STOCK_QUOTE,
+                AssetSyncManager.priceSourceForFundSymbol(it)
+            )
+        }
+    }
 }

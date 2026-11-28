@@ -1102,15 +1102,18 @@ class AssetRepository private constructor(
 
         /**
          * 标记「被误写成场外形态的可转债修复」已执行过的 key。
-         * 刻意与旧 key 分开：老用户早已跑过场外修复，复用旧键会永远跳过这次修复。
+         * 与旧 key 分开：老用户早已跑过场外修复，复用旧键会永远跳过这次修复。
+         * v2 的原因：旧版启动顺序是 CB→CB→OTC，老库纯数字 127110 被 CB 两道守卫
+         * 跳过并置位，随后 OTC 归一才写成 fund_127110 —— 守卫虽已置位，那条资产
+         * 实际没修到。换键让老用户在顺序修正后再跑一次（修复本身幂等且带证据守卫）。
          */
-        private const val KEY_CB_SYMBOL_REPAIR_DONE = "convertible_bond_symbol_repair_done"
+        private const val KEY_CB_SYMBOL_REPAIR_DONE = "convertible_bond_symbol_repair_v2_done"
 
         /**
          * 标记「可转债类型错配修复」已执行过的 key。
-         * 与 symbol 修复的守卫分开：老用户早把 symbol 守卫置位，复用会永远跳过本次修复。
+         * 与 symbol 修复的守卫分开；v2 原因同上，顺序颠倒时这批资产同样被误置位。
          */
-        private const val KEY_CB_TYPE_REPAIR_DONE = "convertible_bond_type_repair_done"
+        private const val KEY_CB_TYPE_REPAIR_DONE = "convertible_bond_type_repair_v2_done"
 
         /** 标记「老三板 symbol 形态归一」已执行过的 key，保证每个安装只跑一次 */
         private const val KEY_DELISTED_SYMBOL_REPAIR_DONE = "delisted_symbol_repair_done"

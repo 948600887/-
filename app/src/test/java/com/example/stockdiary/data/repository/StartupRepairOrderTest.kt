@@ -95,9 +95,10 @@ class StartupRepairOrderTest {
     }
 
     @Test
-    fun 空分支不置修复守卫_恢复旧备份后才能重跑() {
-        // 纯静态断言：六个 repair 的「无需修复」分支不能再写守卫，
-        // 否则空库首次启动就把守卫置死，恢复含脏数据的旧备份后全部静默跳过。
+    fun 空分支照常置守卫_避免每次启动全表查询() {
+        // L2 回退：A4 曾让空库不置守卫，导致每次冷启动 5 次资产全表 + 1 次快照全表查询。
+        // 恢复备份后能重跑靠 SettingsViewModel 恢复成功时调 resetRepairGuards（另有 VM 单测钉死），
+        // 空分支这里必须照常置守卫，保住日常启动性能。
         val lines = File("src/main/java/com/example/stockdiary/data/repository/AssetRepository.kt").readLines()
         val emptyBranch = Regex("""if \((plan\.updates|duplicateIds)\.isEmpty\(\)\) \{""")
         var checked = 0
@@ -106,10 +107,12 @@ class StartupRepairOrderTest {
             checked++
             val indent = lines[i].takeWhile { it == ' ' }
             var j = i + 1
+            var hasGuard = false
             while (j < lines.size && lines[j] != indent + "}") {
-                assertTrue("空分支不该置守卫：${lines[j].trim()}", !lines[j].contains("putBoolean(KEY_"))
+                if (lines[j].contains("putBoolean(KEY_")) hasGuard = true
                 j++
             }
+            assertTrue("空分支应置守卫：${lines[i].trim()}", hasGuard)
             assertTrue("空分支大括号未闭合", j < lines.size)
         }
         assertEquals("应有六处空分支", 6, checked)

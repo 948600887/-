@@ -381,6 +381,7 @@ class AssetRepository private constructor(
             val skippedLog = repairSkippedLogMessage("LD 脏符号修复", plan.skipped)
             if (skippedLog != null) AppLogger.w(skippedLog, "AssetRepository")
             else AppLogger.i("LD 脏符号修复：无需修复（库中无 LD 脏符号）", "AssetRepository")
+            prefs.edit().putBoolean(KEY_LD_REPAIR_DONE, true).apply()
             return LdRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
         }
 
@@ -451,6 +452,7 @@ class AssetRepository private constructor(
             val skippedLog = repairSkippedLogMessage("场外基金 symbol 形态修复", plan.skipped)
             if (skippedLog != null) AppLogger.w(skippedLog, "AssetRepository")
             else AppLogger.i("场外基金 symbol 形态修复：无需修复（库中无纯数字场外 symbol）", "AssetRepository")
+            prefs.edit().putBoolean(KEY_OTC_SYMBOL_REPAIR_DONE, true).apply()
             return OtcRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
         }
 
@@ -514,6 +516,7 @@ class AssetRepository private constructor(
             val skippedLog = repairSkippedLogMessage("可转债 symbol 形态修复", plan.skipped)
             if (skippedLog != null) AppLogger.w(skippedLog, "AssetRepository")
             else AppLogger.i("可转债 symbol 形态修复：无需修复", "AssetRepository")
+            prefs.edit().putBoolean(KEY_CB_SYMBOL_REPAIR_DONE, true).apply()
             return OtcRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
         }
 
@@ -571,6 +574,7 @@ class AssetRepository private constructor(
         val plan = computeConvertibleBondTypeRepairs(assets)
         if (plan.updates.isEmpty()) {
             AppLogger.i("可转债类型错配修复：无需修复", "AssetRepository")
+            prefs.edit().putBoolean(KEY_CB_TYPE_REPAIR_DONE, true).apply()
             return OtcRepairSummary(updated = 0, skipped = 0, alreadyDone = false)
         }
 
@@ -634,6 +638,7 @@ class AssetRepository private constructor(
             val skippedLog = repairSkippedLogMessage("老三板 symbol 形态修复", plan.skipped)
             if (skippedLog != null) AppLogger.w(skippedLog, "AssetRepository")
             else AppLogger.i("老三板 symbol 形态修复：无需修复（库中无形态不规范的老三板 symbol）", "AssetRepository")
+            prefs.edit().putBoolean(KEY_DELISTED_SYMBOL_REPAIR_DONE, true).apply()
             return DelistedRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
         }
 
@@ -782,6 +787,7 @@ class AssetRepository private constructor(
             val all = snapshotDao.getAllSnapshotsSync()
             val duplicateIds = planSnapshotDedup(all)
             if (duplicateIds.isEmpty()) {
+                prefs.edit().putBoolean(KEY_DUP_SNAPSHOT_REPAIR_DONE, true).apply()
                 return 0
             }
             val byId = all.associateBy { it.id }
@@ -1096,10 +1102,10 @@ class AssetRepository private constructor(
 
         /** SharedPreferences 文件名（一次性修复的守卫用） */
         /**
-         * 一次性修复守卫只在「真的改了数据」后才置位。空库/干净库不置位：
-         * 首次安装时库里没有脏数据，但若之后恢复含脏数据的旧备份，守卫若已置位
-         * 就会让所有修复静默跳过，用户看到资产取不到价却无从排查。
-         * 恢复备份后由 [resetRepairGuards] 再清一次，双保险。
+         * 一次性修复守卫：空库/干净库也照常置位，避免每次冷启动都做 5 次资产全表
+         * 查询 + 1 次快照全表查询（A4 曾改成空库不置位，代价是持续启动 IO，已回退）。
+         * 「恢复含脏数据的旧备份后修复被跳过」由 [resetRepairGuards] 在恢复事务
+         * 成功后清守卫解决——那条路径才是正确的重跑入口，不必牺牲日常启动性能。
          */
         private const val REPAIR_PREFS = "stock_diary_repair"
 

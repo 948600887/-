@@ -378,7 +378,9 @@ class AssetRepository private constructor(
         val plan = computeLdRepairs(cryptoAssets)
 
         if (plan.updates.isEmpty()) {
-            AppLogger.i("LD 脏符号修复：无需修复（库中无 LD 脏符号）", "AssetRepository")
+            val skippedLog = repairSkippedLogMessage("LD 脏符号修复", plan.skipped)
+            if (skippedLog != null) AppLogger.w(skippedLog, "AssetRepository")
+            else AppLogger.i("LD 脏符号修复：无需修复（库中无 LD 脏符号）", "AssetRepository")
             return LdRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
         }
 
@@ -446,7 +448,9 @@ class AssetRepository private constructor(
         val plan = computeOtcSymbolRepairs(assets)
 
         if (plan.updates.isEmpty()) {
-            AppLogger.i("场外基金 symbol 形态修复：无需修复（库中无纯数字场外 symbol）", "AssetRepository")
+            val skippedLog = repairSkippedLogMessage("场外基金 symbol 形态修复", plan.skipped)
+            if (skippedLog != null) AppLogger.w(skippedLog, "AssetRepository")
+            else AppLogger.i("场外基金 symbol 形态修复：无需修复（库中无纯数字场外 symbol）", "AssetRepository")
             return OtcRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
         }
 
@@ -507,7 +511,9 @@ class AssetRepository private constructor(
         val plan = computeConvertibleBondSymbolRepairs(assets)
 
         if (plan.updates.isEmpty()) {
-            AppLogger.i("可转债 symbol 形态修复：无需修复", "AssetRepository")
+            val skippedLog = repairSkippedLogMessage("可转债 symbol 形态修复", plan.skipped)
+            if (skippedLog != null) AppLogger.w(skippedLog, "AssetRepository")
+            else AppLogger.i("可转债 symbol 形态修复：无需修复", "AssetRepository")
             return OtcRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
         }
 
@@ -625,7 +631,9 @@ class AssetRepository private constructor(
         val plan = computeDelistedSymbolRepairs(assets)
 
         if (plan.updates.isEmpty()) {
-            AppLogger.i("老三板 symbol 形态修复：无需修复（库中无形态不规范的老三板 symbol）", "AssetRepository")
+            val skippedLog = repairSkippedLogMessage("老三板 symbol 形态修复", plan.skipped)
+            if (skippedLog != null) AppLogger.w(skippedLog, "AssetRepository")
+            else AppLogger.i("老三板 symbol 形态修复：无需修复（库中无形态不规范的老三板 symbol）", "AssetRepository")
             return DelistedRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
         }
 
@@ -1178,3 +1186,18 @@ internal fun filteredMciLogMessage(symbol: String, incoming: Double?): String? {
     if (millionCopiesIncomeToPersist(incoming) != null) return null
     return "万份收益被过滤、保留上一次有效值: $symbol incoming=$incoming 原因=仅放行有限且大于0的值"
 }
+
+/**
+ * 一次性修复「无需改动」分支的日志文案。
+ *
+ * `plan.updates` 为空有两种完全不同的情况：真的没脏数据，或有条目因碰撞被跳过
+ * （库里同时存在 `004502` 与 `fund_004502` 这类双形态）。后者必须打 WARN 告诉
+ * 排查者「需要手工合并」——早前四个 repair 的空分支一律打 INFO「无需修复」
+ * 并直接 return，跳过警告循环，把碰撞信号完全吞掉。
+ *
+ * 抽成纯函数让四个 repair 共用同一口径，且可直接单测，不必起 Android 上下文。
+ * @return null 表示没有跳过，调用方打 INFO「无需修复」；非 null 是要打 WARN 的文案
+ */
+internal fun repairSkippedLogMessage(label: String, skipped: List<Long>): String? =
+    if (skipped.isEmpty()) null
+    else "$label：跳过 ${skipped.size} 条（规范形态已存在，不覆盖），需手工处理，资产 id=$skipped"

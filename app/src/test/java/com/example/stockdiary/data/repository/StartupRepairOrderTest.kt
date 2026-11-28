@@ -3,6 +3,8 @@ package com.example.stockdiary.data.repository
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -66,6 +68,30 @@ class StartupRepairOrderTest {
         val result = applyOtc(applyCbType(applyCbSymbol(initial))).single()
         assertEquals("旧顺序下 CB 先跳过、OTC 后写成 fund_ 形态", "fund_127110", result.symbol)
         assertEquals(AssetType.FUND, result.type)
+    }
+
+    @Test
+    fun 碰撞跳过时日志必须是警告而非无需修复() {
+        // L1：updates 空但 skipped 非空时，四个 repair 的空分支必须打 WARN；
+        // 纯函数口径统一，避免各 repair 各写一套又漏掉 skipped
+        assertNull(repairSkippedLogMessage("场外基金 symbol 形态修复", emptyList()))
+        val log = repairSkippedLogMessage("场外基金 symbol 形态修复", listOf(7L, 9L))
+        assertNotNull(log)
+        assertTrue(log!!.contains("跳过 2 条"))
+        assertTrue(log.contains("需手工处理"))
+        assertTrue(log.contains("[7, 9]"))
+        assertTrue(log.contains("场外基金 symbol 形态修复"))
+    }
+
+    @Test
+    fun 四个有skipped的repair空分支都走警告口径() {
+        // 静态钉死接线：纯函数写对了但空分支忘了调，等于没修
+        val source = File("src/main/java/com/example/stockdiary/data/repository/AssetRepository.kt").readText()
+        val labels = listOf("LD 脏符号修复", "场外基金 symbol 形态修复", "可转债 symbol 形态修复", "老三板 symbol 形态修复")
+        labels.forEach { label ->
+            assertTrue("$label 空分支未调用 repairSkippedLogMessage",
+                source.contains("repairSkippedLogMessage(\"$label\", plan.skipped)"))
+        }
     }
 
     @Test

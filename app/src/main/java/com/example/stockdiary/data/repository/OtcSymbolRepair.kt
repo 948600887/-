@@ -21,8 +21,11 @@ import com.example.stockdiary.utils.StockCodeManager
  * ## 修复规则
  *
  * 对 symbol 的 6 位纯数字属于场外号段（[StockCodeManager.isOTCFundCode]）且尚未带
- * `fund_` 前缀的资产，改写为 `fund_` + 纯码；同时把它在 dividend / transactions
- * 表里的 symbol 一起改过去，否则分红与交易流水会因为 symbol 对不上而整段失联。
+ * `fund_` 前缀的资产，改写为 `fund_` + 纯码，并把 type 一并纠为 FUND：取价是按
+ * type 分派的（`AssetSyncManager`），只改 symbol 不改 type 会拿基金代码去问股票源，
+ * 资产永久取不到价（与转债「代码对、类型错」的死锁同类）。
+ * 同时把它在 dividend / transactions 表里的 symbol 一起改过去，否则分红与交易
+ * 流水会因为 symbol 对不上而整段失联。
  *
  * ### 碰撞保护
  *
@@ -38,7 +41,7 @@ import com.example.stockdiary.utils.StockCodeManager
 fun computeOtcSymbolRepairs(assets: List<Asset>): OtcSymbolRepairPlan {
     // 库里现有 symbol 全集，用于碰撞检测（同一遍内复用，避免链式改名误判）
     val existingSymbols = assets.mapNotNull { it.symbol }.toSet()
-    val updates = linkedMapOf<Long, String>()
+    val updates = linkedMapOf<Long, OtcSymbolFix>()
     val skipped = mutableListOf<Long>()
 
     for (asset in assets) {
@@ -60,19 +63,22 @@ fun computeOtcSymbolRepairs(assets: List<Asset>): OtcSymbolRepairPlan {
             skipped.add(asset.id)
             continue
         }
-        updates[asset.id] = canonical
+        updates[asset.id] = OtcSymbolFix(canonical, AssetType.FUND)
     }
     return OtcSymbolRepairPlan(updates = updates, skipped = skipped)
 }
 
+/** 一条场外基金归一要改成的目标值：symbol 与 type 必须一起改，否则取价按 type 分派会失败。 */
+data class OtcSymbolFix(val symbol: String, val type: AssetType)
+
 /**
  * [computeOtcSymbolRepairs] 的产出。
  *
- * @param updates 需要改 symbol 的资产 id → `fund_` 前缀形态
+ * @param updates 需要改 symbol + type 的资产 id → 修正值
  * @param skipped 因规范形态已被占用而跳过的资产 id（不覆盖、不丢数据）
  */
 data class OtcSymbolRepairPlan(
-    val updates: Map<Long, String>,
+    val updates: Map<Long, OtcSymbolFix>,
     val skipped: List<Long>
 )
 

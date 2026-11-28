@@ -35,7 +35,13 @@ class OtcSymbolRepairTest {
             asset(6L, "600519")        // 股票（库里已规范化成 sh600519 形态），不动
         )
         val plan = computeOtcSymbolRepairs(assets)
-        assertEquals(mapOf(1L to "fund_004502", 2L to "fund_010000"), plan.updates)
+        assertEquals(
+            mapOf(
+                1L to OtcSymbolFix("fund_004502", AssetType.FUND),
+                2L to OtcSymbolFix("fund_010000", AssetType.FUND)
+            ),
+            plan.updates
+        )
         assertTrue("无碰撞，skipped 应为空", plan.skipped.isEmpty())
     }
 
@@ -64,11 +70,12 @@ class OtcSymbolRepairTest {
     }
 
     @Test
-    fun 带市场前缀的场外号段也要归一() {
-        // 早年被 classifyCode 误判成股票的场外基金可能存成带市场前缀的形态
+    fun 带市场前缀的场外号段也要归一_类型同时纠回FUND() {
+        // 早年被 classifyCode 误判成股票的场外基金可能存成带市场前缀的形态，
+        // 类型也一样错成 STOCK；只改 symbol 会拿 fund_ 代码去问股票源
         val assets = listOf(asset(1L, "sz007467", type = AssetType.STOCK))
         val plan = computeOtcSymbolRepairs(assets)
-        assertEquals(mapOf(1L to "fund_007467"), plan.updates)
+        assertEquals(mapOf(1L to OtcSymbolFix("fund_007467", AssetType.FUND)), plan.updates)
     }
 
     @Test
@@ -82,7 +89,7 @@ class OtcSymbolRepairTest {
             asset(4L, "sz007467", type = AssetType.FUND)
         )
         val plan = computeOtcSymbolRepairs(assets)
-        assertEquals(mapOf(4L to "fund_007467"), plan.updates)
+        assertEquals(mapOf(4L to OtcSymbolFix("fund_007467", AssetType.FUND)), plan.updates)
         assertTrue(plan.skipped.isEmpty())
     }
 
@@ -92,7 +99,7 @@ class OtcSymbolRepairTest {
         // 127110 先归一成 fund_127110，再由 computeConvertibleBondSymbolRepairs
         // （深市段无需名称证据）修回 sz127110。新增录入现在直接归一成 sz127110。
         val plan = computeOtcSymbolRepairs(listOf(asset(1L, "127110", type = AssetType.FUND)))
-        assertEquals(mapOf(1L to "fund_127110"), plan.updates)
+        assertEquals(mapOf(1L to OtcSymbolFix("fund_127110", AssetType.FUND)), plan.updates)
     }
 
     private fun pollutedBond(id: Long, symbol: String, name: String) = Asset(

@@ -456,13 +456,14 @@ class AssetRepository private constructor(
         val db = StockDatabase.getInstance(context)
         try {
             db.withTransaction {
-                for ((id, newSymbol) in plan.updates) {
+                for ((id, fix) in plan.updates) {
                     val asset = byId[id] ?: continue
                     val oldSymbol = asset.symbol ?: continue
-                    assetDao.updateAsset(asset.copy(symbol = newSymbol))
+                    // 只改 symbol 不改 type 会拿 fund_ 代码去问股票源，取价永久失败
+                    assetDao.updateAsset(asset.copy(symbol = fix.symbol, type = fix.type))
                     // 分红与交易流水按 symbol 关联，必须跟着改名，否则整段失联
-                    db.dividendDao().renameSymbolMerging(oldSymbol, newSymbol)
-                    db.transactionDao().renameSymbol(oldSymbol, newSymbol)
+                    db.dividendDao().renameSymbolMerging(oldSymbol, fix.symbol)
+                    db.transactionDao().renameSymbol(oldSymbol, fix.symbol)
                 }
             }
             // 碰撞跳过的记警告：不覆盖、不丢数据，留给用户手工处理

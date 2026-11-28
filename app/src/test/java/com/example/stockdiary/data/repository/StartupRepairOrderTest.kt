@@ -27,7 +27,7 @@ class StartupRepairOrderTest {
 
     private fun applyOtc(assets: List<Asset>): List<Asset> {
         val updates = computeOtcSymbolRepairs(assets).updates
-        return assets.map { updates[it.id]?.let { sym -> it.copy(symbol = sym) } ?: it }
+        return assets.map { updates[it.id]?.let { fix -> it.copy(symbol = fix.symbol, type = fix.type) } ?: it }
     }
 
     private fun applyCbSymbol(assets: List<Asset>): List<Asset> {

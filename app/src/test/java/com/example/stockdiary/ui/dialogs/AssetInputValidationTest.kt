@@ -348,10 +348,38 @@ class AssetInputValidationTest {
     }
 
     @Test
+    fun 基金类型填纯数字深市可转债报错() {
+        // 127110 纯数字手动录入是最常见写法，选 FUND 时必须拦住，
+        // 否则会落成 type=FUND + sz127110，取价走天天基金查无此码
+        val e = errors(type = AssetType.FUND, symbol = "127110")
+        assertEquals("代码", e.symbol?.label)
+        assertFalse(e.isValid)
+        assertTrue(e.symbol!!.message!!.contains("可转债"))
+    }
+
+    @Test
     fun 证券类型填带市场前缀可转债合法() {
         val e = errors(type = AssetType.STOCK, symbol = "sz127110")
         assertNull(e.symbol)
         assertTrue(e.isValid)
+    }
+
+    @Test
+    fun 证券类型填纯数字深市可转债合法() {
+        listOf("127110", "123456", "128456").forEach { code ->
+            val e = errors(type = AssetType.STOCK, symbol = code)
+            assertNull("$code 应合法: ${e.symbol}", e.symbol)
+            assertTrue("$code 应通过校验", e.isValid)
+        }
+    }
+
+    @Test
+    fun 三个真基金号段仍不报错_自动识别继续走基金() {
+        listOf("110022", "100038", "121003").forEach { code ->
+            val e = errors(type = AssetType.STOCK, symbol = code)
+            assertNull("$code 不应被可转债规则误拦: ${e.symbol}", e.symbol)
+            assertTrue(e.isValid)
+        }
     }
 
     @Test

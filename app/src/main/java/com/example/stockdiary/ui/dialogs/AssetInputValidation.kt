@@ -78,8 +78,9 @@ private fun typeSymbolMismatch(type: AssetType, symbol: String): FieldError? {
             FieldError("代码", "该代码识别为股票，与「基金」类型不符，请确认类型或代码")
         type == AssetType.FUND && cat == StockCodeManager.CodeCategory.US_STOCK ->
             FieldError("代码", "该代码识别为美股，与「基金」类型不符，请确认类型或代码")
-        // 可转债按股票口径取价/分红，选 FUND 却填 sz127110 必须拦住，
+        // 可转债按股票口径取价/分红，选 FUND 却填 sz127110 或纯数字 127110 必须拦住，
         // 否则会落成 type=FUND + sz 前缀的畸形资产，取价走天天基金查无此码
+        // （110022/100038/121003 仍判 OTC_FUND，不会被这里拦）
         type == AssetType.FUND && cat == StockCodeManager.CodeCategory.CONVERTIBLE_BOND ->
             FieldError("代码", "该代码识别为可转债，与「基金」类型不符，请确认类型或代码")
         // 虚拟货币侧刻意放过美股分类：`BTC` / `ETH` 这类纯字母既是合法 ticker 形态，

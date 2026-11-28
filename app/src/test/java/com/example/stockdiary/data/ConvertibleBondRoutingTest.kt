@@ -57,13 +57,33 @@ class ConvertibleBondRoutingTest {
     }
 
     @Test
-    fun `真场外基金分红仍走天天基金`() = runBlocking {
-        coEvery { repository.fetchFromFundApi("110022") } returns listOf(record())
+    fun `纯数字深市可转债分红也走股票源_不碰天天基金`() = runBlocking {
+        // 手动录入纯数字 127110 归一后是 sz127110；这里连存量纯数字形态也一起钉住：
+        // 放行 123/127/128 后 isOTCFund 为 false，绝不能回退到 FundAPI
+        coEvery { repository.fetchFromSina("127110", "sz") } returns listOf(record())
 
-        val result = repository.fetchDividendData("fund_110022", null)
+        val result = repository.fetchDividendData(
+            "127110",
+            mapOf("127110" to emptyList())
+        )
 
         assertEquals(listOf(record()), result)
-        coVerify(exactly = 1) { repository.fetchFromFundApi("110022") }
+        coVerify(exactly = 1) { repository.fetchFromSina("127110", "sz") }
+        coVerify(exactly = 0) { repository.fetchFromFundApi(any()) }
+        coVerify(exactly = 0) { repository.fetchFromFundApiForETF(any()) }
+    }
+
+    @Test
+    fun `真场外基金分红仍走天天基金`() = runBlocking {
+        // 39564cbd 钉死的三只真基金：fund_ 前缀与纯数字两态都不被转债放行影响
+        listOf("110022", "100038", "121003").forEach { code ->
+            coEvery { repository.fetchFromFundApi(code) } returns listOf(record())
+
+            listOf("fund_$code", code).forEach { symbol ->
+                assertEquals(symbol, listOf(record()), repository.fetchDividendData(symbol, null))
+            }
+            coVerify(exactly = 2) { repository.fetchFromFundApi(code) }
+        }
         coVerify(exactly = 0) { repository.fetchFromSina(any(), any()) }
     }
 

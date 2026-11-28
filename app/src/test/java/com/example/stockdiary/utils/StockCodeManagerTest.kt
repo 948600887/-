@@ -695,13 +695,31 @@ class StockCodeManagerTest {
     }
 
     @Test
-    fun `classifyCode 纯数字转债权段仍按旧规则判场外基金`() {
-        // 钉死 39564cbd：纯数字 10/11/12xxxx 必须仍按号段走，绝不因为本次改动回归成转债
-        listOf("127110", "110059", "123456", "110022", "100038", "121003")
+    fun `classifyCode 纯数字深市转债权段判转债`() {
+        // 123/127/128 无已知真场外基金（OtcSymbolRepair 注释 + 现有样本），手输纯数字直接可用
+        listOf("127110", "123456", "128456").forEach {
+            assertEquals(it, CodeCategory.CONVERTIBLE_BOND, StockCodeManager.classifyCode(it))
+            assertTrue(it, StockCodeManager.isPureDigitConvertibleBond(it))
+            assertFalse(it, StockCodeManager.isOTCFund(it))
+            assertTrue(it, StockCodeManager.isStock(it))
+            assertEquals("sz$it", StockCodeManager.normalizeSymbol(it))
+            assertEquals("sz$it", StockCodeManager.formatToSinaCode(it))
+        }
+        // isConvertibleBond 的契约仍是「带市场前缀」，不能被本函数的扩展改变
+        assertFalse(StockCodeManager.isConvertibleBond("127110"))
+    }
+
+    @Test
+    fun `classifyCode 沪市转债权段纯数字仍按旧规则判场外基金`() {
+        // 钉死 39564cbd：110022 与 110059 同在 110xxx，纯数字数学上分不开，
+        // 110/111/113/118 必须继续走场外基金，避免真基金被送去股票源。
+        listOf("110059", "111001", "113537", "118034", "110022", "100038", "121003")
             .forEach {
                 assertEquals(it, CodeCategory.OTC_FUND, StockCodeManager.classifyCode(it))
+                assertFalse(it, StockCodeManager.isPureDigitConvertibleBond(it))
+                assertTrue(it, StockCodeManager.isOTCFund(it))
+                assertEquals("fund_$it", StockCodeManager.normalizeSymbol(it))
             }
-        assertFalse(StockCodeManager.isConvertibleBond("127110"))
         assertFalse(StockCodeManager.isConvertibleBond("110059"))
     }
 
@@ -713,6 +731,10 @@ class StockCodeManagerTest {
                 assertTrue(it, StockCodeManager.isOTCFund(it))
                 assertFalse(it, StockCodeManager.isStock(it))
             }
+        // fund_ 显式标记不能被纯数字放行规则越过，归一也保持 fund_ 形态
+        assertFalse(StockCodeManager.isPureDigitConvertibleBond("fund_127110"))
+        assertEquals("fund_127110", StockCodeManager.normalizeSymbol("fund_127110"))
+        assertEquals("fund_110022", StockCodeManager.normalizeSymbol("fund_110022"))
     }
 
     @Test
@@ -730,6 +752,12 @@ class StockCodeManagerTest {
         assertFalse(StockCodeManager.isConvertibleBondCode("11005"))
         assertFalse(StockCodeManager.isConvertibleBondCode("1100597"))
         assertFalse(StockCodeManager.isConvertibleBondCode("11abcd"))
+        // 纯数字放行只认 123/127/128 + 6 位，前缀形态不算（由 isConvertibleBond 管）
+        assertTrue(StockCodeManager.isPureDigitConvertibleBond(" 127110 "))
+        listOf("sz127110", "110059", "12711", "1271101", "12abcd", "fund_127110")
+            .forEach { assertFalse(it, StockCodeManager.isPureDigitConvertibleBond(it)) }
+        assertFalse(StockCodeManager.isPureDigitConvertibleBondCode("12711"))
+        assertFalse(StockCodeManager.isPureDigitConvertibleBondCode("1271107"))
     }
 
     @Test

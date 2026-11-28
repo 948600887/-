@@ -161,9 +161,10 @@ object StockCodeManager {
         if (isUsSymbol(symbol)) return true
         if (hasFundPrefix(symbol)) return false
         // 可转债按股票口径取价/分红。本函数先把 symbol 压成纯数字再交给 classifyCode，
-        // 而 127110 这类转债权段的纯数字按旧规则是场外基金（110022 易方达消费同在 110xxx），
-        // 所以必须在这里先看**原始 symbol 的市场前缀**，不能指望下游的分类结果。
-        if (isConvertibleBond(symbol)) return true
+        // 带市场前缀的形态（sz127110）必须在压数字前就认出来；纯数字只有 123/127/128
+        // 这三个不与已知真场外基金重叠的深市段放行（见 [isPureDigitConvertibleBond]），
+        // 110/111/113/118 仍按老规则留给 110022 这类真基金。
+        if (isConvertibleBond(symbol) || isPureDigitConvertibleBond(symbol)) return true
         val code = extractDigits(symbol)
         if (code.length < 6) return false
         return classifyCode(code) == CodeCategory.STOCK
@@ -251,9 +252,11 @@ object StockCodeManager {
     fun classifyCode(input: String): CodeCategory {
         // fund_ 前缀最高优先级，转债权段与场外基金号段在数学上重叠，不能越过它
         if (hasFundPrefix(input)) return CodeCategory.OTC_FUND
-        // 带市场前缀的可转债：纯数字形态（127110 / 110059）刻意仍按旧规则走场外基金，
-        // 只有 sh/sz 形态才靠前缀这个显式标记区分（见 [isConvertibleBond]）。
+        // 带市场前缀的可转债走前缀显式标记（见 [isConvertibleBond]）；纯数字只对
+        // 123/127/128 这三个深市段放行（见 [isPureDigitConvertibleBond]），
+        // 110/111/113/118 与真基金 110022 同段，仍按老规则走场外基金。
         if (isConvertibleBond(input)) return CodeCategory.CONVERTIBLE_BOND
+        if (isPureDigitConvertibleBond(input)) return CodeCategory.CONVERTIBLE_BOND
         // 美股全是字母，必须在「不足 6 位数字 → UNKNOWN」之前判，否则永远识别不出来。
         if (isUsSymbol(input)) return CodeCategory.US_STOCK
 
@@ -295,14 +298,17 @@ object StockCodeManager {
      *
      * 刻意**不含** 120 / 132（可交换债）：那两段的场外基金重叠面更大，列为未来扩展，
      * 这里不扩大口径。与 [isOTCFundCode] 的 10/11/12xxxx 重叠是客观事实
-     * （110022 易方达消费是真基金，110059 浦发转债是真转债），纯数字**无法**区分，
-     * 调用方要看 [isConvertibleBond] 的市场前缀形态。
+     * （110022 易方达消费是真基金，110059 浦发转债是真转债）；沪市那几段纯数字
+     * **无法**区分，只能看 [isConvertibleBond] 的市场前缀。深市 123/127/128
+     * 无已知真基金冲突，另由 [isPureDigitConvertibleBond] 放行纯数字。
      */
     val CONVERTIBLE_BOND_PREFIXES = setOf("110", "111", "113", "118", "123", "127", "128")
 
     /**
-     * 纯 6 位数字是否落在可转债权段。**不**据此判定标的类别：号段与场外基金重叠，
-     * 必须用 [isConvertibleBond] 带上市场前缀一起判。
+     * 纯 6 位数字是否落在**全部**可转债权段。本函数只回答「号段像不像转债」，
+     * **不**据此判定标的类别：110/111/113/118 与场外基金重叠，必须用
+     * [isConvertibleBond] 带市场前缀判；只有无真基金冲突的深市段才由
+     * [isPureDigitConvertibleBond] 放行纯数字。
      */
     fun isConvertibleBondCode(code: String): Boolean =
         code.length == 6 && code.all { it.isDigit() } && code.take(3) in CONVERTIBLE_BOND_PREFIXES
@@ -311,8 +317,9 @@ object StockCodeManager {
      * 是否带市场前缀的可转债（`sz127110` / `sh110059`）。
      *
      * 判据是**前缀形态**：`fund_` 前缀优先排除（真场外基金），再要求 sh/sz 市场前缀 +
-     * 6 位转债权段。纯数字（127110 / 110059）刻意返回 false —— 那是 39564cbd 以来
-     * 三个真场外基金（110022 / 100038 / 121003）赖以取到净值的旧口径，不能改。
+     * 6 位转债权段。纯数字（127110 / 110059）刻意返回 false：本函数的契约是
+     * 「带市场前缀」；纯数字深市转债由 [isPureDigitConvertibleBond] 单独认，
+     * 110/111/113/118 的纯数字仍按 39564cbd 的旧号段口径留给真基金取净值。
      */
     fun isConvertibleBond(symbol: String?): Boolean {
         if (symbol.isNullOrBlank()) return false
@@ -321,6 +328,39 @@ object StockCodeManager {
         val lower = trimmed.lowercase()
         if (!lower.startsWith("sh") && !lower.startsWith("sz")) return false
         return isConvertibleBondCode(lower.substring(2))
+    }
+
+    /**
+     * 纯数字也能安全认作可转债的号段：仅深市 123 / 127 / 128。
+     *
+     * 为什么沪市 110/111/113/118 不能按纯数字放行：110022（易方达消费行业）、
+     * 110011 等真场外基金与沪市转债同在 11xxxx，纯数字数学上分不开；
+     * 39564cb 修的就是这三只基金被判场内后取价永久失败。
+     * 123/127/128 则没有已知真场外基金：提交 58773f9 的数据修复逻辑
+     * （`OtcSymbolRepair.kt` 的 `computeConvertibleBondSymbolRepairs`）明确记载
+     * 「123/127/128 段没有已知真场外基金，凡是 fund_ 形态就判为污染」，
+     * 且现有样本（127110 广核转债 / 123456 / 128456）全是深市转债。
+     * 因此手动录入纯数字时也只对这三段放行，避免把真基金送去股票源。
+     */
+    val PURE_DIGIT_CONVERTIBLE_BOND_PREFIXES = setOf("123", "127", "128")
+
+    /** 纯 6 位数字是否落在「可安全按转债认」的深市号段。 */
+    fun isPureDigitConvertibleBondCode(code: String): Boolean =
+        code.length == 6 && code.all { it.isDigit() } &&
+            code.take(3) in PURE_DIGIT_CONVERTIBLE_BOND_PREFIXES
+
+    /**
+     * 用户手输的**纯数字**可转债（127110 / 123456 / 128456）。
+     *
+     * 与 [isConvertibleBond] 的区别：那个函数要求 sh/sz 前缀，本函数刻意只认裸 6 位，
+     * 两者互不包含。fund_ 前缀优先排除，110/111/113/118 的纯数字仍按老规则归场外基金。
+     * 这样用户在类型 chip 尚未选择时直接输 127110，也能自动落 STOCK 并归一成 sz127110。
+     */
+    fun isPureDigitConvertibleBond(symbol: String?): Boolean {
+        if (symbol.isNullOrBlank()) return false
+        val trimmed = symbol.trim()
+        if (hasFundPrefix(trimmed)) return false
+        return isPureDigitConvertibleBondCode(trimmed)
     }
 
     /**
@@ -370,8 +410,9 @@ object StockCodeManager {
         if (symbol.isNullOrBlank()) return false
         if (hasFundPrefix(symbol)) return true
         // 带市场前缀的可转债与场外号段重叠，但这是场内品种：分红走东财/新浪、
-        // 行情走股票源。纯数字转债权段不带前缀，仍按旧号段规则判场外。
-        if (isConvertibleBond(symbol)) return false
+        // 行情走股票源。纯数字只有 123/127/128 这三条无真基金冲突的段放行；
+        // 110/111/113/118 仍按旧号段规则判场外（110022 等真基金靠它取净值）。
+        if (isConvertibleBond(symbol) || isPureDigitConvertibleBond(symbol)) return false
         return isOTCFundCode(extractPureCode(symbol))
     }
 
@@ -421,6 +462,9 @@ object StockCodeManager {
         
         // 纯数字代码，根据规则判断
         if (code.matches(Regex("\\d+"))) {
+            // 纯数字深市转债（127110 等）也必须带市场前缀，否则新浪按裸码请求永远取不到价。
+            // 与 [normalizeSymbol] 同一口径；110/111/113/118 不放行，真基金不受影响。
+            if (isPureDigitConvertibleBond(code)) return "sz$code"
             return when {
                 code.startsWith("6") || code.startsWith("5") || code.startsWith("9") -> "sh$code"
                 code.startsWith("0") || code.startsWith("3") || code.startsWith("15") || code.startsWith("16") || code.startsWith("18") -> "sz$code"
@@ -482,6 +526,10 @@ object StockCodeManager {
         // 纯数字代码，判断是否为场外基金
         val pureCode = extractDigits(trimmed)
         if (pureCode.length == 6) {
+            // 手动录入纯数字可转债（127110）必须落成 sz 前缀，不能再按 12xxxx
+            // 号段落成 fund_，否则存成 FUND 走天天基金查无此码（梦瑶反馈的 bug）。
+            // 只放行 123/127/128；110/111/113/118 仍走下面的场外分支保住真基金。
+            if (isPureDigitConvertibleBond(pureCode)) return "sz$pureCode"
             // 场外基金统一落成 `fund_` 形态，不再保留纯数字。
             //
             // 从前这里返回纯数字，于是同一只基金在库里有两种形态：手动添加 /

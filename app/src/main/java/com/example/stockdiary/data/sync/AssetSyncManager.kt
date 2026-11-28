@@ -490,7 +490,8 @@ object AssetSyncManager {
      * 按 symbol 形态决定 FUND 资产走股票行情还是天天基金净值。
      *
      * `fund_` 前缀在 [StockCodeManager.classifyCode] 里最高优先级，必然落到 FUND_NAV；
-     * 带 sh/sz 前缀的可转债落到 STOCK_QUOTE（新浪认 sz127110），与 ETF/LOF/场内基金同源。
+     * 带 sh/sz 前缀的可转债落到 STOCK_QUOTE（新浪认 sz127110），纯数字 123/127/128
+     * 段的可转债也归 STOCK_QUOTE（请求前归一成 sz 前缀），与 ETF/LOF/场内基金同源。
      * 这里**不**做「净值取不到就回退股票源」的运行时猜源，避免把真场外基金的失败
      * 悄悄换成另一个源的脏价格。
      */
@@ -518,8 +519,8 @@ object AssetSyncManager {
         return when (asset.type) {
             AssetType.STOCK -> if (StockCodeManager.isDelistedForSync(symbol)) null else symbol
             AssetType.FUND -> {
-                // 传原始 symbol：可转债要带 sz/sh 前缀去新浪批量，不能剥成纯数字
-                // （纯数字 127110 按旧规则是场外号段，会被判成 fund_ 形态）。
+                // 传原始 symbol：可转债要带 sz/sh 前缀去新浪批量，不能剥成纯数字。
+                // 存量纯数字 127110 在 formatToSinaCode 里也会补 sz，不会落成 fund_。
                 if (priceSourceForFundSymbol(symbol) == FundPriceSource.STOCK_QUOTE &&
                     !StockCodeManager.isDelistedForSync(symbol)
                 ) symbol else null

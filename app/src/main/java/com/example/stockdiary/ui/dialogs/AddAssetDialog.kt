@@ -336,7 +336,8 @@ fun AddAssetDialog(
         // 尊重用户在类型 chip 上的显式选择（#21）
         if (!userPickedType) {
             val detectedType = when (cat) {
-                // 可转债是场内品种，新浪认 sz/sh 前缀，自动落 STOCK 并查股票源
+                // 可转债是场内品种，新浪认 sz/sh 前缀：带前缀的保持原样，纯数字
+                // 123/127/128 段由 formatStockCode 补成 sz 前缀，自动落 STOCK 查股票源
                 CodeCategory.STOCK, CodeCategory.US_STOCK, CodeCategory.CONVERTIBLE_BOND -> AssetType.STOCK
                 CodeCategory.ETF, CodeCategory.LOF, CodeCategory.EXCHANGE_FUND, CodeCategory.OTC_FUND -> AssetType.FUND
                 else -> null

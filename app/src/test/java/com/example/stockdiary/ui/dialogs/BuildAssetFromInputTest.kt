@@ -66,11 +66,34 @@ class BuildAssetFromInputTest {
     }
 
     @Test
+    fun 纯数字深市可转债落STOCK并补sz前缀() {
+        // 梦瑶手输 127110（不带 sz 前缀）时必须存成股票，否则走基金源永远取不到价
+        listOf("127110", "123456", "128456").forEach { code ->
+            val asset = build(AssetType.STOCK, symbol = code, stockPrice = 12.34)
+            assertEquals(code, AssetType.STOCK, asset.type)
+            assertEquals(code, "sz$code", asset.symbol)
+            assertEquals(code, 12.34, asset.currentPrice!!, 0.0)
+        }
+    }
+
+    @Test
     fun 纯数字场外基金仍落FUND加fund前缀() {
         // 39564cbd 钉住的三只真基金不能因为新增可转债类别而回归
-        val asset = build(AssetType.STOCK, symbol = "110022")
+        listOf("110022", "100038", "121003").forEach { code ->
+            val asset = build(AssetType.STOCK, symbol = code)
+            assertEquals(code, AssetType.FUND, asset.type)
+            assertEquals(code, "fund_$code", asset.symbol)
+        }
+    }
+
+    @Test
+    fun 沪市转债纯数字仍是已知限制_按老规则落FUND() {
+        // 110059 与真基金 110022 同段，纯数字分不开；只认 sh110059。
+        // 这是刻意保留的边界，不能在录入侧放行。
+        val asset = build(AssetType.STOCK, symbol = "110059")
         assertEquals(AssetType.FUND, asset.type)
-        assertEquals("fund_110022", asset.symbol)
+        assertEquals("fund_110059", asset.symbol)
+        assertEquals("sh110059", build(AssetType.STOCK, symbol = "sh110059").symbol)
     }
 
     @Test

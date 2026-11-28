@@ -87,8 +87,10 @@ class OtcSymbolRepairTest {
     }
 
     @Test
-    fun 纯数字转债权段仍按旧规则归一场外形态() {
-        // 钉死 39564cbd：纯数字 127110 不带市场前缀，必须继续按老口径落成 fund_
+    fun 纯数字转债权段的历史数据仍先按旧规则归一场外形态() {
+        // 这是启动时的历史数据修复路径，不是新增录入：老库里按 12xxxx 落成纯数字的
+        // 127110 先归一成 fund_127110，再由 computeConvertibleBondSymbolRepairs
+        // （深市段无需名称证据）修回 sz127110。新增录入现在直接归一成 sz127110。
         val plan = computeOtcSymbolRepairs(listOf(asset(1L, "127110", type = AssetType.FUND)))
         assertEquals(mapOf(1L to "fund_127110"), plan.updates)
     }
@@ -107,13 +109,16 @@ class OtcSymbolRepairTest {
         val plan = computeConvertibleBondSymbolRepairs(
             listOf(
                 pollutedBond(1L, "fund_127110", "广核转债"),
-                pollutedBond(2L, "fund_110059", "浦发转债")
+                pollutedBond(2L, "fund_110059", "浦发转债"),
+                // 深市 127 段无真基金冲突，名称里没有「转债」也要修回场内形态
+                pollutedBond(3L, "fund_128456", "某资产")
             )
         )
         assertEquals(
             mapOf(
                 1L to ConvertibleBondSymbolFix("sz127110", AssetType.STOCK),
-                2L to ConvertibleBondSymbolFix("sh110059", AssetType.STOCK)
+                2L to ConvertibleBondSymbolFix("sh110059", AssetType.STOCK),
+                3L to ConvertibleBondSymbolFix("sz128456", AssetType.STOCK)
             ),
             plan.updates
         )

@@ -13,7 +13,7 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
-| _(空，无在途认领)_ | | | |
+| 寇豆码（software-engineer） | 2026-11-28 | 录入链路 + StockCodeManager + 相关单测 | 修纯数字可转债被判基金；只 commit 不 push |
 
 ## 当前状态快照（2026-11-09 15:12，⚠️ 历史快照、已过时；当前状态见文末「2026-11-15 交接补记」，一切以 `git log` 为准）
 
@@ -558,3 +558,24 @@ CODE_ARCHITECTURE.md 部分过时），一律以实际代码 + git log 为准。
 **文档同步**：`README.md` 环境行改为 minSdk 29；本文件记录决定；`RELEASE_CHECKLIST`
 ②-b 补「设备必须 API 29+」。`docs/system_design.md`、`诊断报告-20260930.md`、
 `final_comprehensive_check_report.md` 都是标注过日期的历史快照，不回改。
+
+### 2026-11-28 · 寇豆码（software-engineer）
+
+- **做了什么**：修手动录入纯数字可转债（127110）被判基金的问题。
+  根因是 `58773f9` 为钉死 39564cbd 的三个真基金，刻意只认带 sh/sz 前缀的转债，
+  纯数字 12xxxx 仍按 `isOTCFundCode` 判场外 → 保存成 FUND + `fund_127110` → 走 FundAPI 取不到价。
+- **方案**：号段精细化（A），不碰 UI、不用「尊重显式选择」的 B。
+  只放行纯数字 123/127/128 三段为可转债（依据 `OtcSymbolRepair.kt`
+  「123/127/128 段没有已知真场外基金」及现有样本）；沪市 110/111/113/118 纯数字
+  继续按老规则场外基金，因为 110022 与 110059 同在 110xxx，数学上分不开。
+  `classifyCode` / `isOTCFund` / `isStock` / `normalizeSymbol` / `formatToSinaCode`
+  统一接新判定，`buildAssetFromInput` 的 CONVERTIBLE_BOND 分支无需改逻辑。
+- **非回归**：110022 / 100038 / 121003 的纯数字与 `fund_` 两态仍判 OTC_FUND、
+  落 `fund_` 前缀、分红走 FundAPI；`fund_127110` 仍优先判场外（只由数据修复链路修回）；
+  带前缀转债、REIT/ETF/LOF/B 股/老三板路由未动。
+- **已知取舍**：纯数字 110059（浦发转债）仍需输入 `sh110059`，否则按真基金号段落 FUND；
+  这是为保住 110022 取价刻意保留的边界。
+- **验证**：`compileDebugKotlin` 0 个 `e:` + BUILD SUCCESSFUL；`check_gate.sh` 9 步全绿，
+  1977 例（基线 1970 + 新增 7），0 失败/错误/跳过、STALE=0。
+  **只 commit，不 push**（梦瑶明确要求）。
+

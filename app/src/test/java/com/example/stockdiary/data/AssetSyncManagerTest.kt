@@ -697,7 +697,8 @@ class AssetSyncManagerTest {
 
     @Test
     fun `FUND类型的存量可转债走股票行情源`() {
-        listOf("sz127110", "sh110059", "sz123456", "sh113537").forEach {
+        // 纯数字 123/127/128 与带前缀形态同口径；请求前会归一成 sz 前缀
+        listOf("sz127110", "sh110059", "sz123456", "sh113537", "127110", "123456", "128456").forEach {
             assertEquals(
                 "$it 应走股票行情源",
                 AssetSyncManager.FundPriceSource.STOCK_QUOTE,
@@ -707,9 +708,10 @@ class AssetSyncManagerTest {
     }
 
     @Test
-    fun `真场外基金与纯数字转债权段仍走净值源`() {
+    fun `真场外基金与沪市转债纯数字仍走净值源`() {
+        // 110/111/113/118 纯数字按老规则留给真基金；fund_ 前缀永远最高优先级
         listOf("fund_110022", "fund_100038", "fund_121003", "fund_127110",
-            "110022", "127110", null, "").forEach {
+            "110022", "100038", "121003", "110059", null, "").forEach {
             assertEquals(
                 "$it 应走天天基金净值源",
                 AssetSyncManager.FundPriceSource.FUND_NAV,

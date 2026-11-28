@@ -92,6 +92,10 @@ class StockDiaryApplication : Application() {
             // 又把正确的市场前缀形态改写掉（那边已有同一套前缀守卫，两道防线）。
             // 用独立守卫键，老用户早已跑过场外修复也能执行这一次。
             repairConvertibleBondSymbolForms()
+            // 再修「symbol 已是 sz/sh 转债、类型却还是 FUND」的存量资产：
+            // 上一轮只认 fund_ 形态，这一批类型没改回来，编辑页会因 FUND+转债校验
+            // 永远存不了；同样是独立守卫键，老用户也能跑这一次。
+            repairConvertibleBondTypeForms()
             // 一次性把纯数字形态的场外基金（004502）归一成 fund_ 形态（fund_004502）：
             // 导入链路一律拼 fund_ 前缀，两种形态并存会让同一只基金被判成两只资产
             repairOtcSymbolForms()
@@ -189,6 +193,22 @@ class StockDiaryApplication : Application() {
             throw e
         } catch (e: Exception) {
             AppLogger.e("修复 LD 脏符号失败: ${e.message}", e, "StockDiaryApplication")
+        }
+    }
+
+    /**
+     * 一次性把「symbol 已是带市场前缀的可转债、type 仍是 FUND」的资产改回 STOCK。
+     *
+     * 见 [com.example.stockdiary.data.repository.AssetRepository.repairConvertibleBondTypeForms]：
+     * 独立守卫键 + 只改 type + 失败可重试，不拖垮启动。
+     */
+    private suspend fun repairConvertibleBondTypeForms() {
+        try {
+            container.assetRepository.repairConvertibleBondTypeForms()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.e("修复可转债类型错配失败: ${e.message}", e, "StockDiaryApplication")
         }
     }
 

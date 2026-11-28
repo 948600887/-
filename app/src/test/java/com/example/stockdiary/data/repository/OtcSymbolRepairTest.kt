@@ -160,4 +160,31 @@ class OtcSymbolRepairTest {
         assertTrue(plan.updates.isEmpty())
         assertTrue(plan.skipped.isEmpty())
     }
+
+    // ---------- 存量「代码对、类型错」修复 ----------
+
+    @Test
+    fun 带市场前缀的可转债类型错配改回STOCK_真基金与纯数字不动() {
+        val plan = computeConvertibleBondTypeRepairs(
+            listOf(
+                pollutedBond(1L, "sz127110", "广核转债"),               // 深市转债 + FUND → STOCK
+                asset(2L, "fund_110022"),                               // 真场外基金 → 不动
+                asset(3L, "127110"),                                    // 纯数字交给场外归一链路 → 不动
+                asset(4L, "sz127110", type = AssetType.STOCK),          // 本来就对 → 不动
+                asset(5L, "sh110059").copy(name = "浦发转债")           // 沪市 + 名称证据 → STOCK
+            )
+        )
+        assertEquals(mapOf(1L to AssetType.STOCK, 5L to AssetType.STOCK), plan.updates)
+    }
+
+    @Test
+    fun 沪市转债权段无名称证据时不动_幂等() {
+        val plan = computeConvertibleBondTypeRepairs(
+            listOf(
+                asset(1L, "sh110059"),                                  // 名字无「转债」→ 保护真基金
+                asset(2L, "sz127110", type = AssetType.STOCK)
+            )
+        )
+        assertTrue(plan.updates.isEmpty())
+    }
 }

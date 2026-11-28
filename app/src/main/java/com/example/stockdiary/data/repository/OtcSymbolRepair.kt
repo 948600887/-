@@ -154,3 +154,31 @@ fun computeConvertibleBondSymbolRepairs(assets: List<Asset>): ConvertibleBondSym
     }
     return ConvertibleBondSymbolRepairPlan(updates = updates, skipped = skipped)
 }
+
+/**
+ * 存量「代码形态已对、类型仍是 FUND」的可转债修复。
+ *
+ * [computeConvertibleBondSymbolRepairs] 只处理 `fund_` 前缀的污染形态；已经写成
+ * `sz127110`、类型却还停在 FUND 的资产它碰不到，而编辑弹窗又禁止保存
+ * 「FUND + 转债代码」，于是这批资产既改不了字段，也走不回股票行情源。
+ * 这里只把 type 改成 STOCK；symbol 不变，分红/交易流水不改名就不会失联。
+ *
+ * 判定只认带市场前缀的 [StockCodeManager.isConvertibleBond]：纯数字 127110 若在这里
+ * 提前改类型，紧接着的场外归一仍会把它写成 fund_ 形态，反而更糟。沪市
+ * 110/111/113/118 与真场外基金硬重叠，沿用名称含「转债」的证据口径。
+ */
+fun computeConvertibleBondTypeRepairs(assets: List<Asset>): ConvertibleBondTypeRepairPlan {
+    val updates = linkedMapOf<Long, AssetType>()
+    for (asset in assets) {
+        if (asset.type != AssetType.FUND) continue
+        val symbol = asset.symbol ?: continue
+        if (!StockCodeManager.isConvertibleBond(symbol)) continue
+        val digits = StockCodeManager.extractDigits(symbol)
+        if (digits.take(3) in SH_CONVERTIBLE_BOND_PREFIXES && !asset.name.contains("转债")) continue
+        updates[asset.id] = AssetType.STOCK
+    }
+    return ConvertibleBondTypeRepairPlan(updates = updates)
+}
+
+/** [computeConvertibleBondTypeRepairs] 的产出：资产 id → 应改成的新类型。 */
+data class ConvertibleBondTypeRepairPlan(val updates: Map<Long, AssetType>)

@@ -92,6 +92,21 @@ private fun typeSymbolMismatch(type: AssetType, symbol: String): FieldError? {
     }
 }
 
+/**
+ * 编辑已有资产时，回填类型的修正口径。
+ *
+ * 历史上有过「代码已修成 `sz127110`、类型却仍是 FUND」的资产：它既不会被启动时的
+ * 转债 symbol 修复碰到（那条只认 `fund_` 形态），又会被本文件的
+ * 「FUND + 转债代码」校验拦住，用户点保存永远过不去。这里在回填阶段按代码把类型
+ * 纠回 STOCK；只认明确识别成可转债的代码，`fund_110022` 这类真基金不受影响。
+ * 保存时代码仍会走 [com.example.stockdiary.utils.StockCodeManager.normalizeSymbol]
+ * 归一，纯数字 127110 会补成 sz127110。
+ */
+internal fun correctedTypeForEdit(assetType: AssetType, symbol: String?): AssetType =
+    if (assetType == AssetType.FUND &&
+        StockCodeManager.classifyCode(symbol ?: "") == StockCodeManager.CodeCategory.CONVERTIBLE_BOND
+    ) AssetType.STOCK else assetType
+
 /** 数量字段在不同类型下的叫法，错误提示要跟界面标签保持一致。 */
 internal fun balanceLabel(type: AssetType): String = when (type) {
     AssetType.STOCK -> "持股数量"

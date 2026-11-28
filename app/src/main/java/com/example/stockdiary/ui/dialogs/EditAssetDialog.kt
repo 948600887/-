@@ -63,7 +63,9 @@ fun EditAssetDialog(
     onDismiss: () -> Unit,
     onConfirm: (Asset) -> Unit
 ) {
-    var selectedType by remember { mutableStateOf(asset.type) }
+    // 存量脏数据兜底：代码已是带市场前缀的可转债、类型却还是 FUND 的资产，
+    // 不在这里纠回 STOCK 的话，下面的 FUND+转债校验会让它永远保存不了。
+    var selectedType by remember { mutableStateOf(correctedTypeForEdit(asset.type, asset.symbol)) }
     var name by remember { mutableStateOf(asset.name) }
     var symbol by remember { mutableStateOf(asset.symbol ?: "") }
     var account by remember { mutableStateOf(asset.account) }

@@ -549,6 +549,51 @@ class AssetRepository private constructor(
     }
 
     /**
+     * 修复「symbol 已是 `sz/sh` 可转债、type 却还是 FUND」的存量资产。
+     *
+     * 上一轮转债修复只认 `fund_` 形态，这批资产没被覆盖；编辑页又禁止保存
+     * FUND + 转债代码，用户连份额都改不了。用独立守卫键（KEY_CB_TYPE_REPAIR_DONE），
+     * 老用户已经跑过 symbol 修复也能执行这一次。只改 type，不碰 symbol，
+     * 因此分红/交易流水不需要改名，也不存在碰撞覆盖问题。
+     */
+    suspend fun repairConvertibleBondTypeForms(): OtcRepairSummary {
+        val prefs = context.getSharedPreferences(REPAIR_PREFS, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_CB_TYPE_REPAIR_DONE, false)) {
+            AppLogger.d("可转债类型错配修复已执行过，跳过", "AssetRepository")
+            return OtcRepairSummary(updated = 0, skipped = 0, alreadyDone = true)
+        }
+
+        val assets = assetDao.getAssetsByTypes(listOf(AssetType.FUND, AssetType.STOCK))
+        val plan = computeConvertibleBondTypeRepairs(assets)
+        if (plan.updates.isEmpty()) {
+            AppLogger.i("可转债类型错配修复：无需修复", "AssetRepository")
+            prefs.edit().putBoolean(KEY_CB_TYPE_REPAIR_DONE, true).apply()
+            return OtcRepairSummary(updated = 0, skipped = 0, alreadyDone = false)
+        }
+
+        val byId = assets.associateBy { it.id }
+        val db = StockDatabase.getInstance(context)
+        try {
+            db.withTransaction {
+                for ((id, newType) in plan.updates) {
+                    val asset = byId[id] ?: continue
+                    assetDao.updateAsset(asset.copy(type = newType))
+                }
+            }
+            AppLogger.i("可转债类型错配修复完成：改 ${plan.updates.size} 条", "AssetRepository")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.e("可转债类型错配修复失败: ${e.message}", e, "AssetRepository")
+            // 失败不标记已完成：下次启动可重试
+            return OtcRepairSummary(updated = 0, skipped = 0, alreadyDone = false)
+        }
+
+        prefs.edit().putBoolean(KEY_CB_TYPE_REPAIR_DONE, true).apply()
+        return OtcRepairSummary(updated = plan.updates.size, skipped = 0, alreadyDone = false)
+    }
+
+    /**
      * 一次性修复「历史库里形态不规范的老三板（退市股）symbol」：
      * 把 `sh400030` / 裸 `400030` 统一归一成 `bj400xxx`。
      *
@@ -1060,6 +1105,12 @@ class AssetRepository private constructor(
          * 刻意与旧 key 分开：老用户早已跑过场外修复，复用旧键会永远跳过这次修复。
          */
         private const val KEY_CB_SYMBOL_REPAIR_DONE = "convertible_bond_symbol_repair_done"
+
+        /**
+         * 标记「可转债类型错配修复」已执行过的 key。
+         * 与 symbol 修复的守卫分开：老用户早把 symbol 守卫置位，复用会永远跳过本次修复。
+         */
+        private const val KEY_CB_TYPE_REPAIR_DONE = "convertible_bond_type_repair_done"
 
         /** 标记「老三板 symbol 形态归一」已执行过的 key，保证每个安装只跑一次 */
         private const val KEY_DELISTED_SYMBOL_REPAIR_DONE = "delisted_symbol_repair_done"

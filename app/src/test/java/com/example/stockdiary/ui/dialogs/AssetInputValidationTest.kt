@@ -410,4 +410,31 @@ class AssetInputValidationTest {
         // 默认仍过滤负号，既有行为不变
         assertEquals("5", sanitizeDecimalInput("-5"))
     }
+
+    // ---------- 编辑存量可转债：类型回填纠偏 ----------
+
+    @Test
+    fun 编辑存量可转债_FUND类型回填时纠回STOCK() {
+        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.FUND, "sz127110"))
+        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.FUND, "sh110059"))
+        // 纯数字深市段也纠，保存时 normalizeSymbol 会补成 sz 前缀
+        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.FUND, "127110"))
+    }
+
+    @Test
+    fun 编辑回填不误伤真基金与已正确的类型() {
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "fund_110022"))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "110022"))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "004502"))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "sh600519"))
+        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.STOCK, "sz127110"))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, null))
+    }
+
+    @Test
+    fun 纠回类型后原本被拦的校验放行() {
+        assertTrue("修复前必须确实被拦住", errors(type = AssetType.FUND, symbol = "sz127110").symbol != null)
+        val corrected = correctedTypeForEdit(AssetType.FUND, "sz127110")
+        assertTrue(errors(type = corrected, symbol = "sz127110").isValid)
+    }
 }

@@ -429,7 +429,6 @@ class AssetInputValidationTest {
         assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "sh110022", "易方达消费行业"))
         assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "sh110022", null))
         assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "004502", "某场外基金"))
-        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "sh600519", "贵州茅台"))
         assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.STOCK, "sz127110", "广核转债"))
         assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, null, null))
     }
@@ -439,5 +438,42 @@ class AssetInputValidationTest {
         assertTrue("修复前必须确实被拦住", errors(type = AssetType.FUND, symbol = "sz127110").symbol != null)
         val corrected = correctedTypeForEdit(AssetType.FUND, "sz127110", "广核转债")
         assertTrue(errors(type = corrected, symbol = "sz127110").isValid)
+    }
+
+    // ---------- 其它类型/代码错配的编辑死锁（同一批纠偏口径） ----------
+
+    @Test
+    fun 基金配股票或美股代码_回填纠回证券() {
+        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.FUND, "sh600519", "贵州茅台"))
+        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.FUND, "AAPL", "苹果"))
+        assertTrue("修复前必须确实被拦住", errors(type = AssetType.FUND, symbol = "sh600519").symbol != null)
+        assertTrue(
+            "纠偏后应放行",
+            errors(type = correctedTypeForEdit(AssetType.FUND, "sh600519", "贵州茅台"), symbol = "sh600519").isValid
+        )
+    }
+
+    @Test
+    fun 加密货币配股票或基金代码_回填纠回对应类型() {
+        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.CRYPTO, "sh600519", "贵州茅台"))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.CRYPTO, "fund_007467", "某基金"))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.CRYPTO, "004502", "某基金"))
+        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.CRYPTO, "sz127110", "广核转债"))
+        assertTrue("修复前必须确实被拦住", errors(type = AssetType.CRYPTO, symbol = "sh600519").symbol != null)
+    }
+
+    @Test
+    fun 基金代码配股票类型_回填纠回基金() {
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.STOCK, "fund_007467", "某基金"))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.STOCK, "004502", "某基金"))
+    }
+
+    @Test
+    fun 加密货币不误纠美股形态ticker与未知代码() {
+        // BTC/ETH 既是合法加密货币 ticker 也是美股代码形态，与 typeSymbolMismatch 同口径放过
+        assertEquals(AssetType.CRYPTO, correctedTypeForEdit(AssetType.CRYPTO, "BTC", "比特币"))
+        assertEquals(AssetType.CRYPTO, correctedTypeForEdit(AssetType.CRYPTO, "ETH", "以太坊"))
+        assertEquals(AssetType.CRYPTO, correctedTypeForEdit(AssetType.CRYPTO, "BTCUSDT", "比特币"))
+        assertTrue(errors(type = AssetType.CRYPTO, symbol = "BTC").isValid)
     }
 }

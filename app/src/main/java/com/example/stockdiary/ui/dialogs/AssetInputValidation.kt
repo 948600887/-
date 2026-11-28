@@ -95,23 +95,35 @@ private fun typeSymbolMismatch(type: AssetType, symbol: String): FieldError? {
 /**
  * 编辑已有资产时，回填类型的修正口径。
  *
- * 历史上有过「代码已修成 `sz127110`、类型却仍是 FUND」的资产：它既不会被启动时的
- * 转债 symbol 修复碰到（那条只认 `fund_` 形态），又会被本文件的
- * 「FUND + 转债代码」校验拦住，用户点保存永远过不去。这里在回填阶段按代码把类型
- * 纠回 STOCK；只认明确识别成可转债的代码，`fund_110022` 这类真基金不受影响。
- * 沪市 110/111/113/118 与真基金硬重叠（历史误加前缀的 `sh110022`），
- * 与启动修复同口径：必须名称含「转债」才纠，否则宁可不纠、让用户手动选。
+ * 历史库里存在「代码形态已对、类型却错」的资产：转债 `sz127110` 停在 FUND、
+ * 股票代码停在 FUND、基金代码停在 STOCK/CRYPTO……它们会被本文件的
+ * [typeSymbolMismatch] 拦住，用户点保存永远过不去，界面又不提示该切哪个类型。
+ * 这里按 [StockCodeManager.classifyCode] 的映射在回填阶段统一纠偏，口径与
+ * 添加页 `buildAssetFromInput` 一致。
+ *
+ * 刻意不纠的例外（与 [typeSymbolMismatch] 的例外一致）：
+ * - `fund_` 前缀是显式基金标记，优先级最高，`fund_110022` 这类真基金绝不动；
+ * - 代码无法识别（UNKNOWN，如长 ticker）无从判断，交给同步链路暴露；
+ * - CRYPTO + 美股分类：`BTC`/`ETH` 既是合法 ticker 形态也是美股代码；
+ * - 沪市 110/111/113/118 与真基金硬重叠（历史误加前缀的 `sh110022`），
+ *   必须名称含「转债」才纠，否则宁可不纠、让用户手动选。
+ *
  * 保存时代码仍会走 [com.example.stockdiary.utils.StockCodeManager.normalizeSymbol]
  * 归一，纯数字 127110 会补成 sz127110。
  */
 internal fun correctedTypeForEdit(assetType: AssetType, symbol: String?, name: String?): AssetType {
-    if (assetType != AssetType.FUND) return assetType
     val code = symbol ?: return assetType
-    if (StockCodeManager.classifyCode(code) != StockCodeManager.CodeCategory.CONVERTIBLE_BOND) return assetType
-    if (StockCodeManager.extractDigits(code).take(3) in StockCodeManager.SH_CONVERTIBLE_BOND_PREFIXES &&
+    // fund_ 前缀是显式基金标记：已是 FUND 的真基金绝不动；但 STOCK/CRYPTO 类型
+    // 配 fund_ 代码恰恰是错配，要纠回 FUND，不能在这里提前返回
+    if (assetType == AssetType.FUND && StockCodeManager.hasFundPrefix(code)) return assetType
+    val category = StockCodeManager.classifyCode(code)
+    if (category == StockCodeManager.CodeCategory.UNKNOWN) return assetType
+    if (assetType == AssetType.CRYPTO && category == StockCodeManager.CodeCategory.US_STOCK) return assetType
+    if (category == StockCodeManager.CodeCategory.CONVERTIBLE_BOND &&
+        StockCodeManager.extractDigits(code).take(3) in StockCodeManager.SH_CONVERTIBLE_BOND_PREFIXES &&
         name?.contains("转债") != true
     ) return assetType
-    return AssetType.STOCK
+    return category.toAssetType()
 }
 
 /** 数量字段在不同类型下的叫法，错误提示要跟界面标签保持一致。 */

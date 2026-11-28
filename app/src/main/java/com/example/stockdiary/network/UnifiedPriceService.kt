@@ -15,6 +15,7 @@ import com.example.stockdiary.network.model.AssetPrice
 import com.example.stockdiary.network.model.CryptoData
 import com.example.stockdiary.network.model.FundData
 import com.example.stockdiary.utils.AppLogger
+import com.example.stockdiary.utils.StockCodeManager
 import kotlinx.coroutines.*
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -914,7 +915,91 @@ object UnifiedPriceService {
     }
     
     /**
-     * 取加密货币最新价。
+     * 币安代币化美股的白名单（只放**币安发行过**的美股/美股 ETF ticker）。
+     *
+     * ## 为什么是显式清单而不是「1~5 字母就当美股」
+     *
+     * 用户的 SPY 是「币安买的代币化标普500 ETF」，库里类型仍是 CRYPTO、账户仍是币安：
+     * 这两项都不能动（持仓分组 / 市值口径全依赖它们）。可用的入参却只有 `code` 一个字符串，
+     * 没有账户上下文。纯字母 1~5 位的口径会误伤 BTC / ETH / LINK / APE 等大量真加密资产——
+     * 它们币安取价失败时若也去打一次新浪美股，纯属多一次请求，还可能撞上一个同名的美股代码
+     * 把价格错安上去。所以选**最小可靠口径**：只认这里列出的 ticker；bStocks 上新时往这里加。
+     *
+     * 币安的代币化持仓常见两种形态：`SPY`、`SPYB`（壳层 B 后缀）以及补过报价币的
+     * `SPYBUSDT`。归一化时逐层剥掉 `USDT` 与可选的 `B`，统一落到美股 ticker `SPY`。
+     */
+    private val BINANCE_TOKENIZED_US_TICKERS = setOf(
+        "SPY", "QQQ", "AAPL", "TSLA", "NVDA", "MSFT", "AMZN", "GOOGL", "META", "COIN", "AMD", "NFLX"
+    )
+
+    /**
+     * 把币安代币化持仓代码归一成美股 ticker，非白名单返回 null。
+     *
+     * 只做代码形态判定，不碰账户/分组/落库 symbol；返回的是**美股行情链路**要用的代码
+     * （`usSPY` 这种内部规范形态），调用方拿它走 [getStockData]。
+     */
+    internal fun tokenizedUsStockCode(code: String): String? {
+        var ticker = BinanceAPI.cryptoPriceCode(code).removeSuffix("USDT").uppercase()
+        if (ticker.length > 1 && ticker.endsWith("B") && ticker.dropLast(1) in BINANCE_TOKENIZED_US_TICKERS) {
+            ticker = ticker.dropLast(1)
+        }
+        if (ticker !in BINANCE_TOKENIZED_US_TICKERS) return null
+        return StockCodeManager.toUsSymbol(ticker)
+    }
+
+    /**
+     * 取加密货币最新价：币安源优先；**仅币安确实失败**时，代币化美股回退到美股行情源。
+     *
+     * 回退放在门面这一层，延续「能不能取价只此一处判定」的约定（同步侧不复制第二份口径）。
+     * 币安成功时直接返回，不产生任何额外美股请求；非白名单资产（BTC / 1INCH / LD 理财壳…）
+     * 失败时也不回退，行为与改动前完全一致。
+     *
+     * 回退拿到的仍是**美元价**（新浪/腾讯 usSPY 口径），这里不自作主张乘汇率——
+     * 人民币换算由后续市值计算统一处理，避免汇率在两处各乘一次。
+     */
+    internal suspend fun getCryptoPrice(
+        code: String,
+        client: OkHttpClient = NetworkClient.binanceClient
+    ): Result<CryptoData> = withContext(Dispatchers.IO) {
+        val binanceResult = getCryptoPriceFromBinance(code, client)
+        if (binanceResult.isSuccess) return@withContext binanceResult
+
+        val usCode = tokenizedUsStockCode(code)
+            ?: return@withContext binanceResult
+        AppLogger.w(
+            "币安代币化美股 $code 取价失败（${binanceResult.exceptionOrNull()?.message}），回退美股源 $usCode",
+            TAG
+        )
+        val stockResult = getStockData(usCode, forceRefresh = false)
+        val stock = (stockResult.getOrNull() as? AssetPrice.Stock)?.data
+        if (stock == null || stock.price <= 0.0) {
+            AppLogger.w(
+                "美股源 $usCode 也失败或返回无效价格（${stockResult.exceptionOrNull()?.message}），本次取价记失败",
+                TAG
+            )
+            binanceResult
+        } else {
+            AppLogger.i("币安代币化美股 $code 回退美股源成功，美元价 ${stock.price}", TAG)
+            Result.success(
+                CryptoData(
+                    // 落库 key 仍是原 symbol（SPY / SPYBUSDT），只换取价口径
+                    code = code.uppercase().trim(),
+                    name = stock.name,
+                    price = stock.price,
+                    change = stock.change,
+                    changePercent = stock.changePercent,
+                    high = stock.high,
+                    low = stock.low,
+                    volume = stock.volume,
+                    amount = stock.amount,
+                    timestamp = stock.timestamp
+                )
+            )
+        }
+    }
+
+    /**
+     * 取币安现货最新价（原 getCryptoPrice 实现）。
      *
      * ## 交易对映射（本项目踩过的坑，别再改回去）
      *
@@ -940,7 +1025,7 @@ object UnifiedPriceService {
      * 早期这里只甩一句 `HTTP 451`，用户不知道该干嘛。同一套口径现在也告诉用户
      * "更换到允许地区的节点后重试"。
      */
-    internal suspend fun getCryptoPrice(
+    internal suspend fun getCryptoPriceFromBinance(
         code: String,
         /**
          * 取价用的 OkHttp 客户端。**默认走全局 [NetworkClient.binanceClient]**；
@@ -1219,6 +1304,16 @@ object UnifiedPriceService {
     /** 测试隔离用：清空 [nonTradableCodes]（object 单例跨用例共享，必须复位） */
     internal fun clearNonTradableForTesting() {
         nonTradableCodes.clear()
+    }
+
+    /**
+     * 测试专用：替换 / 复位美股行情策略。
+     *
+     * 代币化美股回退要驱动 [getStockData] 的成功与失败两种语义，不能真打新浪/腾讯；
+     * 用这个接缝注入 mock，用例结束传 null 复位，避免污染同 JVM 的其它测试类。
+     */
+    internal fun setStockDataManagerForTesting(manager: StockDataManager?) {
+        stockDataManager = manager
     }
 
     fun clearCache() {

@@ -1,0 +1,169 @@
+package com.example.stockdiary.network
+
+import com.example.stockdiary.common.Result as CommonResult
+import com.example.stockdiary.data.price.StockDataManager
+import com.example.stockdiary.network.model.StockData
+import io.mockk.coEvery
+import io.mockk.coVerify
+import io.mockk.mockk
+import io.mockk.unmockkAll
+import kotlinx.coroutines.runBlocking
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+/**
+ * 币安代币化美股（用户持仓里的 SPY）取价回退的契约。
+ *
+ * 背景：SPY 在币安现货早已没有 SPYUSDT 盘，取价必败；但资产本就属于币安账户、类型 CRYPTO，
+ * 账户/分组/落库形态都不能动。于是在门面层做「币安失败才回退美股源」：
+ * - 成功路径与白名单外资产**零额外请求**（下面 2、3 两条钉死）；
+ * - 回退拿到的是美元价，汇率交给后续市值计算，不在这里乘；
+ * - 回退也失败时原样返回失败，同步侧只在 onSuccess 写价，旧价自然不动。
+ *
+ * 全部用假 OkHttp Interceptor + mock 的 [StockDataManager]，不真出网、不碰 Room/Context。
+ */
+class TokenizedUsStockFallbackTest {
+
+    private lateinit var stockManager: StockDataManager
+
+    @Before
+    fun setUp() {
+        BinanceHostGate.resetForTesting()
+        UnifiedPriceService.clearNonTradableForTesting()
+        UnifiedPriceService.clearPriceCacheForTesting()
+        stockManager = mockk(relaxed = true)
+        UnifiedPriceService.setStockDataManagerForTesting(stockManager)
+    }
+
+    @After
+    fun tearDown() {
+        UnifiedPriceService.setStockDataManagerForTesting(null)
+        UnifiedPriceService.clearPriceCacheForTesting()
+        UnifiedPriceService.clearNonTradableForTesting()
+        BinanceHostGate.resetForTesting()
+        unmockkAll()
+    }
+
+    private fun fakeClient(interceptor: Interceptor): OkHttpClient =
+        OkHttpClient.Builder().addInterceptor(interceptor).build()
+
+    /** 币安 400 -1121（SPYUSDT 已下架）：同步侧会归为不可交易，但这里作为「币安确实失败」驱动回退 */
+    private fun invalidSymbolClient(): OkHttpClient = fakeClient(object : Interceptor {
+        override fun intercept(chain: Interceptor.Chain): Response {
+            val body = """{"code":-1121,"msg":"Invalid symbol"}"""
+            return Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(400)
+                .message("Bad Request")
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }
+    })
+
+    /** 币安 200：正常的币安资产（含 SPY 若将来真有盘），必须就此返回、不回退 */
+    private fun ticker200Client(price: String): OkHttpClient = fakeClient(object : Interceptor {
+        override fun intercept(chain: Interceptor.Chain): Response {
+            val body = """{"lastPrice":"$price","priceChange":"0","priceChangePercent":"0"}"""
+            return Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }
+    })
+
+    private fun spyStockData(price: Double = 718.78) = StockData(
+        code = "usSPY",
+        name = "标普500ETF",
+        price = price,
+        change = -3.51,
+        changePercent = -0.49,
+        high = 722.29,
+        low = 715.148
+    )
+
+    @Test
+    fun `SPY币安失败_回退美股源成功_价格与代码口径正确`() = runBlocking {
+        coEvery { stockManager.getStockData(any(), any(), any()) } returns CommonResult.Success(spyStockData())
+
+        val result = UnifiedPriceService.getCryptoPrice("SPY", client = invalidSymbolClient())
+
+        assertTrue("币安失败后应从美股源拿到价", result.isSuccess)
+        val data = result.getOrThrow()
+        assertEquals("回退价就是美股美元价，不在这里乘汇率", 718.78, data.price, 1e-9)
+        assertEquals("落库 key 仍是原 symbol，不能改成 usSPY", "SPY", data.code)
+        assertEquals("标普500ETF", data.name)
+        assertEquals(722.29, data.high ?: 0.0, 1e-9)
+        coVerify(exactly = 1) { stockManager.getStockData(any(), any(), any()) }
+    }
+
+    @Test
+    fun `SPYBUSDT形态同样回退到usSPY_币安请求只打一次`() = runBlocking {
+        coEvery { stockManager.getStockData(any(), any(), any()) } returns CommonResult.Success(spyStockData(720.0))
+
+        val result = UnifiedPriceService.getCryptoPrice("SPYBUSDT", client = invalidSymbolClient())
+
+        assertTrue(result.isSuccess)
+        assertEquals("SPYBUSDT", result.getOrThrow().code)
+        assertEquals(720.0, result.getOrThrow().price, 1e-9)
+        coVerify(exactly = 1) { stockManager.getStockData(any(), any(), any()) }
+    }
+
+    @Test
+    fun `币安成功时绝不回退美股源_美股源零调用`() = runBlocking {
+        // 即使美股策略能返回价，也不能被用到：币安成功就是终态
+        coEvery { stockManager.getStockData(any(), any(), any()) } returns CommonResult.Success(spyStockData())
+
+        val result = UnifiedPriceService.getCryptoPrice("SPY", client = ticker200Client("4768.99"))
+
+        assertTrue("币安 200 应直接成功", result.isSuccess)
+        assertEquals(4768.99, result.getOrThrow().price, 1e-9)
+        coVerify(exactly = 0) { stockManager.getStockData(any(), any(), any()) }
+    }
+
+    @Test
+    fun `普通加密货币BTC币安失败_不回退美股源`() = runBlocking {
+        // BTC 是 3 个字母的白名单外 ticker：纯粹的「1~5 字母」判定会误伤它，必须钉死不回退
+        coEvery { stockManager.getStockData(any(), any(), any()) } returns CommonResult.Success(spyStockData())
+
+        val result = UnifiedPriceService.getCryptoPrice("BTC", client = invalidSymbolClient())
+
+        assertTrue("BTC 无币安盘时应保持原有失败语义", result.isFailure)
+        coVerify(exactly = 0) { stockManager.getStockData(any(), any(), any()) }
+    }
+
+    @Test
+    fun `回退美股源也失败_仍返回失败且没有价格可用`() = runBlocking {
+        coEvery { stockManager.getStockData(any(), any(), any()) } returns
+            CommonResult.Error(IllegalStateException("美股源也取不到价"))
+
+        val result = UnifiedPriceService.getCryptoPrice("SPY", client = invalidSymbolClient())
+
+        assertTrue("两条源都失败必须继续记失败，不能编一个价", result.isFailure)
+        assertEquals("失败结果里没有任何可用价格", null, result.getOrNull())
+        coVerify(exactly = 1) { stockManager.getStockData(any(), any(), any()) }
+    }
+
+    @Test
+    fun `美股源返回零价时视为失败_不把零价当行情落库`() = runBlocking {
+        coEvery { stockManager.getStockData(any(), any(), any()) } returns
+            CommonResult.Success(spyStockData(0.0))
+
+        val result = UnifiedPriceService.getCryptoPrice("SPY", client = invalidSymbolClient())
+
+        assertTrue("0 价不是有效行情", result.isFailure)
+        coVerify(exactly = 1) { stockManager.getStockData(any(), any(), any()) }
+    }
+}

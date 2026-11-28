@@ -89,9 +89,9 @@ data class OtcRepairSummary(
     val alreadyDone: Boolean
 )
 
-/** 沪市可转债权段；其余转债权段（123/127/128）在深市。 */
-private val SH_CONVERTIBLE_BOND_PREFIXES = setOf("110", "111", "113", "118")
-private val SZ_CONVERTIBLE_BOND_PREFIXES = setOf("123", "127", "128")
+/** 沪市可转债权段；其余转债权段（123/127/128）在深市。号段统一由 StockCodeManager 持有。 */
+private val SH_CONVERTIBLE_BOND_PREFIXES = StockCodeManager.SH_CONVERTIBLE_BOND_PREFIXES
+private val SZ_CONVERTIBLE_BOND_PREFIXES = StockCodeManager.PURE_DIGIT_CONVERTIBLE_BOND_PREFIXES
 
 /**
  * 一条被误写成场外形态的可转债要改回的值。

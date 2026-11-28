@@ -99,13 +99,20 @@ private fun typeSymbolMismatch(type: AssetType, symbol: String): FieldError? {
  * 转债 symbol 修复碰到（那条只认 `fund_` 形态），又会被本文件的
  * 「FUND + 转债代码」校验拦住，用户点保存永远过不去。这里在回填阶段按代码把类型
  * 纠回 STOCK；只认明确识别成可转债的代码，`fund_110022` 这类真基金不受影响。
+ * 沪市 110/111/113/118 与真基金硬重叠（历史误加前缀的 `sh110022`），
+ * 与启动修复同口径：必须名称含「转债」才纠，否则宁可不纠、让用户手动选。
  * 保存时代码仍会走 [com.example.stockdiary.utils.StockCodeManager.normalizeSymbol]
  * 归一，纯数字 127110 会补成 sz127110。
  */
-internal fun correctedTypeForEdit(assetType: AssetType, symbol: String?): AssetType =
-    if (assetType == AssetType.FUND &&
-        StockCodeManager.classifyCode(symbol ?: "") == StockCodeManager.CodeCategory.CONVERTIBLE_BOND
-    ) AssetType.STOCK else assetType
+internal fun correctedTypeForEdit(assetType: AssetType, symbol: String?, name: String?): AssetType {
+    if (assetType != AssetType.FUND) return assetType
+    val code = symbol ?: return assetType
+    if (StockCodeManager.classifyCode(code) != StockCodeManager.CodeCategory.CONVERTIBLE_BOND) return assetType
+    if (StockCodeManager.extractDigits(code).take(3) in StockCodeManager.SH_CONVERTIBLE_BOND_PREFIXES &&
+        name?.contains("转债") != true
+    ) return assetType
+    return AssetType.STOCK
+}
 
 /** 数量字段在不同类型下的叫法，错误提示要跟界面标签保持一致。 */
 internal fun balanceLabel(type: AssetType): String = when (type) {

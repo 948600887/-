@@ -415,26 +415,29 @@ class AssetInputValidationTest {
 
     @Test
     fun 编辑存量可转债_FUND类型回填时纠回STOCK() {
-        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.FUND, "sz127110"))
-        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.FUND, "sh110059"))
+        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.FUND, "sz127110", "广核转债"))
+        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.FUND, "sh110059", "浦发转债"))
         // 纯数字深市段也纠，保存时 normalizeSymbol 会补成 sz 前缀
-        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.FUND, "127110"))
+        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.FUND, "127110", "广核转债"))
     }
 
     @Test
     fun 编辑回填不误伤真基金与已正确的类型() {
-        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "fund_110022"))
-        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "110022"))
-        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "004502"))
-        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "sh600519"))
-        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.STOCK, "sz127110"))
-        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, null))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "fund_110022", "易方达消费行业"))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "110022", "易方达消费行业"))
+        // 沪市硬重叠段：历史误加前缀的 sh110022 无「转债」名称证据，不能被纠成股票
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "sh110022", "易方达消费行业"))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "sh110022", null))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "004502", "某场外基金"))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "sh600519", "贵州茅台"))
+        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.STOCK, "sz127110", "广核转债"))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, null, null))
     }
 
     @Test
     fun 纠回类型后原本被拦的校验放行() {
         assertTrue("修复前必须确实被拦住", errors(type = AssetType.FUND, symbol = "sz127110").symbol != null)
-        val corrected = correctedTypeForEdit(AssetType.FUND, "sz127110")
+        val corrected = correctedTypeForEdit(AssetType.FUND, "sz127110", "广核转债")
         assertTrue(errors(type = corrected, symbol = "sz127110").isValid)
     }
 }

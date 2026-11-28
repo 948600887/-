@@ -605,6 +605,9 @@ class SettingsViewModel(
         safelyReset("快照手动修正标记") { SnapshotManualAdjustmentStore.getInstance(appContext).clearAll() }
         safelyReset("汇率") { ExchangeRateManager.resetToDefaultRates() }
         safelyReset("同步失败集合") { AssetSyncFailureStore.getInstance(appContext).clear() }
+        // A4：旧备份可能带着历史脏形态，而当前安装的修复守卫早已置位。清掉后下一轮
+        // 启动会按既定顺序重跑全部一次性修复；这里只开门、不在此处直接修，幂等无副作用。
+        safelyReset("一次性修复守卫") { assetRepository.resetRepairGuards() }
     }
 
     private suspend fun safelyReset(label: String, block: suspend () -> Unit) {

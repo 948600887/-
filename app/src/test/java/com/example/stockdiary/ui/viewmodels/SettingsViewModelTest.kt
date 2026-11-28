@@ -588,6 +588,8 @@ class SettingsViewModelTest {
 
         assertEquals("必须二次读流，不信任缓存摘要", 2, reads.get())
         coVerify(exactly = 1) { backupManager.restore(any()) }
+        // A4：恢复后必须清掉一次性修复守卫，否则旧备份里的脏形态下一轮启动会被跳过
+        verify(exactly = 1) { assetRepository.resetRepairGuards() }
         assertNull(vm.uiState.value.pendingRestore)
         assertTrue(vm.uiState.value.backupResult?.isSuccess == true)
         assertFalse(vm.uiState.value.isBackingUp)

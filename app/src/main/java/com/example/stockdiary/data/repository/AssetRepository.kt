@@ -379,7 +379,6 @@ class AssetRepository private constructor(
 
         if (plan.updates.isEmpty()) {
             AppLogger.i("LD 脏符号修复：无需修复（库中无 LD 脏符号）", "AssetRepository")
-            prefs.edit().putBoolean(KEY_LD_REPAIR_DONE, true).apply()
             return LdRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
         }
 
@@ -448,7 +447,6 @@ class AssetRepository private constructor(
 
         if (plan.updates.isEmpty()) {
             AppLogger.i("场外基金 symbol 形态修复：无需修复（库中无纯数字场外 symbol）", "AssetRepository")
-            prefs.edit().putBoolean(KEY_OTC_SYMBOL_REPAIR_DONE, true).apply()
             return OtcRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
         }
 
@@ -510,7 +508,6 @@ class AssetRepository private constructor(
 
         if (plan.updates.isEmpty()) {
             AppLogger.i("可转债 symbol 形态修复：无需修复", "AssetRepository")
-            prefs.edit().putBoolean(KEY_CB_SYMBOL_REPAIR_DONE, true).apply()
             return OtcRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
         }
 
@@ -568,7 +565,6 @@ class AssetRepository private constructor(
         val plan = computeConvertibleBondTypeRepairs(assets)
         if (plan.updates.isEmpty()) {
             AppLogger.i("可转债类型错配修复：无需修复", "AssetRepository")
-            prefs.edit().putBoolean(KEY_CB_TYPE_REPAIR_DONE, true).apply()
             return OtcRepairSummary(updated = 0, skipped = 0, alreadyDone = false)
         }
 
@@ -630,7 +626,6 @@ class AssetRepository private constructor(
 
         if (plan.updates.isEmpty()) {
             AppLogger.i("老三板 symbol 形态修复：无需修复（库中无形态不规范的老三板 symbol）", "AssetRepository")
-            prefs.edit().putBoolean(KEY_DELISTED_SYMBOL_REPAIR_DONE, true).apply()
             return DelistedRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
         }
 
@@ -779,7 +774,6 @@ class AssetRepository private constructor(
             val all = snapshotDao.getAllSnapshotsSync()
             val duplicateIds = planSnapshotDedup(all)
             if (duplicateIds.isEmpty()) {
-                prefs.edit().putBoolean(KEY_DUP_SNAPSHOT_REPAIR_DONE, true).apply()
                 return 0
             }
             val byId = all.associateBy { it.id }
@@ -1093,6 +1087,12 @@ class AssetRepository private constructor(
         private var instance: AssetRepository? = null
 
         /** SharedPreferences 文件名（一次性修复的守卫用） */
+        /**
+         * 一次性修复守卫只在「真的改了数据」后才置位。空库/干净库不置位：
+         * 首次安装时库里没有脏数据，但若之后恢复含脏数据的旧备份，守卫若已置位
+         * 就会让所有修复静默跳过，用户看到资产取不到价却无从排查。
+         * 恢复备份后由 [resetRepairGuards] 再清一次，双保险。
+         */
         private const val REPAIR_PREFS = "stock_diary_repair"
 
         /** 标记「LD 脏符号修复」已执行过的 key，保证每个安装只跑一次 */
@@ -1131,6 +1131,22 @@ class AssetRepository private constructor(
                 ).also { instance = it }
             }
         }
+    }
+
+    /**
+     * 备份恢复成功后清掉全部一次性修复守卫，让下一轮启动重新检查刚写回的旧数据。
+     * 不在这里直接跑修复：恢复是在 ViewModel 的事务后执行的，修复要排在启动链路里
+     * 与其它 repair 保持同一顺序；清守卫只是打开下一轮的大门，幂等且无副作用。
+     */
+    fun resetRepairGuards() {
+        context.getSharedPreferences(REPAIR_PREFS, Context.MODE_PRIVATE).edit()
+            .remove(KEY_LD_REPAIR_DONE)
+            .remove(KEY_OTC_SYMBOL_REPAIR_DONE)
+            .remove(KEY_CB_SYMBOL_REPAIR_DONE)
+            .remove(KEY_CB_TYPE_REPAIR_DONE)
+            .remove(KEY_DELISTED_SYMBOL_REPAIR_DONE)
+            .remove(KEY_DUP_SNAPSHOT_REPAIR_DONE)
+            .apply()
     }
 }
 

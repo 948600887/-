@@ -69,6 +69,27 @@ class StartupRepairOrderTest {
     }
 
     @Test
+    fun 空分支不置修复守卫_恢复旧备份后才能重跑() {
+        // 纯静态断言：六个 repair 的「无需修复」分支不能再写守卫，
+        // 否则空库首次启动就把守卫置死，恢复含脏数据的旧备份后全部静默跳过。
+        val lines = File("src/main/java/com/example/stockdiary/data/repository/AssetRepository.kt").readLines()
+        val emptyBranch = Regex("""if \((plan\.updates|duplicateIds)\.isEmpty\(\)\) \{""")
+        var checked = 0
+        for (i in lines.indices) {
+            if (!emptyBranch.containsMatchIn(lines[i])) continue
+            checked++
+            val indent = lines[i].takeWhile { it == ' ' }
+            var j = i + 1
+            while (j < lines.size && lines[j] != indent + "}") {
+                assertTrue("空分支不该置守卫：${lines[j].trim()}", !lines[j].contains("putBoolean(KEY_"))
+                j++
+            }
+            assertTrue("空分支大括号未闭合", j < lines.size)
+        }
+        assertEquals("应有六处空分支", 6, checked)
+    }
+
+    @Test
     fun 正确顺序不误伤真场外基金() {
         val initial = listOf(
             asset(1L, "110022", "易方达消费行业股票"),

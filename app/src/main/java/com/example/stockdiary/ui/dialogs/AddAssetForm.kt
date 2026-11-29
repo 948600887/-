@@ -760,13 +760,23 @@ fun buildAssetFromInput(
     fundPrice: Double?,
     stockPrice: Double?,
     currency: String = "CNY",
-    dueDate: String? = null
+    dueDate: String? = null,
+    /** 基金源是否明确查到了这个代码（有名称、非 0 价）。号段判不出时用它纠偏。 */
+    fundQuoteHit: Boolean = false,
+    /** 股票源是否明确查到了这个代码。双命中时维持号段判定，避免误伤 000001 平安银行。 */
+    stockQuoteHit: Boolean = false
 ): Asset {
     // 类型与代码号段自洽校正（#7/#21）：手动选了「证券(STOCK)」却填了基金号段代码，
     // 归一化后会落成 fund_ 形态，但 type 仍是 STOCK 会与「基金」语义矛盾。这里把
     // STOCK + 基金号段 校正为 FUND，与「证券」chip 统涵盖股票/基金的本意一致。
     // （FUND + 股票代码、CRYPTO + 股票/基金代码这类真正矛盾的组合由校验层拦截，见
     //  AssetInputValidation 的 typeSymbolMismatch。）
+    //
+    // 号段判不出的重叠代码（如 003537 招商招利宝货币落进深市股票 000-003 段）：
+    // 用行情命中证据纠正——只有「基金源明确查到、股票源明确没查到」才纠成 FUND。
+    // 两边都命中（000001 平安银行/华夏成长同名段）或都没命中时维持号段判定，
+    // 宁可让真基金在极端情况下走错源，也不把真股票误判成基金（后者取价永久失败且
+    // 市值按万份收益算，错得更离谱）。
     val effectiveType = if (selectedType == AssetType.STOCK) {
         when (StockCodeManager.classifyCode(symbol)) {
             CodeCategory.ETF, CodeCategory.LOF,
@@ -775,18 +785,29 @@ fun buildAssetFromInput(
             // 保持原样；纯数字 127110（123/127/128 段）由 normalizeSymbol 补成 sz127110，
             // 不会再按 12xxxx 号段落成 fund_（110022 等真基金不在此列，仍校正为 FUND）
             CodeCategory.CONVERTIBLE_BOND -> AssetType.STOCK
+            CodeCategory.STOCK ->
+                if (fundQuoteHit && !stockQuoteHit) AssetType.FUND else selectedType
             else -> selectedType
         }
     } else {
         selectedType
     }
-    val normalizedSymbol = when (effectiveType) {
-        AssetType.STOCK, AssetType.FUND -> StockCodeManager.normalizeSymbol(symbol)
+    val normalizedSymbol = when {
+        // 号段判 STOCK 但行情证明是基金（如 003537 招商招利宝货币落进深市股票段）：
+        // normalizeSymbol 只在 isOTCFundCode 为真时补 fund_，这类代码号段不认，
+        // 会落成 sz003537 走股票源取价失败。既然已纠成 FUND，这里直接补 fund_ 前缀。
+        // 只对「纯 6 位数字 + 纠偏产生」的路径生效，别的落库形态一律不动。
+        effectiveType == AssetType.FUND && selectedType == AssetType.STOCK &&
+            StockCodeManager.classifyCode(symbol) == CodeCategory.STOCK &&
+            symbol.trim().length == 6 && symbol.trim().all { it.isDigit() } ->
+            StockCodeManager.FUND_PREFIX + symbol.trim()
+        effectiveType == AssetType.STOCK || effectiveType == AssetType.FUND ->
+            StockCodeManager.normalizeSymbol(symbol)
         // 加密货币：占位符写的是「例如：BTC/USDT」，用户照抄就把斜杠原样落库；
         // cryptoTradingPairFor 不剥离 '/'，于是 ?symbol=BTC/USDT 币安直接返回 400，
         // 兜底候选又拼成 BTC/USDTUSDT → 同样是 400，这条资产永远同步不到价。
         // 统一去掉 / - 与空白并转大写，与币安的交易对形态对齐。
-        AssetType.CRYPTO -> symbol.uppercase().filter { it.isLetterOrDigit() }
+        effectiveType == AssetType.CRYPTO -> symbol.uppercase().filter { it.isLetterOrDigit() }
         else -> symbol
     }
     // 显式校验（不依赖 Asset.init，见本函数 KDoc）：合法性由写入侧把关，

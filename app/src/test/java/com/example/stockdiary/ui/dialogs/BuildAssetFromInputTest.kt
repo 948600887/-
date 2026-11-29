@@ -24,7 +24,9 @@ class BuildAssetFromInputTest {
         currency: String = "CNY",
         dueDate: String? = null,
         fundPrice: Double? = null,
-        stockPrice: Double? = null
+        stockPrice: Double? = null,
+        fundQuoteHit: Boolean = false,
+        stockQuoteHit: Boolean = false
     ) = buildAssetFromInput(
         selectedType = type,
         name = name,
@@ -37,7 +39,9 @@ class BuildAssetFromInputTest {
         fundPrice = fundPrice,
         stockPrice = stockPrice,
         currency = currency,
-        dueDate = dueDate
+        dueDate = dueDate,
+        fundQuoteHit = fundQuoteHit,
+        stockQuoteHit = stockQuoteHit
     )
 
     @Test
@@ -213,6 +217,52 @@ class BuildAssetFromInputTest {
         val asset = build(AssetType.STOCK, symbol = "007467")
         assertEquals(AssetType.FUND, asset.type)
         assertEquals("fund_007467", asset.symbol)
+    }
+
+    @Test
+    fun 股票段代码只有基金源命中时纠为FUND_003537场景() {
+        // 003537 招商招利宝货币 A 落在深市股票 000-003 段，号段判 STOCK；
+        // 基金源明确查到、股票源没查到 → 纠为 FUND，symbol 落成 fund_003537
+        val asset = build(
+            AssetType.STOCK, symbol = "003537",
+            fundQuoteHit = true, stockQuoteHit = false,
+            fundPrice = 1.0
+        )
+        assertEquals(AssetType.FUND, asset.type)
+        assertEquals("fund_003537", asset.symbol)
+    }
+
+    @Test
+    fun 股票段代码双源都命中时维持STOCK_000001平安银行() {
+        // 000001 既是平安银行（股票）也是华夏成长（基金），双命中无法自动区分，
+        // 维持号段判定为股票，避免把真股票误判成基金
+        val asset = build(
+            AssetType.STOCK, symbol = "000001",
+            fundQuoteHit = true, stockQuoteHit = true
+        )
+        assertEquals(AssetType.STOCK, asset.type)
+        assertEquals("sz000001", asset.symbol)
+    }
+
+    @Test
+    fun 股票段代码都没命中时维持STOCK_号段兜底() {
+        // 网络失败/都没查到 → 回落号段判定，行为与改动前一致
+        val asset = build(
+            AssetType.STOCK, symbol = "003537",
+            fundQuoteHit = false, stockQuoteHit = false
+        )
+        assertEquals(AssetType.STOCK, asset.type)
+        assertEquals("sz003537", asset.symbol)
+    }
+
+    @Test
+    fun 只有股票源命中时维持STOCK_不误纠() {
+        val asset = build(
+            AssetType.STOCK, symbol = "600519",
+            fundQuoteHit = false, stockQuoteHit = true
+        )
+        assertEquals(AssetType.STOCK, asset.type)
+        assertEquals("sh600519", asset.symbol)
     }
 
     @Test

@@ -355,9 +355,16 @@ fun AddAssetDialog(
                 CodeCategory.STOCK, CodeCategory.US_STOCK, CodeCategory.CONVERTIBLE_BOND,
                 CodeCategory.ETF, CodeCategory.LOF, CodeCategory.EXCHANGE_FUND -> {
                     // 股票/场内基金 → 走行情门面（多源容错 + 60s TTL + 单飞）
-                    if (!tryStockAPI(quotes.formatStockCode(symbol))) {
-                        // 门面取价失败，尝试天天基金（可能是被误判的场外基金）
-                        if (cat == CodeCategory.EXCHANGE_FUND) {
+                    val stockHit = tryStockAPI(quotes.formatStockCode(symbol))
+                    if (!stockHit) {
+                        // 股票源失败：号段不总是对的（如 003537 招商招利宝货币落在深市
+                        // 股票 000-003 段）。除场内基金外也回落查一次基金源——只有
+                        // 基金源明确查到、股票源没查到时，buildAssetFromInput 才纠成 FUND。
+                        // 美股 ticker / 可转债是场内品种，基金源查不到，回落只是多一次请求；
+                        // 若担心无谓请求可在此按 cat 收窄（当前保留兜底以覆盖所有重叠段）。
+                        if (cat == CodeCategory.EXCHANGE_FUND ||
+                            (cat == CodeCategory.STOCK && symbol.all { it.isDigit() })
+                        ) {
                             tryFundAPI()
                         } else {
                             loadError = "未找到该代码，请手动输入名称"
@@ -779,7 +786,12 @@ fun AddAssetDialog(
                                 fundPrice = fundInfo?.price,
                                 stockPrice = stockInfo?.price,
                                 currency = currency,
-                                dueDate = dueDate
+                                dueDate = dueDate,
+                                // 行情命中证据：号段判不出时（如 003537 招商招利宝货币落在
+                                // 深市股票段）由「只有基金源查到」纠正为基金。双命中时
+                                // buildAssetFromInput 维持号段判定，避免误伤 000001 平安银行。
+                                fundQuoteHit = fundInfo?.price?.let { it > 0.0 } == true,
+                                stockQuoteHit = stockInfo?.price?.let { it > 0.0 } == true
                             )
                         } catch (e: Exception) {
                             // 别把 loader 留在转圈状态——那会让"添加"按钮永久禁用且没有任何提示

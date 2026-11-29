@@ -971,11 +971,23 @@ object UnifiedPriceService {
     }
 
     /**
-     * 取加密货币最新价：币安源优先；**仅币安确实失败**时，代币化美股回退到美股行情源。
+     * 取加密货币最新价：币安源优先；**仅币安明确回「没有这个交易对」时**，
+     * 代币化美股回退到美股行情源。
      *
      * 回退放在门面这一层，延续「能不能取价只此一处判定」的约定（同步侧不复制第二份口径）。
      * 币安成功时直接返回，不产生任何额外美股请求；非白名单资产（BTC / 1INCH / LD 理财壳…）
      * 失败时也不回退，行为与改动前完全一致。
+     *
+     * ## 只有「无此交易对」能触发回退
+     *
+     * 币安回 400 `-1121 Invalid symbol` 才是「这个代码在现货没有市场」的确定性证据
+     * （见 [NonTradableAssetException.invalidSymbol]）。网络失败、超时、451/403 地区封锁、
+     * 429 限流、5xx 都只是「这次没取到」：此时回退美股源会把一段网络故障静默伪装成成功，
+     * 同步侧因此清掉旧价上的「上次更新未成功」标记，用户完全看不到币安已经连不上。
+     * 这些情况原样返回失败，由同步侧保留旧价并继续标记失败。
+     *
+     * 回退成功返回 `Result.success`，**不**记任何加密源失败计数；失败统计只走原有的
+     * 批量/同步链路，门面不新增第二份记账。
      *
      * 回退拿到的仍是**美元价**（新浪/腾讯 usSPY 口径），这里不自作主张乘汇率——
      * 人民币换算由后续市值计算统一处理，避免汇率在两处各乘一次。
@@ -986,6 +998,12 @@ object UnifiedPriceService {
     ): Result<CryptoData> = withContext(Dispatchers.IO) {
         val binanceResult = getCryptoPriceFromBinance(code, client)
         if (binanceResult.isSuccess) return@withContext binanceResult
+
+        // 只有「币安明确无此交易对」才允许回退；网络/地区封锁/限流/5xx 一律按失败返回
+        val binanceFailure = binanceResult.exceptionOrNull()
+        if (!NonTradableAssetException.isInvalidSymbol(binanceFailure)) {
+            return@withContext binanceResult
+        }
 
         val usCode = tokenizedUsStockCode(code)
             ?: return@withContext binanceResult
@@ -1083,7 +1101,10 @@ object UnifiedPriceService {
         // 直接判不可交易、不再发网络请求，也不进批量预取（否则每轮整片 400 吃掉批量收益）。
         if (priceCode in nonTradableCodes) {
             return@withContext Result.failure(
-                NonTradableAssetException("$code 在币安现货无交易对（已知不可交易）")
+                NonTradableAssetException(
+                    "$code 在币安现货无交易对（已知不可交易）",
+                    invalidSymbol = true
+                )
             )
         }
 
@@ -1202,7 +1223,8 @@ object UnifiedPriceService {
                             return@withContext Result.failure(
                                 NonTradableAssetException(
                                     if (isLdProduct) "$code 的底层资产在币安现货无交易对"
-                                    else "$code 在币安现货无交易对（无效符号）"
+                                    else "$code 在币安现货无交易对（无效符号）",
+                                    invalidSymbol = true
                                 )
                             )
                         }
@@ -1275,7 +1297,8 @@ object UnifiedPriceService {
             Result.failure(
                 NonTradableAssetException(
                     if (isLdProduct) "$code 的底层资产在币安现货无交易对"
-                    else "$code 在币安现货无交易对（无效符号）"
+                    else "$code 在币安现货无交易对（无效符号）",
+                    invalidSymbol = true
                 )
             )
         } else {

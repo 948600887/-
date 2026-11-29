@@ -20,6 +20,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.IOException
 
 /**
  * 币安代币化美股（用户持仓里的 SPY）取价回退的契约。
@@ -83,6 +84,38 @@ class TokenizedUsStockFallbackTest {
                 .body(body.toResponseBody("application/json".toMediaType()))
                 .build()
         }
+    })
+
+    /** 币安 451/403 地区封锁：不是「没有这个交易对」，绝不能回退美股源 */
+    private fun httpErrorClient(code: Int): OkHttpClient = fakeClient(object : Interceptor {
+        override fun intercept(chain: Interceptor.Chain): Response {
+            val body = """{"code":0,"msg":"Service unavailable from a restricted location"}"""
+            return Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(code)
+                .message("Error")
+                .body(body.toResponseBody("application/json".toMediaType()))
+                .build()
+        }
+    })
+
+    /** 网络级失败（超时/连不上）：不是「没有这个交易对」，绝不能回退美股源 */
+    private fun networkFailureClient(): OkHttpClient = fakeClient(object : Interceptor {
+        override fun intercept(chain: Interceptor.Chain): Response {
+            throw IOException("timeout")
+        }
+    })
+
+    /** 币安 200 但响应格式异常：同样不是「没有这个交易对」，不能回退 */
+    private fun malformed200Client(): OkHttpClient = fakeClient(object : Interceptor {
+        override fun intercept(chain: Interceptor.Chain): Response = Response.Builder()
+            .request(chain.request())
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body("""{"unexpected":true}""".toResponseBody("application/json".toMediaType()))
+            .build()
     })
 
     private fun spyStockData(price: Double = 718.78) = StockData(
@@ -207,5 +240,62 @@ class TokenizedUsStockFallbackTest {
 
         assertTrue("0 价不是有效行情", result.isFailure)
         coVerify(exactly = 1) { stockManager.getStockData(any(), any(), any()) }
+    }
+
+    @Test
+    fun `币安451地区封锁不回退美股源_保留失败语义`() = runBlocking {
+        // 地区封锁是网络/访问层面的失败，不代表 SPY 在币安没有交易对。
+        // 回退会把 451 静默伪装成成功，同步侧就清掉旧价的「上次更新未成功」标记。
+        coEvery { stockManager.getStockData(any(), any(), any()) } returns CommonResult.Success(spyStockData())
+
+        val result = UnifiedPriceService.getCryptoPrice("SPY", client = httpErrorClient(451))
+
+        assertTrue("451 必须保持失败", result.isFailure)
+        coVerify(exactly = 0) { stockManager.getStockData(any(), any(), any()) }
+    }
+
+    @Test
+    fun `币安403访问被拒不回退美股源`() = runBlocking {
+        coEvery { stockManager.getStockData(any(), any(), any()) } returns CommonResult.Success(spyStockData())
+
+        val result = UnifiedPriceService.getCryptoPrice("SPY", client = httpErrorClient(403))
+
+        assertTrue("403 必须保持失败", result.isFailure)
+        coVerify(exactly = 0) { stockManager.getStockData(any(), any(), any()) }
+    }
+
+    @Test
+    fun `币安网络失败或响应异常不回退美股源`() = runBlocking {
+        coEvery { stockManager.getStockData(any(), any(), any()) } returns CommonResult.Success(spyStockData())
+
+        assertTrue(
+            "网络超时不是「没有这个交易对」的证据",
+            UnifiedPriceService.getCryptoPrice("SPY", client = networkFailureClient()).isFailure
+        )
+        assertTrue(
+            "响应格式异常也不是「没有这个交易对」的证据",
+            UnifiedPriceService.getCryptoPrice("SPY", client = malformed200Client()).isFailure
+        )
+        coVerify(exactly = 0) { stockManager.getStockData(any(), any(), any()) }
+    }
+
+    @Test
+    fun `已登记无效符号仍按无此交易对回退_并保持回退成功不计加密源失败`() = runBlocking {
+        // 第一次 400 -1121 会把 SPY 登记进 nonTradableCodes；后续轮次不再发请求，
+        // 但异常仍带 invalidSymbol=true，回退口径必须一致。
+        coEvery { stockManager.getStockData(any(), any(), any()) } returns CommonResult.Success(spyStockData())
+        UnifiedPriceService.resetSourceStats(0)
+
+        val first = UnifiedPriceService.getCryptoPrice("SPY", client = invalidSymbolClient())
+        val second = UnifiedPriceService.getCryptoPrice("SPY", client = ticker200Client("1"))
+
+        assertTrue(first.isSuccess)
+        assertTrue("缓存命中「已知无此交易对」也应继续回退", second.isSuccess)
+        assertEquals(718.78, second.getOrThrow().price, 1e-9)
+        coVerify(exactly = 2) { stockManager.getStockData(any(), any(), any()) }
+        assertTrue(
+            "回退成功不应产生加密源失败统计",
+            UnifiedPriceService.cryptoSourceStatsSnapshot(0).isEmpty()
+        )
     }
 }

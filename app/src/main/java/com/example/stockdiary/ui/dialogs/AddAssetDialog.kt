@@ -92,6 +92,9 @@ fun AddAssetDialog(
     var loadError by remember { mutableStateOf<String?>(null) }
     var fundInfo by remember { mutableStateOf<FundQuote?>(null) }
     var stockInfo by remember { mutableStateOf<StockQuote?>(null) }
+    // 撞码二选一：代码同时命中股票源与基金源时才有值。只在新增录入时出现，
+    // 用户选完按 6 位代码全局记住（见 DashboardPreferencesManager）。
+    var ambiguousChoice by remember { mutableStateOf<AmbiguousCodeChoice?>(null) }
     // 用户是否手动选过类型：一旦手动选过，就不再用代码自动识别去覆盖他的选择——
     // 否则选了「股票」输入 ETF 代码会被自动改回「基金」，用户明明想手动指定却总被改（#21）。
     var userPickedType by remember { mutableStateOf(false) }
@@ -242,26 +245,40 @@ fun AddAssetDialog(
     // 60s TTL 内存缓存 + 单飞去重 + 多源容错），不再直连任何单个 API。
     // 返回三种结局：命中 / 源明确查无此码 / 网络或源故障。只有 NOT_FOUND 能当成
     // 「这不是股票」的证据去回落基金源；网络失败只提示，绝不能改类型。
-    suspend fun tryStockAPI(formattedCode: String): StockLookupOutcome {
-        val result = quotes.getStockQuote(formattedCode)
-        if (result.isSuccess) {
-            val info = result.getOrNull()
-            stockInfo = info
-            fundInfo = null
-            loadError = null
-            applyAutoFill(info?.name, info?.price)
-            return StockLookupOutcome.HIT
-        }
-        return if (result.exceptionOrNull() is StockCodeNotFoundException) {
+    //
+    // 撞码判定需要同时问两个源，所以这里拆成「只查不改状态」的 lookupStock，
+    // 再由 tryStockAPI 负责回填 UI，避免两边各写一套查询口径。
+    suspend fun lookupStock(rawCode: String): Pair<StockLookupOutcome, StockQuote?> {
+        val result = quotes.getStockQuote(quotes.formatStockCode(rawCode))
+        if (result.isSuccess) return StockLookupOutcome.HIT to result.getOrNull()
+        val outcome = if (result.exceptionOrNull() is StockCodeNotFoundException) {
             StockLookupOutcome.NOT_FOUND
         } else {
             StockLookupOutcome.FAILED
         }
+        return outcome to null
+    }
+
+    suspend fun tryStockAPI(formattedCode: String): StockLookupOutcome {
+        val (outcome, info) = lookupStock(formattedCode)
+        if (outcome == StockLookupOutcome.HIT) {
+            stockInfo = info
+            fundInfo = null
+            loadError = null
+            applyAutoFill(info?.name, info?.price)
+        }
+        return outcome
     }
 
     // 天天基金API查询（必须先定义，因为 LaunchedEffect 中会调用）
     // 只走 FundAPI（无 Referer 头，不会被天天基金反爬拦截），结果经仓库映射成 FundQuote。
     // 旧的 EnhancedFundAPI「兜底」已删除——它只是 FundAPI 的转发壳，且从来没有被真正调用过。
+    suspend fun lookupFund(code: String): FundQuote? {
+        val direct = quotes.getFundInfo(code)
+        if (direct != null && direct.name.isNotEmpty()) return direct
+        return quotes.getFundInfoWithCache(code).getOrNull()?.takeIf { it.name.isNotEmpty() }
+    }
+
     suspend fun tryFundAPI() {
         try {
             // 先用 FundAPI（与 AddStockDialog 一致，已确认可用），结果经仓库映射成 FundQuote
@@ -301,6 +318,55 @@ fun AddAssetDialog(
         }
     }
 
+    /**
+     * 撞码判定：6 位纯数字且落在可转债权段（110/111/113/118/123/127/128）。
+     * 这些号段与场外基金重叠，不能再用号段直接定类型。
+     */
+    fun ambiguousDigits(raw: String): String? {
+        val trimmed = raw.trim()
+        return trimmed.takeIf {
+            it.length == 6 && it.all { c -> c.isDigit() } &&
+                StockCodeManager.isConvertibleBondCode(it)
+        }
+    }
+
+    /** 可转债的规范形态：沪市 110/111/113/118 → sh，深市 123/127/128 → sz */
+    fun bondSymbolFor(digits: String): String {
+        val prefix = if (digits.take(3) in StockCodeManager.SH_CONVERTIBLE_BOND_PREFIXES) "sh" else "sz"
+        return prefix + digits
+    }
+
+    /**
+     * 按已确定的类型落定撞码：把代码改写成该类型的规范形态，避免保存时
+     * normalizeSymbol / buildAssetFromInput 再按号段猜一次。
+     */
+    fun applyAmbiguousResolution(
+        digits: String,
+        type: AssetType,
+        stock: StockQuote?,
+        fund: FundQuote?
+    ) {
+        selectedType = type
+        applyAccountForType(type)
+        if (!currencyTouched) currency = defaultCurrencyForType(type)
+        when (type) {
+            AssetType.STOCK -> {
+                symbol = bondSymbolFor(digits)
+                stockInfo = stock
+                fundInfo = null
+                applyAutoFill(stock?.name, stock?.price)
+            }
+            AssetType.FUND -> {
+                symbol = StockCodeManager.FUND_PREFIX + digits
+                fundInfo = fund
+                stockInfo = null
+                applyAutoFill(fund?.name, fund?.price)
+            }
+            else -> Unit
+        }
+        loadError = if (stock == null && fund == null) "未找到该代码，请手动输入名称" else null
+    }
+
     // 自动识别并查询，带防抖（#6）：连续输入只在最后一次停下 500ms 后才真正发请求，
     // 避免「600519」逐字符触发 4~6 次网络、弱网下卡片与圈一直闪。
     LaunchedEffect(symbol, selectedType) {
@@ -317,6 +383,94 @@ fun AddAssetDialog(
         // 防抖：连续输入时 effect 会反复重启（symbol 变化），delay 被打断不查；
         // 只有停手 500ms 后这一轮才会真正走到下面的查询。
         delay(SYMBOL_DEBOUNCE_MS)
+
+        // 撞码（可转债权段与场外基金号段重叠）：不能再用号段猜类型，必须同时问两个源。
+        // 必须在下面的「按分类自动定类型」之前拦截，否则会先被号段判成 STOCK。
+        // 只处理证券/基金两个 chip；加密货币输入数字代码时保持原流程。
+        val ambiguous = ambiguousDigits(symbol)
+        if (ambiguous != null && (selectedType == AssetType.STOCK || selectedType == AssetType.FUND)) {
+            isLoading = true
+            try {
+                // 用户已手动点过类型 chip：以手动选择为准，不弹窗、不套记忆，
+                // 只把代码改写成该类型的规范形态（否则 FUND + 纯数字会被校验拦住）。
+                if (userPickedType) {
+                    if (selectedType == AssetType.STOCK) {
+                        val target = bondSymbolFor(ambiguous)
+                        if (symbol != target) symbol = target
+                        val (outcome, quote) = lookupStock(target)
+                        applyAmbiguousResolution(ambiguous, AssetType.STOCK, quote, null)
+                        if (outcome != StockLookupOutcome.HIT) {
+                            loadError = if (outcome == StockLookupOutcome.FAILED) {
+                                "行情源暂时不可用，请稍后重试或手动输入名称"
+                            } else {
+                                "未找到该代码，请手动输入名称"
+                            }
+                        }
+                    } else {
+                        val target = StockCodeManager.FUND_PREFIX + ambiguous
+                        if (symbol != target) symbol = target
+                        val quote = lookupFund(ambiguous)
+                        applyAmbiguousResolution(ambiguous, AssetType.FUND, null, quote)
+                        if (quote == null) loadError = "未找到该代码，请手动输入名称"
+                    }
+                    return@LaunchedEffect
+                }
+
+                val remembered = prefs.loadAmbiguousCodeChoice(ambiguous)
+                if (remembered != null) {
+                    // 用户选过：按记忆类型只查对应源，不再弹窗
+                    when (remembered) {
+                        AssetType.STOCK -> {
+                            val (outcome, quote) = lookupStock(bondSymbolFor(ambiguous))
+                            applyAmbiguousResolution(ambiguous, AssetType.STOCK, quote, null)
+                            if (outcome != StockLookupOutcome.HIT) {
+                                loadError = if (outcome == StockLookupOutcome.FAILED) {
+                                    "行情源暂时不可用，请稍后重试或手动输入名称"
+                                } else {
+                                    "未找到该代码，请手动输入名称"
+                                }
+                            }
+                        }
+                        AssetType.FUND -> {
+                            val quote = lookupFund(ambiguous)
+                            applyAmbiguousResolution(ambiguous, AssetType.FUND, null, quote)
+                            if (quote == null) loadError = "未找到该代码，请手动输入名称"
+                        }
+                        else -> Unit
+                    }
+                    return@LaunchedEffect
+                }
+
+                val (stockOutcome, stockQuote) = lookupStock(bondSymbolFor(ambiguous))
+                val fundQuote = lookupFund(ambiguous)
+                when {
+                    // 两边都命中：不猜，弹一次二选一，选择按 6 位代码全局记住
+                    stockOutcome == StockLookupOutcome.HIT && stockQuote != null && fundQuote != null ->
+                        ambiguousChoice = AmbiguousCodeChoice(ambiguous, stockQuote, fundQuote)
+                    // 只有股票源命中 → 可转债（按股票口径）
+                    stockOutcome == StockLookupOutcome.HIT && stockQuote != null ->
+                        applyAmbiguousResolution(ambiguous, AssetType.STOCK, stockQuote, null)
+                    // 只有基金源命中 → 场外基金
+                    fundQuote != null ->
+                        applyAmbiguousResolution(ambiguous, AssetType.FUND, null, fundQuote)
+                    // 两边都没命中：保持用户已选类型，不自动改
+                    else -> {
+                        loadError = if (stockOutcome == StockLookupOutcome.FAILED) {
+                            "行情源暂时不可用，请稍后重试或手动输入名称"
+                        } else {
+                            "未找到该代码，请手动输入名称"
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                loadError = "网络错误：${e.message}"
+            } finally {
+                isLoading = false
+            }
+            return@LaunchedEffect
+        }
 
         val cat = detectedCategory
         if (cat == null || cat == CodeCategory.UNKNOWN) {
@@ -405,7 +559,9 @@ fun AddAssetDialog(
                 purchasePrice = purchasePrice,
                 interestRate = interestRate,
                 // 利率必填仅存款；贷款选填（留空表示不计息）
-                rateRequired = isDeposit
+                rateRequired = isDeposit,
+                // 撞码且两个源都没查到时，保持用户已选类型，不用号段把选择否掉
+                preserveSelectedType = ambiguousDigits(symbol) != null
             )
         }
     }
@@ -796,7 +952,9 @@ fun AddAssetDialog(
                                 // 深市股票段）由「只有基金源查到」纠正为基金。双命中时
                                 // buildAssetFromInput 维持号段判定，避免误伤 000001 平安银行。
                                 fundQuoteHit = fundInfo?.price?.let { it > 0.0 } == true,
-                                stockQuoteHit = stockInfo?.price?.let { it > 0.0 } == true
+                                stockQuoteHit = stockInfo?.price?.let { it > 0.0 } == true,
+                                // 撞码且两个源都没查到时，按用户已选类型落库
+                                preserveSelectedType = ambiguousDigits(symbol) != null
                             )
                         } catch (e: Exception) {
                             // 别把 loader 留在转圈状态——那会让"添加"按钮永久禁用且没有任何提示
@@ -837,8 +995,64 @@ fun AddAssetDialog(
                 }
             )
         }
+
+        // 撞码二选一：股票源与基金源都命中，系统没有可靠依据替用户决定。
+        // 必须选一个才能继续；选择按 6 位代码全局记住，之后新增同码不再询问。
+        ambiguousChoice?.let { choice ->
+            AlertDialog(
+                // 不允许直接点外部关闭：没选类型就继续，等于又回到猜测
+                onDismissRequest = {},
+                title = { Text("这个代码同时有可转债和基金") },
+                text = {
+                    Text(
+                        "${choice.digits} 在股票源和基金源都查到了行情。请选择要记成哪种：" +
+                            "可转债按股票口径取价，场外基金按净值取价。选择会按代码记住，以后不再询问。"
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            prefs.saveAmbiguousCodeChoice(choice.digits, AssetType.STOCK)
+                            ambiguousChoice = null
+                            applyAmbiguousResolution(
+                                choice.digits,
+                                AssetType.STOCK,
+                                choice.stock,
+                                null
+                            )
+                        }
+                    ) { Text("记作可转债") }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            prefs.saveAmbiguousCodeChoice(choice.digits, AssetType.FUND)
+                            ambiguousChoice = null
+                            applyAmbiguousResolution(
+                                choice.digits,
+                                AssetType.FUND,
+                                null,
+                                choice.fund
+                            )
+                        }
+                    ) { Text("记作场外基金") }
+                }
+            )
+        }
     }
 }
+
+/**
+ * 撞码二选一的待确认信息。
+ *
+ * 只有股票源与基金源**都**命中时才会创建；两份行情都带名称/价格，用户选完后
+ * 直接回填对应那一份，不再重新请求。
+ */
+private data class AmbiguousCodeChoice(
+    val digits: String,
+    val stock: StockQuote,
+    val fund: FundQuote
+)
 
 /** 代码查询防抖时长（毫秒）：连续输入只在停手这么久后才真正发请求（#6）。 */
 private const val SYMBOL_DEBOUNCE_MS = 500L

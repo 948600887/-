@@ -64,8 +64,9 @@ fun EditAssetDialog(
     onConfirm: (Asset) -> Unit
 ) {
     // 存量脏数据兜底：代码已是带市场前缀的可转债、类型却还是 FUND 的资产，
-    // 不在这里纠回 STOCK 的话，下面的 FUND+转债校验会让它永远保存不了。
-    var selectedType by remember { mutableStateOf(correctedTypeForEdit(asset.type, asset.symbol, asset.name)) }
+    // 由 correctedTypeForEdit 纠回 STOCK；可转债权段与场外基金撞码时**不自动改**，
+    // 以已存选择或用户手动选择为准。
+    var selectedType by remember { mutableStateOf(correctedTypeForEdit(asset.type, asset.symbol)) }
     var name by remember { mutableStateOf(asset.name) }
     var symbol by remember { mutableStateOf(asset.symbol ?: "") }
     var account by remember { mutableStateOf(asset.account) }

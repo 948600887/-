@@ -17,7 +17,8 @@ class AssetInputValidationTest {
         account: String = "招商证券",
         balance: String = "100",
         price: String = "",
-        rate: String = ""
+        rate: String = "",
+        preserveSelectedType: Boolean = false
     ) = validateAssetInput(
         selectedType = type,
         name = name,
@@ -25,7 +26,8 @@ class AssetInputValidationTest {
         account = account,
         balance = balance,
         purchasePrice = price,
-        interestRate = rate
+        interestRate = rate,
+        preserveSelectedType = preserveSelectedType
     )
 
     // ---------- 基本必填 ----------
@@ -412,69 +414,95 @@ class AssetInputValidationTest {
         assertEquals("5", sanitizeDecimalInput("-5"))
     }
 
-    // ---------- 编辑存量可转债：类型回填纠偏 ----------
+    // ---------- 编辑存量撞码：不自动改类型 ----------
 
     @Test
-    fun 编辑存量可转债_FUND类型回填时纠回STOCK() {
-        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.FUND, "sz127110", "广核转债"))
-        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.FUND, "sh110059", "浦发转债"))
-        // 纯数字深市段也纠，保存时 normalizeSymbol 会补成 sz 前缀
-        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.FUND, "127110", "广核转债"))
+    fun 编辑存量可转债撞码时保持已存类型_不按号段改() {
+        // 可转债权段与场外基金号段重叠，编辑页不再靠号段猜：已存 FUND 就保持 FUND，
+        // 由用户手动切换；历史明确的 sz 前缀错配由启动修复处理。
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "sz127110"))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "sh110059"))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "127110"))
     }
 
     @Test
     fun 编辑回填不误伤真基金与已正确的类型() {
-        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "fund_110022", "易方达消费行业"))
-        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "110022", "易方达消费行业"))
-        // 沪市硬重叠段：历史误加前缀的 sh110022 无「转债」名称证据，不能被纠成股票
-        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "sh110022", "易方达消费行业"))
-        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "sh110022", null))
-        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "004502", "某场外基金"))
-        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.STOCK, "sz127110", "广核转债"))
-        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, null, null))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "fund_110022"))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "110022"))
+        // 沪市硬重叠段：sh110022 不靠名称证据纠成股票
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "sh110022"))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "004502"))
+        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.STOCK, "sz127110"))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, null))
     }
 
     @Test
-    fun 纠回类型后原本被拦的校验放行() {
-        assertTrue("修复前必须确实被拦住", errors(type = AssetType.FUND, symbol = "sz127110").symbol != null)
-        val corrected = correctedTypeForEdit(AssetType.FUND, "sz127110", "广核转债")
-        assertTrue(errors(type = corrected, symbol = "sz127110").isValid)
+    fun 撞码在编辑页需用户手动切类型后才保存() {
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.FUND, "sz127110"))
+        assertTrue("保持 FUND 时仍被 FUND+转债校验拦住", errors(type = AssetType.FUND, symbol = "sz127110").symbol != null)
+        assertTrue("用户手动切到 STOCK 后放行", errors(type = AssetType.STOCK, symbol = "sz127110").isValid)
+    }
+
+    @Test
+    fun 撞码且双源未命中时保留用户已选类型_不再按号段判矛盾() {
+        // 平时 FUND + 转债代码会被拦；但两个源都查不到时，用户已选类型是唯一依据
+        assertFalse(
+            "未加 preserve 时仍应被拦住",
+            errors(type = AssetType.FUND, symbol = "127110").isValid
+        )
+        assertTrue(
+            "撞码未决时允许按用户选择保存",
+            errors(
+                type = AssetType.FUND,
+                symbol = "127110",
+                preserveSelectedType = true
+            ).isValid
+        )
+        assertTrue(
+            "STOCK 选择本来就不冲突，同样放行",
+            errors(
+                type = AssetType.STOCK,
+                symbol = "110059",
+                preserveSelectedType = true
+            ).isValid
+        )
     }
 
     // ---------- 其它类型/代码错配的编辑死锁（同一批纠偏口径） ----------
 
     @Test
     fun 基金配股票或美股代码_回填纠回证券() {
-        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.FUND, "sh600519", "贵州茅台"))
-        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.FUND, "AAPL", "苹果"))
+        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.FUND, "sh600519"))
+        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.FUND, "AAPL"))
         assertTrue("修复前必须确实被拦住", errors(type = AssetType.FUND, symbol = "sh600519").symbol != null)
         assertTrue(
             "纠偏后应放行",
-            errors(type = correctedTypeForEdit(AssetType.FUND, "sh600519", "贵州茅台"), symbol = "sh600519").isValid
+            errors(type = correctedTypeForEdit(AssetType.FUND, "sh600519"), symbol = "sh600519").isValid
         )
     }
 
     @Test
     fun 加密货币配股票或基金代码_回填纠回对应类型() {
-        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.CRYPTO, "sh600519", "贵州茅台"))
-        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.CRYPTO, "fund_007467", "某基金"))
-        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.CRYPTO, "004502", "某基金"))
-        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.CRYPTO, "sz127110", "广核转债"))
+        assertEquals(AssetType.STOCK, correctedTypeForEdit(AssetType.CRYPTO, "sh600519"))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.CRYPTO, "fund_007467"))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.CRYPTO, "004502"))
+        // 撞码不自动改类型：保持用户已存的 CRYPTO
+        assertEquals(AssetType.CRYPTO, correctedTypeForEdit(AssetType.CRYPTO, "sz127110"))
         assertTrue("修复前必须确实被拦住", errors(type = AssetType.CRYPTO, symbol = "sh600519").symbol != null)
     }
 
     @Test
     fun 基金代码配股票类型_回填纠回基金() {
-        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.STOCK, "fund_007467", "某基金"))
-        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.STOCK, "004502", "某基金"))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.STOCK, "fund_007467"))
+        assertEquals(AssetType.FUND, correctedTypeForEdit(AssetType.STOCK, "004502"))
     }
 
     @Test
     fun 加密货币不误纠美股形态ticker与未知代码() {
         // BTC/ETH 既是合法加密货币 ticker 也是美股代码形态，与 typeSymbolMismatch 同口径放过
-        assertEquals(AssetType.CRYPTO, correctedTypeForEdit(AssetType.CRYPTO, "BTC", "比特币"))
-        assertEquals(AssetType.CRYPTO, correctedTypeForEdit(AssetType.CRYPTO, "ETH", "以太坊"))
-        assertEquals(AssetType.CRYPTO, correctedTypeForEdit(AssetType.CRYPTO, "BTCUSDT", "比特币"))
+        assertEquals(AssetType.CRYPTO, correctedTypeForEdit(AssetType.CRYPTO, "BTC"))
+        assertEquals(AssetType.CRYPTO, correctedTypeForEdit(AssetType.CRYPTO, "ETH"))
+        assertEquals(AssetType.CRYPTO, correctedTypeForEdit(AssetType.CRYPTO, "BTCUSDT"))
         assertTrue(errors(type = AssetType.CRYPTO, symbol = "BTC").isValid)
     }
 

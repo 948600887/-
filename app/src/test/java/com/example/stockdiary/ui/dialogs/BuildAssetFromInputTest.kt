@@ -26,7 +26,8 @@ class BuildAssetFromInputTest {
         fundPrice: Double? = null,
         stockPrice: Double? = null,
         fundQuoteHit: Boolean = false,
-        stockQuoteHit: Boolean = false
+        stockQuoteHit: Boolean = false,
+        preserveSelectedType: Boolean = false
     ) = buildAssetFromInput(
         selectedType = type,
         name = name,
@@ -41,7 +42,8 @@ class BuildAssetFromInputTest {
         currency = currency,
         dueDate = dueDate,
         fundQuoteHit = fundQuoteHit,
-        stockQuoteHit = stockQuoteHit
+        stockQuoteHit = stockQuoteHit,
+        preserveSelectedType = preserveSelectedType
     )
 
     @Test
@@ -263,6 +265,38 @@ class BuildAssetFromInputTest {
         )
         assertEquals(AssetType.STOCK, asset.type)
         assertEquals("sh600519", asset.symbol)
+    }
+
+    @Test
+    fun 撞码且双源都没查到时保持用户已选类型与规范形态() {
+        // 两个源都没命中：类型以用户选择为准，代码按所选类型落规范形态，
+        // 不再按号段把 STOCK 悄悄改成 FUND（或反向）。
+        val asBond = build(
+            AssetType.STOCK, symbol = "110059", preserveSelectedType = true
+        )
+        assertEquals(AssetType.STOCK, asBond.type)
+        assertEquals("沪市转债权段应补 sh 前缀", "sh110059", asBond.symbol)
+
+        val szBond = build(
+            AssetType.STOCK, symbol = "127110", preserveSelectedType = true
+        )
+        assertEquals(AssetType.STOCK, szBond.type)
+        assertEquals("sz127110", szBond.symbol)
+
+        val asFund = build(
+            AssetType.FUND, symbol = "110022", preserveSelectedType = true
+        )
+        assertEquals(AssetType.FUND, asFund.type)
+        assertEquals("fund_110022", asFund.symbol)
+    }
+
+    @Test
+    fun 非撞码代码不受preserveSelectedType影响_仍按号段纠偏() {
+        val asset = build(
+            AssetType.STOCK, symbol = "007467", preserveSelectedType = true
+        )
+        assertEquals("007467 不是 6 位转债权段，仍按基金号段纠成 FUND", AssetType.FUND, asset.type)
+        assertEquals("fund_007467", asset.symbol)
     }
 
     @Test

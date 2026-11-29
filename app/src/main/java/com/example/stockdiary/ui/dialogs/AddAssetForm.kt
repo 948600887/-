@@ -764,8 +764,15 @@ fun buildAssetFromInput(
     /** 基金源是否明确查到了这个代码（有名称、非 0 价）。号段判不出时用它纠偏。 */
     fundQuoteHit: Boolean = false,
     /** 股票源是否明确查到了这个代码。双命中时维持号段判定，避免误伤 000001 平安银行。 */
-    stockQuoteHit: Boolean = false
+    stockQuoteHit: Boolean = false,
+    /**
+     * 撞码（可转债权段 vs 场外基金）且两个源都没查到时为 true：
+     * 保持用户已选类型，不再按号段纠正，代码按所选类型落成规范形态。
+     */
+    preserveSelectedType: Boolean = false
 ): Asset {
+    // 撞码：6 位纯数字且落在可转债权段。此时号段本身不能作为定类型证据。
+    val ambiguousCode = isAmbiguousConvertibleBondSymbol(symbol)
     // 类型与代码号段自洽校正（#7/#21）：手动选了「证券(STOCK)」却填了基金号段代码，
     // 归一化后会落成 fund_ 形态，但 type 仍是 STOCK 会与「基金」语义矛盾。这里把
     // STOCK + 基金号段 校正为 FUND，与「证券」chip 统涵盖股票/基金的本意一致。
@@ -777,7 +784,12 @@ fun buildAssetFromInput(
     // 两边都命中（000001 平安银行/华夏成长同名段）或都没命中时维持号段判定，
     // 宁可让真基金在极端情况下走错源，也不把真股票误判成基金（后者取价永久失败且
     // 市值按万份收益算，错得更离谱）。
-    val effectiveType = if (selectedType == AssetType.STOCK) {
+    val effectiveType = if (preserveSelectedType && ambiguousCode &&
+        (selectedType == AssetType.STOCK || selectedType == AssetType.FUND)
+    ) {
+        // 两个源都没查到：用户已选类型是唯一依据，不自动改
+        selectedType
+    } else if (selectedType == AssetType.STOCK) {
         when (StockCodeManager.classifyCode(symbol)) {
             CodeCategory.ETF, CodeCategory.LOF,
             CodeCategory.EXCHANGE_FUND, CodeCategory.OTC_FUND -> AssetType.FUND
@@ -793,6 +805,15 @@ fun buildAssetFromInput(
         selectedType
     }
     val normalizedSymbol = when {
+        // 撞码且保持用户选择：按所选类型落成规范形态，避免 normalizeSymbol 再按号段猜
+        preserveSelectedType && ambiguousCode && effectiveType == AssetType.STOCK &&
+            selectedType == AssetType.STOCK -> {
+            val digits = StockCodeManager.extractDigits(symbol)
+            val prefix = if (digits.take(3) in StockCodeManager.SH_CONVERTIBLE_BOND_PREFIXES) "sh" else "sz"
+            prefix + digits
+        }
+        preserveSelectedType && ambiguousCode && effectiveType == AssetType.FUND &&
+            selectedType == AssetType.FUND -> StockCodeManager.FUND_PREFIX + StockCodeManager.extractDigits(symbol)
         // 号段判 STOCK 但行情证明是基金（如 003537 招商招利宝货币落进深市股票段）：
         // normalizeSymbol 只在 isOTCFundCode 为真时补 fund_，这类代码号段不认，
         // 会落成 sz003537 走股票源取价失败。既然已纠成 FUND，这里直接补 fund_ 前缀。

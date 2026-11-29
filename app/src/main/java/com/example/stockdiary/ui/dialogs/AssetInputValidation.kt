@@ -59,6 +59,19 @@ internal fun isSymbolRequired(type: AssetType): Boolean =
     type == AssetType.STOCK || type == AssetType.FUND || type == AssetType.CRYPTO
 
 /**
+ * 是否「撞码」形态：6 位纯数字且落在可转债权段。
+ *
+ * 这些号段与场外基金号段重叠（`110022` 易方达消费 vs `110059` 浦发转债），
+ * 离线无法判断。新增录入必须两个源都问一遍；都查不到时保持用户已选类型，
+ * 校验也不能再用号段把用户的选择否掉。
+ */
+internal fun isAmbiguousConvertibleBondSymbol(symbol: String): Boolean {
+    val trimmed = symbol.trim()
+    return trimmed.length == 6 && trimmed.all { it.isDigit() } &&
+        StockCodeManager.isConvertibleBondCode(trimmed)
+}
+
+/**
  * 类型与代码号段是否矛盾（#7）。
  *
  * 只在「手动选了类型、又填了与之不符的代码」时拦截——自动识别路径会按代码定类型，
@@ -129,21 +142,21 @@ internal fun shouldFallbackToFundSource(
  *
  * 历史库里存在「代码形态已对、类型却错」的资产：转债 `sz127110` 停在 FUND、
  * 股票代码停在 FUND、基金代码停在 STOCK/CRYPTO……它们会被本文件的
- * [typeSymbolMismatch] 拦住，用户点保存永远过不去，界面又不提示该切哪个类型。
- * 这里按 [StockCodeManager.classifyCode] 的映射在回填阶段统一纠偏，口径与
- * 添加页 `buildAssetFromInput` 一致。
+ * [typeSymbolMismatch] 拦住，用户点保存永远过不去。这里按
+ * [StockCodeManager.classifyCode] 的映射在回填阶段统一纠偏，口径与添加页
+ * `buildAssetFromInput` 一致。
  *
  * 刻意不纠的例外（与 [typeSymbolMismatch] 的例外一致）：
  * - `fund_` 前缀是显式基金标记，优先级最高，`fund_110022` 这类真基金绝不动；
  * - 代码无法识别（UNKNOWN，如长 ticker）无从判断，交给同步链路暴露；
  * - CRYPTO + 美股分类：`BTC`/`ETH` 既是合法 ticker 形态也是美股代码；
- * - 沪市 110/111/113/118 与真基金硬重叠（历史误加前缀的 `sh110022`），
- *   必须名称含「转债」才纠，否则宁可不纠、让用户手动选。
+ * - **可转债权段（110/111/113/118/123/127/128）一律不自动改类型**：这些号段与
+ *   场外基金硬重叠，编辑页以用户已存的选择或手动选择为准，不再靠号段猜。
  *
  * 保存时代码仍会走 [com.example.stockdiary.utils.StockCodeManager.normalizeSymbol]
  * 归一，纯数字 127110 会补成 sz127110。
  */
-internal fun correctedTypeForEdit(assetType: AssetType, symbol: String?, name: String?): AssetType {
+internal fun correctedTypeForEdit(assetType: AssetType, symbol: String?): AssetType {
     val code = symbol ?: return assetType
     // fund_ 前缀是显式基金标记：已是 FUND 的真基金绝不动；但 STOCK/CRYPTO 类型
     // 配 fund_ 代码恰恰是错配，要纠回 FUND，不能在这里提前返回
@@ -151,10 +164,8 @@ internal fun correctedTypeForEdit(assetType: AssetType, symbol: String?, name: S
     val category = StockCodeManager.classifyCode(code)
     if (category == StockCodeManager.CodeCategory.UNKNOWN) return assetType
     if (assetType == AssetType.CRYPTO && category == StockCodeManager.CodeCategory.US_STOCK) return assetType
-    if (category == StockCodeManager.CodeCategory.CONVERTIBLE_BOND &&
-        StockCodeManager.extractDigits(code).take(3) in StockCodeManager.SH_CONVERTIBLE_BOND_PREFIXES &&
-        name?.contains("转债") != true
-    ) return assetType
+    // 撞码不自动改类型：同号可能真是场外基金。用户可手动切换，或保留已存类型。
+    if (StockCodeManager.isConvertibleBondCode(StockCodeManager.extractDigits(code))) return assetType
     return category.toAssetType()
 }
 
@@ -187,7 +198,12 @@ fun validateAssetInput(
      * 利率是否必填。新增资产时必须填（没有利率算不出到期收益）；
      * 编辑已有资产时留空表示「沿用原值」，所以传 false。
      */
-    rateRequired: Boolean = true
+    rateRequired: Boolean = true,
+    /**
+     * 撞码且两个源都没查到时为 true：此时保持用户已选类型，
+     * 不再按号段把「基金 + 转债代码」判成矛盾。
+     */
+    preserveSelectedType: Boolean = false
 ): AssetInputErrors {
     val isDeposit = selectedType == AssetType.BANK_DEPOSIT
     // 参考单价只对"数量×单价=市值"的类型有意义：证券 + 加密货币。存款单价恒 1、负债按 balance 计,不适用。
@@ -206,6 +222,9 @@ fun validateAssetInput(
 
         symbol = if (isSymbolRequired(selectedType) && symbol.isBlank()) {
             FieldError("代码", "请填写代码，否则无法同步行情价格")
+        } else if (preserveSelectedType && isAmbiguousConvertibleBondSymbol(symbol)) {
+            // 撞码且两个源都没查到时，用户已选类型是唯一依据，不再用号段否掉
+            null
         } else {
             typeSymbolMismatch(selectedType, symbol)
         },

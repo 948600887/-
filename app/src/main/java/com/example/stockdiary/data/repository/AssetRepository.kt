@@ -2,6 +2,7 @@ package com.example.stockdiary.data.repository
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.SharedPreferences
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.ExchangeRateManager
 import com.example.stockdiary.utils.StockCodeManager
@@ -349,6 +350,54 @@ class AssetRepository private constructor(
     }
 
     /**
+     * 一次性修复「未收敛」的统一记账。
+     *
+     * 两种未收敛：`plan.updates` 为空（可能真的没脏数据，也可能有 skipped），或确实
+     * 修了一部分但仍有 skipped。两种情况都**不能立刻置完成守卫**——否则下一轮启动
+     * 永远不会再检查，「恢复备份后仍有脏数据」就彻底卡死。这里累计尝试次数，
+     * 达到 [REPAIR_MAX_ATTEMPTS] 才置守卫并打 WARN，兼顾「不漏修」与「不每次冷启动
+     * 都全表扫描」。
+     *
+     * @return true 表示本次已达到上限并置了守卫，调用方无需再处理
+     */
+    private fun recordRepairAttempt(
+        prefs: SharedPreferences,
+        doneKey: String,
+        label: String,
+        skipped: List<Long>
+    ): Boolean {
+        val attemptKey = repairAttemptKey(doneKey)
+        val attempts = prefs.getInt(attemptKey, 0) + 1
+        if (attempts >= REPAIR_MAX_ATTEMPTS) {
+            prefs.edit()
+                .putInt(attemptKey, attempts)
+                .putBoolean(doneKey, true)
+                .apply()
+            val detail = if (skipped.isEmpty()) "" else "；未修复资产 id=$skipped，请到编辑页确认"
+            AppLogger.w(
+                "$label：连续 $attempts 次未收敛，不再自动重试$detail",
+                "AssetRepository"
+            )
+            return true
+        }
+        prefs.edit().putInt(attemptKey, attempts).apply()
+        val detail = if (skipped.isEmpty()) "无需修复" else "仍有 ${skipped.size} 条需人工确认，资产 id=$skipped"
+        AppLogger.i(
+            "$label：第 $attempts/$REPAIR_MAX_ATTEMPTS 次检查未收敛（$detail），下轮启动继续",
+            "AssetRepository"
+        )
+        return false
+    }
+
+    /** 修复彻底完成：置守卫并清掉尝试计数，避免下次误判为「之前失败过」 */
+    private fun markRepairDone(prefs: SharedPreferences, doneKey: String) {
+        prefs.edit()
+            .putBoolean(doneKey, true)
+            .remove(repairAttemptKey(doneKey))
+            .apply()
+    }
+
+    /**
      * 一次性修复已存的 LD 锁仓脏符号（见 [computeLdRepairs]）。
      *
      * ## 为什么需要它
@@ -381,7 +430,9 @@ class AssetRepository private constructor(
             val skippedLog = repairSkippedLogMessage("LD 脏符号修复", plan.skipped)
             if (skippedLog != null) AppLogger.w(skippedLog, "AssetRepository")
             else AppLogger.i("LD 脏符号修复：无需修复（库中无 LD 脏符号）", "AssetRepository")
-            prefs.edit().putBoolean(KEY_LD_REPAIR_DONE, true).apply()
+            // 空 plan 不再立刻置守卫：还有可能下一轮出现新导入的脏数据；
+            // 累计 3 次仍干净才停止扫描。
+            recordRepairAttempt(prefs, KEY_LD_REPAIR_DONE, "LD 脏符号修复", plan.skipped)
             return LdRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
         }
 
@@ -410,7 +461,12 @@ class AssetRepository private constructor(
             return LdRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
         }
 
-        prefs.edit().putBoolean(KEY_LD_REPAIR_DONE, true).apply()
+        if (plan.skipped.isEmpty()) {
+            markRepairDone(prefs, KEY_LD_REPAIR_DONE)
+        } else {
+            // 有一部分确实修不了（碰撞）：保留重试，达到上限才放弃并 WARN
+            recordRepairAttempt(prefs, KEY_LD_REPAIR_DONE, "LD 脏符号修复", plan.skipped)
+        }
         return LdRepairSummary(updated = plan.updates.size, skipped = plan.skipped.size, alreadyDone = false)
     }
 
@@ -452,7 +508,7 @@ class AssetRepository private constructor(
             val skippedLog = repairSkippedLogMessage("场外基金 symbol 形态修复", plan.skipped)
             if (skippedLog != null) AppLogger.w(skippedLog, "AssetRepository")
             else AppLogger.i("场外基金 symbol 形态修复：无需修复（库中无纯数字场外 symbol）", "AssetRepository")
-            prefs.edit().putBoolean(KEY_OTC_SYMBOL_REPAIR_DONE, true).apply()
+            recordRepairAttempt(prefs, KEY_OTC_SYMBOL_REPAIR_DONE, "场外基金 symbol 形态修复", plan.skipped)
             return OtcRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
         }
 
@@ -489,18 +545,23 @@ class AssetRepository private constructor(
             return OtcRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
         }
 
-        prefs.edit().putBoolean(KEY_OTC_SYMBOL_REPAIR_DONE, true).apply()
+        if (plan.skipped.isEmpty()) {
+            markRepairDone(prefs, KEY_OTC_SYMBOL_REPAIR_DONE)
+        } else {
+            recordRepairAttempt(prefs, KEY_OTC_SYMBOL_REPAIR_DONE, "场外基金 symbol 形态修复", plan.skipped)
+        }
         return OtcRepairSummary(updated = plan.updates.size, skipped = plan.skipped.size, alreadyDone = false)
     }
 
     /**
-     * 一次性修复被旧版误写成场外形态的可转债：`fund_127110` → `sz127110`、FUND → STOCK。
+     * 找出「被旧版写成 `fund_` 形态的可转债」候选，并在启动时提醒用户手工确认。
      *
-     * 与 [repairOtcSymbolForms] 用同一个 SharedPreferences 文件，但**另设守卫键**：
-     * 老用户的场外形态修复早已跑过，若复用旧键这次的可转债修复就永远不会执行。
-     * 纯函数 [computeConvertibleBondSymbolRepairs] 自带证据与碰撞保护，幂等且不覆盖用户数据。
+     * 两类猜测（名称含「转债」、123/127/128 无真基金）已删除，本修复**不再自动改
+     * 任何类型**：`computeConvertibleBondSymbolRepairs` 的 updates 恒为空，只有
+     * skipped 清单。这里沿用统一的重试记账：连续 3 次仍未清空后置守卫并 WARN 列出
+     * 资产 id，避免每次冷启动都扫全表，也不让脏数据被静默吞掉。
      *
-     * @return 改了几条、跳了几条、是否因守卫而跳过
+     * @return 改了 0 条、跳过几条、是否因守卫而跳过
      */
     suspend fun repairConvertibleBondSymbolForms(): OtcRepairSummary {
         val prefs = context.getSharedPreferences(REPAIR_PREFS, Context.MODE_PRIVATE)
@@ -512,47 +573,16 @@ class AssetRepository private constructor(
         val assets = assetDao.getAssetsByTypes(listOf(AssetType.FUND, AssetType.STOCK))
         val plan = computeConvertibleBondSymbolRepairs(assets)
 
-        if (plan.updates.isEmpty()) {
-            val skippedLog = repairSkippedLogMessage("可转债 symbol 形态修复", plan.skipped)
-            if (skippedLog != null) AppLogger.w(skippedLog, "AssetRepository")
-            else AppLogger.i("可转债 symbol 形态修复：无需修复", "AssetRepository")
-            prefs.edit().putBoolean(KEY_CB_SYMBOL_REPAIR_DONE, true).apply()
-            return OtcRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
-        }
-
-        val byId = assets.associateBy { it.id }
-        val db = StockDatabase.getInstance(context)
-        try {
-            db.withTransaction {
-                for ((id, fix) in plan.updates) {
-                    val asset = byId[id] ?: continue
-                    val oldSymbol = asset.symbol ?: continue
-                    assetDao.updateAsset(asset.copy(symbol = fix.symbol, type = fix.type))
-                    // 分红与交易流水按 symbol 关联，必须跟着改名，否则整段失联
-                    db.dividendDao().renameSymbolMerging(oldSymbol, fix.symbol)
-                    db.transactionDao().renameSymbol(oldSymbol, fix.symbol)
-                }
-            }
-            plan.skipped.forEach { id ->
-                AppLogger.w(
-                    "可转债 symbol 形态修复跳过（规范形态已存在，不覆盖）：${byId[id]?.symbol}",
-                    "AssetRepository"
-                )
-            }
-            AppLogger.i(
-                "可转债 symbol 形态修复完成：改 ${plan.updates.size} 条，跳过 ${plan.skipped.size} 条",
-                "AssetRepository"
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            AppLogger.e("可转债 symbol 形态修复失败: ${e.message}", e, "AssetRepository")
-            // 失败不标记已完成：下次启动可重试
-            return OtcRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
-        }
-
-        prefs.edit().putBoolean(KEY_CB_SYMBOL_REPAIR_DONE, true).apply()
-        return OtcRepairSummary(updated = plan.updates.size, skipped = plan.skipped.size, alreadyDone = false)
+        val skippedLog = repairSkippedLogMessage("可转债 symbol 形态修复", plan.skipped)
+        if (skippedLog != null) AppLogger.w(skippedLog, "AssetRepository")
+        else AppLogger.i("可转债 symbol 形态修复：无需修复", "AssetRepository")
+        recordRepairAttempt(
+            prefs,
+            KEY_CB_SYMBOL_REPAIR_DONE,
+            "可转债 symbol 形态修复",
+            plan.skipped
+        )
+        return OtcRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
     }
 
     /**
@@ -574,7 +604,7 @@ class AssetRepository private constructor(
         val plan = computeConvertibleBondTypeRepairs(assets)
         if (plan.updates.isEmpty()) {
             AppLogger.i("可转债类型错配修复：无需修复", "AssetRepository")
-            prefs.edit().putBoolean(KEY_CB_TYPE_REPAIR_DONE, true).apply()
+            recordRepairAttempt(prefs, KEY_CB_TYPE_REPAIR_DONE, "可转债类型错配修复", emptyList())
             return OtcRepairSummary(updated = 0, skipped = 0, alreadyDone = false)
         }
 
@@ -596,7 +626,7 @@ class AssetRepository private constructor(
             return OtcRepairSummary(updated = 0, skipped = 0, alreadyDone = false)
         }
 
-        prefs.edit().putBoolean(KEY_CB_TYPE_REPAIR_DONE, true).apply()
+        markRepairDone(prefs, KEY_CB_TYPE_REPAIR_DONE)
         return OtcRepairSummary(updated = plan.updates.size, skipped = 0, alreadyDone = false)
     }
 
@@ -609,8 +639,8 @@ class AssetRepository private constructor(
      * 但被旧守卫键挡住、且纯函数对已带前缀的行直接跳过，这批数据永远修不到。
      *
      * 用独立守卫键，只改 type、不碰 symbol，因此没有碰撞覆盖问题，分红/交易流水
-     * 也无需改名。必须在两项 CB 修复之后执行：明确的可转债污染形态（深市 123/127/128、
-     * 沪市且名称含「转债」）由 CB 修复处理，这里按纯函数口径跳过。
+     * 也无需改名。可转债权段与真基金号段重叠（`fund_110022` vs `fund_110059`），
+     * 纯函数不再猜，统一放进 skipped 交给用户确认；其余非撞码形态仍纠成 FUND。
      */
     suspend fun repairFundPrefixTypeForms(): OtcRepairSummary {
         val prefs = context.getSharedPreferences(REPAIR_PREFS, Context.MODE_PRIVATE)
@@ -622,9 +652,16 @@ class AssetRepository private constructor(
         val assets = assetDao.getAssetsByTypes(listOf(AssetType.FUND, AssetType.STOCK))
         val plan = computeFundPrefixTypeRepairs(assets)
         if (plan.updates.isEmpty()) {
-            AppLogger.i("fund_ 前缀类型错配修复：无需修复", "AssetRepository")
-            prefs.edit().putBoolean(KEY_FUND_PREFIX_TYPE_REPAIR_DONE, true).apply()
-            return OtcRepairSummary(updated = 0, skipped = 0, alreadyDone = false)
+            val skippedLog = repairSkippedLogMessage("fund_ 前缀类型错配修复", plan.skipped)
+            if (skippedLog != null) AppLogger.w(skippedLog, "AssetRepository")
+            else AppLogger.i("fund_ 前缀类型错配修复：无需修复", "AssetRepository")
+            recordRepairAttempt(
+                prefs,
+                KEY_FUND_PREFIX_TYPE_REPAIR_DONE,
+                "fund_ 前缀类型错配修复",
+                plan.skipped
+            )
+            return OtcRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
         }
 
         val byId = assets.associateBy { it.id }
@@ -645,8 +682,17 @@ class AssetRepository private constructor(
             return OtcRepairSummary(updated = 0, skipped = 0, alreadyDone = false)
         }
 
-        prefs.edit().putBoolean(KEY_FUND_PREFIX_TYPE_REPAIR_DONE, true).apply()
-        return OtcRepairSummary(updated = plan.updates.size, skipped = 0, alreadyDone = false)
+        if (plan.skipped.isEmpty()) {
+            markRepairDone(prefs, KEY_FUND_PREFIX_TYPE_REPAIR_DONE)
+        } else {
+            recordRepairAttempt(
+                prefs,
+                KEY_FUND_PREFIX_TYPE_REPAIR_DONE,
+                "fund_ 前缀类型错配修复",
+                plan.skipped
+            )
+        }
+        return OtcRepairSummary(updated = plan.updates.size, skipped = plan.skipped.size, alreadyDone = false)
     }
 
     /**
@@ -687,7 +733,7 @@ class AssetRepository private constructor(
             val skippedLog = repairSkippedLogMessage("老三板 symbol 形态修复", plan.skipped)
             if (skippedLog != null) AppLogger.w(skippedLog, "AssetRepository")
             else AppLogger.i("老三板 symbol 形态修复：无需修复（库中无形态不规范的老三板 symbol）", "AssetRepository")
-            prefs.edit().putBoolean(KEY_DELISTED_SYMBOL_REPAIR_DONE, true).apply()
+            recordRepairAttempt(prefs, KEY_DELISTED_SYMBOL_REPAIR_DONE, "老三板 symbol 形态修复", plan.skipped)
             return DelistedRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
         }
 
@@ -723,7 +769,11 @@ class AssetRepository private constructor(
             return DelistedRepairSummary(updated = 0, skipped = plan.skipped.size, alreadyDone = false)
         }
 
-        prefs.edit().putBoolean(KEY_DELISTED_SYMBOL_REPAIR_DONE, true).apply()
+        if (plan.skipped.isEmpty()) {
+            markRepairDone(prefs, KEY_DELISTED_SYMBOL_REPAIR_DONE)
+        } else {
+            recordRepairAttempt(prefs, KEY_DELISTED_SYMBOL_REPAIR_DONE, "老三板 symbol 形态修复", plan.skipped)
+        }
         return DelistedRepairSummary(updated = plan.updates.size, skipped = plan.skipped.size, alreadyDone = false)
     }
 
@@ -836,7 +886,7 @@ class AssetRepository private constructor(
             val all = snapshotDao.getAllSnapshotsSync()
             val duplicateIds = planSnapshotDedup(all)
             if (duplicateIds.isEmpty()) {
-                prefs.edit().putBoolean(KEY_DUP_SNAPSHOT_REPAIR_DONE, true).apply()
+                recordRepairAttempt(prefs, KEY_DUP_SNAPSHOT_REPAIR_DONE, "快照同日多行去重", emptyList())
                 return 0
             }
             val byId = all.associateBy { it.id }
@@ -853,7 +903,7 @@ class AssetRepository private constructor(
                 "快照同日多行去重完成：删除 $deleted 行，涉及 ${duplicateIds.size} 个日期",
                 "AssetRepository"
             )
-            prefs.edit().putBoolean(KEY_DUP_SNAPSHOT_REPAIR_DONE, true).apply()
+            markRepairDone(prefs, KEY_DUP_SNAPSHOT_REPAIR_DONE)
             deleted
         } catch (e: CancellationException) {
             throw e
@@ -1149,14 +1199,21 @@ class AssetRepository private constructor(
         @Volatile
         private var instance: AssetRepository? = null
 
-        /** SharedPreferences 文件名（一次性修复的守卫用） */
         /**
-         * 一次性修复守卫：空库/干净库也照常置位，避免每次冷启动都做 5 次资产全表
-         * 查询 + 1 次快照全表查询（A4 曾改成空库不置位，代价是持续启动 IO，已回退）。
-         * 「恢复含脏数据的旧备份后修复被跳过」由 [resetRepairGuards] 在恢复事务
-         * 成功后清守卫解决——那条路径才是正确的重跑入口，不必牺牲日常启动性能。
+         * 一次性修复守卫：空库/干净库也先跑，但**最多 3 次**冷启动后置位。
+         *
+         * 早前为了「恢复含脏数据的旧备份后修复被跳过」让空库不置位，代价是每次冷启动
+         * 都做 5 次资产全表 + 1 次快照全表查询（A4 已回退成无条件置位）。现在的折中：
+         * 空 plan / 仍有 skipped 时累计尝试次数，达到 [REPAIR_MAX_ATTEMPTS] 才停止扫描；
+         * 只修了一部分且无 skipped 时立即完成。恢复备份仍由 [resetRepairGuards] 清守卫。
          */
         private const val REPAIR_PREFS = "stock_diary_repair"
+
+        /** 一次性修复在「未收敛」状态下允许的冷启动重试次数 */
+        private const val REPAIR_MAX_ATTEMPTS = 3
+
+        /** 每个修复守卫的尝试计数键，避免用布尔值一刀切 */
+        private fun repairAttemptKey(doneKey: String): String = "${doneKey}_attempts"
 
         /** 标记「LD 脏符号修复」已执行过的 key，保证每个安装只跑一次 */
         private const val KEY_LD_REPAIR_DONE = "ld_dirty_symbol_repair_done"
@@ -1210,7 +1267,7 @@ class AssetRepository private constructor(
      * 与其它 repair 保持同一顺序；清守卫只是打开下一轮的大门，幂等且无副作用。
      */
     fun resetRepairGuards() {
-        context.getSharedPreferences(REPAIR_PREFS, Context.MODE_PRIVATE).edit()
+        val editor = context.getSharedPreferences(REPAIR_PREFS, Context.MODE_PRIVATE).edit()
             .remove(KEY_LD_REPAIR_DONE)
             .remove(KEY_OTC_SYMBOL_REPAIR_DONE)
             .remove(KEY_CB_SYMBOL_REPAIR_DONE)
@@ -1218,7 +1275,23 @@ class AssetRepository private constructor(
             .remove(KEY_FUND_PREFIX_TYPE_REPAIR_DONE)
             .remove(KEY_DELISTED_SYMBOL_REPAIR_DONE)
             .remove(KEY_DUP_SNAPSHOT_REPAIR_DONE)
-            .apply()
+        // 尝试计数也必须一起清：否则恢复备份后只剩最后一次机会，
+        // 3 次语义会变成「累计历史启动次数」，与重置的意图相悖。
+        clearRepairAttemptKeys(editor)
+        editor.apply()
+    }
+
+    /** 给七个一次性修复的守卫键统一清掉尝试计数，语义见 [repairAttemptKey]。 */
+    private fun clearRepairAttemptKeys(editor: SharedPreferences.Editor) {
+        listOf(
+            KEY_LD_REPAIR_DONE,
+            KEY_OTC_SYMBOL_REPAIR_DONE,
+            KEY_CB_SYMBOL_REPAIR_DONE,
+            KEY_CB_TYPE_REPAIR_DONE,
+            KEY_FUND_PREFIX_TYPE_REPAIR_DONE,
+            KEY_DELISTED_SYMBOL_REPAIR_DONE,
+            KEY_DUP_SNAPSHOT_REPAIR_DONE
+        ).forEach { editor.remove(repairAttemptKey(it)) }
     }
 }
 
@@ -1252,16 +1325,16 @@ internal fun filteredMciLogMessage(symbol: String, incoming: Double?): String? {
 }
 
 /**
- * 一次性修复「无需改动」分支的日志文案。
+ * 一次性修复「无需改动 / 未收敛」分支的日志文案。
  *
- * `plan.updates` 为空有两种完全不同的情况：真的没脏数据，或有条目因碰撞被跳过
- * （库里同时存在 `004502` 与 `fund_004502` 这类双形态）。后者必须打 WARN 告诉
- * 排查者「需要手工合并」——早前四个 repair 的空分支一律打 INFO「无需修复」
- * 并直接 return，跳过警告循环，把碰撞信号完全吞掉。
+ * `updates` 为空或仍有 `skipped` 有两种完全不同的情况：真的没脏数据，或有条目因
+ * 碰撞/撞码无法自动处理（库里同时存在 `004502` 与 `fund_004502`，或 `fund_110059`
+ * 无法离线判断是转债还是真基金）。后者必须打 WARN 告诉排查者「需要手工确认」——
+ * 早前四个 repair 的空分支一律打 INFO「无需修复」并直接 return，把信号完全吞掉。
  *
- * 抽成纯函数让四个 repair 共用同一口径，且可直接单测，不必起 Android 上下文。
+ * 抽成纯函数让各 repair 共用同一口径，且可直接单测，不必起 Android 上下文。
  * @return null 表示没有跳过，调用方打 INFO「无需修复」；非 null 是要打 WARN 的文案
  */
 internal fun repairSkippedLogMessage(label: String, skipped: List<Long>): String? =
     if (skipped.isEmpty()) null
-    else "$label：跳过 ${skipped.size} 条（规范形态已存在，不覆盖），需手工处理，资产 id=$skipped"
+    else "$label：跳过 ${skipped.size} 条（规范形态已存在或撞码需人工确认），需手工处理，资产 id=$skipped"

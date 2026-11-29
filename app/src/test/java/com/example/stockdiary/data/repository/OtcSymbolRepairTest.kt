@@ -94,12 +94,12 @@ class OtcSymbolRepairTest {
     }
 
     @Test
-    fun 纯数字转债权段的历史数据仍先按旧规则归一场外形态() {
-        // 这是启动时的历史数据修复路径，不是新增录入：老库里按 12xxxx 落成纯数字的
-        // 127110 先归一成 fund_127110，再由 computeConvertibleBondSymbolRepairs
-        // （深市段无需名称证据）修回 sz127110。新增录入现在直接归一成 sz127110。
+    fun 纯数字转债权段不再自动归一_留给用户确认() {
+        // 撞码不再靠「123/127/128 没有真基金」去猜：纯数字 127110 可能真是同号场外基金，
+        // 自动改写成 fund_ 会把真基金送去错误源。改为 skipped，启动修复累计 3 次后 WARN。
         val plan = computeOtcSymbolRepairs(listOf(asset(1L, "127110", type = AssetType.FUND)))
-        assertEquals(mapOf(1L to OtcSymbolFix("fund_127110", AssetType.FUND)), plan.updates)
+        assertTrue(plan.updates.isEmpty())
+        assertEquals(listOf(1L), plan.skipped)
     }
 
     private fun pollutedBond(id: Long, symbol: String, name: String) = Asset(
@@ -112,30 +112,22 @@ class OtcSymbolRepairTest {
     )
 
     @Test
-    fun 被污染的可转债修回市场前缀并校正为股票() {
+    fun 被污染的fund形态可转债不再自动改_全部进入待确认清单() {
+        // 删除「深市无真基金」与「名称含转债」两类猜测后，离线没有任何可靠证据
+        // 区分 fund_127110（转债）与 fund_110022（真基金），一律交给编辑页确认。
         val plan = computeConvertibleBondSymbolRepairs(
             listOf(
                 pollutedBond(1L, "fund_127110", "广核转债"),
                 pollutedBond(2L, "fund_110059", "浦发转债"),
-                // 深市 127 段无真基金冲突，名称里没有「转债」也要修回场内形态
                 pollutedBond(3L, "fund_128456", "某资产")
             )
         )
-        assertEquals(
-            mapOf(
-                1L to ConvertibleBondSymbolFix("sz127110", AssetType.STOCK),
-                2L to ConvertibleBondSymbolFix("sh110059", AssetType.STOCK),
-                3L to ConvertibleBondSymbolFix("sz128456", AssetType.STOCK)
-            ),
-            plan.updates
-        )
-        assertTrue(plan.skipped.isEmpty())
+        assertTrue("不再自动改任何类型", plan.updates.isEmpty())
+        assertEquals(listOf(1L, 2L, 3L), plan.skipped)
     }
 
     @Test
-    fun 真场外基金110022不被当成污染的可转债() {
-        // 110022（易方达消费）与 110059（浦发转债）同在 110xxx：没有「转债」名称证据
-        // 就绝不能动 fund_110022，否则 39564cbd 的取价修复立刻回归
+    fun 真场外基金与撞码形态都进入待确认清单_不自动改坏() {
         val plan = computeConvertibleBondSymbolRepairs(
             listOf(
                 pollutedBond(1L, "fund_110022", "易方达消费行业股票"),
@@ -143,12 +135,12 @@ class OtcSymbolRepairTest {
                 pollutedBond(3L, "fund_121003", "华夏成长混合")
             )
         )
-        assertTrue(plan.updates.isEmpty())
-        assertTrue(plan.skipped.isEmpty())
+        assertTrue("100038/121003 不在转债权段，根本不算候选", plan.updates.isEmpty())
+        assertEquals("只有 110022 落在沪市转债权段，需要用户确认", listOf(1L), plan.skipped)
     }
 
     @Test
-    fun 规范形态已存在时跳过污染条目_不覆盖() {
+    fun 规范形态已存在时污染条目同样只登记不覆盖() {
         val plan = computeConvertibleBondSymbolRepairs(
             listOf(
                 pollutedBond(1L, "fund_127110", "广核转债"),
@@ -156,7 +148,7 @@ class OtcSymbolRepairTest {
             )
         )
         assertTrue(plan.updates.isEmpty())
-        assertEquals(listOf(1L), plan.skipped)
+        assertEquals("fund_127110 是撞码候选；sz127110 形态规范，不参与", listOf(1L), plan.skipped)
     }
 
     @Test
@@ -185,35 +177,35 @@ class OtcSymbolRepairTest {
     }
 
     @Test
-    fun 沪市转债权段无名称证据时不动_幂等() {
+    fun 沪市转债权段按市场前缀纠类型_不再依赖名称证据() {
+        // sh/sz 前缀本身就是场内形态的显式证据；名称可被用户随意改，不能当证据。
         val plan = computeConvertibleBondTypeRepairs(
             listOf(
-                asset(1L, "sh110059"),                                  // 名字无「转债」→ 保护真基金
+                asset(1L, "sh110059"),
                 asset(2L, "sz127110", type = AssetType.STOCK)
             )
         )
-        assertTrue(plan.updates.isEmpty())
+        assertEquals(mapOf(1L to AssetType.STOCK), plan.updates)
     }
 
     // ---------- fund_ 前缀 + 类型错配修复 ----------
 
     @Test
-    fun fund前缀的类型错配改回FUND_已是FUND与其它的不动() {
+    fun fund前缀的非撞码类型错配改回FUND_撞码留待确认() {
         val plan = computeFundPrefixTypeRepairs(
             listOf(
                 asset(1L, "fund_004502", type = AssetType.STOCK),   // 旧版只改 symbol 的产物 → FUND
-                asset(2L, "fund_110022", type = AssetType.STOCK).copy(name = "易方达消费行业股票"), // 沪市无「转债」证据按真基金 → FUND
+                asset(2L, "fund_110022", type = AssetType.STOCK).copy(name = "易方达消费行业股票"), // 撞码 → 待确认
                 asset(3L, "fund_004503", type = AssetType.FUND),    // 本来就对
                 asset(4L, "sz007467", type = AssetType.STOCK)       // 无 fund_ 前缀，交给场外归一
             )
         )
-        assertEquals(mapOf(1L to AssetType.FUND, 2L to AssetType.FUND), plan.updates)
+        assertEquals(mapOf(1L to AssetType.FUND), plan.updates)
+        assertEquals(listOf(2L), plan.skipped)
     }
 
     @Test
-    fun fund前缀的明确可转债污染不纠成FUND() {
-        // 深市 123/127/128 无真基金；沪市要求「转债」名称证据。目标类型是 STOCK，
-        // 必须留给两项 CB 修复，不能被这里纠成 FUND
+    fun fund前缀撞码一律不纠类型_交给用户确认() {
         val plan = computeFundPrefixTypeRepairs(
             listOf(
                 asset(1L, "fund_127110", type = AssetType.STOCK).copy(name = "广核转债"),
@@ -222,5 +214,6 @@ class OtcSymbolRepairTest {
             )
         )
         assertTrue(plan.updates.isEmpty())
+        assertEquals(listOf(1L, 2L, 3L), plan.skipped)
     }
 }

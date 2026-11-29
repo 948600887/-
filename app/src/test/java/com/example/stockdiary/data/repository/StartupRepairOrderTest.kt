@@ -3,6 +3,7 @@ package com.example.stockdiary.data.repository
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -64,19 +65,16 @@ class StartupRepairOrderTest {
     }
 
     @Test
-    fun 老库纯数字转债_按正确顺序一轮收敛到sz前缀加STOCK() {
+    fun 老库纯数字撞码转债不再自动改_任何顺序都留给用户确认() {
         val initial = listOf(asset(1L, "127110", "广核转债"))
         val result = applyCbType(applyCbSymbol(applyOtc(initial))).single()
-        assertEquals("sz127110", result.symbol)
-        assertEquals(AssetType.STOCK, result.type)
-    }
-
-    @Test
-    fun 反证_旧顺序会把纯数字转债永久卡在fund形态() {
-        val initial = listOf(asset(1L, "127110", "广核转债"))
-        val result = applyOtc(applyCbType(applyCbSymbol(initial))).single()
-        assertEquals("旧顺序下 CB 先跳过、OTC 后写成 fund_ 形态", "fund_127110", result.symbol)
-        assertEquals(AssetType.FUND, result.type)
+        assertEquals("撞码无法离线判断，保持原 symbol 不动", "127110", result.symbol)
+        assertEquals("类型也不自动改", AssetType.FUND, result.type)
+        assertEquals(
+            "场外归一不再猜撞码，只登记待确认",
+            listOf(1L),
+            computeOtcSymbolRepairs(initial).skipped
+        )
     }
 
     @Test
@@ -104,10 +102,19 @@ class StartupRepairOrderTest {
     }
 
     @Test
-    fun 空分支照常置守卫_避免每次启动全表查询() {
-        // L2 回退：A4 曾让空库不置守卫，导致每次冷启动 5 次资产全表 + 1 次快照全表查询。
-        // 恢复备份后能重跑靠 SettingsViewModel 恢复成功时调 resetRepairGuards（另有 VM 单测钉死），
-        // 空分支这里必须照常置守卫，保住日常启动性能。
+    fun 未收敛的空分支走累计重试_不再无条件置守卫() {
+        // 空 plan / 仍有 skipped 时保留重试，累计 3 次才置守卫并 WARN；
+        // 恢复备份时 resetRepairGuards 要连尝试计数一起清。
+        val source = File("src/main/java/com/example/stockdiary/data/repository/AssetRepository.kt").readText()
+        assertTrue("缺少重试上限常量", source.contains("REPAIR_MAX_ATTEMPTS = 3"))
+        assertTrue("缺少统一的重试记账", source.contains("recordRepairAttempt("))
+        assertTrue("达到上限后才置守卫", source.contains("putBoolean(doneKey, true)"))
+        assertTrue("恢复备份要清尝试计数", source.contains("clearRepairAttemptKeys(editor)"))
+        assertFalse(
+            "不应再有空分支直接置守卫",
+            Regex("""putBoolean\(KEY_[A-Z_]+""").containsMatchIn(source)
+        )
+
         val lines = File("src/main/java/com/example/stockdiary/data/repository/AssetRepository.kt").readLines()
         val emptyBranch = Regex("""if \((plan\.updates|duplicateIds)\.isEmpty\(\)\) \{""")
         var checked = 0
@@ -116,15 +123,17 @@ class StartupRepairOrderTest {
             checked++
             val indent = lines[i].takeWhile { it == ' ' }
             var j = i + 1
-            var hasGuard = false
+            var hasAttempt = false
             while (j < lines.size && lines[j] != indent + "}") {
-                if (lines[j].contains("putBoolean(KEY_")) hasGuard = true
+                if (lines[j].contains("recordRepairAttempt(")) hasAttempt = true
                 j++
             }
-            assertTrue("空分支应置守卫：${lines[i].trim()}", hasGuard)
+            assertTrue("空分支应走累计重试：${lines[i].trim()}", hasAttempt)
             assertTrue("空分支大括号未闭合", j < lines.size)
         }
-        assertEquals("应有七处空分支", 7, checked)
+        // CB symbol 修复已不再有「updates 为空」分支（它恒定只登记撞码清单），
+        // 其余六处空分支都必须走累计重试。
+        assertEquals("应有六处空分支", 6, checked)
     }
 
     @Test
@@ -139,14 +148,16 @@ class StartupRepairOrderTest {
     }
 
     @Test
-    fun 正确顺序不误伤真场外基金() {
+    fun 正确顺序不误伤真场外基金_撞码号段保持原样() {
         val initial = listOf(
             asset(1L, "110022", "易方达消费行业股票"),
             asset(2L, "100038", "富国天惠成长混合"),
             asset(3L, "121003", "华夏成长混合")
         )
         val result = applyCbType(applyCbSymbol(applyOtc(initial)))
-        assertEquals(listOf("fund_110022", "fund_100038", "fund_121003"), result.map { it.symbol })
+        // 110022 落在沪市转债权段，与转债撞码：不再猜，保持原样等用户确认；
+        // 100038 / 121003 不在转债权段，仍按无歧义形态归一成 fund_。
+        assertEquals(listOf("110022", "fund_100038", "fund_121003"), result.map { it.symbol })
         assertTrue(result.all { it.type == AssetType.FUND })
     }
 }

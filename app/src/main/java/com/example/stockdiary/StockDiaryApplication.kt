@@ -102,6 +102,10 @@ class StockDiaryApplication : Application() {
             // 上一轮只认 fund_ 形态，这一批类型没改回来，编辑页会因 FUND+转债校验
             // 永远存不了；同样是独立守卫键，老用户也能跑这一次。
             repairConvertibleBondTypeForms()
+            // 旧版场外归一只改 symbol 不改 type，留下 fund_004502 + STOCK：同步走股票源
+            // 查 fund_ 形态永远无价。独立守卫键 + 只改 type，老用户也能跑这一次。
+            // 必须排在两项 CB 修复之后，明确的可转债污染形态不能被纠成 FUND。
+            repairFundPrefixTypeForms()
             // 一次性把历史里形态不规范的老三板 symbol（sh400030 / 400030）归一成
             // bj400xxx：符号形态不统一会让同一只退市股被判成两条、分红/交易流水按
             // symbol 关联对不上，归一后与 normalizeSymbol 规范形态对齐
@@ -212,6 +216,22 @@ class StockDiaryApplication : Application() {
             throw e
         } catch (e: Exception) {
             AppLogger.e("修复可转债类型错配失败: ${e.message}", e, "StockDiaryApplication")
+        }
+    }
+
+    /**
+     * 一次性把「symbol 已是 `fund_` 前缀、type 却不是 FUND」的存量资产纠回 FUND。
+     *
+     * 见 [com.example.stockdiary.data.repository.AssetRepository.repairFundPrefixTypeForms]：
+     * 独立守卫键（旧场外归一守卫已置位也能跑）+ 只改 type，失败可重试，不拖垮启动。
+     */
+    private suspend fun repairFundPrefixTypeForms() {
+        try {
+            container.assetRepository.repairFundPrefixTypeForms()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.e("修复 fund_ 前缀类型错配失败: ${e.message}", e, "StockDiaryApplication")
         }
     }
 

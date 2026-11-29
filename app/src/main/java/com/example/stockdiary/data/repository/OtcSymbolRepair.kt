@@ -188,3 +188,38 @@ fun computeConvertibleBondTypeRepairs(assets: List<Asset>): ConvertibleBondTypeR
 
 /** [computeConvertibleBondTypeRepairs] 的产出：资产 id → 应改成的新类型。 */
 data class ConvertibleBondTypeRepairPlan(val updates: Map<Long, AssetType>)
+
+/**
+ * 存量「symbol 已归一成 `fund_` 形态、type 却不是 FUND」的修复。
+ *
+ * 旧版场外归一（[computeOtcSymbolRepairs] 的前身）只改 symbol 不改 type，于是库里留下
+ * `fund_004502 + STOCK` 这样的行：同步按 type 分派到股票源，`fund_004502` 既不是纯数字
+ * 也没有 sh/sz 前缀，行情接口查无此码，价格永久为 0。新版 [computeOtcSymbolRepairs]
+ * 虽然会同时纠 type，但它被旧守卫键挡住、且对已带 `fund_` 前缀的行直接跳过，
+ * 这批存量数据永远修不到——所以单独做一遍，只改 type、不碰 symbol（没有碰撞风险，
+ * 分红/交易流水也不需要改名）。
+ *
+ * `fund_` 前缀是显式基金标记，正常情况下目标就是 FUND；唯一例外是**明确的可转债污染**
+ * （深市 123/127/128 号段，或沪市号段且名称含「转债」）：那是场内品种，目标类型是
+ * STOCK，交给两项 CB 修复处理，不能在这里纠成 FUND。
+ */
+fun computeFundPrefixTypeRepairs(assets: List<Asset>): FundPrefixTypeRepairPlan {
+    val updates = linkedMapOf<Long, AssetType>()
+    for (asset in assets) {
+        if (asset.type == AssetType.FUND) continue
+        val symbol = asset.symbol ?: continue
+        if (!StockCodeManager.hasFundPrefix(symbol)) continue
+        val digits = StockCodeManager.extractDigits(symbol)
+        if (StockCodeManager.isConvertibleBondCode(digits)) {
+            val inShenzhen = digits.take(3) in SZ_CONVERTIBLE_BOND_PREFIXES
+            // 沪市号段与真基金重叠（fund_110022 是易方达消费），没有「转债」名称证据就不动；
+            // 深市 123/127/128 无真基金，fund_ 形态一律视为污染
+            if (inShenzhen || asset.name.contains("转债")) continue
+        }
+        updates[asset.id] = AssetType.FUND
+    }
+    return FundPrefixTypeRepairPlan(updates)
+}
+
+/** [computeFundPrefixTypeRepairs] 的产出：资产 id → 应改成的新类型。 */
+data class FundPrefixTypeRepairPlan(val updates: Map<Long, AssetType>)

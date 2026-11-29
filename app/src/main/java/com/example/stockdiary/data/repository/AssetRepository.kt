@@ -601,6 +601,55 @@ class AssetRepository private constructor(
     }
 
     /**
+     * 修复「symbol 已是 `fund_` 前缀、type 却不是 FUND」的存量资产。
+     *
+     * 旧版场外归一（[repairOtcSymbolForms] 的前身）只改 symbol、不改 type，留下
+     * `fund_004502 + STOCK` —— 同步按 type 分派到股票源，`fund_004502` 既非纯数字也无
+     * sh/sz 前缀，行情接口查无此码，价格永久为 0。现有 [repairOtcSymbolForms] 虽会纠 type，
+     * 但被旧守卫键挡住、且纯函数对已带前缀的行直接跳过，这批数据永远修不到。
+     *
+     * 用独立守卫键，只改 type、不碰 symbol，因此没有碰撞覆盖问题，分红/交易流水
+     * 也无需改名。必须在两项 CB 修复之后执行：明确的可转债污染形态（深市 123/127/128、
+     * 沪市且名称含「转债」）由 CB 修复处理，这里按纯函数口径跳过。
+     */
+    suspend fun repairFundPrefixTypeForms(): OtcRepairSummary {
+        val prefs = context.getSharedPreferences(REPAIR_PREFS, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_FUND_PREFIX_TYPE_REPAIR_DONE, false)) {
+            AppLogger.d("fund_ 前缀类型错配修复已执行过，跳过", "AssetRepository")
+            return OtcRepairSummary(updated = 0, skipped = 0, alreadyDone = true)
+        }
+
+        val assets = assetDao.getAssetsByTypes(listOf(AssetType.FUND, AssetType.STOCK))
+        val plan = computeFundPrefixTypeRepairs(assets)
+        if (plan.updates.isEmpty()) {
+            AppLogger.i("fund_ 前缀类型错配修复：无需修复", "AssetRepository")
+            prefs.edit().putBoolean(KEY_FUND_PREFIX_TYPE_REPAIR_DONE, true).apply()
+            return OtcRepairSummary(updated = 0, skipped = 0, alreadyDone = false)
+        }
+
+        val byId = assets.associateBy { it.id }
+        val db = StockDatabase.getInstance(context)
+        try {
+            db.withTransaction {
+                for ((id, newType) in plan.updates) {
+                    val asset = byId[id] ?: continue
+                    assetDao.updateAsset(asset.copy(type = newType))
+                }
+            }
+            AppLogger.i("fund_ 前缀类型错配修复完成：改 ${plan.updates.size} 条", "AssetRepository")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.e("fund_ 前缀类型错配修复失败: ${e.message}", e, "AssetRepository")
+            // 失败不标记已完成：下次启动可重试
+            return OtcRepairSummary(updated = 0, skipped = 0, alreadyDone = false)
+        }
+
+        prefs.edit().putBoolean(KEY_FUND_PREFIX_TYPE_REPAIR_DONE, true).apply()
+        return OtcRepairSummary(updated = plan.updates.size, skipped = 0, alreadyDone = false)
+    }
+
+    /**
      * 一次性修复「历史库里形态不规范的老三板（退市股）symbol」：
      * 把 `sh400030` / 裸 `400030` 统一归一成 `bj400xxx`。
      *
@@ -1130,6 +1179,14 @@ class AssetRepository private constructor(
          */
         private const val KEY_CB_TYPE_REPAIR_DONE = "convertible_bond_type_repair_v2_done"
 
+        /**
+         * 标记「`fund_` 前缀但 type 不是 FUND」修复已执行过的 key。
+         *
+         * 必须与 [KEY_OTC_SYMBOL_REPAIR_DONE] 分开：老用户的场外归一守卫早已置位，
+         * 复用旧键会让这批「只改了 symbol、没改 type」的存量行永远修不到。
+         */
+        private const val KEY_FUND_PREFIX_TYPE_REPAIR_DONE = "fund_prefix_type_repair_done"
+
         /** 标记「老三板 symbol 形态归一」已执行过的 key，保证每个安装只跑一次 */
         private const val KEY_DELISTED_SYMBOL_REPAIR_DONE = "delisted_symbol_repair_done"
 
@@ -1158,6 +1215,7 @@ class AssetRepository private constructor(
             .remove(KEY_OTC_SYMBOL_REPAIR_DONE)
             .remove(KEY_CB_SYMBOL_REPAIR_DONE)
             .remove(KEY_CB_TYPE_REPAIR_DONE)
+            .remove(KEY_FUND_PREFIX_TYPE_REPAIR_DONE)
             .remove(KEY_DELISTED_SYMBOL_REPAIR_DONE)
             .remove(KEY_DUP_SNAPSHOT_REPAIR_DONE)
             .apply()

@@ -42,6 +42,11 @@ class StartupRepairOrderTest {
         return assets.map { updates[it.id]?.let { type -> it.copy(type = type) } ?: it }
     }
 
+    private fun applyFundPrefixType(assets: List<Asset>): List<Asset> {
+        val updates = computeFundPrefixTypeRepairs(assets).updates
+        return assets.map { updates[it.id]?.let { type -> it.copy(type = type) } ?: it }
+    }
+
     @Test
     fun 启动调用顺序_场外归一先于两项转债修复() {
         // 直接读源码而不是只测纯函数：纯函数组合正确不代表 Application 真的按这个顺序调。
@@ -49,9 +54,13 @@ class StartupRepairOrderTest {
         val otc = source.indexOf("repairOtcSymbolForms()")
         val cbSymbol = source.indexOf("repairConvertibleBondSymbolForms()")
         val cbType = source.indexOf("repairConvertibleBondTypeForms()")
-        assertTrue("源码里找不到三处调用", otc >= 0 && cbSymbol >= 0 && cbType >= 0)
+        val fundPrefixType = source.indexOf("repairFundPrefixTypeForms()")
+        assertTrue("源码里找不到四处调用", otc >= 0 && cbSymbol >= 0 && cbType >= 0 && fundPrefixType >= 0)
         assertTrue("OTC 归一必须在 CB symbol 修复之前", otc < cbSymbol)
         assertTrue("CB symbol 修复必须在 CB type 修复之前", cbSymbol < cbType)
+        // 必须先让 CB 修复把明确的可转债污染形态（fund_127110 等）修回 STOCK，
+        // 否则这里会把它们按 fund_ 前缀一律纠成 FUND
+        assertTrue("fund_ 前缀类型修复必须在 CB type 修复之后", cbType < fundPrefixType)
     }
 
     @Test
@@ -115,7 +124,18 @@ class StartupRepairOrderTest {
             assertTrue("空分支应置守卫：${lines[i].trim()}", hasGuard)
             assertTrue("空分支大括号未闭合", j < lines.size)
         }
-        assertEquals("应有六处空分支", 6, checked)
+        assertEquals("应有七处空分支", 7, checked)
+    }
+
+    @Test
+    fun fund前缀类型错配收敛为FUND() {
+        // 旧版场外归一只改 symbol：fund_004502 + STOCK，同步走股票源永远无价。
+        // 新修复只改 type，symbol 不动（分红/交易流水无需改名）。
+        val result = applyFundPrefixType(
+            listOf(asset(1L, "fund_004502", "某场外基金", AssetType.STOCK))
+        ).single()
+        assertEquals("fund_004502", result.symbol)
+        assertEquals(AssetType.FUND, result.type)
     }
 
     @Test

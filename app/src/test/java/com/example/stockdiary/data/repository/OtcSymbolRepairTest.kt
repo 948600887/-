@@ -194,4 +194,33 @@ class OtcSymbolRepairTest {
         )
         assertTrue(plan.updates.isEmpty())
     }
+
+    // ---------- fund_ 前缀 + 类型错配修复 ----------
+
+    @Test
+    fun fund前缀的类型错配改回FUND_已是FUND与其它的不动() {
+        val plan = computeFundPrefixTypeRepairs(
+            listOf(
+                asset(1L, "fund_004502", type = AssetType.STOCK),   // 旧版只改 symbol 的产物 → FUND
+                asset(2L, "fund_110022", type = AssetType.STOCK).copy(name = "易方达消费行业股票"), // 沪市无「转债」证据按真基金 → FUND
+                asset(3L, "fund_004503", type = AssetType.FUND),    // 本来就对
+                asset(4L, "sz007467", type = AssetType.STOCK)       // 无 fund_ 前缀，交给场外归一
+            )
+        )
+        assertEquals(mapOf(1L to AssetType.FUND, 2L to AssetType.FUND), plan.updates)
+    }
+
+    @Test
+    fun fund前缀的明确可转债污染不纠成FUND() {
+        // 深市 123/127/128 无真基金；沪市要求「转债」名称证据。目标类型是 STOCK，
+        // 必须留给两项 CB 修复，不能被这里纠成 FUND
+        val plan = computeFundPrefixTypeRepairs(
+            listOf(
+                asset(1L, "fund_127110", type = AssetType.STOCK).copy(name = "广核转债"),
+                asset(2L, "fund_128456", type = AssetType.STOCK).copy(name = "某资产"),
+                asset(3L, "fund_110059", type = AssetType.STOCK).copy(name = "浦发转债")
+            )
+        )
+        assertTrue(plan.updates.isEmpty())
+    }
 }

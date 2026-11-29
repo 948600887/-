@@ -1,6 +1,7 @@
 package com.example.stockdiary.ui.dialogs
 
 import com.example.stockdiary.database.AssetType
+import com.example.stockdiary.utils.StockCodeManager.CodeCategory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -475,5 +476,24 @@ class AssetInputValidationTest {
         assertEquals(AssetType.CRYPTO, correctedTypeForEdit(AssetType.CRYPTO, "ETH", "以太坊"))
         assertEquals(AssetType.CRYPTO, correctedTypeForEdit(AssetType.CRYPTO, "BTCUSDT", "比特币"))
         assertTrue(errors(type = AssetType.CRYPTO, symbol = "BTC").isValid)
+    }
+
+    // ---------- 股票源失败时是否回落基金源 ----------
+
+    @Test
+    fun 真实股票只在股票源明确查无此码时才回落基金() {
+        // 网络/超时/熔断不代表「这不是股票」，否则 000001 平安银行会被纠成同码基金
+        assertFalse(shouldFallbackToFundSource(CodeCategory.STOCK, "000001", StockLookupOutcome.FAILED))
+        assertFalse(shouldFallbackToFundSource(CodeCategory.STOCK, "000001", StockLookupOutcome.HIT))
+        assertTrue(shouldFallbackToFundSource(CodeCategory.STOCK, "003537", StockLookupOutcome.NOT_FOUND))
+    }
+
+    @Test
+    fun 场内基金保持回落_美股与可转债不回落() {
+        assertTrue(shouldFallbackToFundSource(CodeCategory.EXCHANGE_FUND, "510050", StockLookupOutcome.FAILED))
+        assertFalse(shouldFallbackToFundSource(CodeCategory.US_STOCK, "AAPL", StockLookupOutcome.NOT_FOUND))
+        assertFalse(
+            shouldFallbackToFundSource(CodeCategory.CONVERTIBLE_BOND, "sz127110", StockLookupOutcome.NOT_FOUND)
+        )
     }
 }

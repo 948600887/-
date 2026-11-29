@@ -1,6 +1,7 @@
 package com.example.stockdiary.data.repository
 
 import com.example.stockdiary.database.AssetType
+import com.example.stockdiary.data.price.isSymbolLevelFailure
 import com.example.stockdiary.network.BinanceHostGate
 import com.example.stockdiary.network.FundAPI
 import com.example.stockdiary.network.SinaStockAPI
@@ -26,11 +27,18 @@ class AssetQuoteRepository {
     suspend fun getStockQuote(formattedCode: String): Result<StockQuote> {
         val result = UnifiedPriceService.getPrice(formattedCode, AssetType.STOCK)
         val info = (result.getOrNull() as? AssetPrice.Stock)?.data
-        return if (info != null) {
-            Result.success(info.toStockQuote())
-        } else {
-            Result.failure(result.exceptionOrNull() ?: Exception("未找到该代码"))
-        }
+        if (info != null) return Result.success(info.toStockQuote())
+        val error = result.exceptionOrNull()
+        // 区分「源正常应答但查无此码」与「网络/超时/熔断」：只有前者能当成
+        // 「这个代码不是股票」的证据。添加弹窗据此决定是否回落基金源；把网络失败
+        // 也当成证据，会把真实股票（如 000001 平安银行）静默纠成同码基金。
+        return Result.failure(
+            if (error is Exception && isSymbolLevelFailure(error)) {
+                StockCodeNotFoundException(formattedCode, error)
+            } else {
+                error ?: Exception("未找到该代码")
+            }
+        )
     }
 
     /** 场外基金净值（天天基金）。返回 null 表示没查到。 */
@@ -69,6 +77,17 @@ data class StockQuote(
     val price: Double,
     val changePercent: Double?
 )
+
+/**
+ * 股票源**明确应答「查无此码」**，而不是网络 / 超时 / 熔断导致的取价失败。
+ *
+ * 只有这种确定性结果才能当成「该代码不是股票」的证据（添加资产时允许回落基金源）；
+ * 网络类失败必须原样区分开，否则会把真实股票误纠成同码场外基金。
+ */
+class StockCodeNotFoundException(
+    val code: String,
+    cause: Throwable? = null
+) : Exception("股票源查无此码: $code", cause)
 
 /** 场外基金净值的领域模型（UI 渲染用，与 network.FundAPI.FundInfo 解耦） */
 data class FundQuote(

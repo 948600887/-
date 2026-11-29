@@ -36,6 +36,7 @@ import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.data.repository.AssetQuoteRepository
 import com.example.stockdiary.data.repository.FundQuote
+import com.example.stockdiary.data.repository.StockCodeNotFoundException
 import com.example.stockdiary.data.repository.StockQuote
 import com.example.stockdiary.di.LocalAppContainer
 import com.example.stockdiary.ui.components.DialogSectionHeader
@@ -239,8 +240,9 @@ fun AddAssetDialog(
 
     // 股票/场内基金代码 → 行情回显：统一走行情门面（经 [AssetQuoteRepository]，
     // 60s TTL 内存缓存 + 单飞去重 + 多源容错），不再直连任何单个 API。
-    // 返回 false 表示没取到，由调用方决定提示文案或降级路径。
-    suspend fun tryStockAPI(formattedCode: String): Boolean {
+    // 返回三种结局：命中 / 源明确查无此码 / 网络或源故障。只有 NOT_FOUND 能当成
+    // 「这不是股票」的证据去回落基金源；网络失败只提示，绝不能改类型。
+    suspend fun tryStockAPI(formattedCode: String): StockLookupOutcome {
         val result = quotes.getStockQuote(formattedCode)
         if (result.isSuccess) {
             val info = result.getOrNull()
@@ -248,9 +250,13 @@ fun AddAssetDialog(
             fundInfo = null
             loadError = null
             applyAutoFill(info?.name, info?.price)
-            return true
+            return StockLookupOutcome.HIT
         }
-        return false
+        return if (result.exceptionOrNull() is StockCodeNotFoundException) {
+            StockLookupOutcome.NOT_FOUND
+        } else {
+            StockLookupOutcome.FAILED
+        }
     }
 
     // 天天基金API查询（必须先定义，因为 LaunchedEffect 中会调用）
@@ -279,7 +285,7 @@ fun AddAssetDialog(
             } else {
                 // 两个基金API都失败，走行情门面兜底（股票/场内基金行情）
                 try {
-                    if (!tryStockAPI(quotes.formatStockCode(symbol))) {
+                    if (tryStockAPI(quotes.formatStockCode(symbol)) != StockLookupOutcome.HIT) {
                         loadError = "未找到该代码，请手动输入名称"
                     }
                 } catch (e: CancellationException) {
@@ -318,7 +324,7 @@ fun AddAssetDialog(
                 // 无法识别但用户选了股票，走行情门面兜底
                 isLoading = true
                 try {
-                    if (!tryStockAPI(quotes.formatStockCode(symbol))) {
+                    if (tryStockAPI(quotes.formatStockCode(symbol)) != StockLookupOutcome.HIT) {
                         loadError = "未找到该代码，请手动输入名称"
                     }
                 } catch (e: CancellationException) {
@@ -355,17 +361,16 @@ fun AddAssetDialog(
                 CodeCategory.STOCK, CodeCategory.US_STOCK, CodeCategory.CONVERTIBLE_BOND,
                 CodeCategory.ETF, CodeCategory.LOF, CodeCategory.EXCHANGE_FUND -> {
                     // 股票/场内基金 → 走行情门面（多源容错 + 60s TTL + 单飞）
-                    val stockHit = tryStockAPI(quotes.formatStockCode(symbol))
-                    if (!stockHit) {
-                        // 股票源失败：号段不总是对的（如 003537 招商招利宝货币落在深市
-                        // 股票 000-003 段）。除场内基金外也回落查一次基金源——只有
-                        // 基金源明确查到、股票源没查到时，buildAssetFromInput 才纠成 FUND。
-                        // 美股 ticker / 可转债是场内品种，基金源查不到，回落只是多一次请求；
-                        // 若担心无谓请求可在此按 cat 收窄（当前保留兜底以覆盖所有重叠段）。
-                        if (cat == CodeCategory.EXCHANGE_FUND ||
-                            (cat == CodeCategory.STOCK && symbol.all { it.isDigit() })
-                        ) {
+                    val stockOutcome = tryStockAPI(quotes.formatStockCode(symbol))
+                    if (stockOutcome != StockLookupOutcome.HIT) {
+                        // 号段不总是对的（如 003537 招商招利宝货币落在深市股票 000-003 段），
+                        // 但「股票源没取到」不等于「这不是股票」：网络/超时/熔断时回落基金源，
+                        // 会把 000001 这类真实股票静默纠成同码基金、按基金净值永久计价。
+                        // 只有源明确查无此码（NOT_FOUND）才允许回落，见 shouldFallbackToFundSource。
+                        if (shouldFallbackToFundSource(cat, symbol, stockOutcome)) {
                             tryFundAPI()
+                        } else if (stockOutcome == StockLookupOutcome.FAILED) {
+                            loadError = "行情源暂时不可用，请稍后重试或手动输入名称"
                         } else {
                             loadError = "未找到该代码，请手动输入名称"
                         }

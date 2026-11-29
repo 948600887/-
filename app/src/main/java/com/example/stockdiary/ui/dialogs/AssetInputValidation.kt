@@ -97,6 +97,34 @@ private fun typeSymbolMismatch(type: AssetType, symbol: String): FieldError? {
 }
 
 /**
+ * 股票源查询的三种结局：命中 / 明确查无此码 / 网络或源故障。
+ *
+ * 区分后两者的理由：只有「源正常应答但查无此码」能证明该代码不是股票；
+ * 网络 / 超时 / 熔断只是这次没取到，不能据此把真实股票纠成同码基金
+ * （000001 既是平安银行也是华夏成长）。
+ */
+internal enum class StockLookupOutcome { HIT, NOT_FOUND, FAILED }
+
+/**
+ * 股票源没命中时，是否允许回落基金源（随后由 `buildAssetFromInput` 纠正类型）。
+ *
+ * - 场内基金（[StockCodeManager.CodeCategory.EXCHANGE_FUND]）：本来就该优先基金源，保持原回落；
+ * - 股票号段纯数字：仅当股票源**确定性**查无此码时才回落，网络失败不回落；
+ * - 其余（美股 / 可转债 / ETF / LOF）：不回落。
+ */
+internal fun shouldFallbackToFundSource(
+    category: StockCodeManager.CodeCategory,
+    symbol: String,
+    stockOutcome: StockLookupOutcome
+): Boolean = when {
+    stockOutcome == StockLookupOutcome.HIT -> false
+    category == StockCodeManager.CodeCategory.EXCHANGE_FUND -> true
+    category == StockCodeManager.CodeCategory.STOCK ->
+        symbol.all { it.isDigit() } && stockOutcome == StockLookupOutcome.NOT_FOUND
+    else -> false
+}
+
+/**
  * 编辑已有资产时，回填类型的修正口径。
  *
  * 历史库里存在「代码形态已对、类型却错」的资产：转债 `sz127110` 停在 FUND、

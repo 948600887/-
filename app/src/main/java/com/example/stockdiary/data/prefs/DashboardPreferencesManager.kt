@@ -149,21 +149,29 @@ class DashboardPreferencesManager(context: Context) {
         private const val KEY_DEFAULT_PERIOD = "default_period"
         private const val KEY_MONTHLY_EXPENSE = "monthly_expense"
         /**
-         * 「添加资产」上次使用的账户（旧版全局单键，保留仅用于老用户回落）。
+         * 「添加资产」账户记忆的键前缀，按 [AssetType] 隔离，例如 `last_asset_account_CRYPTO`。
          *
-         * 只用于录入时预填，不参与任何金额口径；单独存一个键而不是塞进
-         * [DashboardPreferences]，避免为一个表单默认值给偏好 data class 加字段、
-         * 连带改它的加载/保存与测试。
-         *
-         * 旧版所有资产类型共用一个键：上次以币安账户存了加密货币，下次新增基金/股票
-         * 仍预填币安，用户没留意就直接存成币安账户。现在按 [AssetType] 分键存储，
-         * 本键只在对应类型的新键为空时作为兼容回落读取，不再写入。
+         * 只用于录入时预填，不参与任何金额口径。旧版所有类型共用一个
+         * `last_asset_account` 键，导致存过加密货币的币安账户被预填进股票/基金表单；
+         * 现在**只读分类型键**，旧全局键不再回退——没有该类型的记录就留空，
+         * 由候选列表提示用户自己选，避免把别的类型的账户静默带进来。
          */
         private const val KEY_LAST_ASSET_ACCOUNT = "last_asset_account"
 
         /** 按资产类型隔离的账户记忆键，例如 `last_asset_account_CRYPTO`。 */
         private fun lastAssetAccountKey(type: AssetType): String =
             "${KEY_LAST_ASSET_ACCOUNT}_${type.name}"
+
+        /**
+         * 撞码（同号既可转债也可场外基金）的用户选择前缀。
+         *
+         * 两边数据源都命中时只问一次，按 6 位代码全局记住；之后新增同码资产直接沿用，
+         * 不再重复弹窗。只存 STOCK / FUND 两个值，不属于任何金额口径。
+         */
+        private const val KEY_AMBIGUOUS_CODE_CHOICE = "ambiguous_code_choice"
+
+        private fun ambiguousCodeChoiceKey(code: String): String =
+            "${KEY_AMBIGUOUS_CODE_CHOICE}_$code"
 
         private const val KEY_ANNUAL_DIVIDEND_CACHE = "annual_dividend_cache"
         /** 分红缓存的新存储：SharedPreferences 没有 putDouble，旧实现用 Float 会丢精度（约 1 分） */
@@ -207,20 +215,38 @@ class DashboardPreferencesManager(context: Context) {
      * 「币安」账户头的根因之一）。只做录入预填，读写都不走 [preferences] 流，
      * 避免为一个表单默认值触发全页面重组。
      *
-     * 兼容老用户：新键为空时回落旧 [KEY_LAST_ASSET_ACCOUNT] 一次（只读，不迁移、
-     * 不清键）。写入永远只落新键，所以一旦该类型存过账户，旧值就不会再被读到，
-     * 不存在旧值反向覆盖新值的问题。
+     * **不回退旧版全局键**：旧 `last_asset_account` 无法区分资产类型，回退等于把
+     * 别的类型的账户静默带进来。该类型没有记录就返回空串，让候选列表引导用户选择。
      */
-    fun loadLastAssetAccount(type: AssetType): String {
-        val perType = prefs.getString(lastAssetAccountKey(type), "").orEmpty()
-        return perType.ifEmpty { prefs.getString(KEY_LAST_ASSET_ACCOUNT, "").orEmpty() }
-    }
+    fun loadLastAssetAccount(type: AssetType): String =
+        prefs.getString(lastAssetAccountKey(type), "").orEmpty()
 
     /** 记住 [type] 的录入账户；空白账户沿用原行为不写，避免预填出一格空名字。 */
     fun saveLastAssetAccount(type: AssetType, account: String) {
         val trimmed = account.trim()
         if (trimmed.isEmpty()) return
         prefs.edit().putString(lastAssetAccountKey(type), trimmed).apply()
+    }
+
+    /**
+     * 读取「撞码」的用户选择（STOCK / FUND）；没有记录或存档值非法时返回 null。
+     *
+     * 非法值必须容错：偏好可能被跨版本/备份还原写坏，解析失败只能退化成「再问一次」，
+     * 不能让添加弹窗崩溃。
+     */
+    fun loadAmbiguousCodeChoice(code: String): AssetType? {
+        val raw = prefs.getString(ambiguousCodeChoiceKey(code.trim()), null) ?: return null
+        return when (raw) {
+            AssetType.STOCK.name -> AssetType.STOCK
+            AssetType.FUND.name -> AssetType.FUND
+            else -> null
+        }
+    }
+
+    /** 记住「撞码」的用户选择；只接受 STOCK / FUND，其它类型忽略。 */
+    fun saveAmbiguousCodeChoice(code: String, type: AssetType) {
+        if (type != AssetType.STOCK && type != AssetType.FUND) return
+        prefs.edit().putString(ambiguousCodeChoiceKey(code.trim()), type.name).apply()
     }
 
     fun loadPreferences(): DashboardPreferences {

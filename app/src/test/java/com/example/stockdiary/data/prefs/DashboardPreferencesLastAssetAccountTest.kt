@@ -15,7 +15,7 @@ import org.junit.Test
  *
  * 回归点：旧实现只有一个全局 `last_asset_account`，上次以「币安」存了加密货币后，
  * 再新增基金/股票时账户框仍预填币安，用户不留意直接保存就落成 account="币安"，
- * 持仓页于是出现多个同名账户头。这里钉住新键的分类型隔离与老用户兼容回落。
+ * 持仓页于是出现多个同名账户头。这里钉住新键的分类型隔离，以及「不再回退旧全局键」。
  *
  * 内存版 SharedPreferences：不引入 Robolectric，又能驱动真实的 Manager 逻辑。
  */
@@ -166,21 +166,21 @@ class DashboardPreferencesLastAssetAccountTest {
     }
 
     @Test
-    fun `新键为空时回落旧全局键_老用户升级不丢预填`() {
+    fun `新键为空时不回退旧全局键_不把别的类型账户带进来`() {
         val prefs = FakePrefs()
         prefs.values["last_asset_account"] = "老账户"
         val manager = managerWith(prefs)
 
-        // 老用户没有任何分类型记录时，各类型仍读到升级前用过的账户
-        assertEquals("老账户", manager.loadLastAssetAccount(AssetType.STOCK))
-        assertEquals("老账户", manager.loadLastAssetAccount(AssetType.FUND))
-        assertEquals("老账户", manager.loadLastAssetAccount(AssetType.CRYPTO))
+        // 旧全局键无法区分资产类型，回退等于把别的类型账户静默带进来；
+        // 该类型没有记录时一律留空，交给候选列表让用户自己选。
+        assertEquals("", manager.loadLastAssetAccount(AssetType.STOCK))
+        assertEquals("", manager.loadLastAssetAccount(AssetType.FUND))
+        assertEquals("", manager.loadLastAssetAccount(AssetType.CRYPTO))
 
-        // 某个类型一旦写入新值就不再回落；未写过的新键仍可回落旧值
         manager.saveLastAssetAccount(AssetType.STOCK, "新账户")
         assertEquals("新账户", manager.loadLastAssetAccount(AssetType.STOCK))
-        assertEquals("老账户", manager.loadLastAssetAccount(AssetType.FUND))
-        assertEquals("老账户", prefs.values["last_asset_account"])
+        assertEquals("", manager.loadLastAssetAccount(AssetType.FUND))
+        assertEquals("旧全局键只读不写、也不参与任何类型", "老账户", prefs.values["last_asset_account"])
     }
 
     @Test
@@ -195,5 +195,36 @@ class DashboardPreferencesLastAssetAccountTest {
         manager.saveLastAssetAccount(AssetType.STOCK, "华泰证券")
         manager.saveLastAssetAccount(AssetType.STOCK, "\t\n ")
         assertEquals("已有记忆不应被空白输入抹掉", "华泰证券", manager.loadLastAssetAccount(AssetType.STOCK))
+    }
+
+    @Test
+    fun `撞码选择按6位代码全局记忆_不同类型的代码互不影响`() {
+        val prefs = FakePrefs()
+        val manager = managerWith(prefs)
+
+        assertEquals("没选过时应返回 null，触发一次询问", null, manager.loadAmbiguousCodeChoice("127110"))
+        manager.saveAmbiguousCodeChoice("127110", AssetType.STOCK)
+        manager.saveAmbiguousCodeChoice("110022", AssetType.FUND)
+
+        assertEquals(AssetType.STOCK, manager.loadAmbiguousCodeChoice("127110"))
+        assertEquals(AssetType.FUND, manager.loadAmbiguousCodeChoice("110022"))
+        assertEquals("未记录过的代码不能被别的选择串值", null, manager.loadAmbiguousCodeChoice("128456"))
+
+        // 与账户记忆共用同一个 prefs 文件，但键互不重叠
+        assertFalse(prefs.values.keys.any { it.startsWith("last_asset_account_") })
+    }
+
+    @Test
+    fun `撞码选择只接受股票与基金_非法存档值退化为null`() {
+        val prefs = FakePrefs()
+        val manager = managerWith(prefs)
+
+        // 非 STOCK/FUND 不写入
+        manager.saveAmbiguousCodeChoice("127110", AssetType.CRYPTO)
+        assertEquals(null, manager.loadAmbiguousCodeChoice("127110"))
+
+        // 存档被跨版本/备份还原写坏时只退化为再问一次，不能崩
+        prefs.values["ambiguous_code_choice_127110"] = "BROKEN"
+        assertEquals(null, manager.loadAmbiguousCodeChoice("127110"))
     }
 }

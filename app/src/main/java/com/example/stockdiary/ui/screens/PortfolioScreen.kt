@@ -153,9 +153,15 @@ private sealed interface PortfolioRow {
         val assetCount: Int,
         val totalValue: Double,
         /** 所属市场。同一个账户名可能两边都出现（比如都填「中国结算」），key 要带上它 */
-        val market: HoldingsMarket
+        val market: HoldingsMarket,
+        /**
+         * 展开/勾选 key 覆写。仅负债组用：负债账户头挂在 OTHER 市场下，若沿用默认
+         * `account:OTHER:<name>`，会和真实「其他」市场里的同名账户撞展开态与勾选态。
+         * 负债区显式用 `liability-account:<name>` 隔离。
+         */
+        val expandKeyOverride: String? = null
     ) : PortfolioRow {
-        override val key: String get() = "account:${market.name}:$account"
+        override val key: String get() = expandKey
 
         /**
          * 展开态用的 key，**必须像 [key] 一样带市场**。
@@ -165,7 +171,7 @@ private sealed interface PortfolioRow {
          * 看着就像「点了一个账户，场内场外全展开了」。
          * 与负债区那个 LIABILITY_GROUP_KEY 是同一类撞 key 问题，只是出在账户这一层。
          */
-        val expandKey: String get() = "account:${market.name}:$account"
+        val expandKey: String get() = expandKeyOverride ?: "account:${market.name}:$account"
     }
 
     data class AssetRow(val asset: Asset, val account: String) : PortfolioRow {
@@ -387,8 +393,23 @@ fun PortfolioScreen(
                 // 还挂在那儿 —— 看着就像点了没反应、一级标题根本折叠不了。
                 if (group.expandKey !in expandedAccounts) return@forEach
                 if (group.expandKey == LIABILITY_GROUP_KEY) {
-                    // 负债单独成组：混进账户小计里会让「这个账户有多少钱」变得不可读。
-                    group.assets.forEach { add(PortfolioRow.AssetRow(it, LIABILITY_GROUP_KEY)) }
+                    // 负债单独成组：混进资产账户小计里会让「这个账户有多少钱」不可读。
+                    // 但组内仍按账户名细分（币安借币就显示在「币安」下），否则用户
+                    // 分不清这笔负债是哪个平台的。账户头金额取绝对值（负债存的是负数），
+                    // 与负债大区头口径一致。
+                    group.assets.groupBy { it.account }.forEach { (account, list) ->
+                        val header = PortfolioRow.AccountHeader(
+                            account = account,
+                            assetCount = list.size,
+                            totalValue = kotlin.math.abs(list.sumDebtValueCny()),
+                            market = HoldingsMarket.OTHER,
+                            expandKeyOverride = "liability-account:$account"
+                        )
+                        add(header)
+                        if (header.expandKey in expandedAccounts) {
+                            list.forEach { add(PortfolioRow.AssetRow(it, account)) }
+                        }
+                    }
                 } else {
                     group.assets.groupBy { it.account }.forEach { (account, list) ->
                         val header = PortfolioRow.AccountHeader(
@@ -470,7 +491,13 @@ fun PortfolioScreen(
                 map["account:${group.market.name}:$account"] = list.map { it.id }
             }
         }
-        if (liabilities.isNotEmpty()) map[LIABILITY_GROUP_KEY] = liabilities.map { it.id }
+        if (liabilities.isNotEmpty()) {
+            map[LIABILITY_GROUP_KEY] = liabilities.map { it.id }
+            // 负债组现在也有账户头，整组勾选账户时要能选到该账户名下的负债
+            liabilities.groupBy { it.account }.forEach { (account, list) ->
+                map["liability-account:$account"] = list.map { it.id }
+            }
+        }
         map
     }
 

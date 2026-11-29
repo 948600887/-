@@ -33,6 +33,15 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 
+/**
+ * 归一化「移动到账户」弹窗里输入的新账户名；返回 null 表示不可提交。
+ *
+ * 账户名尾随空格会让 (symbol + account) 精确匹配失效、同一个账户在持仓分组里分家
+ * （与 EditAssetDialog.kt 的账户 trim 约定一致），所以必须先 trim 再判空。
+ * UI 的确认按钮启用态和 ViewModel 的写入都调用本函数，避免两处各写一份口径。
+ */
+internal fun normalizeNewAccountName(raw: String): String? = raw.trim().takeIf { it.isNotEmpty() }
+
 class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
 
     /**
@@ -123,6 +132,34 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
 
     val existingAccounts: StateFlow<List<String>> = _existingAccounts.asStateFlow()
 
+    /**
+     * 从仓库重读一次账户列表。只负责读和排序，异常交给各调用方按自己的语义处理：
+     * 初始化/后台刷新只想记日志，批量删除则要把刷新失败算进整体结果。
+     */
+    private suspend fun loadExistingAccounts() {
+        _existingAccounts.value = repository.getAllAccounts().sorted()
+    }
+
+    /**
+     * 回到持仓页时重读账户列表。
+     *
+     * 详情页的 AssetDetailViewModel 与本页面不是同一个实例，它在编辑保存后改不了本 VM 的
+     * 账户列表；而 PortfolioViewModel 挂在导航层（GoldVaultNavHost）跨页面存活，从详情页
+     * 返回时不会重建，init 里那次读取也就不会重跑。页面进入组合时调一次本方法兜住
+     * 「详情页改名 → 返回持仓页 → 移动账户弹窗看不到新名字」的路径。
+     */
+    fun refreshAccounts() {
+        viewModelScope.launch {
+            try {
+                loadExistingAccounts()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLogger.w("刷新账户列表失败: ${e.message}", "PortfolioVM")
+            }
+        }
+    }
+
     // 资产列表已从资产页并入这里，显示开关与排序偏好随之接管。
     // 直接复用 Manager 的全应用唯一偏好流：设置页写入立即推送过来，
     // 不再持有本地副本、也不需要回前台 reload。
@@ -187,7 +224,7 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
     init {
         viewModelScope.launch {
             try {
-                _existingAccounts.value = repository.getAllAccounts().sorted()
+                loadExistingAccounts()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -452,6 +489,15 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
         } else {
             repository.insertAsset(asset)
         }
+        // 三个写入分支都成功后才刷新：只在库里真正存在的账户才该出现在「移动账户」弹窗。
+        // 取消照旧重抛；读账户失败只记日志，不把已经成功的保存变成一次失败反馈。
+        try {
+            loadExistingAccounts()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.w("刷新账户列表失败: ${e.message}", "PortfolioVM")
+        }
     }
 
     fun clearError() {
@@ -501,7 +547,7 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
         viewModelScope.launch {
             val result = runCatching {
                 repository.deleteAssetsByIds(assetIds)
-                _existingAccounts.value = repository.getAllAccounts().sorted()
+                loadExistingAccounts()
             }.onFailure { e ->
                 // runCatching 会把协程取消也吞掉，必须重新抛出保证取消语义
                 if (e is CancellationException) throw e
@@ -518,10 +564,13 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun batchMoveToAccount(assetIds: Set<Long>, targetAccount: String) {
+        // 统一口径：弹窗按钮已按归一化结果禁用，这里再兜一次，杜绝空白账户名落库
+        // 产生 (symbol + account) 对不上的脏数据。
+        val account = normalizeNewAccountName(targetAccount) ?: return
         viewModelScope.launch {
             try {
-                repository.updateAccountForAssets(assetIds, targetAccount)
-                _existingAccounts.value = repository.getAllAccounts().sorted()
+                repository.updateAccountForAssets(assetIds, account)
+                loadExistingAccounts()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

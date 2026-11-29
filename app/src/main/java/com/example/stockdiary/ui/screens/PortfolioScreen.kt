@@ -31,6 +31,7 @@ import com.example.stockdiary.ui.components.*
 import com.example.stockdiary.ui.dialogs.AddAssetDialog
 import com.example.stockdiary.ui.theme.*
 import com.example.stockdiary.ui.viewmodels.PortfolioViewModel
+import com.example.stockdiary.ui.viewmodels.normalizeNewAccountName
 import com.example.stockdiary.utils.sumTotalValueCny
 import com.example.stockdiary.utils.sumDebtValueCny
 import com.example.stockdiary.utils.excludingDebts
@@ -220,11 +221,16 @@ fun PortfolioScreen(
     var selectionMode by rememberSaveable { mutableStateOf(false) }
     var selectedIds by rememberSaveable { mutableStateOf<Set<Long>>(emptySet()) }
     var showMoveAccountDialog by rememberSaveable { mutableStateOf(false) }
+    var newAccountName by rememberSaveable { mutableStateOf("") }
     var showDeleteConfirmDialog by rememberSaveable { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     // 提示宿主在导航层（见 GoldVaultNavHost）：本页只发消息，不持有 SnackbarHostState，
     // 否则切 Tab 时页面移出组合，刚弹出的提示会立刻被取消。
     val appSnackbar = LocalAppSnackbar.current
+
+    // 详情页（AssetDetailViewModel）编辑账户后，本 VM 不会重建：它挂在 NavHost 一层，
+    // 从详情页返回只是本页重新进入组合。进页面时补读一次账户列表，弹窗才能看到新名字。
+    LaunchedEffect(Unit) { viewModel.refreshAccounts() }
 
     // 偏好已收口到 Manager 的唯一流（见 PortfolioViewModel.preferences）：
     // 设置页改完开关会直接推送到这里，回前台 / 切 Tab 都不再需要手动重读磁盘。
@@ -720,7 +726,11 @@ fun PortfolioScreen(
                         Text("已选 $selectedCount", style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(horizontal = 8.dp))
                         TextButton(
                             onClick = {
-                                if (selectedIds.isNotEmpty()) showMoveAccountDialog = true
+                                if (selectedIds.isNotEmpty()) {
+                                    // 上次输入过的新名字不要带到这次弹窗
+                                    newAccountName = ""
+                                    showMoveAccountDialog = true
+                                }
                             },
                             enabled = selectedIds.isNotEmpty(),
                             colors = actionButtonColors
@@ -940,11 +950,25 @@ fun PortfolioScreen(
     }
 
     if (showMoveAccountDialog) {
+        // 只有 trim 后非空才允许提交；按钮启用态与 ViewModel 写入共用同一口径
+        val newAccountTarget = normalizeNewAccountName(newAccountName)
         AlertDialog(
-            onDismissRequest = { showMoveAccountDialog = false },
+            onDismissRequest = {
+                showMoveAccountDialog = false
+                newAccountName = ""
+            },
             title = { Text("移动到账户") },
             text = {
                 Column {
+                    OutlinedTextField(
+                        value = newAccountName,
+                        onValueChange = { newAccountName = it },
+                        label = { Text("新账户名") },
+                        placeholder = { Text("输入新账户名，直接把选中资产移过去") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
                     existingAccounts.forEach { account ->
                         TextButton(
                             onClick = {
@@ -952,6 +976,7 @@ fun PortfolioScreen(
                                 showMoveAccountDialog = false
                                 selectionMode = false
                                 selectedIds = emptySet()
+                                newAccountName = ""
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -960,9 +985,24 @@ fun PortfolioScreen(
                     }
                 }
             },
-            confirmButton = {},
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val target = newAccountTarget ?: return@TextButton
+                        viewModel.batchMoveToAccount(selectedIds, target)
+                        showMoveAccountDialog = false
+                        selectionMode = false
+                        selectedIds = emptySet()
+                        newAccountName = ""
+                    },
+                    enabled = newAccountTarget != null
+                ) { Text("移到新账户") }
+            },
             dismissButton = {
-                TextButton(onClick = { showMoveAccountDialog = false }) { Text("取消") }
+                TextButton(onClick = {
+                    showMoveAccountDialog = false
+                    newAccountName = ""
+                }) { Text("取消") }
             }
         )
     }

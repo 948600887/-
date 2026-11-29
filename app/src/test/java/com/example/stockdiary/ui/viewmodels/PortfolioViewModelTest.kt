@@ -35,6 +35,7 @@ import kotlinx.coroutines.test.setMain
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.BeforeClass
 import org.junit.Test
@@ -313,5 +314,68 @@ class PortfolioViewModelTest {
             "重新展开市场不应把用户手动收起的账户重新展开",
             "acct:A" in vm.expandedGroups.value
         )
+    }
+
+    @Test
+    fun `normalizeNewAccountName 去掉首尾空格且拒绝纯空白`() {
+        assertEquals("华泰证券", normalizeNewAccountName("  华泰证券  "))
+        assertEquals("华泰证券", normalizeNewAccountName("华泰证券"))
+        assertNull(normalizeNewAccountName("   "))
+        assertNull(normalizeNewAccountName(""))
+    }
+
+    @Test
+    fun `addAsset 成功后重读账户列表包含新账户`() = runBlocking {
+        val accounts = mutableListOf("默认账户")
+        val vm = buildVm()
+        coEvery { assetRepo.getAllAccounts() } answers { accounts.toList() }
+        coEvery { assetRepo.insertAsset(any()) } answers {
+            val asset = firstArg<Asset>()
+            if (asset.account !in accounts) accounts.add(asset.account)
+            1L
+        }
+
+        vm.addAsset(depositAsset.copy(account = "华泰证券"))
+
+        assertTrue("保存成功后新账户必须立即可见", waitUntil { "华泰证券" in vm.existingAccounts.value })
+        assertEquals(listOf("华泰证券", "默认账户"), vm.existingAccounts.value)
+    }
+
+    @Test
+    fun `batchMoveToAccount 用新账户名写入并刷新列表`() = runBlocking {
+        val accounts = mutableListOf("默认账户", "币安")
+        val vm = buildVm()
+        coEvery { assetRepo.getAllAccounts() } answers { accounts.toList() }
+        coEvery { assetRepo.updateAccountForAssets(any(), any()) } answers {
+            val target = secondArg<String>()
+            if (target !in accounts) accounts.add(target)
+            Unit
+        }
+        val ids = setOf(1L, 2L)
+
+        vm.batchMoveToAccount(ids, "  华泰证券  ")
+
+        assertTrue(waitUntil { "华泰证券" in vm.existingAccounts.value })
+        coVerify { assetRepo.updateAccountForAssets(ids, "华泰证券") }
+        assertEquals(listOf("华泰证券", "币安", "默认账户"), vm.existingAccounts.value)
+    }
+
+    @Test
+    fun `batchMoveToAccount 纯空白账户名不写库`() = runBlocking {
+        val vm = buildVm()
+        vm.batchMoveToAccount(setOf(1L), "   ")
+        coVerify(exactly = 0) { assetRepo.updateAccountForAssets(any(), any()) }
+    }
+
+    @Test
+    fun `refreshAccounts 回持仓页时重读账户列表`() = runBlocking {
+        val accounts = mutableListOf("默认账户")
+        val vm = buildVm()
+        coEvery { assetRepo.getAllAccounts() } answers { accounts.toList() }
+        accounts.add("华泰证券")
+
+        vm.refreshAccounts()
+
+        assertTrue(waitUntil { "华泰证券" in vm.existingAccounts.value })
     }
 }

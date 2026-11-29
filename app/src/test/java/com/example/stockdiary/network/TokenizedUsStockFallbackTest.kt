@@ -6,6 +6,7 @@ import com.example.stockdiary.network.model.StockData
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
+import io.mockk.slot
 import io.mockk.unmockkAll
 import kotlinx.coroutines.runBlocking
 import okhttp3.Interceptor
@@ -118,7 +119,48 @@ class TokenizedUsStockFallbackTest {
         assertTrue(result.isSuccess)
         assertEquals("SPYBUSDT", result.getOrThrow().code)
         assertEquals(720.0, result.getOrThrow().price, 1e-9)
-        coVerify(exactly = 1) { stockManager.getStockData(any(), any(), any()) }
+        val codeSlot = slot<String>()
+        coVerify(exactly = 1) { stockManager.getStockData(capture(codeSlot), any(), any()) }
+        assertEquals("归一目标必须是 usSPY，不能是 usSPYB 或原码", "usSPY", codeSlot.captured)
+    }
+
+    @Test
+    fun `永续合约COINUSDT不回退美股_避免静默换成正股价`() = runBlocking {
+        // COINUSDT 是币安 U 本位永续合约，现货无盘；不能剥成 COIN 命中白名单，
+        // 否则永续持仓的价格被 Coinbase 正股价静默替换、用户无从分辨
+        coEvery { stockManager.getStockData(any(), any(), any()) } returns CommonResult.Success(spyStockData(250.0))
+
+        val result = UnifiedPriceService.getCryptoPrice("COINUSDT", client = invalidSymbolClient())
+
+        assertTrue("永续合约无现货盘时应保持失败语义", result.isFailure)
+        coVerify(exactly = 0) { stockManager.getStockData(any(), any(), any()) }
+    }
+
+    @Test
+    fun `白名单代码裸USDT形态一律拒绝_只认B壳层代币化股票`() = runBlocking {
+        // SPYUSDT / AAPLUSDT 这类「裸 ticker + USDT」是永续合约命名，不是代币化股票；
+        // 只有带 B 壳层的 SPYBUSDT 才允许回退
+        coEvery { stockManager.getStockData(any(), any(), any()) } returns CommonResult.Success(spyStockData())
+
+        listOf("SPYUSDT", "AAPLUSDT", "TSLAUSDT", "COINUSDT").forEach { code ->
+            val result = UnifiedPriceService.getCryptoPrice(code, client = invalidSymbolClient())
+            assertTrue("$code 是永续合约形态，不该回退美股源", result.isFailure)
+        }
+        coVerify(exactly = 0) { stockManager.getStockData(any(), any(), any()) }
+    }
+
+    @Test
+    fun `归一函数只认三种规范形态_裸ticker与B壳层与B加USDT`() {
+        assertEquals("usSPY", UnifiedPriceService.tokenizedUsStockCode("SPY"))
+        assertEquals("usSPY", UnifiedPriceService.tokenizedUsStockCode("SPYB"))
+        assertEquals("usSPY", UnifiedPriceService.tokenizedUsStockCode("SPYBUSDT"))
+        assertEquals("usQQQ", UnifiedPriceService.tokenizedUsStockCode("QQQBUSDT"))
+        // 永续 / 未知 / 真加密资产一律不认
+        assertEquals(null, UnifiedPriceService.tokenizedUsStockCode("SPYUSDT"))
+        assertEquals(null, UnifiedPriceService.tokenizedUsStockCode("COINUSDT"))
+        assertEquals(null, UnifiedPriceService.tokenizedUsStockCode("BTC"))
+        assertEquals(null, UnifiedPriceService.tokenizedUsStockCode("BTCUSDT"))
+        assertEquals(null, UnifiedPriceService.tokenizedUsStockCode("UNKNOWN"))
     }
 
     @Test

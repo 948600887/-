@@ -84,7 +84,11 @@ private fun typeSymbolMismatch(type: AssetType, symbol: String): FieldError? {
         type == AssetType.FUND && cat == StockCodeManager.CodeCategory.CONVERTIBLE_BOND ->
             FieldError("代码", "该代码识别为可转债，与「基金」类型不符，请确认类型或代码")
         // 虚拟货币侧刻意放过美股分类：`BTC` / `ETH` 这类纯字母既是合法 ticker 形态，
-        // 也是用户常填的加密货币代码。真错了由同步链路按取价失败暴露，不该在这里拦。
+        // 也是用户常填的加密货币代码。
+        // 纠错信号分两种：白名单代币化美股（SPY/SPYB/SPYBUSDT 等，见
+        // UnifiedPriceService.BINANCE_TOKENIZED_US_TICKERS）在币安无盘时会回退美股源、
+        // 以正常价展示——这是有意设计（币安买的就该留币安、按标的价计），不再靠失败暴露；
+        // 其余错填代码仍由同步链路按取价失败暴露。两类都不在这里拦。
         type == AssetType.CRYPTO && cat != StockCodeManager.CodeCategory.UNKNOWN &&
             cat != StockCodeManager.CodeCategory.US_STOCK ->
             FieldError("代码", "该代码识别为${cat.label}，与「虚拟货币」类型不符，请确认")

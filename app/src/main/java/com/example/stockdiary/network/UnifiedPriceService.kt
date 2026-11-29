@@ -925,8 +925,11 @@ object UnifiedPriceService {
      * 它们币安取价失败时若也去打一次新浪美股，纯属多一次请求，还可能撞上一个同名的美股代码
      * 把价格错安上去。所以选**最小可靠口径**：只认这里列出的 ticker；bStocks 上新时往这里加。
      *
-     * 币安的代币化持仓常见两种形态：`SPY`、`SPYB`（壳层 B 后缀）以及补过报价币的
-     * `SPYBUSDT`。归一化时逐层剥掉 `USDT` 与可选的 `B`，统一落到美股 ticker `SPY`。
+     * 币安代币化持仓的规范形态只有三种：`SPY`、`SPYB`（壳层 B 后缀）、`SPYBUSDT`
+     * （B 壳层 + 补报价币）。**不接受 `SPYUSDT` 这种无 B 的裸 ticker + USDT 形态**：
+     * 那是 U 本位永续合约的命名（如 `COINUSDT` 是 Coinbase 永续、不是代币化股票），
+     * 一旦接受就会被剥成 `COIN` 命中白名单，把永续合约的价格静默换成美股正股价，
+     * 而落库 symbol / 缓存 key / 血缘仍写着 `COINUSDT`，用户无从分辨。
      */
     private val BINANCE_TOKENIZED_US_TICKERS = setOf(
         "SPY", "QQQ", "AAPL", "TSLA", "NVDA", "MSFT", "AMZN", "GOOGL", "META", "COIN", "AMD", "NFLX"
@@ -937,14 +940,34 @@ object UnifiedPriceService {
      *
      * 只做代码形态判定，不碰账户/分组/落库 symbol；返回的是**美股行情链路**要用的代码
      * （`usSPY` 这种内部规范形态），调用方拿它走 [getStockData]。
+     *
+     * 形态判定严格按 [BINANCE_TOKENIZED_US_TICKERS] 的三种规范形态，防止永续合约
+     * （`XXXUSDT`）被误判为代币化股票：
+     * - `SPY`      → 直接命中白名单；
+     * - `SPYB`     → 剥尾部 B 后命中；
+     * - `SPYBUSDT` → 先剥 USDT 得到 `SPYB`，再剥 B 后命中；
+     * - `SPYUSDT`  → 剥 USDT 得到 `SPY` 直接命中，**这是永续合约形态，必须拒绝**。
+     * 因此剥 USDT 后若仍是白名单裸 ticker（没有 B 壳层），一律返回 null。
      */
     internal fun tokenizedUsStockCode(code: String): String? {
-        var ticker = BinanceAPI.cryptoPriceCode(code).removeSuffix("USDT").uppercase()
-        if (ticker.length > 1 && ticker.endsWith("B") && ticker.dropLast(1) in BINANCE_TOKENIZED_US_TICKERS) {
-            ticker = ticker.dropLast(1)
+        val normalized = BinanceAPI.cryptoPriceCode(code).uppercase()
+        val ticker = if (normalized.endsWith("USDT")) {
+            // 带 USDT 的形态必须先有 B 壳层才可能是代币化股票；无 B 的直接拒绝（永续合约）
+            val withoutQuote = normalized.removeSuffix("USDT")
+            if (withoutQuote.length <= 1 || !withoutQuote.endsWith("B")) return null
+            withoutQuote.dropLast(1)
+        } else {
+            normalized
         }
-        if (ticker !in BINANCE_TOKENIZED_US_TICKERS) return null
-        return StockCodeManager.toUsSymbol(ticker)
+        // 无 USDT 的形态：裸 ticker 直接命中，或 `SPYB` 剥 B 后命中
+        val finalTicker = if (ticker in BINANCE_TOKENIZED_US_TICKERS) {
+            ticker
+        } else if (ticker.length > 1 && ticker.endsWith("B") && ticker.dropLast(1) in BINANCE_TOKENIZED_US_TICKERS) {
+            ticker.dropLast(1)
+        } else {
+            return null
+        }
+        return StockCodeManager.toUsSymbol(finalTicker)
     }
 
     /**

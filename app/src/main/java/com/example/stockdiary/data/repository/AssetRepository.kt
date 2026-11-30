@@ -36,6 +36,9 @@ class AssetRepository private constructor(
 ) {
 
     /** 启动一次性修复的共用脚手架：守卫、重试计数、空分支、事务、日志。 */
+    /** 快照读写已拆成独立仓库；这里保留同名门面，调用点无需改动。 */
+    private val snapshotRepository by lazy { SnapshotRepository.getInstance(context) }
+
     private val symbolRepairRunner by lazy {
         SymbolRepairRunner(context, assetDao, snapshotDao)
     }
@@ -127,16 +130,7 @@ class AssetRepository private constructor(
      * 快照是附属动作：刷新失败只记日志，不能把资产保存/删除本身打成失败。
      */
     private suspend fun refreshTodaySnapshotAfterAssetChange() {
-        try {
-            // 快照 date 是键型日期，统一按北京时间（出国/跨零点也归北京这一日）
-            val today = MarketClock.todayKey()
-            if (snapshotDao.getSnapshotByDate(today) == null) return
-            createSnapshot(today)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            AppLogger.e("刷新当日快照失败（不影响资产变更）: ${e.message}", e, "AssetRepository")
-        }
+        snapshotRepository.refreshTodayAfterAssetChange()
     }
 
     /**
@@ -472,87 +466,14 @@ class AssetRepository private constructor(
         )
     )
     /**
-     * 创建快照。如果指定日期已存在快照，则先删除**全部**同日旧行再插入新快照，
-     * 确保同一天只有一条记录，避免图表上出现多个重叠点。
-     *
-     * 空组合（一个持仓都没有）返回 null 且不落库：净资产 0 的「空快照」不是真实
-     * 数据点，落在序列开头会被 dropLeadingEmptySnapshots 砍掉，落在**中段**
-     * （清库后重建数据的场景）会把最大回撤打成 100%、月度收益做出假暴跌。
+     * 创建快照（门面）：写入逻辑已拆到 [SnapshotRepository]。
+     * 空组合返回 null 且不删旧行；未知币种整体拒绝；失败原样抛出。
      */
-    suspend fun createSnapshot(date: String): AssetSnapshot? {
-        val created = try {
-            StockDatabase.getInstance(context).withTransaction {
-                // 先取持仓、确认非空，才删同日旧行。
-                //
-                // 顺序反过来的后果很隐蔽：从前是先 deleteSnapshotsByDate 再判空，而这里的
-                // return@withTransaction null 只是让 lambda 正常返回、**不会回滚事务**，删除照旧提交
-                // —— 于是清仓后点「保存快照」，当天原本正常的快照被静默抹掉，用户只看到
-                // 「创建快照失败」，历史曲线白白少一个点。
-                val assets = assetDao.getAllAssets().first()
-                // 用 isDebt 而不是 type.isLiability：后者只看类型，而「余额为负的加密借币」
-                // 是 CRYPTO 类型 + balance<0，也算负债。只按类型判的话，组合里只剩负余额残行时
-                // 守卫仍认为「有资产」→ 落一条 totalAssets=0 / netAssets<0 的假快照，
-                // 而快照汇总本身用的是 isDebt —— 两套口径会让最大回撤被打成 100%。
-                if (assets.none { !it.isDebt }) {
-                    AppLogger.i("无持仓，跳过创建快照（不删当天已有行）: $date", "AssetRepository")
-                    return@withTransaction null
-                }
-                // 未知币种一旦落库，历史里就会固化一份按 1:1 猜出来的假账。
-                // 保存前整体拒绝（手动保存会把这个异常原文弹给用户；自动快照只记日志），
-                // 绝不按 1:1 估算后写入。
-                val unknownCurrencies = assets
-                    .map { it.currency.uppercase() }
-                    .filterNot { ExchangeRateManager.isKnownCurrency(it) }
-                    .distinct()
-                if (unknownCurrencies.isNotEmpty()) {
-                    throw IllegalStateException(
-                        "币种 ${unknownCurrencies.joinToString("、")} 没有可用汇率，" +
-                            "请先在设置中确认币种或改为人民币"
-                    )
-                }
-                snapshotDao.deleteSnapshotsByDate(date)
-                val previousSnapshot = snapshotDao.getLatestSnapshot()
-                val snapshot = AssetSnapshot.fromAssets(assets, date, previousSnapshot)
-                val snapshotId = snapshotDao.insertSnapshot(snapshot)
-                AppLogger.i("Snapshot created: ${snapshot.date}, netAssets=${snapshot.netAssets}, totalAssets=${snapshot.totalAssets}")
-                snapshot.copy(id = snapshotId)
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            // 真正的失败必须抛出去，不能吞成 null：调用方把 null 解释为「当天没有持仓」，
-            // 磁盘满/DB 锁等异常会被误报成「没有持仓，未保存快照」，用户按提示反复重试也没用。
-            // null 的语义从此只有一个：确实没有可计入的持仓，主动跳过。
-            AppLogger.e("Failed to create snapshot: ${e.message}", e)
-            throw e
-        }
-        // 重存/自动快照覆盖都是机器重算，该日原来的「手动修正」标记不再成立。
-        // 失败或主动跳过（null）不动标记：库里那一行并没有被覆盖。
-        created?.let { SnapshotManualAdjustmentStore.getInstance(context).clear(date) }
-        return created
-    }
-
-    /**
-     * 快照编辑：直接改写某一天的五个分类金额并重算总资产/净资产。
-     *
-     * 只改金额与汇总字段，`date`/`timestamp`/历史成本列原样保留（快照日期不可改）。
-     * 与旧值完全一致时直接返回 false，不写库也不打标记。
-     *
-     * @return 是否真的写入了一行
-     */
-    suspend fun updateSnapshotAmounts(date: String, input: SnapshotAmountInput): Boolean {
-        val snapshot = snapshotDao.getSnapshotByDate(date) ?: return false
-        val updated = SnapshotAmountEditor.apply(snapshot, input)
-        if (updated == snapshot) return false
-        snapshotDao.updateSnapshot(updated)
-        SnapshotManualAdjustmentStore.getInstance(context).mark(date)
-        AppLogger.i(
-            "Snapshot edited: $date, totalAssets=${updated.totalAssets}, netAssets=${updated.netAssets}",
-            "AssetRepository"
-        )
-        return true
-    }
-
+    suspend fun createSnapshot(date: String): AssetSnapshot? =
+        snapshotRepository.createSnapshot(date)
+    /** 快照编辑（门面）：改金额 + 重算汇总，实现见 [SnapshotRepository.updateSnapshotAmounts]。 */
+    suspend fun updateSnapshotAmounts(date: String, input: SnapshotAmountInput): Boolean =
+        snapshotRepository.updateSnapshotAmounts(date, input)
     /** 库里有没有任何资产。用于冷启动决定要不要排自动快照（清库后不排，导入资产后自然恢复） */
     suspend fun hasAnyAsset(): Boolean = assetDao.getAssetCount() > 0
 
@@ -575,62 +496,54 @@ class AssetRepository private constructor(
             doneKey = RepairGuardKeys.DUP_SNAPSHOT,
             label = "快照同日多行去重"
         )
-    /**
-     * 替换指定日期的快照（语义与 createSnapshot 相同，保留别名供价格同步调用）
-     */
-    suspend fun replaceSnapshotForDate(date: String): AssetSnapshot? {
-        return createSnapshot(date)
-    }
+    /** 替换指定日期的快照（同 createSnapshot 的别名，供价格同步调用） */
+    suspend fun replaceSnapshotForDate(date: String): AssetSnapshot? =
+        snapshotRepository.replaceSnapshotForDate(date)
 
-    suspend fun getLatestSnapshot(): AssetSnapshot? = snapshotDao.getLatestSnapshot()
+    suspend fun getLatestSnapshot(): AssetSnapshot? = snapshotRepository.getLatestSnapshot()
 
-    suspend fun getSnapshotByDate(date: String): AssetSnapshot? = snapshotDao.getSnapshotByDate(date)
+    suspend fun getSnapshotByDate(date: String): AssetSnapshot? = snapshotRepository.getSnapshotByDate(date)
 
-    fun getAllSnapshots(): Flow<List<AssetSnapshot>> = snapshotDao.getAllSnapshots()
+    fun getAllSnapshots(): Flow<List<AssetSnapshot>> = snapshotRepository.getAllSnapshots()
 
     /** 历史页按所选周期查询窗口内的快照（date 范围，含今天） */
     fun getSnapshotsInDateRange(startDate: String, endDate: String): Flow<List<AssetSnapshot>> =
-        snapshotDao.getSnapshotsInDateRange(startDate, endDate)
+        snapshotRepository.getSnapshotsInDateRange(startDate, endDate)
 
     /** 周期窗口前最近的一条基准点 */
     fun getSnapshotBeforeDate(startDate: String): Flow<AssetSnapshot?> =
-        snapshotDao.getSnapshotBeforeDate(startDate)
+        snapshotRepository.getSnapshotBeforeDate(startDate)
 
     /** date 非法的历史脏行，供窗口过滤时按 timestamp 兜底 */
     fun getInvalidDateSnapshots(): Flow<List<AssetSnapshot>> =
-        snapshotDao.getInvalidDateSnapshots()
+        snapshotRepository.getInvalidDateSnapshots()
 
     /** 「全部」周期分页读取的失效信号 */
-    fun getSnapshotCountFlow(): Flow<Int> = snapshotDao.getSnapshotCountFlow()
+    fun getSnapshotCountFlow(): Flow<Int> = snapshotRepository.getSnapshotCountFlow()
 
-    fun getSnapshotMaxTimestampFlow(): Flow<Long?> = snapshotDao.getSnapshotMaxTimestampFlow()
+    fun getSnapshotMaxTimestampFlow(): Flow<Long?> = snapshotRepository.getSnapshotMaxTimestampFlow()
 
     /** 「全部」周期分批读取的一页（按 timestamp 升序） */
     suspend fun getSnapshotsPage(limit: Int, offset: Int): List<AssetSnapshot> =
-        snapshotDao.getSnapshotsPaged(offset = offset, limit = limit)
+        snapshotRepository.getSnapshotsPage(limit, offset)
 
-    fun getSnapshotsSince(startTime: Long): Flow<List<AssetSnapshot>> = 
-        snapshotDao.getSnapshotsSince(startTime)
+    fun getSnapshotsSince(startTime: Long): Flow<List<AssetSnapshot>> =
+        snapshotRepository.getSnapshotsSince(startTime)
 
     /** 导出用：同步取全部快照（避免 ViewModel 直连 DAO） */
-    suspend fun getAllSnapshotsSync(): List<AssetSnapshot> = snapshotDao.getAllSnapshotsSync()
+    suspend fun getAllSnapshotsSync(): List<AssetSnapshot> = snapshotRepository.getAllSnapshotsSync()
 
     /** 日历用：取某时刻之后的快照（挂起版，避免 ViewModel 直连 DAO） */
     suspend fun getSnapshotsSinceSync(startTime: Long): List<AssetSnapshot> =
-        snapshotDao.getSnapshotsSinceSync(startTime)
-    
-    fun getRecentSnapshots(limit: Int): Flow<List<AssetSnapshot>> = 
-        snapshotDao.getRecentSnapshots(limit)
-    
-    suspend fun deleteSnapshot(snapshot: AssetSnapshot) = snapshotDao.deleteSnapshot(snapshot)
+        snapshotRepository.getSnapshotsSinceSync(startTime)
+
+    fun getRecentSnapshots(limit: Int): Flow<List<AssetSnapshot>> =
+        snapshotRepository.getRecentSnapshots(limit)
+
+    suspend fun deleteSnapshot(snapshot: AssetSnapshot) = snapshotRepository.deleteSnapshot(snapshot)
 
     /** 快照管理用：删掉某一天的全部快照行（同日多行一并清掉） */
-    suspend fun deleteSnapshotsByDate(date: String) {
-        snapshotDao.deleteSnapshotsByDate(date)
-        // 该日已不存在，手动修正标记一并清掉，避免删除后重新自动生成时误标
-        SnapshotManualAdjustmentStore.getInstance(context).clear(date)
-    }
-    
+    suspend fun deleteSnapshotsByDate(date: String) = snapshotRepository.deleteSnapshotsByDate(date)
     /**
      * 添加或合并股票/基金资产（替代旧 Portfolio 逻辑）
      * 如果已存在同 symbol 且同 account 的资产，则合并数量并重新计算加权成本价；

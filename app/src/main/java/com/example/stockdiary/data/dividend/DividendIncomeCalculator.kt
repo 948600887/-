@@ -53,52 +53,20 @@ fun daysInCurrentYear(): Int = daysInYear(MarketClock.today())
 fun exchangeRateVersion(): String = MarketClock.todayKey()
 
 /**
- * 分红/利息收入的**输入指纹**：代码（存款无代码时用 id）+ 持仓数量 + 存款利率 +
- * 货币基金万份收益 + 币种 + **当前年份**。
+ * 分红/利息收入的**输入指纹**：委托 [DividendIncomeSignature.holdings]。
  *
- * 用来判断持久化缓存是否还代表「这一批资产」。只比对代码集合是不够的：
- * 年化收入 = 持仓数量 × 每股分红，**加仓不会改变代码集合**，银行存款更是 `symbol = null`，
- * 改余额/利率同样不改集合——缓存就会被当成仍然有效，界面上一直显示旧收入。
- *
- * 补上后面三项，是因为它们都能单独改变年化金额：
- * - `millionCopiesIncome`：货基的万份收益每天会变，缺了它货基收入永远停在旧值；
- * - `currency`：外币标的换汇后金额变化；
- * - 年份：年化天数按自然年取（365/366），跨年时缓存必须作废。
- *
- * 数组排序后再拼接，保证同一批资产无论顺序如何都得到同一个指纹。
+ * 保留这个函数名是为了不动调用点（首页/持仓页的 remember key、持久化缓存指纹）；
+ * 具体字段与口径见 DividendIncomeSignature。
  */
-fun dividendInputFingerprint(assets: List<Asset>): String {
-    val year = MarketClock.today().year
-    val rateVersion = exchangeRateVersion()
-    return assets.map { asset ->
-        "${asset.symbol ?: "id:${asset.id}"}|${asset.balance}|${asset.interestRate ?: 0.0}|" +
-            "${asset.millionCopiesIncome ?: 0.0}|${asset.currency}|$year|$rateVersion"
-    }.sorted().joinToString(",")
-}
+fun dividendInputFingerprint(assets: List<Asset>): String =
+    DividendIncomeSignature.holdings(assets)
 
 /**
- * 分红记录的**内容摘要**（A1 / A4）：把「symbol → 分红记录列表」算成稳定字符串，
- * 作为年度分红缓存的「记录版本」。
- *
- * 与 [DividendIncomeLoader.computeDataHash] 的分红记录部分**同一口径**：按 symbol 排序，
- * 每只再按（除息日, 每股分红）排序，与抓取 / 序列化顺序无关。用户手动增删改一条分红后，
- * 摘要必然变化 → 年度分红缓存失效、下次进场立刻重算，关闭 A1b「手动改分红切回首页 30s 内 stale」。
- *
- * 数组排序后再拼接，保证同一批记录无论顺序如何都得到同一个摘要。
+ * 分红记录的**内容摘要**：委托 [DividendIncomeSignature.records]，
+ * 输出稳定 SHA-256 摘要而不是 `hashCode()`（后者是 32 位、可能碰撞）。
  */
-fun recordsDigest(recordsBySymbol: Map<String, List<DividendRecord>>): String {
-    val sb = StringBuilder()
-    recordsBySymbol.keys.sorted().forEach { symbol ->
-        sb.append(symbol).append('|')
-        recordsBySymbol[symbol]
-            ?.sortedWith(compareBy({ it.exDividendDate }, { it.dividendPerShare }))
-            ?.forEach { record ->
-                sb.append(record.exDividendDate).append('=').append(record.dividendPerShare).append(';')
-            }
-        sb.append('\n')
-    }
-    return sb.toString().hashCode().toString()
-}
+fun recordsDigest(recordsBySymbol: Map<String, List<DividendRecord>>): String =
+    DividendIncomeSignature.digest(DividendIncomeSignature.records(recordsBySymbol))
 
 /**
  * 股息收益计算器

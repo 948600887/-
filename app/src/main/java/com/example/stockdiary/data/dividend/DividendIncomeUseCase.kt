@@ -1,7 +1,6 @@
 package com.example.stockdiary.data.dividend
 
 import com.example.stockdiary.database.Asset
-import com.example.stockdiary.data.sync.MarketClock
 import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -174,13 +173,8 @@ class DividendIncomeUseCase(
      * 导致本可复用的两次抓取被判成不一样。
      */
     private fun requestKey(assets: List<Asset>): String =
-        assets.map { a ->
-            "${a.symbol}:${a.type}:${a.balance}:${a.currency}:" +
-                "${a.interestRate ?: -1.0}:${a.millionCopiesIncome ?: -1.0}"
-        }.sorted().joinToString(
-            separator = ",",
-            // R5：year 防跨年首帧复用到平/闰年切换的旧值；exchangeRateVersion 按日，
-            // 避免一天十次汇率刷新把缓存打散。刻意不含 price / lastSyncTime。
-            prefix = "${MarketClock.today().year}|${exchangeRateVersion()}|"
-        )
+        // 与 DividendIncomeLoader.computeDataHash / DividendIncomeSignature.holdings 同一口径，
+        // 字段集合（symbol/type/balance/currency/interestRate/millionCopiesIncome/年份/汇率版本）
+        // 不再在三个类里各维护一份。
+        DividendIncomeSignature.holdings(assets)
 }

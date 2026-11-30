@@ -310,38 +310,8 @@ class DividendIncomeLoader(
     private fun computeDataHash(
         recordsBySymbol: Map<String, List<DividendRecord>>,
         assets: List<Asset>
-    ): String {
-        val sb = StringBuilder()
-
-        // 0) 汇率版本（按日，R5）：toCny 是分子的真实输入，汇率变了就该重算。
-        //    按日而非按每次刷新，避免一天十次汇率刷新把缓存打散（见 exchangeRateVersion KDoc）。
-        sb.append("R:").append(exchangeRateVersion()).append('\n')
-
-        // 1) 分红记录部分：按 symbol 排序，每只再按（除息日, 每股分红）排序，与抓取/序列化顺序无关
-        recordsBySymbol.keys.sorted().forEach { symbol ->
-            sb.append(symbol).append('|')
-            recordsBySymbol[symbol]
-                ?.sortedWith(compareBy({ it.exDividendDate }, { it.dividendPerShare }))
-                ?.forEach { record ->
-                    sb.append(record.exDividendDate).append('=').append(record.dividendPerShare).append(';')
-                }
-            sb.append('\n')
-        }
-
-        // 2) 持仓指纹部分：calculateAnnualIncome 的真实计算输入（见上方口径说明）
-        assets
-            .sortedWith(compareBy({ it.symbol ?: "" }, { it.type.name }, { it.balance }))
-            .forEach { asset ->
-                sb.append("A:").append(asset.symbol ?: "-")
-                    .append("|t=").append(asset.type.name)
-                    .append("|bal=").append(asset.balance)
-                    .append("|cur=").append(asset.currency)
-                    .append("|mci=").append(asset.millionCopiesIncome ?: -1.0)
-                    .append("|ir=").append(asset.interestRate ?: -1.0)
-                    .append('\n')
-            }
-
-        // Java String.hashCode 是字符的纯函数、跨 JVM 运行稳定，足够做「内容是否相同」判等
-        return sb.toString().hashCode().toString()
-    }
+    ): String =
+        // 与 recordsDigest / requestKey 共用 DividendIncomeSignature，字段口径不再各写一套；
+        // 输出 SHA-256 摘要，不再用 32 位 String.hashCode（碰撞会复用错缓存）。
+        DividendIncomeSignature.digest(DividendIncomeSignature.combined(assets, recordsBySymbol))
 }

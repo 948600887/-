@@ -4,6 +4,8 @@ import android.app.Application
 import com.example.stockdiary.data.sync.DividendPrefetchScheduler
 import com.example.stockdiary.data.sync.PriceSyncScheduler
 import com.example.stockdiary.data.sync.SnapshotScheduler
+import com.example.stockdiary.data.sync.isSnapshotGateOpen
+import com.example.stockdiary.data.sync.nowShanghai
 import com.example.stockdiary.data.sync.shouldCreateAutoSnapshot
 import com.example.stockdiary.data.export.DataExporter
 import com.example.stockdiary.di.AppContainer
@@ -307,6 +309,16 @@ class StockDiaryApplication : Application() {
 
     private suspend fun fillMissingSnapshots() {
         try {
+            // 与同步快照共用同一道收盘闸门：15:00 之前不补今日点。
+            // 否则早上打开 App 就会把隔夜价/午间价固化成当日净值，历史页一整天都是假点。
+            val now = nowShanghai()
+            if (!isSnapshotGateOpen(now)) {
+                AppLogger.i(
+                    "未到 15:00（北京时间），跳过冷启动补今日快照，避免午间/隔夜价落点",
+                    "StockDiaryApplication"
+                )
+                return
+            }
             val repository = container.assetRepository
             // 冷启动补快照也要过「价格新鲜度」门槛，与 SnapshotWorker 同一套规则：
             // 刚导入、刚改过持仓而行情还没刷时，当前价可能是 0/旧的——无条件建今日快照
@@ -331,7 +343,7 @@ class StockDiaryApplication : Application() {
             if (latestSnapshot == null) {
                 AppLogger.i("无历史快照，创建今日快照", "StockDiaryApplication")
                 // LocalDate.toString() 本身就是 yyyy-MM-dd，不必再走 DateTimeFormatter
-                repository.createSnapshot(LocalDate.now().toString())
+                repository.createSnapshot(now.toLocalDate().toString())
                 return
             }
 
@@ -339,7 +351,7 @@ class StockDiaryApplication : Application() {
             // 从前这里直接 parse，一抛就被外层 catch 吞成一行日志，每次启动都失败、
             // 要等 Worker 跑一轮才自愈，期间当天净值为空。按「没有可用历史快照」处理。
             val latestDate = runCatching { LocalDate.parse(latestSnapshot.date) }.getOrNull()
-            val today = LocalDate.now()
+            val today = now.toLocalDate()
 
             if (latestDate == null) {
                 val todayKey = today.toString()

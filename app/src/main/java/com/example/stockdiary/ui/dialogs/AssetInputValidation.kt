@@ -72,6 +72,28 @@ internal fun isAmbiguousConvertibleBondSymbol(symbol: String): Boolean {
 }
 
 /**
+ * 编辑页按类型归一代码。
+ *
+ * 普通情况等价于 [StockCodeManager.normalizeSymbolForType]；唯一例外是
+ * `fund_` + 可转债权段在切到 STOCK 时：那是被旧版误写成基金形态的可转债，
+ * 必须改回 `sh` / `sz` 形态。否则会保存出「类型 STOCK + symbol fund_127110」，
+ * 校验不拦、界面也不报错，但同步按 type 走股票源，价格永远取不到。
+ *
+ * `fund_` + 非可转债权段（真场外基金）保持不动；基金类型也保持 `fund_`。
+ */
+internal fun normalizeSymbolForEditType(type: AssetType, raw: String): String {
+    val trimmed = raw.trim()
+    if (type == AssetType.STOCK && StockCodeManager.hasFundPrefix(trimmed)) {
+        val digits = StockCodeManager.extractDigits(trimmed)
+        if (StockCodeManager.isConvertibleBondCode(digits)) {
+            val prefix = if (digits.take(3) in StockCodeManager.SH_CONVERTIBLE_BOND_PREFIXES) "sh" else "sz"
+            return prefix + digits
+        }
+    }
+    return StockCodeManager.normalizeSymbolForType(type, trimmed)
+}
+
+/**
  * 类型与代码号段是否矛盾（#7）。
  *
  * 只在「手动选了类型、又填了与之不符的代码」时拦截——自动识别路径会按代码定类型，

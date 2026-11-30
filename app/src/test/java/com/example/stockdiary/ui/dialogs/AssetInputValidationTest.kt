@@ -468,6 +468,19 @@ class AssetInputValidationTest {
         )
     }
 
+    @Test
+    fun `编辑页把fund_可转债切成股票时归一成市场前缀`() {
+        // WARN 让用户到编辑页确认 fund_ 前缀的可转债；切到 STOCK 时必须真正去掉
+        // fund_，否则会保存成 STOCK + fund_127110，股票源永远查不到价格。
+        assertEquals("sz127110", normalizeSymbolForEditType(AssetType.STOCK, "fund_127110"))
+        assertEquals("sh110059", normalizeSymbolForEditType(AssetType.STOCK, "fund_110059"))
+        // 基金类型保持 fund_；非可转债的真基金也不能被误去前缀
+        assertEquals("fund_127110", normalizeSymbolForEditType(AssetType.FUND, "fund_127110"))
+        assertEquals("fund_004502", normalizeSymbolForEditType(AssetType.STOCK, "fund_004502"))
+        // 普通股票代码仍按原口径补市场前缀
+        assertEquals("sh600519", normalizeSymbolForEditType(AssetType.STOCK, "600519"))
+    }
+
     // ---------- 其它类型/代码错配的编辑死锁（同一批纠偏口径） ----------
 
     @Test

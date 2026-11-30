@@ -201,8 +201,10 @@ fun EditAssetDialog(
                                             selectedType = type
                                             currency = defaultCurrencyForType(type)
                                             // 类型切换时同步归一代码，使界面代码与落库形态一致：
-                                            // 证券/基金补市场前缀、加密货币去 /- 空白并转大写（#21）
-                                            symbol = StockCodeManager.normalizeSymbolForType(type, symbol.trim())
+                                            // 证券/基金补市场前缀、加密货币去 /- 空白并转大写（#21）。
+                                            // 另外 fund_ + 可转债权段切到股票时改回 sh/sz，
+                                            // 否则会留下 STOCK + fund_ 这种永远取不到价的行。
+                                            symbol = normalizeSymbolForEditType(type, symbol)
                                         }
                                     },
                                     modifier = Modifier.weight(1f)
@@ -225,8 +227,10 @@ fun EditAssetDialog(
                                             selectedType = type
                                             currency = defaultCurrencyForType(type)
                                             // 类型切换时同步归一代码，使界面代码与落库形态一致：
-                                            // 证券/基金补市场前缀、加密货币去 /- 空白并转大写（#21）
-                                            symbol = StockCodeManager.normalizeSymbolForType(type, symbol.trim())
+                                            // 证券/基金补市场前缀、加密货币去 /- 空白并转大写（#21）。
+                                            // 另外 fund_ + 可转债权段切到股票时改回 sh/sz，
+                                            // 否则会留下 STOCK + fund_ 这种永远取不到价的行。
+                                            symbol = normalizeSymbolForEditType(type, symbol)
                                         }
                                     },
                                     modifier = Modifier.weight(1f)
@@ -352,7 +356,9 @@ fun EditAssetDialog(
                             // 连「同名同账户持仓合并」也会失效——同一只票同一个账户出现两条持仓。
                             val normalizedSymbol = when (selectedType) {
                                 AssetType.STOCK, AssetType.FUND ->
-                                    StockCodeManager.normalizeSymbol(symbol.trim())
+                                    // 编辑页归一：fund_ + 可转债权段切股票时必须改回 sh/sz，
+                                    // 否则保存成功但股票源永远查不到价格。
+                                    normalizeSymbolForEditType(selectedType, symbol)
                                 AssetType.CRYPTO -> symbol.trim()
                                 // 存款 / 各类负债没有代码概念：从股票改过来时必须清掉残留的旧代码。
                                 // 旧逻辑直接 `symbol.trim()`，于是改成存款/信用卡后仍带着 600519

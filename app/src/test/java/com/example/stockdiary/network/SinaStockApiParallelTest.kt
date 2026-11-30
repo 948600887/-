@@ -74,6 +74,37 @@ class SinaStockApiParallelTest {
     }
 
     @Test
+    fun `批请求失败不把缓存旧价当新价返回`() = runBlocking {
+        // 回归：fetchBatch 的 catch 曾把 getCachedData/PriceCacheManager 的旧价
+        // 塞进 batchResult 当成功结果，旧价经 batchResult 短路被写库并刷新 lastSyncTime、
+        // 甚至固化进当日快照。修后批失败返回空 map → allResults 空 → 整源 Result.Error，
+        // 这些代码回落逐标的路径（那里有 StalePriceCacheException 守卫）。
+        // 用"先成功填缓存、再让同一批失败"验证：失败那次绝不能返回带旧价的成功结果。
+        val code = "sh600519"
+        val mode = java.util.concurrent.atomic.AtomicReference(200)
+        // startServer 的 httpStatus 固定，这里用 bodyOf 控制：mode=500 时让客户端收到
+        // 一个无法解析的响应体（等价于批失败），mode=200 时正常返回报价。
+        startServer(0L) { path ->
+            if (mode.get() == 200) {
+                val listPart = path.substringAfter("list=").substringBefore(" ")
+                listPart.split(",").filter { it.isNotBlank() }
+                    .joinToString("\n") { c -> quoteLine(c, "茅台", "10.00", "666.00") } + "\n"
+            } else "" // 空 body → 解析失败 → 批级异常
+        }
+
+        val first = SinaStockAPI.getRealtimeData(listOf(code))
+        assertTrue("第一轮应成功", first is Result.Success)
+        assertEquals(666.00, (first as Result.Success).data.getValue(code).price, 0.001)
+
+        mode.set(500)
+        // forceRefresh=true 绕过顶层缓存，强制走到批请求（批失败路径）
+        val second = SinaStockAPI.getRealtimeData(listOf(code), forceRefresh = true)
+        // 修后：批失败 + 无其它成功条目 → allResults 空 → Result.Error。
+        // 旧代码此处会返回 Success 且含旧价 666（被当新价写库的根因）。
+        assertTrue("批失败应返回错误，不得把缓存旧价伪装成成功新价；实际=$second", second is Result.Error)
+    }
+
+    @Test
     fun `整源失败_批级异常被透出而非吞成符号级文案`() = runBlocking {
         // 25 个 → 2 批，全部 500
         val codes = (1..25).map { String.format("sh%06d", it) }

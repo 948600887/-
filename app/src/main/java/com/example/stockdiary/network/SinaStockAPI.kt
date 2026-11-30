@@ -384,14 +384,12 @@ object SinaStockAPI : StockAPI {
                 if (lastBatchException.get() == null) {
                     lastBatchException.compareAndSet(null, e)
                 }
-                val partialResult = mutableMapOf<String, SinaStockData>()
-                batch.forEach { code ->
-                    getCachedData(code)?.let { partialResult[code] = it }
-                    context?.let {
-                        PriceCacheManager.getCachedPrice(code)?.let { partialResult[code] = it }
-                    }
-                }
-                partialResult
+                // 批失败时不把缓存价塞回成功结果：批量预取的结果会经 batchResult
+                // 短路（UnifiedPriceService.getPrice 的短路先于 forceRefresh 判定），
+                // 旧价一旦混进去就会被当新价写库、刷新 lastSyncTime、甚至固化进当日快照。
+                // 逐标的路径有 StalePriceCacheException 守卫，让它去取价才安全；
+                // 缓存价本身仍留在 PriceCacheManager，断网兜底路径照旧可读。
+                emptyMap()
             } finally {
                 // 按身份移除：等待方在持有者被取消后会登记自己的新请求，
                 // 无条件 remove(batchKey) 会把别人的新请求一起抹掉（后续调用于是重复发请求）。
@@ -419,14 +417,9 @@ object SinaStockAPI : StockAPI {
             if (lastBatchException.get() == null) {
                 lastBatchException.compareAndSet(null, e)
             }
-            val partialResult = mutableMapOf<String, SinaStockData>()
-            batch.forEach { code ->
-                getCachedData(code)?.let { partialResult[code] = it }
-                context?.let {
-                    PriceCacheManager.getCachedPrice(code)?.let { partialResult[code] = it }
-                }
-            }
-            partialResult
+            // 同上：批失败不返回缓存价，避免旧价经 batchResult 短路被当新价写库。
+            // 这些代码会回落逐标的路径，由那里的陈旧缓存守卫处理。
+            emptyMap()
         }
     }
 

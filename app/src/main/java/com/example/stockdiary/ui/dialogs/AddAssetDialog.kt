@@ -580,37 +580,11 @@ fun AddAssetDialog(
     fun errorFor(field: String, error: FieldError?): String? =
         if (field in touched) error?.message else null
 
-    // 重复持仓提示（#2）：同 (symbol, account, type) 已存在时，提示追加/覆盖语义。
-    // 仅作提醒，不阻断保存；加密货币走覆盖、其它有行情类型走累加。
+    // 重复持仓提示（#2）：与保存时的 (symbol, account) 合并判定保持同一口径。
+    // 判定逻辑抽成纯函数，避免提示按 type 过滤、合并却不看 type 的静默合并。
     val duplicateWarning by remember(symbol, account, selectedType, existingAssets) {
         derivedStateOf {
-            if (symbol.isBlank() || account.isBlank()) return@derivedStateOf null
-            val normalized = when (selectedType) {
-                AssetType.STOCK, AssetType.FUND -> StockCodeManager.normalizeSymbol(symbol)
-                AssetType.CRYPTO -> symbol.uppercase().filter { it.isLetterOrDigit() }
-                else -> symbol
-            }
-            val exists = existingAssets.any {
-                // 存量行的 symbol 可能是历史形态（`spy` / `SPY` / `600519`），
-                // 这里按它自己的类型再归一一次，否则新输入的 `usSPY` 会漏判重复，
-                // 保存后同一持仓变成两行。
-                val existingSymbol = when (it.type) {
-                    AssetType.STOCK, AssetType.FUND ->
-                        StockCodeManager.normalizeSymbol(it.symbol.orEmpty())
-                    AssetType.CRYPTO ->
-                        it.symbol.orEmpty().uppercase().filter { c -> c.isLetterOrDigit() }
-                    else -> it.symbol.orEmpty()
-                }
-                existingSymbol.equals(normalized, ignoreCase = true) &&
-                    it.account.equals(account.trim(), ignoreCase = true) &&
-                    it.type == selectedType
-            }
-            if (!exists) null
-            else if (selectedType == AssetType.CRYPTO) {
-                "该账户已有此加密货币，保存将覆盖原持仓（不记交易）"
-            } else {
-                "该账户已有此持仓，保存将累加数量并记一笔买入"
-            }
+            duplicateHoldingWarning(selectedType, symbol, account, existingAssets)
         }
     }
 
@@ -1039,6 +1013,50 @@ fun AddAssetDialog(
                 }
             )
         }
+    }
+}
+
+/**
+ * 重复持仓提示：口径必须与保存时的 (symbol, account) 合并判定完全一致。
+ *
+ * 保存走 [com.example.stockdiary.data.repository.AssetRepository.addOrUpdateStockAsset]
+ * / `upsertCryptoAsset`，两者都只按 symbol + account 查找，**不看 type**。这里如果
+ * 再加 `type == selectedType`，就会出现「提示不出现、保存却悄悄并进已有资产」的
+ * 静默合并。因此判定刻意不带 type 过滤。
+ *
+ * 产品定位是资产展示，不写交易流水：文案必须明确“不记交易”，不能承诺记一笔买入。
+ */
+internal fun duplicateHoldingWarning(
+    selectedType: AssetType,
+    symbol: String,
+    account: String,
+    existingAssets: List<Asset>
+): String? {
+    if (symbol.isBlank() || account.isBlank()) return null
+    val normalized = when (selectedType) {
+        AssetType.STOCK, AssetType.FUND -> StockCodeManager.normalizeSymbol(symbol)
+        AssetType.CRYPTO -> symbol.uppercase().filter { it.isLetterOrDigit() }
+        else -> symbol
+    }
+    val exists = existingAssets.any {
+        // 存量行的 symbol 可能是历史形态（`spy` / `SPY` / `600519`），
+        // 这里按它自己的类型再归一一次，否则新输入的 `usSPY` 会漏判重复，
+        // 保存后同一持仓变成两行。
+        val existingSymbol = when (it.type) {
+            AssetType.STOCK, AssetType.FUND ->
+                StockCodeManager.normalizeSymbol(it.symbol.orEmpty())
+            AssetType.CRYPTO ->
+                it.symbol.orEmpty().uppercase().filter { c -> c.isLetterOrDigit() }
+            else -> it.symbol.orEmpty()
+        }
+        existingSymbol.equals(normalized, ignoreCase = true) &&
+            it.account.equals(account.trim(), ignoreCase = true)
+    }
+    if (!exists) return null
+    return if (selectedType == AssetType.CRYPTO) {
+        "该账户已有此加密货币，保存将覆盖原持仓（不记交易）"
+    } else {
+        "该账户已有此持仓，保存将累加数量（不记交易流水）"
     }
 }
 

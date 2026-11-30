@@ -22,9 +22,9 @@ import com.example.stockdiary.data.contract.planSnapshotDedup
 import com.example.stockdiary.data.calculator.SnapshotAmountEditor
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
 import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
+import com.example.stockdiary.data.sync.MarketClock
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
-import java.time.LocalDate
 import kotlinx.coroutines.CancellationException
 import java.util.Collections
 import kotlin.math.abs
@@ -123,7 +123,8 @@ class AssetRepository private constructor(
      */
     private suspend fun refreshTodaySnapshotAfterAssetChange() {
         try {
-            val today = LocalDate.now().toString()
+            // 快照 date 是键型日期，统一按北京时间（出国/跨零点也归北京这一日）
+            val today = MarketClock.todayKey()
             if (snapshotDao.getSnapshotByDate(today) == null) return
             createSnapshot(today)
         } catch (e: CancellationException) {
@@ -1179,7 +1180,8 @@ class AssetRepository private constructor(
         fee: Double = 0.0
     ) {
         val db = StockDatabase.getInstance(context)
-        val date = LocalDate.now().toString()
+        // 交易日期是写入型日期：按北京时间归属，不跟随设备时区
+        val date = MarketClock.todayKey()
         // 只在极短时间窗内去重（详见 [markTransactionRecent] 的说明）
         val now = System.currentTimeMillis()
         val key = "$symbol|$type|$quantity|$price|$date|$fee"

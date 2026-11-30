@@ -23,7 +23,7 @@ class DelistedQuoteCache(context: Context) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     /** 今天是否已经向东财确认过该标的（无论当时拿到没拿到价） */
-    fun isCheckedOn(symbol: String, day: LocalDate = LocalDate.now()): Boolean {
+    fun isCheckedOn(symbol: String, day: LocalDate = MarketClock.today()): Boolean {
         val raw = prefs.getString(key(symbol), null) ?: return false
         return raw.substringBefore('|').toLongOrNull() == day.toEpochDay()
     }
@@ -46,7 +46,7 @@ class DelistedQuoteCache(context: Context) {
     fun record(
         symbol: String,
         quote: EastmoneyDelistedQuoteApi.DelistedQuote?,
-        day: LocalDate = LocalDate.now()
+        day: LocalDate = MarketClock.today()
     ) {
         val value = "${day.toEpochDay()}|${quote?.tradeDate ?: "-"}|${quote?.price ?: "-"}"
         prefs.edit().putString(key(symbol), value).apply()

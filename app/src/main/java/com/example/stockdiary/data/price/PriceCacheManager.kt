@@ -1,6 +1,7 @@
 package com.example.stockdiary.data.price
 
 import android.content.Context
+import com.example.stockdiary.data.sync.MarketClock
 import com.example.stockdiary.network.SinaStockData
 import com.example.stockdiary.utils.AppLogger
 import kotlin.jvm.Volatile
@@ -8,14 +9,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.time.Instant
-import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.ZoneId
 import kotlinx.coroutines.CancellationException
 
 /** 行情时间口径统一北京时间，不跟随设备时区 */
-private val SHANGHAI_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
+private val SHANGHAI_ZONE: ZoneId = MarketClock.zone
 private val MARKET_OPEN_TIME: LocalTime = LocalTime.of(9, 0)
 private val MARKET_CLOSE_TIME: LocalTime = LocalTime.of(15, 0)
 
@@ -172,12 +172,12 @@ object PriceCacheManager {
     }
 
     private fun isTradingDay(): Boolean {
-        val dayOfWeek = LocalDate.now(SHANGHAI_ZONE).dayOfWeek
+        val dayOfWeek = MarketClock.today().dayOfWeek
         return dayOfWeek != java.time.DayOfWeek.SATURDAY && dayOfWeek != java.time.DayOfWeek.SUNDAY
     }
 
     private fun calculateTTL(): Long {
-        val time = LocalTime.now(SHANGHAI_ZONE)
+        val time = MarketClock.now().toLocalTime()
         return when {
             !isTradingDay() -> WEEKEND_TTL
             // 15:00 起就是收盘后：当天收盘价锁到次日，不再按 5 分钟过期。
@@ -192,7 +192,7 @@ object PriceCacheManager {
         awaitDiskLoaded()
         val cached = memoryCache.get(code) ?: return false
 
-        if (shouldInvalidateForCloseAnchor(cached.timestamp, LocalDateTime.now(SHANGHAI_ZONE))) {
+        if (shouldInvalidateForCloseAnchor(cached.timestamp, MarketClock.now())) {
             return false
         }
 

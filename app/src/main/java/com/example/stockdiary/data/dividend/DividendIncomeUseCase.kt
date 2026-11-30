@@ -1,6 +1,7 @@
 package com.example.stockdiary.data.dividend
 
 import com.example.stockdiary.database.Asset
+import com.example.stockdiary.data.sync.MarketClock
 import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -180,6 +181,6 @@ class DividendIncomeUseCase(
             separator = ",",
             // R5：year 防跨年首帧复用到平/闰年切换的旧值；exchangeRateVersion 按日，
             // 避免一天十次汇率刷新把缓存打散。刻意不含 price / lastSyncTime。
-            prefix = "${java.time.LocalDate.now().year}|${exchangeRateVersion()}|"
+            prefix = "${MarketClock.today().year}|${exchangeRateVersion()}|"
         )
 }

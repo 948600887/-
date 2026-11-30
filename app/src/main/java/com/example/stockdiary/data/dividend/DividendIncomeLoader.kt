@@ -2,6 +2,7 @@ package com.example.stockdiary.data.dividend
 
 import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.data.contract.withHeartbeat
+import com.example.stockdiary.data.sync.MarketClock
 import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
@@ -12,7 +13,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
@@ -101,7 +101,7 @@ class DividendIncomeLoader(
 
             if (allHit && cachedRecords.isNotEmpty()) {
                 val currentHash = computeDataHash(cachedRecords, assets)
-                val today = LocalDate.now().format(DATE_FORMATTER)
+                val today = MarketClock.today().format(DATE_FORMATTER)
                 val cached = incomeCache?.loadCached(scopeKey(assets))
                 // 同日 + 底层数据未变 → 直接复用缓存的 IncomeResult，彻底消掉同日抖动
                 if (cached != null && cached.dataHash == currentHash && cached.date == today) {
@@ -189,7 +189,7 @@ class DividendIncomeLoader(
             }
         }
 
-        val totalAnnualIncome = DividendProgressCalculator.naturalYearAnnualIncome(assets, recordsBySymbol, LocalDate.now())
+        val totalAnnualIncome = DividendProgressCalculator.naturalYearAnnualIncome(assets, recordsBySymbol, MarketClock.today())
 
         val result = IncomeResult(
             dividendsBySymbol = dividendsBySymbol,
@@ -206,7 +206,7 @@ class DividendIncomeLoader(
         incomeCache?.save(
             result,
             savedHash,
-            LocalDate.now().format(DATE_FORMATTER),
+            MarketClock.today().format(DATE_FORMATTER),
             savedScope
         )
         // R6：把「本次落盘的分子」与指纹打到同一行，下一份真机日志可直接比对
@@ -260,7 +260,7 @@ class DividendIncomeLoader(
         return IncomeResult(
             dividendsBySymbol = dividendsBySymbol,
             recordsBySymbol = recordsBySymbol,
-            totalAnnualIncome = DividendProgressCalculator.naturalYearAnnualIncome(assets, recordsBySymbol, LocalDate.now()),
+            totalAnnualIncome = DividendProgressCalculator.naturalYearAnnualIncome(assets, recordsBySymbol, MarketClock.today()),
             hasDividendData = dividendsBySymbol.values.any { it > 0 }
         )
     }

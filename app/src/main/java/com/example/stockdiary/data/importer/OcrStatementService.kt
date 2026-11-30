@@ -2,10 +2,10 @@ package com.example.stockdiary.data.importer
 
 import android.content.Context
 import android.net.Uri
+import com.example.stockdiary.data.sync.MarketClock
 import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.time.LocalDate
 
 /**
  * 交割单截图 OCR 导入服务。
@@ -75,9 +75,9 @@ class OcrStatementService private constructor(
         val fullText = recognized.text
         AppLogger.d("OCR 识别文本:\n$fullText", "OcrStatement")
 
-        // 推断年份
+        // 推断年份：截图无年份时按北京时间的当年兜底（交易日期是 A 股口径）
         val yearFromImage = YEAR_REGEX.find(fullText)?.groupValues?.get(1)?.toIntOrNull()
-        val year = yearFromImage ?: LocalDate.now().year
+        val year = yearFromImage ?: MarketClock.today().year
 
         val lines = recognized.lines
         AppLogger.i("排序后共 ${lines.size} 行，开始解析, year=$year", "OcrStatement")
@@ -103,7 +103,7 @@ class OcrStatementService private constructor(
             // 截图没有年份时按当前年份兜底，并把「未来日期」整体回退一年——
             // 对账单不会包含尚未发生的交易，出现未来日期几乎一定是往年的单子。
             // 逐行判断而不是整体切年，跨年对账单（12 月 + 次年 1 月）也能各自落到正确的年份。
-            val today = LocalDate.now().toString()
+            val today = MarketClock.todayKey()
             val shifted = transactions.count { it.date > today }
             if (shifted > 0) {
                 transactions = transactions.map { tx ->

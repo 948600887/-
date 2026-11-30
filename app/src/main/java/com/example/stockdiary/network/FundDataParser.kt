@@ -1,9 +1,9 @@
 package com.example.stockdiary.network
 
 import com.example.stockdiary.common.DateFormats
+import com.example.stockdiary.data.sync.MarketClock
 import com.example.stockdiary.utils.AppLogger
 import java.time.Instant
-import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.CancellationException
@@ -108,7 +108,8 @@ object FundDataParser {
     private fun formatTrendDate(timestamp: Long): String? {
         return try {
             val instant = Instant.ofEpochMilli(timestamp)
-            ZonedDateTime.ofInstant(instant, ZoneId.systemDefault()).toLocalDate().format(dateFormatter)
+            // 净值日期是行情键型日期：按北京时间还原，避免设备时区把同一净值归到前一天
+            ZonedDateTime.ofInstant(instant, MarketClock.zone).toLocalDate().format(dateFormatter)
         } catch (e: Exception) {
             null
         }

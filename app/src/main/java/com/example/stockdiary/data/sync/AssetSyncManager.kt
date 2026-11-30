@@ -45,7 +45,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
-import java.time.ZoneId
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -1054,11 +1053,11 @@ object AssetSyncManager {
                     if (written) {
                         delistedQuoteCache.record(delistedSymbol, quote)
                         // 兜底价也要有血缘：asOf 用行情交易日（老三板按周成交，可能滞后一周），
-                        // 不能用抓取时刻冒充。
+                        // 不能用抓取时刻冒充。交易日是 A 股口径，时区按北京时间。
                         val asOf = runCatching {
                             LocalDate.parse(quote.tradeDate)
                                 .atTime(15, 0)
-                                .atZone(ZoneId.systemDefault())
+                                .atZone(MarketClock.zone)
                                 .toInstant()
                                 .toEpochMilli()
                         }.getOrDefault(System.currentTimeMillis())

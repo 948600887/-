@@ -1,6 +1,7 @@
 package com.example.stockdiary.data.dividend
 
 import com.example.stockdiary.database.Asset
+import com.example.stockdiary.data.sync.MarketClock
 import com.example.stockdiary.utils.ExchangeRateManager
 import com.example.stockdiary.utils.totalValueCny
 import com.example.stockdiary.utils.sumTotalValueCny
@@ -32,7 +33,7 @@ fun daysInYear(date: LocalDate): Int = Year.of(date.year).length()
 /**
  * 当前自然年天数（闰年 366、平年 365），与 [DividendProgressCalculator] 的自然年口径保持一致。
  */
-fun daysInCurrentYear(): Int = daysInYear(LocalDate.now())
+fun daysInCurrentYear(): Int = daysInYear(MarketClock.today())
 
 /**
  * 分红/利息收入所依赖的**汇率版本**（R5）。
@@ -49,7 +50,7 @@ fun daysInCurrentYear(): Int = daysInYear(LocalDate.now())
  * 刻意**不含** price / currentPrice / lastSyncTime：现价不参与收入计算，加进去会让每次
  * 行情同步都触发重算（见 [DividendIncomeLoader.computeDataHash] 的口径说明）。
  */
-fun exchangeRateVersion(): String = LocalDate.now().toString()
+fun exchangeRateVersion(): String = MarketClock.todayKey()
 
 /**
  * 分红/利息收入的**输入指纹**：代码（存款无代码时用 id）+ 持仓数量 + 存款利率 +
@@ -67,7 +68,7 @@ fun exchangeRateVersion(): String = LocalDate.now().toString()
  * 数组排序后再拼接，保证同一批资产无论顺序如何都得到同一个指纹。
  */
 fun dividendInputFingerprint(assets: List<Asset>): String {
-    val year = LocalDate.now().year
+    val year = MarketClock.today().year
     val rateVersion = exchangeRateVersion()
     return assets.map { asset ->
         "${asset.symbol ?: "id:${asset.id}"}|${asset.balance}|${asset.interestRate ?: 0.0}|" +
@@ -226,7 +227,7 @@ object DividendIncomeCalculator {
      */
     fun predictNextDividendDate(
         historicalDividends: List<DividendRecord>,
-        today: LocalDate = LocalDate.now()
+        today: LocalDate = MarketClock.today()
     ): String? {
         if (historicalDividends.isEmpty()) return null
 

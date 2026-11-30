@@ -2,6 +2,7 @@ package com.example.stockdiary.network
 
 import com.example.stockdiary.common.Result
 import com.example.stockdiary.data.price.BoundedTtlCache
+import com.example.stockdiary.data.sync.MarketClock
 import com.example.stockdiary.data.price.RoundSourceFailureScope
 import com.example.stockdiary.data.price.SourceStats
 import com.example.stockdiary.utils.AppLogger
@@ -14,7 +15,6 @@ import okhttp3.Request
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
-import java.time.LocalTime
 import java.time.ZoneId
 import java.time.temporal.ChronoUnit
 import java.util.concurrent.ConcurrentHashMap
@@ -292,7 +292,7 @@ object FundAPI {
                 (now - cachedEntry.timestamp) < CACHE_DURATION_MS &&
                 (!forceRefresh || isTodaysNav(
                     navDate = cachedEntry.value.date,
-                    today = LocalDate.now(NAV_SHANGHAI_ZONE).toString()
+                    today = MarketClock.todayKey()
                 ))
             ) {
                 AppLogger.d(
@@ -310,10 +310,11 @@ object FundAPI {
             // 过高 → 进程被杀 → 缓存全丢 → 下次刷新全部重下」的死亡螺旋。
             // 库里那行带 navDate（净值公布日），足以判断「这是不是最新一期净值」，
             // 命中就零下载返回，同时回填内存缓存，5 分钟内连库都不用读。
-            val today = LocalDate.now(NAV_SHANGHAI_ZONE)
+            val nowDateTime = MarketClock.now()
+            val today = nowDateTime.toLocalDate()
             val todayStr = today.toString()
             val dayOfWeek = today.dayOfWeek
-            val hourOfDay = LocalTime.now(NAV_SHANGHAI_ZONE).hour
+            val hourOfDay = nowDateTime.hour
             val persisted = readPersistentNav(fundCode)?.takeIf { isUsableNavRow(it) }
 
             if (persisted != null &&
@@ -929,7 +930,7 @@ internal fun isTodaysNav(navDate: String?, today: String): Boolean {
 private const val WEEKEND_REUSE_MAX_AGE_DAYS = 4L
 
 /** 净值相关的时间判定统一北京时间，不跟随设备时区。 */
-private val NAV_SHANGHAI_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
+private val NAV_SHANGHAI_ZONE: ZoneId = MarketClock.zone
 
 /** 同一自然日内的下载节流窗口（毫秒）。 */
 private const val NAV_THROTTLE_WINDOW_MS = 30 * 60 * 1000L

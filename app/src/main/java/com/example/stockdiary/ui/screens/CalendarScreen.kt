@@ -68,6 +68,7 @@ import com.example.stockdiary.ui.screens.calendar.components.TabButton
 import com.example.stockdiary.ui.theme.AppTheme
 import com.example.stockdiary.ui.viewmodels.CalendarViewModel
 import com.example.stockdiary.ui.viewmodels.aggregateAssetsBySymbol
+import com.example.stockdiary.data.sync.MarketClock
 import com.example.stockdiary.utils.format
 import com.example.stockdiary.ui.theme.profitColor
 import java.time.LocalDate
@@ -106,7 +107,8 @@ fun CalendarScreen(
     val realAnnualIncome = uiState.realAnnualIncome
     // 「今天」只在页面层算一次（原来每个日历格子各调一次，一屏 42 次）；
     // 它也是「回到今天」的目标月份来源，避免在组合里反复 YearMonth.now()。
-    val today = LocalDate.now()
+    // 日历的今天按北京时间，与快照 date 归属一致。
+    val today = MarketClock.today()
 
     val dividendWarning by viewModel.dividendWarning.collectAsStateWithLifecycle()
     // 提示宿主在导航层（见 GoldVaultNavHost）：本页只发消息，不持有 SnackbarHostState

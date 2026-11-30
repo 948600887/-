@@ -1,12 +1,12 @@
 package com.example.stockdiary.data.calculator
 
+import com.example.stockdiary.data.sync.MarketClock
 import com.example.stockdiary.database.AssetSnapshot
 import com.example.stockdiary.utils.toLocalDate
 import java.time.Instant
 import java.time.LocalDate
 import java.time.Year
 import java.time.YearMonth
-import java.time.ZoneId
 import java.time.temporal.ChronoUnit
 import kotlin.math.pow
 import kotlin.math.sqrt
@@ -30,7 +30,8 @@ internal val SNAPSHOT_ORDER: Comparator<AssetSnapshot> =
 /** 快照的排序用日期：date 解析失败时退回创建时刻推导的日期（脏数据不静默丢弃） */
 internal fun AssetSnapshot.effectiveEpochDay(): Long =
     date.toLocalDate()?.toEpochDay()
-        ?: Instant.ofEpochMilli(timestamp).atZone(ZoneId.systemDefault()).toLocalDate().toEpochDay()
+        // 日期归属按北京时间：与写入时的 date 口径一致，跨时区设备不会把同一行排到另一天
+        ?: Instant.ofEpochMilli(timestamp).atZone(MarketClock.zone).toLocalDate().toEpochDay()
 
 /**
  * 历史页风险卡片统计。

@@ -1,8 +1,7 @@
 package com.example.stockdiary.data.dividend
 
+import com.example.stockdiary.data.sync.MarketClock
 import java.time.Instant
-import java.time.LocalDate
-import java.time.ZoneId
 
 /**
  * 手动刷新（forceRefresh=true）时场外基金（天天基金）「要不要重新抓」的判定。
@@ -36,7 +35,8 @@ internal fun shouldRefetchOtc(
 internal fun isFetchedToday(lastFetchedAt: Long?, now: Long): Boolean {
     val ts = lastFetchedAt ?: return false
     if (ts <= 0L) return false
-    val zone = ZoneId.systemDefault()
+    // 缓存按「北京时间的今天」去重：与入金/分红写入的日期口径一致
+    val zone = MarketClock.zone
     val fetchedDay = Instant.ofEpochMilli(ts).atZone(zone).toLocalDate()
     val today = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
     return fetchedDay == today

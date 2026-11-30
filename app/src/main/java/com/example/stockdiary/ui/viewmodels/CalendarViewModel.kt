@@ -14,6 +14,7 @@ import com.example.stockdiary.data.dividend.cashDateOrNull
 import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.data.repository.batchFailedSymbols
 import com.example.stockdiary.data.repository.dividendCoverageHint
+import com.example.stockdiary.data.sync.MarketClock
 import com.example.stockdiary.data.sync.SyncBudget
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
@@ -212,11 +213,12 @@ class CalendarViewModel(
         viewModelScope.launch {
             while (isActive) {
                 // 「现在」只采一次：跨过零点后 delay 再采，否则两个 now() 之间跨日会把等待时长算错。
-                val now = java.time.LocalDateTime.now()
+                // 日历的「今天」是业务日期，统一按北京时间（出国/跨零点也不跟随设备）。
+                val now = MarketClock.now()
                 val today = now.toLocalDate()
-                val nextMidnight = today.plusDays(1).atStartOfDay()
+                val nextMidnight = today.plusDays(1).atStartOfDay(MarketClock.zone)
                 delay(Duration.between(now, nextMidnight).toMillis() + 1000)
-                val afterMidnight = LocalDate.now()
+                val afterMidnight = MarketClock.today()
                 if (generatedOnDate == afterMidnight) continue
                 rollMonthIfFollowingToday(afterMidnight)
                 launchGeneration(invalidateCache = true, today = afterMidnight)
@@ -233,7 +235,7 @@ class CalendarViewModel(
      * 到解锁后才跑。回前台这一刻补查「生成日是否还是今天」，过期就立即重算，
      * 保证用户切回日历页看到的第一眼就是新一天的数。
      */
-    fun onScreenResumed(today: LocalDate = LocalDate.now()) {
+    fun onScreenResumed(today: LocalDate = MarketClock.today()) {
         val generated = generatedOnDate
         if (generated != null && generated != today) {
             // 跨天：缓存里今天格还是「0 / 昨天实时值」，必须整体失效重算，不能走缓存命中
@@ -274,7 +276,7 @@ class CalendarViewModel(
      *
      * 只查一次 Room、只改今天一个格子，不触发分红抓取，开销可以忽略。
      */
-    fun refreshLiveAssets(today: LocalDate = LocalDate.now()) {
+    fun refreshLiveAssets(today: LocalDate = MarketClock.today()) {
         viewModelScope.launch {
             try {
                 val all = withContext(Dispatchers.IO) { assetRepository.getAllAssets().first() }
@@ -383,7 +385,7 @@ class CalendarViewModel(
     private fun launchGeneration(
         forceRefresh: Boolean = false,
         invalidateCache: Boolean = false,
-        today: LocalDate = LocalDate.now()
+        today: LocalDate = MarketClock.today()
     ) {
         generationJob?.cancel()
         generationJob = viewModelScope.launch {
@@ -438,7 +440,7 @@ class CalendarViewModel(
         // 后完成的那轮可能把先完成的（更新的）结果覆盖掉。
         generationJob?.cancel()
         generationJob = viewModelScope.launch {
-            val today = LocalDate.now()
+            val today = MarketClock.today()
             try {
                 generateCalendarData(_uiState.value.assets, forceRefresh = true, today = today)
                 // 优化①：强制重抓分红后，年度收入（喂给 FIRE 计算器）必须按最新数据重算，
@@ -467,7 +469,7 @@ class CalendarViewModel(
         assets: List<Asset>,
         forceRefresh: Boolean = false,
         invalidateCache: Boolean = false,
-        today: LocalDate = LocalDate.now()
+        today: LocalDate = MarketClock.today()
     ) {
         if (forceRefresh || invalidateCache) calendarCache.clear()
         if (assets.isEmpty()) {
@@ -658,13 +660,12 @@ class CalendarViewModel(
 
             val viewingCurrentMonth = today.year == month.year && today.monthValue == month.monthValue
 
-            // 只查"显示月 1 号 00:00（系统默认时区）"起的快照，而不是把整张 asset_snapshots
+            // 只查"显示月 1 号 00:00（北京时间）"起的快照，而不是把整张 asset_snapshots
             // 表都 load 进内存再按月筛：老用户积攒几百天每日快照时整表读取纯属浪费 IO，
             // 且月与月之间互不影响。下方仍按 date 精确归到当月，多查到的"当月之后"的行会被丢弃。
-            // 用系统默认时区把"当月 1 号 00:00"换算成 epoch millis（与快照 timestamp 同一口径）。
+            // 用北京时间把"当月 1 号 00:00"换算成 epoch millis（与快照 date 的归属同一口径）。
             val monthStartMillis = month.atDay(1)
-                .atStartOfDay()
-                .atZone(java.time.ZoneId.systemDefault())
+                .atStartOfDay(MarketClock.zone)
                 .toInstant()
                 .toEpochMilli()
             val monthSnapshots = assetRepository.getSnapshotsSinceSync(monthStartMillis).mapNotNull { snapshot ->

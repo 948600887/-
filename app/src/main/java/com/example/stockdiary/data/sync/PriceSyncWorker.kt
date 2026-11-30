@@ -17,7 +17,6 @@ import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.NotificationHelper
 import com.example.stockdiary.utils.ExchangeRateManager
 import kotlinx.coroutines.flow.first
-import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.CancellationException
 
@@ -324,7 +323,8 @@ class PriceSyncWorker(
         assets: List<Asset>
     ) {
         try {
-            val today = LocalDate.now().format(dateFormatter)
+            // 分红到账日按北京时间归属（出国/跨零点时不跟随设备时区）
+            val today = MarketClock.today().format(dateFormatter)
             // 复用 doWork 已经加载过的资产列表，避免对全表再查一次
             // （后台同步每 15 分钟 / 4 小时跑一轮，重复全表查询纯属浪费）。
             val stockFundAssets = assets.filter { it.type == AssetType.STOCK || it.type == AssetType.FUND }

@@ -39,6 +39,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.stockdiary.ui.theme.AppTheme
+import com.example.stockdiary.data.sync.MarketClock
 import com.example.stockdiary.utils.compactFormat
 import com.example.stockdiary.utils.format
 import com.example.stockdiary.ui.theme.profitColor
@@ -59,7 +60,7 @@ fun CalendarCard(
      * 「今天」由调用方算一次传进来（原来每个格子各调一次 LocalDate.now()，一屏 42 次）。
      * 它同时决定「今天」描边与「回到今天」按钮的目标月份。
      */
-    today: LocalDate = LocalDate.now(),
+    today: LocalDate = MarketClock.today(),
     /**
      * 生成中（切月/切 Tab/刷新）时禁用月份导航：旧任务已被取消、新结果还没回来，
      * 此时再翻月只会不停打断生成，最后停在哪个个月份全看点击时机。
@@ -404,7 +405,7 @@ internal data class CalendarDay(
 internal fun buildCalendarDays(
     month: YearMonth,
     calendarData: Map<LocalDate, Double>,
-    today: LocalDate = LocalDate.now()
+    today: LocalDate = MarketClock.today()
 ): List<CalendarDay> {
     val todayEpochDay = today.toEpochDay()
     val firstDayOfMonth = month.atDay(1)

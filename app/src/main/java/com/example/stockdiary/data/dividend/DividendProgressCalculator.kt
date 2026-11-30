@@ -1,5 +1,6 @@
 package com.example.stockdiary.data.dividend
 
+import com.example.stockdiary.data.sync.MarketClock
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.database.amountFor
@@ -122,7 +123,7 @@ object DividendProgressCalculator {
     fun calculate(
         assets: List<Asset>,
         recordsBySymbol: Map<String, List<DividendRecord>>,
-        today: LocalDate = LocalDate.now()
+        today: LocalDate = MarketClock.today()
     ): Progress {
         val year = today.year
         val yearStart = "$year-01-01"

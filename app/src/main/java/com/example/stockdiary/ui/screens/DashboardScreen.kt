@@ -22,6 +22,7 @@ import com.example.stockdiary.ui.components.*
 import com.example.stockdiary.ui.dialogs.AddAssetDialog
 import com.example.stockdiary.ui.theme.*
 import com.example.stockdiary.ui.viewmodels.DashboardViewModel
+import com.example.stockdiary.data.sync.MarketClock
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.PortfolioTotals
 import com.example.stockdiary.utils.sumTotalValueCny
@@ -116,7 +117,8 @@ fun DashboardScreen(
     val snapshots = uiState.snapshots
     // 基准日 = 今天：跨零点/跨年后 today 变化，必须进 remember key 让增长重算，
     // 否则基准日滞留旧日期、跨天不更新（净值曲线/涨跌幅显示过期）。
-    val today = java.time.LocalDate.now()
+    // 「今天」按北京时间，与快照 date 的归属一致。
+    val today = MarketClock.today()
     val growth = remember(snapshots, netAssets, today) {
         AssetGrowthCalculator.fromSnapshots(snapshots = snapshots, currentNetAssets = netAssets)
     }

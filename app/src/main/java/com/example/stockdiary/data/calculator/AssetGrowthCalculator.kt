@@ -1,6 +1,7 @@
 package com.example.stockdiary.data.calculator
 
 import com.example.stockdiary.common.DateFormats
+import com.example.stockdiary.data.sync.MarketClock
 import com.example.stockdiary.database.AssetSnapshot
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
@@ -34,7 +35,7 @@ object AssetGrowthCalculator {
     fun fromSnapshots(
         snapshots: List<AssetSnapshot>,
         currentNetAssets: Double,
-        today: String = LocalDate.now().format(DATE_FORMAT)
+        today: String = MarketClock.today().format(DATE_FORMAT)
     ): Growth {
         if (snapshots.isEmpty()) return EMPTY
 
@@ -45,7 +46,7 @@ object AssetGrowthCalculator {
             LocalDate.parse(today, DATE_FORMAT)
             today
         } catch (_: Exception) {
-            LocalDate.now().format(DATE_FORMAT)
+            MarketClock.today().format(DATE_FORMAT)
         }
 
         // 快照日期是 yyyy-MM-dd，字典序即时间序，直接字符串比较即可

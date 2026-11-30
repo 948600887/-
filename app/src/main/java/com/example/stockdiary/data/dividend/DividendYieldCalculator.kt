@@ -1,6 +1,7 @@
 package com.example.stockdiary.data.dividend
 
 import com.example.stockdiary.common.DateFormats
+import com.example.stockdiary.data.sync.MarketClock
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.CancellationException
@@ -20,7 +21,7 @@ object DividendYieldCalculator {
     fun calculateTTMDividendYield(
         dividends: List<DividendRecord>,
         currentPrice: Double,
-        today: LocalDate = LocalDate.now()
+        today: LocalDate = MarketClock.today()
     ): Double {
         if (currentPrice <= 0 || dividends.isEmpty()) return 0.0
 
@@ -67,7 +68,7 @@ object DividendYieldCalculator {
      * 窗口是 **[今天-12个月, 今天]** 闭区间：正好落在边界那天要算进去，
      * 用 isAfter 严格大于会把那天漏掉一天。
      */
-    fun getTTMDividend(dividends: List<DividendRecord>, today: LocalDate = LocalDate.now()): Double {
+    fun getTTMDividend(dividends: List<DividendRecord>, today: LocalDate = MarketClock.today()): Double {
         if (dividends.isEmpty()) return 0.0
 
         val twelveMonthsAgo = today.minusMonths(12)
@@ -100,7 +101,7 @@ object DividendYieldCalculator {
      */
     fun getDeclaredOrTTMPerTenShares(
         dividends: List<DividendRecord>,
-        today: LocalDate = LocalDate.now()
+        today: LocalDate = MarketClock.today()
     ): Double {
         if (dividends.isEmpty()) return 0.0
         val year = today.year
@@ -126,7 +127,7 @@ object DividendYieldCalculator {
     fun getLastYearDividend(dividends: List<DividendRecord>): Double {
         if (dividends.isEmpty()) return 0.0
         
-        val currentYear = LocalDate.now().year
+        val currentYear = MarketClock.today().year
         val lastYear = currentYear - 1
         
         // 先尝试获取上一年度的分红

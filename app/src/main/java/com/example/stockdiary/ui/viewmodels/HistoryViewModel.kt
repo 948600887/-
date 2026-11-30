@@ -14,6 +14,7 @@ import com.example.stockdiary.data.calculator.SnapshotStats
 import com.example.stockdiary.data.prefs.DashboardPreferencesManager
 import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
 import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.data.sync.MarketClock
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetSnapshot
 import com.example.stockdiary.di.AppContainer
@@ -45,7 +46,6 @@ import kotlinx.coroutines.withContext
 import java.time.Duration
 import java.time.LocalDate
 import java.time.LocalDateTime
-import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -210,8 +210,8 @@ class HistoryViewModel(
         // App 挂到零点后不重算的话，标记与窗口会停在昨天。
         viewModelScope.launch {
             while (isActive) {
-                val now = LocalDateTime.now()
-                val nextMidnight = now.toLocalDate().plusDays(1).atStartOfDay()
+                val now = MarketClock.now()
+                val nextMidnight = now.toLocalDate().plusDays(1).atStartOfDay(MarketClock.zone)
                 delay(Duration.between(now, nextMidnight).toMillis() + 1000)
                 refreshForNewDay()
             }
@@ -242,7 +242,8 @@ class HistoryViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(isSaving = true, saveResult = null, errorMessage = null) }
             val result = runCatching {
-                val today = LocalDate.now().format(dateFormatter)
+                // 快照 date 是键型日期：按北京时间归属
+                val today = MarketClock.today().format(dateFormatter)
                 // createSnapshot 在「无持仓」时返回 null 表示**主动跳过**（不再删任何东西），
                 // 文案要说出真实原因，而不是笼统的「创建快照失败」让用户以为系统出错、
                 // 反复重试。真正的失败会抛异常（createSnapshot 已不再吞异常）。
@@ -307,18 +308,20 @@ class HistoryViewModel(
      * date 非法的历史脏数据仍按 timestamp 兜底纳入窗口，不静默丢弃。
      */
     private fun snapshotsFlowFor(period: String): Flow<SnapshotWindow> {
-        val startDate = periodWindowStart(period)
+        // 「今天」按北京时间取一次，窗口起点与上界同源，避免两次采样跨日
+        val today = MarketClock.today()
+        val startDate = periodWindowStart(period, today)
         if (startDate == null) return allSnapshotsPagedFlow()
 
         val start = startDate.toString()
-        val today = LocalDate.now().toString()
+        val todayText = today.toString()
         return combine(
-            assetRepository.getSnapshotsInDateRange(start, today),
+            assetRepository.getSnapshotsInDateRange(start, todayText),
             assetRepository.getInvalidDateSnapshots(),
             assetRepository.getSnapshotBeforeDate(start),
             assetRepository.getSnapshotCountFlow()
         ) { inRange, invalidDate, baseline, totalCount ->
-            val dirtyInWindow = invalidDate.filter { isSnapshotInWindow(it, period) }
+            val dirtyInWindow = invalidDate.filter { isSnapshotInWindow(it, period, today) }
             SnapshotWindow(
                 // 只展示窗口内的行；基准点单独放 base，避免「1周」放出窗口外那一天
                 rows = SnapshotAnalyzer.normalizeForDisplay(inRange + dirtyInWindow),
@@ -390,7 +393,8 @@ class HistoryViewModel(
                 SnapshotAnalyzer.analyze(f)
             )
         }
-        val today = LocalDate.now().format(dateFormatter)
+        // 「今日是否已保存」按北京时间判断，与快照写入的 date 同源
+        val today = MarketClock.today().format(dateFormatter)
         val hasToday = filtered.any { it.date == today }
         _uiState.update { current ->
             current.copy(
@@ -503,14 +507,14 @@ class HistoryViewModel(
 internal fun filterSnapshots(
     snapshots: List<AssetSnapshot>,
     period: String,
-    now: LocalDate = LocalDate.now()
+    now: LocalDate = MarketClock.today()
 ): List<AssetSnapshot> =
     SnapshotAnalyzer.normalizeForDisplay(
         snapshots.filter { isSnapshotInWindow(it, period, now) }
     )
 
 /** 周期窗口起点；「全部」返回 null 表示不设下界 */
-internal fun periodWindowStart(period: String, now: LocalDate = LocalDate.now()): LocalDate? =
+internal fun periodWindowStart(period: String, now: LocalDate = MarketClock.today()): LocalDate? =
     when (period) {
         "1W" -> now.minusDays(7)
         "1M" -> now.minusMonths(1)
@@ -529,10 +533,11 @@ internal fun periodWindowStart(period: String, now: LocalDate = LocalDate.now())
 internal fun isSnapshotInWindow(
     snapshot: AssetSnapshot,
     period: String,
-    now: LocalDate = LocalDate.now()
+    now: LocalDate = MarketClock.today()
 ): Boolean {
     val startDate = periodWindowStart(period, now)
-    val zone = ZoneId.systemDefault()
+    // 窗口边界的时间戳也按北京时间切分，和快照 date 的归属口径一致
+    val zone = MarketClock.zone
     val startTime = startDate?.atStartOfDay(zone)?.toInstant()?.toEpochMilli() ?: Long.MIN_VALUE
     // 今天结束（明天 0 点，开区间）——未来日期快照一律不纳入
     val endTime = now.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()

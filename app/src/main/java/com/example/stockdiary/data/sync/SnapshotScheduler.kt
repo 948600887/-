@@ -50,7 +50,7 @@ object SnapshotScheduler {
 
     private fun calculateInitialDelay(): Long {
         // 统一北京时间：设备时区变化（出国）不能让 15:10 兜底快照错拍。
-        val now = java.time.LocalDateTime.now(SHANGHAI_ZONE)
+        val now = MarketClock.now()
         val nowMillis = now.atZone(SHANGHAI_ZONE).toInstant().toEpochMilli()
         val targetHour = 15
         val targetMinute = 10

@@ -1,7 +1,6 @@
 package com.example.stockdiary.data.sync
 
 import com.example.stockdiary.database.Asset
-import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
@@ -11,17 +10,18 @@ import java.time.ZoneId
  * 收盘后刷新与当日快照的共用口径。
  *
  * 所有判定都是纯函数（[now] / 时间戳由调用方注入），JVM 单测可直接钉死边界；
- * 时区统一 [SHANGHAI_ZONE]，不跟随设备时区——出国后 15:00 / 21:30 仍是北京时间。
+ * 时区统一走 [MarketClock]（Asia/Shanghai），不跟随设备时区——出国后 15:00 / 21:30
+ * 仍是北京时间。
  */
 
 /** A 股交易时区：所有「收盘 / 净值公布 / 补偿」时刻都按它算 */
-internal val SHANGHAI_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
+internal val SHANGHAI_ZONE: ZoneId = MarketClock.zone
 
 /** A 股收盘时刻：15:00 之后抓到的股票价才算当日收盘价 */
-internal val MARKET_CLOSE_TIME: LocalTime = LocalTime.of(15, 0)
+internal val MARKET_CLOSE_TIME: LocalTime = MarketClock.marketCloseTime
 
 /** 收盘后补偿轮的最早时刻：21:30（此时股票已收盘、场外基金当日净值也已公布） */
-internal val CLOSE_COMPENSATION_TIME: LocalTime = LocalTime.of(21, 30)
+internal val CLOSE_COMPENSATION_TIME: LocalTime = MarketClock.compensationTime
 
 /**
  * 同一晚补偿轮允许的重试次数（不含首次尝试）。
@@ -31,20 +31,18 @@ internal val CLOSE_COMPENSATION_TIME: LocalTime = LocalTime.of(21, 30)
 internal const val MAX_CLOSE_REFRESH_RETRIES = 2
 
 /** 当前北京时间 */
-fun nowShanghai(): LocalDateTime = LocalDateTime.now(SHANGHAI_ZONE)
+fun nowShanghai(): LocalDateTime = MarketClock.now()
 
 /** [now] 是否已过（或恰在）当日 15:00 */
 fun isAfterMarketClose(now: LocalDateTime = nowShanghai()): Boolean =
-    !now.toLocalTime().isBefore(MARKET_CLOSE_TIME)
+    MarketClock.isAfterClose(now)
 
 /** 时间戳是否落在北京时间的 [date] 这一天 */
 internal fun isSameShanghaiDate(timestampMillis: Long, date: LocalDate): Boolean =
-    timestampMillis > 0L &&
-        Instant.ofEpochMilli(timestampMillis).atZone(SHANGHAI_ZONE).toLocalDate() == date
+    MarketClock.isSameDate(timestampMillis, date)
 
 /** 指定日期 15:00 的时间戳（北京时间），用于比较快照/价格是否落在收盘后 */
-internal fun closeTimeMillis(date: LocalDate): Long =
-    date.atTime(MARKET_CLOSE_TIME).atZone(SHANGHAI_ZONE).toInstant().toEpochMilli()
+internal fun closeTimeMillis(date: LocalDate): Long = MarketClock.closeTimeMillis(date)
 
 /**
  * 这一轮该不该做收盘后补偿。

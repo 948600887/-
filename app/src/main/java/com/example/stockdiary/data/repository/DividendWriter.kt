@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.withTransaction
 import com.example.stockdiary.common.DateFormats
 import com.example.stockdiary.data.dividend.DividendRecord
+import com.example.stockdiary.data.sync.MarketClock
 import com.example.stockdiary.database.Dividend
 import com.example.stockdiary.database.DividendDao
 import com.example.stockdiary.database.StockDatabase
@@ -86,7 +87,8 @@ internal class DividendWriter(
         isIncremental: Boolean
     ) {
         if (isIncremental) {
-            val oneYearAgo = java.time.LocalDate.now().minusYears(1)
+            // 「最近一年」按北京时间算，与分红缓存/统计日期同一口径
+            val oneYearAgo = MarketClock.today().minusYears(1)
             val recentData = data.filter { record ->
                 try {
                     val date = java.time.LocalDate.parse(

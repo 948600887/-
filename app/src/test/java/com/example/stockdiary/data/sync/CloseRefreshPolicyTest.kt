@@ -152,4 +152,27 @@ class CloseRefreshPolicyTest {
         val debtOnly = listOf(asset(AssetType.CRYPTO, lastSyncTime = 0L, balance = -0.5))
         assertFalse(shouldCreateCloseFallbackSnapshot(debtOnly, false, at("2026-11-30", 15, 10)))
     }
+
+    // ---------- 冷启动补快照：与 15:10 Worker 同一口径 ----------
+
+    @Test
+    fun `午间价加15点后冷启动_不建今日快照`() {
+        // 回归：旧口径只问「24h 内同步过」，14:00 刷的午间价在 15:00 后冷启动会被
+        // 写成当日净值；关闭自动同步的用户没有 21:30 补偿链路，全天都不会被纠正。
+        val lunch = listOf(asset(lastSyncTime = millisAt("2026-11-30", 14, 0)))
+        assertTrue("15:10 闸门已开，问题出在新鲜度口径", isSnapshotGateOpen(at("2026-11-30", 15, 10)))
+        assertFalse(shouldCreateColdStartSnapshot(lunch, false, at("2026-11-30", 15, 10)))
+    }
+
+    @Test
+    fun `15点后刷过价的冷启动_建今日快照`() {
+        val closed = listOf(asset(lastSyncTime = millisAt("2026-11-30", 15, 1)))
+        assertTrue(shouldCreateColdStartSnapshot(closed, false, at("2026-11-30", 15, 10)))
+    }
+
+    @Test
+    fun `今天已有收盘点的冷启动_不重复建`() {
+        val closed = listOf(asset(lastSyncTime = millisAt("2026-11-30", 15, 1)))
+        assertFalse(shouldCreateColdStartSnapshot(closed, true, at("2026-11-30", 15, 10)))
+    }
 }

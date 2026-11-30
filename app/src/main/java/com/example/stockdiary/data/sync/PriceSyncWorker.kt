@@ -185,7 +185,13 @@ class PriceSyncWorker(
             // 走统一策略：截断（时间预算跑满）/ 全跳过的轮次不写快照——前者会把
             // 「部分新价 + 部分旧价」固化成当日净值，后者只是把旧价再固化一次。
             // 与手动刷新共用 [SyncSnapshotPolicy]，避免两处判定再次漂移。
-            if (plan.saveTodaySnapshot) saveTodaySnapshotIfEligible(repository, result, "PriceSyncWorker")
+            // 记住快照是否真的落点：补偿轮要据此决定能不能写「今晚已完成」。
+            // 普通轮忽略这个布尔值，既有行为不变。
+            val snapshotSaved = if (plan.saveTodaySnapshot) {
+                saveTodaySnapshotIfEligible(repository, result, "PriceSyncWorker")
+            } else {
+                false
+            }
             if (plan.outcome == PriceSyncRoundOutcome.NO_EFFECTIVE_UPDATE) {
                 AppLogger.i(
                     "本轮无有效更新（${result.skippedCount} 个资产被跳过），" +
@@ -200,8 +206,15 @@ class PriceSyncWorker(
             // 否则间隔永远是上次 App 启动那一刻算出的值，智能间隔形同虚设。
             // 补偿轮单独收尾：成功才写「今晚已完成」标记；失败/截断按上限短间隔重试。
             if (isCloseRefresh) {
-                val succeeded = plan.outcome == PriceSyncRoundOutcome.EFFECTIVE_UPDATE &&
-                    !result.truncatedByTimeLimit
+                // 「今晚已完成」= 同步有效 **且** 今日快照真的落了点。
+                // 只判同步会把「1 成 3 败 → FAILURE_RATE 不落快照」误记为完成：
+                // 下一轮已是次日，今日快照就永久停在午间价。未落点时记一次 attempt，
+                // 由 attemptsToday（MAX=2，共 3 轮）继续补偿。
+                val succeeded = shouldMarkCloseRefreshComplete(
+                    outcome = plan.outcome,
+                    truncatedByTimeLimit = result.truncatedByTimeLimit,
+                    snapshotSaved = snapshotSaved
+                )
                 if (succeeded) {
                     prefs.setLastCloseRefreshTimeMillis(System.currentTimeMillis())
                     prefs.clearCloseRefreshAttempts()

@@ -101,3 +101,18 @@ internal fun shouldCreateCloseFallbackSnapshot(
     if (!hasPriceAssets) return true
     return hasPriceAfterMarketClose(holdings, now)
 }
+
+/**
+ * 冷启动补今日快照的准入，与 15:10 [com.example.stockdiary.data.sync.SnapshotWorker] 完全同一口径。
+ *
+ * [isSnapshotGateOpen] 先挡 15:00 前的午间/隔夜价，再由 [shouldCreateCloseFallbackSnapshot]
+ * 要求「今天 15:00 之后确实刷到过价」。抽成纯函数是为了让 JVM 单测能直接钉死这条口径：
+ * 过去冷启动只问 [shouldCreateAutoSnapshot]（24h 内同步过即放行），关了自动同步的用户
+ * 14:00 手动刷价、15:00 后冷启动就会把午间价固化成当日净值，且没有 21:30 补偿链路纠正。
+ */
+internal fun shouldCreateColdStartSnapshot(
+    assets: List<Asset>,
+    closeSnapshotExistsToday: Boolean,
+    now: LocalDateTime
+): Boolean =
+    isSnapshotGateOpen(now) && shouldCreateCloseFallbackSnapshot(assets, closeSnapshotExistsToday, now)

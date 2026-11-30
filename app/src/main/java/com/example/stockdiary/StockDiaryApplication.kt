@@ -4,9 +4,10 @@ import android.app.Application
 import com.example.stockdiary.data.sync.DividendPrefetchScheduler
 import com.example.stockdiary.data.sync.PriceSyncScheduler
 import com.example.stockdiary.data.sync.SnapshotScheduler
+import com.example.stockdiary.data.sync.closeTimeMillis
 import com.example.stockdiary.data.sync.isSnapshotGateOpen
 import com.example.stockdiary.data.sync.nowShanghai
-import com.example.stockdiary.data.sync.shouldCreateAutoSnapshot
+import com.example.stockdiary.data.sync.shouldCreateColdStartSnapshot
 import com.example.stockdiary.data.export.DataExporter
 import com.example.stockdiary.di.AppContainer
 import com.example.stockdiary.network.FundAPI
@@ -320,25 +321,32 @@ class StockDiaryApplication : Application() {
                 return
             }
             val repository = container.assetRepository
-            // 冷启动补快照也要过「价格新鲜度」门槛，与 SnapshotWorker 同一套规则：
-            // 刚导入、刚改过持仓而行情还没刷时，当前价可能是 0/旧的——无条件建今日快照
-            // 会把这组值固化进历史，而 SnapshotWorker 见「今天已有」又会跳过修正。
             val assets = repository.getAllAssets().first()
             // 与 AssetRepository 同口径：用 isDebt（含负余额加密借币），不能用 type.isLiability
             if (assets.none { !it.isDebt }) {
                 AppLogger.i("无持仓，跳过补快照", "StockDiaryApplication")
                 return
             }
-            if (!shouldCreateAutoSnapshot(assets, System.currentTimeMillis())) {
+            // 只读最新一条快照（按 timestamp DESC LIMIT 1），而不是把整张快照表都 load 进内存
+            // —— 冷启动时这张表可能已有数百行，只为拿「最后一条日期」而全表读取纯属浪费。
+            val latestSnapshot = repository.getLatestSnapshot()
+            // 与 SnapshotWorker 完全同一口径：只有「今天 15:00 之后落下的点」才算今日已有收盘点；
+            // 午休价落下的旧点不算，允许收盘后被真正的收盘价覆盖。
+            val today = now.toLocalDate()
+            val closeSnapshotExistsToday = latestSnapshot != null &&
+                latestSnapshot.date == today.toString() &&
+                latestSnapshot.timestamp >= closeTimeMillis(today)
+            // 冷启动补快照也走与 15:10 Worker 相同的收盘点新鲜度口径（见
+            // shouldCreateColdStartSnapshot）：14:00 的午间价即便在 24h 内也不能在
+            // 15:00 后固化成当日净值——关闭自动同步的用户没有 21:30 补偿链路纠正。
+            if (!shouldCreateColdStartSnapshot(assets, closeSnapshotExistsToday, now)) {
                 AppLogger.i(
-                    "多数标的价格不新鲜（未同步/刚导入），跳过补今日快照，避免固化旧价",
+                    "没有今天 15:00 后的价格或今天已有收盘点，跳过冷启动补今日快照" +
+                        "（避免把午间价/隔夜价固化成当日净值）",
                     "StockDiaryApplication"
                 )
                 return
             }
-            // 只读最新一条快照（按 timestamp DESC LIMIT 1），而不是把整张快照表都 load 进内存
-            // —— 冷启动时这张表可能已有数百行，只为拿「最后一条日期」而全表读取纯属浪费。
-            val latestSnapshot = repository.getLatestSnapshot()
 
             if (latestSnapshot == null) {
                 AppLogger.i("无历史快照，创建今日快照", "StockDiaryApplication")
@@ -351,7 +359,6 @@ class StockDiaryApplication : Application() {
             // 从前这里直接 parse，一抛就被外层 catch 吞成一行日志，每次启动都失败、
             // 要等 Worker 跑一轮才自愈，期间当天净值为空。按「没有可用历史快照」处理。
             val latestDate = runCatching { LocalDate.parse(latestSnapshot.date) }.getOrNull()
-            val today = now.toLocalDate()
 
             if (latestDate == null) {
                 val todayKey = today.toString()

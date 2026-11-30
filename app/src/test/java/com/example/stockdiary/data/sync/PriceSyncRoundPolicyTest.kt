@@ -209,4 +209,39 @@ class PriceSyncRoundPolicyTest {
         assertFalse(normal.contains("已到时间上限"))
         assertFalse(normal.contains("部分未更新"))
     }
+
+    // ---------- 收盘后补偿：「今晚已完成」必须与快照落点绑定 ----------
+
+    @Test
+    fun `补偿轮快照没落点_不写今晚已完成标记`() {
+        // 1 成 3 败：plan 仍归 EFFECTIVE_UPDATE，但 snapshotSkipReason 判 FAILURE_RATE，
+        // saveTodaySnapshotIfEligible 返回 false → 今日快照实际停在午间价。
+        // 此时若写「今晚已完成」，下一轮已是次日，今日快照永久留假点。
+        val result = SyncResult(successCount = 1, failedCount = 3)
+        val plan = planPriceSyncRound(result, 0L, interval)
+        assertEquals(PriceSyncRoundOutcome.EFFECTIVE_UPDATE, plan.outcome)
+        assertFalse("该结果本就不该落快照", shouldSaveSnapshotAfterSync(result))
+        assertFalse(
+            shouldMarkCloseRefreshComplete(
+                outcome = plan.outcome,
+                truncatedByTimeLimit = result.truncatedByTimeLimit,
+                snapshotSaved = false
+            )
+        )
+        // 对照：快照真的落了才允许写标记（重试机制照旧由 attemptsToday 控制）
+        assertTrue(
+            shouldMarkCloseRefreshComplete(
+                outcome = plan.outcome,
+                truncatedByTimeLimit = result.truncatedByTimeLimit,
+                snapshotSaved = true
+            )
+        )
+    }
+
+    @Test
+    fun `截断轮与非有效更新轮_即便快照落点也不写今晚标记`() {
+        assertFalse(shouldMarkCloseRefreshComplete(PriceSyncRoundOutcome.EFFECTIVE_UPDATE, true, true))
+        assertFalse(shouldMarkCloseRefreshComplete(PriceSyncRoundOutcome.NO_EFFECTIVE_UPDATE, false, true))
+        assertFalse(shouldMarkCloseRefreshComplete(PriceSyncRoundOutcome.FAILURE, false, true))
+    }
 }

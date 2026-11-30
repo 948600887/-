@@ -153,3 +153,23 @@ fun buildRoundSyncLog(result: SyncResult, baseMessage: String): String {
     val suffix = if (result.truncatedByTimeLimit) "（已到时间上限，部分未更新）" else ""
     return "自动价格同步：$baseMessage$suffix"
 }
+
+/**
+ * 收盘后补偿轮能否写「今晚已完成」标记（纯判定，[snapshotSaved] 由调用方传入）。
+ *
+ * 同步有效（[outcome] 为 [PriceSyncRoundOutcome.EFFECTIVE_UPDATE] 且未截断）只是必要条件：
+ * 若这轮 [snapshotSaved] 为 false（例如失败率过半被 [snapshotSkipReason] 拦下，或
+ * `replaceSnapshotForDate` 落盘失败），今日快照仍停在午间价。此时写标记会付两重代价：
+ * 今晚不再重试，下一轮已是次日——今日快照永久留假点。
+ *
+ * 标记不写时 `attemptsToday` 继续累积，由 [MAX_CLOSE_REFRESH_RETRIES] 控制最多 3 轮。
+ * 本判定只服务补偿轮收尾；普通后台轮没有这个标记，行为不受影响。
+ */
+internal fun shouldMarkCloseRefreshComplete(
+    outcome: PriceSyncRoundOutcome,
+    truncatedByTimeLimit: Boolean,
+    snapshotSaved: Boolean
+): Boolean =
+    snapshotSaved &&
+        outcome == PriceSyncRoundOutcome.EFFECTIVE_UPDATE &&
+        !truncatedByTimeLimit

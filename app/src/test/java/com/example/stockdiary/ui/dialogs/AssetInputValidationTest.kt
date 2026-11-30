@@ -361,6 +361,20 @@ class AssetInputValidationTest {
     }
 
     @Test
+    fun 基金类型填fund前缀深市可转债报错_不能落成查无此码的坏行() {
+        // fund_127110 走的是「前缀 → 场外基金」判定，普通号段校验拦不住；
+        // 但 123/127/128 没有真场外基金，必须在这里拦住，否则保存后永远取不到价
+        val e = errors(type = AssetType.FUND, symbol = "fund_127110")
+        assertEquals("代码", e.symbol?.label)
+        assertFalse(e.isValid)
+        assertTrue(e.symbol!!.message!!.contains("可转债"))
+        // 证券类型下同一代码是合法的（保存时由 SymbolPolicy 归一成 sz127110）
+        assertTrue(errors(type = AssetType.STOCK, symbol = "fund_127110").isValid)
+        // 沪市段与真基金同号，保持原口径放行，交给用户选择
+        assertTrue(errors(type = AssetType.FUND, symbol = "fund_110022").isValid)
+    }
+
+    @Test
     fun 证券类型填带市场前缀可转债合法() {
         val e = errors(type = AssetType.STOCK, symbol = "sz127110")
         assertNull(e.symbol)

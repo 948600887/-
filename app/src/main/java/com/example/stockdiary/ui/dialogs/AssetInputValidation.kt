@@ -2,6 +2,7 @@ package com.example.stockdiary.ui.dialogs
 
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.utils.StockCodeManager
+import com.example.stockdiary.utils.SymbolPolicy
 
 /**
  * 「添加资产」表单的纯校验逻辑。
@@ -65,11 +66,8 @@ internal fun isSymbolRequired(type: AssetType): Boolean =
  * 离线无法判断。新增录入必须两个源都问一遍；都查不到时保持用户已选类型，
  * 校验也不能再用号段把用户的选择否掉。
  */
-internal fun isAmbiguousConvertibleBondSymbol(symbol: String): Boolean {
-    val trimmed = symbol.trim()
-    return trimmed.length == 6 && trimmed.all { it.isDigit() } &&
-        StockCodeManager.isConvertibleBondCode(trimmed)
-}
+internal fun isAmbiguousConvertibleBondSymbol(symbol: String): Boolean =
+    SymbolPolicy.isAmbiguousConvertibleBondSymbol(symbol)
 
 /**
  * 编辑页按类型归一代码。
@@ -81,17 +79,14 @@ internal fun isAmbiguousConvertibleBondSymbol(symbol: String): Boolean {
  *
  * `fund_` + 非可转债权段（真场外基金）保持不动；基金类型也保持 `fund_`。
  */
-internal fun normalizeSymbolForEditType(type: AssetType, raw: String): String {
-    val trimmed = raw.trim()
-    if (type == AssetType.STOCK && StockCodeManager.hasFundPrefix(trimmed)) {
-        val digits = StockCodeManager.extractDigits(trimmed)
-        if (StockCodeManager.isConvertibleBondCode(digits)) {
-            val prefix = if (digits.take(3) in StockCodeManager.SH_CONVERTIBLE_BOND_PREFIXES) "sh" else "sz"
-            return prefix + digits
-        }
+internal fun normalizeSymbolForEditType(type: AssetType, raw: String): String =
+    when (type) {
+        // 证券 / 基金：与保存时同一份 SymbolPolicy，避免 chip 预览与落库形态分叉
+        AssetType.STOCK, AssetType.FUND ->
+            SymbolPolicy.resolve(type, raw, explicitType = true).symbol
+        // 其它类型沿用原口径：加密货币去分隔符转大写，存款/负债原样（保存时再清空）
+        else -> StockCodeManager.normalizeSymbolForType(type, raw.trim())
     }
-    return StockCodeManager.normalizeSymbolForType(type, trimmed)
-}
 
 /**
  * 类型与代码号段是否矛盾（#7）。
@@ -117,6 +112,10 @@ private fun typeSymbolMismatch(type: AssetType, symbol: String): FieldError? {
         // 否则会落成 type=FUND + sz 前缀的畸形资产，取价走天天基金查无此码
         // （110022/100038/121003 仍判 OTC_FUND，不会被这里拦）
         type == AssetType.FUND && cat == StockCodeManager.CodeCategory.CONVERTIBLE_BOND ->
+            FieldError("代码", "该代码识别为可转债，与「基金」类型不符，请确认类型或代码")
+        // fund_ + 深市转债（123/127/128）：前缀是历史污染，该号段没有真场外基金。
+        // 不拦会落成 FUND + fund_127110，天天基金查无此码，永远取不到价。
+        type == AssetType.FUND && SymbolPolicy.isFundPrefixedDeepConvertibleBond(symbol) ->
             FieldError("代码", "该代码识别为可转债，与「基金」类型不符，请确认类型或代码")
         // 虚拟货币侧刻意放过美股分类：`BTC` / `ETH` 这类纯字母既是合法 ticker 形态，
         // 也是用户常填的加密货币代码。

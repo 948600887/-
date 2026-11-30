@@ -42,6 +42,7 @@ import com.example.stockdiary.di.LocalAppContainer
 import com.example.stockdiary.ui.components.DialogSectionHeader
 import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.utils.StockCodeManager.CodeCategory
+import com.example.stockdiary.utils.SymbolPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
@@ -378,6 +379,19 @@ fun AddAssetDialog(
         // 存款/负债没有行情可查，切到这些类型时直接跳过，别白发一次网络请求
         if (!symbolVisible || symbol.isBlank()) {
             return@LaunchedEffect
+        }
+
+        // fund_ + 深市转债（123/127/128）：前缀是历史污染，先改写成场内形态再识别。
+        // 不改写的话会被前缀判成场外基金，自动选中「基金」后保存出
+        // FUND + fund_127110 这种天天基金查无此码、永远取不到价的坏行。
+        if ((selectedType == AssetType.STOCK || selectedType == AssetType.FUND) &&
+            SymbolPolicy.isFundPrefixedDeepConvertibleBond(symbol)
+        ) {
+            val target = SymbolPolicy.resolve(selectedType, symbol).symbol
+            if (symbol != target) {
+                symbol = target
+                return@LaunchedEffect
+            }
         }
 
         // 防抖：连续输入时 effect 会反复重启（symbol 变化），delay 被打断不查；

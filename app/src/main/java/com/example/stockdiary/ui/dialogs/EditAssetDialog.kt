@@ -29,7 +29,7 @@ import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.ui.components.DialogSectionHeader
 import com.example.stockdiary.ui.components.DialogTypeChip
-import com.example.stockdiary.utils.StockCodeManager
+import com.example.stockdiary.utils.SymbolPolicy
 
 /**
  * 编辑资产弹窗。
@@ -350,21 +350,10 @@ fun EditAssetDialog(
                         saveError = null
                         // asset.copy() 会走 Asset.init 的 require(...)，主线程抛出就是整 App 崩溃
                         val updatedAsset = try {
-                            // 代码必须走归一化，和添加页 / 交割单导入保持同一口径
-                            // （全项目存库形态是 StockCodeManager.normalizeSymbol 的结果，如 600519 → sh600519）。
-                            // 否则改过代码的资产在加仓、导入回放、分红匹配时会全部失配，
-                            // 连「同名同账户持仓合并」也会失效——同一只票同一个账户出现两条持仓。
-                            val normalizedSymbol = when (selectedType) {
-                                AssetType.STOCK, AssetType.FUND ->
-                                    // 编辑页归一：fund_ + 可转债权段切股票时必须改回 sh/sz，
-                                    // 否则保存成功但股票源永远查不到价格。
-                                    normalizeSymbolForEditType(selectedType, symbol)
-                                AssetType.CRYPTO -> symbol.trim()
-                                // 存款 / 各类负债没有代码概念：从股票改过来时必须清掉残留的旧代码。
-                                // 旧逻辑直接 `symbol.trim()`，于是改成存款/信用卡后仍带着 600519
-                                // 这种无意义 symbol（后续同步、去重、展示都会被它干扰）。
-                                else -> ""
-                            }
+                            // 代码与类型归一交给 SymbolPolicy（与添加页 / 仓库写入同一份口径）。
+                            // 编辑页类型是用户点 chip 的显式选择，所以 explicitType = true：
+                            // 只归一代码形态、不按号段改类型（fund_ + 转债切到股票时改回 sh/sz）。
+                            val resolved = SymbolPolicy.resolve(selectedType, symbol, explicitType = true)
                             asset.copy(
                                 // 名称/账户/备注统一 trim，与添加页 AddAssetForm 的构造口径一致：
                                 // 名称尾随空格会让同名资产看起来一样、`.trim()` 后却不等，
@@ -374,8 +363,8 @@ fun EditAssetDialog(
                                 // 保存前拦下纯空格输入（连「三个空格」也算 blank），
                                 // 所以 trim 之后不可能落进库里一个空名称。
                                 name = name.trim(),
-                                type = selectedType,
-                                symbol = normalizedSymbol.takeIf { it.isNotBlank() },
+                                type = resolved.type,
+                                symbol = resolved.symbol.takeIf { it.isNotBlank() },
                                 // 账户/备注必须 trim，与添加页 AddAssetForm:790 的口径完全一致（#13）：
                                 // 账户尾随空格会让 (symbol + account) 精确匹配失效——同一个账户
                                 // 被当成两个，加仓不合并、持仓分组也分家；备注的尾空格虽然只影响

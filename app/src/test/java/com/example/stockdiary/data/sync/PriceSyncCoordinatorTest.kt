@@ -166,9 +166,17 @@ class PriceSyncCoordinatorTest {
     )
 
     @Test
+    fun `CLOSE_REFRESH_COMPENSATION_forceRefresh为true_trigger为收盘后补偿同步`() = verifyDelegation(
+        scenario = SyncScenario.CLOSE_REFRESH_COMPENSATION,
+        expectedForceRefresh = true,
+        expectedTrigger = "收盘后补偿同步"
+    )
+
+    @Test
     fun `deriveForceRefresh_真值表_仅两个场景为false`() {
         assertEquals(false, PriceSyncCoordinator.deriveForceRefresh(SyncScenario.BACKGROUND_PERIODIC))
         assertEquals(false, PriceSyncCoordinator.deriveForceRefresh(SyncScenario.BINANCE_IMPORT_BACKFILL))
+        assertEquals(true, PriceSyncCoordinator.deriveForceRefresh(SyncScenario.CLOSE_REFRESH_COMPENSATION))
         assertEquals(true, PriceSyncCoordinator.deriveForceRefresh(SyncScenario.ASSET_DETAIL_REFRESH))
         assertEquals(true, PriceSyncCoordinator.deriveForceRefresh(SyncScenario.DASHBOARD_FULL_REFRESH))
         assertEquals(true, PriceSyncCoordinator.deriveForceRefresh(SyncScenario.PORTFOLIO_FULL_REFRESH))

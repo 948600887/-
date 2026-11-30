@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.LocalDateTime
 
 /**
  * [shouldSaveSnapshotAfterSync] 纯判定回归。
@@ -133,5 +134,23 @@ class SyncSnapshotPolicyTest {
             snapshotSkipReason(resultWithSkips(3, 27, mapOf("退市" to 1), truncated = true))
         )
         assertEquals(SnapshotSkipReason.NONE, snapshotSkipReason(result(success = 3, failed = 2)))
+    }
+
+    // ---------- 收盘闸门：15:00 前不落当日快照 ----------
+
+    @Test
+    fun `14点59快照闸门关闭_15点整打开`() {
+        assertFalse(isSnapshotGateOpen(LocalDateTime.of(2026, 11, 30, 14, 59)))
+        assertTrue(isSnapshotGateOpen(LocalDateTime.of(2026, 11, 30, 15, 0)))
+        assertTrue(isSnapshotGateOpen(LocalDateTime.of(2026, 11, 30, 21, 30)))
+    }
+
+    @Test
+    fun `午休轮次即便同步成功也不该落点`() {
+        // 闸门判定与同步结果无关：11:40 这轮哪怕「成功 5 只、无失败」，
+        // 也不允许覆盖当日快照（否则午间价伪装成收盘价）。
+        val lunch = LocalDateTime.of(2026, 11, 30, 11, 40)
+        assertFalse(isSnapshotGateOpen(lunch))
+        assertTrue(shouldSaveSnapshotAfterSync(result(success = 5, failed = 0)))
     }
 }

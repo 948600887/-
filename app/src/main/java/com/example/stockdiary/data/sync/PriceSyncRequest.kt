@@ -13,6 +13,14 @@ enum class SyncScenario(val triggerLabel: String) {
     /** 后台 WorkManager 周期同步 */
     BACKGROUND_PERIODIC("后台周期同步"),
 
+    /**
+     * 21:30 后的收盘后补偿同步：强制重抓，同时拿股票收盘价与基金当日净值。
+     *
+     * 与 [BACKGROUND_PERIODIC] 的区别只在 [PriceSyncCoordinator.deriveForceRefresh]：
+     * 补偿必须绕过 TTL 缓存，否则拿到的还是午间/隔夜旧价。
+     */
+    CLOSE_REFRESH_COMPENSATION("收盘后补偿同步"),
+
     /** 币安导入保存时的回填同步 */
     BINANCE_IMPORT_BACKFILL("币安导入保存"),
 

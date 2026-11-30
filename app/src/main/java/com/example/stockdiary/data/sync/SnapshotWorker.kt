@@ -6,17 +6,17 @@ import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.example.stockdiary.utils.AppLogger
-import java.time.LocalDate
-import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 
 /**
- * 每日自动快照。
+ * 每日 15:10 兜底快照。
  *
- * 准入判定见 [shouldCreateAutoSnapshot]：自动**价格**同步默认关闭，用户几天才手动刷
- * 一次时，若无条件建快照，中间每天都是同一批旧价的假数据——月度收益被拉平、波动率
- * 样本被零收益污染。宁可这天没有自动快照（曲线留缺口），也不要假数据。
+ * 只服务「关闭自动价格同步」的用户：他们当天在收盘后手动刷过价，但没有其他链路落点。
+ * 准入见 [shouldCreateCloseFallbackSnapshot]：
+ * - 今天已有 15:00 后的收盘点 → 跳过（不重复覆盖）；
+ * - 最新价格时间不在今天 15:00 后 → 跳过（宁可留缺口，也不把午间价/隔夜价当局势净值）；
+ * - 纯存款等静态资产没有「收盘价」概念，仍按原行为落点。
  *
  * 另外空组合直接跳过：createSnapshot 对空组合同样返回 null，但在这里先拦一道，
  * 免得把「没什么可存」当成失败去 retry（retry 会退避重试，纯属浪费）。
@@ -28,15 +28,18 @@ class SnapshotWorker(
 
     override suspend fun doWork(): Result {
         return try {
-            val today = LocalDate.now().format(DateFormats.ISO_DATE_FORMATTER)
+            val now = nowShanghai()
+            val todayDate = now.toLocalDate()
+            val today = todayDate.format(DateFormats.ISO_DATE_FORMATTER)
 
             val repository = AssetRepository.getInstance(applicationContext)
             val latestSnapshot = repository.getLatestSnapshot()
 
-            if (latestSnapshot?.date == today) {
-                AppLogger.i("今天已经有快照，跳过", "SnapshotWorker")
-                return Result.success()
-            }
+            // 「今天已有收盘点」而不是「今天已有任意快照」：旧版午休价落下的点
+            // （timestamp 早于 15:00）必须允许被今天收盘后的值覆盖。
+            val closeSnapshotExistsToday = latestSnapshot != null &&
+                latestSnapshot.date == today &&
+                latestSnapshot.timestamp >= closeTimeMillis(todayDate)
 
             val assets = repository.getAllAssets().first()
             // 与 createSnapshot 的判空口径完全一致：Asset.isDebt = 负债类型 或 负余额借币。
@@ -46,17 +49,21 @@ class SnapshotWorker(
                 AppLogger.i("没有任何非债务持仓，跳过自动快照（不建 0 值快照）", "SnapshotWorker")
                 return Result.success()
             }
-            if (!shouldCreateAutoSnapshot(assets, System.currentTimeMillis())) {
-                AppLogger.i("多数标的价格不新鲜（未开自动同步且近日无手动刷新），跳过自动快照", "SnapshotWorker")
+            if (!shouldCreateCloseFallbackSnapshot(assets, closeSnapshotExistsToday, now)) {
+                AppLogger.i(
+                    "没有今天 15:00 后的价格或今天已有收盘点，跳过 15:10 兜底快照" +
+                        "（避免把午间价/隔夜价固化成当日净值）",
+                    "SnapshotWorker"
+                )
                 return Result.success()
             }
 
             val snapshot = repository.createSnapshot(today)
             if (snapshot != null) {
-                AppLogger.i("自动快照成功: ${snapshot.date}, 净资产: ¥${snapshot.netAssets}", "SnapshotWorker")
+                AppLogger.i("收盘后兜底快照成功: ${snapshot.date}, 净资产: ¥${snapshot.netAssets}", "SnapshotWorker")
                 Result.success()
             } else {
-                AppLogger.w("自动快照失败", "SnapshotWorker")
+                AppLogger.w("兜底快照失败", "SnapshotWorker")
                 Result.retry()
             }
         } catch (e: CancellationException) {

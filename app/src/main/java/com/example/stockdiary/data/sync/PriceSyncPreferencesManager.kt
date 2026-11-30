@@ -69,6 +69,47 @@ class PriceSyncPreferencesManager(context: Context) {
         prefs.edit().putLong(KEY_LAST_ERROR_TIME, timeMillis).apply()
     }
 
+    /**
+     * 「今天收盘后补偿刷新成功」的时间戳（一个 long，默认 0）。
+     *
+     * [com.example.stockdiary.data.sync.PriceSyncWorker] 每轮只读它判断今天是否已补偿：
+     * 零网络、零额外任务，比单独排一个 21:30 Worker 更抗后台压制。
+     */
+    fun getLastCloseRefreshTimeMillis(): Long = prefs.getLong(KEY_LAST_CLOSE_REFRESH_TIME, 0L)
+
+    fun setLastCloseRefreshTimeMillis(timeMillis: Long) {
+        prefs.edit().putLong(KEY_LAST_CLOSE_REFRESH_TIME, timeMillis).apply()
+    }
+
+    /** 补偿轮「今晚已尝试」的日期（yyyy-MM-dd，北京时间）；跨天自动归零计数 */
+    fun getCloseRefreshAttemptDate(): String? = prefs.getString(KEY_CLOSE_REFRESH_ATTEMPT_DATE, null)
+
+    /** 补偿轮今晚已尝试次数（与 [getCloseRefreshAttemptDate] 配套使用） */
+    fun getCloseRefreshAttemptCount(): Int = prefs.getInt(KEY_CLOSE_REFRESH_ATTEMPT_COUNT, 0)
+
+    /**
+     * 记录一次补偿尝试。
+     *
+     * 日期变化时从 1 重新计数；同一晚累计，供
+     * [com.example.stockdiary.data.sync.shouldAttemptCloseRefresh] 判断是否已达重试上限。
+     */
+    fun recordCloseRefreshAttempt(date: String) {
+        val sameDay = prefs.getString(KEY_CLOSE_REFRESH_ATTEMPT_DATE, null) == date
+        val next = if (sameDay) getCloseRefreshAttemptCount() + 1 else 1
+        prefs.edit()
+            .putString(KEY_CLOSE_REFRESH_ATTEMPT_DATE, date)
+            .putInt(KEY_CLOSE_REFRESH_ATTEMPT_COUNT, next)
+            .apply()
+    }
+
+    /** 补偿成功后清空重试计数（保留成功时间戳） */
+    fun clearCloseRefreshAttempts() {
+        prefs.edit()
+            .remove(KEY_CLOSE_REFRESH_ATTEMPT_DATE)
+            .remove(KEY_CLOSE_REFRESH_ATTEMPT_COUNT)
+            .apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "price_sync_prefs"
         private const val KEY_ENABLED = "auto_price_sync_enabled"
@@ -79,6 +120,9 @@ class PriceSyncPreferencesManager(context: Context) {
         private const val KEY_LAST_ERROR_TYPE = "last_sync_error_type"
         private const val KEY_LAST_ERROR_TIME = "last_sync_error_time"
         private const val KEY_LAST_SUCCESS_NOTIFY_TIME = "last_success_notify_time"
+        private const val KEY_LAST_CLOSE_REFRESH_TIME = "last_close_refresh_time"
+        private const val KEY_CLOSE_REFRESH_ATTEMPT_DATE = "close_refresh_attempt_date"
+        private const val KEY_CLOSE_REFRESH_ATTEMPT_COUNT = "close_refresh_attempt_count"
 
         @Volatile
         private var instance: PriceSyncPreferencesManager? = null

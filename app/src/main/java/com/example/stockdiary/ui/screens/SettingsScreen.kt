@@ -362,7 +362,7 @@ fun SettingsScreen(
                         subtitle = if (stockIntradaySyncEnabled)
                             "盘中每 ${SyncStrategy.TRADING_INTERVAL_MINUTES} 分钟也刷新"
                         else
-                            "仅收盘后刷新，盘中不刷（更省）",
+                            "每晚 21:30 后自动刷新一次并写入当日快照（含当日基金净值），盘中不刷（更省）",
                         isSwitch = true,
                         switchChecked = stockIntradaySyncEnabled,
                         onSwitchCheckedChange = { enabled ->

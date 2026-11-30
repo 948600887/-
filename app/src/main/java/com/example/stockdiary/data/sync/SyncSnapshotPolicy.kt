@@ -5,6 +5,9 @@ import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.CancellationException
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 /**
@@ -17,6 +20,19 @@ import java.time.format.DateTimeFormatter
 
 /** 与 [PriceSyncWorker] 同一日期格式（yyyy-MM-dd），别自创 */
 private val SNAPSHOT_DATE_FORMATTER: DateTimeFormatter = DateFormats.ISO_DATE_FORMATTER
+
+/**
+ * 当日快照闸门：北京时间 15:00 之前不落点。
+ *
+ * 为什么：午休（11:30–13:00）那轮同步拿到的是上午的午间价，若照旧覆盖当日快照，
+ * 历史曲线一整天都停在这个假点上。闸门之后：
+ * - 15:00–21:30：允许落一个临时点（收盘后至少比午间价准）；
+ * - 21:30 补偿轮：用真正的收盘价 + 当日基金净值再覆盖它。
+ *
+ * 纯函数，[now] 由调用方注入，JVM 单测可直接钉住 14:59 / 15:00 边界。
+ */
+internal fun isSnapshotGateOpen(now: LocalDateTime = nowShanghai()): Boolean =
+    !now.toLocalTime().isBefore(LocalTime.of(15, 0))
 
 /**
  * 纯判定：这次同步成功后该不该覆盖当日快照。
@@ -84,6 +100,13 @@ suspend fun saveTodaySnapshotIfEligible(
     result: SyncResult,
     tag: String
 ) {
+    // 收盘闸门：15:00 前不落点，挡住午休价伪装成当日净值。补偿轮在 21:30 后，
+    // 天然满足；15:00–21:30 之间允许落临时点，供历史页/日历当天有数据可看。
+    val now = nowShanghai()
+    if (!isSnapshotGateOpen(now)) {
+        AppLogger.i("未到 15:00（北京时间），本轮不写当日快照（避免午间价伪装收盘价）", tag)
+        return
+    }
     val skipReason = snapshotSkipReason(result)
     if (skipReason != SnapshotSkipReason.NONE) {
         // 失败率过半（或全失败）是唯一「本该有快照却没有」的静默分支：补一条 WARN，
@@ -100,7 +123,7 @@ suspend fun saveTodaySnapshotIfEligible(
         return
     }
     try {
-        val today = LocalDate.now().format(SNAPSHOT_DATE_FORMATTER)
+        val today = now.toLocalDate().format(SNAPSHOT_DATE_FORMATTER)
         val snapshot = repository.replaceSnapshotForDate(today)
         if (snapshot != null) {
             AppLogger.i("全量刷新后已刷新当日快照: ${snapshot.date}, 净资产: ¥${snapshot.netAssets}", tag)

@@ -49,23 +49,25 @@ object SnapshotScheduler {
     }
 
     private fun calculateInitialDelay(): Long {
-        val now = System.currentTimeMillis()
+        // 统一北京时间：设备时区变化（出国）不能让 15:10 兜底快照错拍。
+        val now = java.time.LocalDateTime.now(SHANGHAI_ZONE)
+        val nowMillis = now.atZone(SHANGHAI_ZONE).toInstant().toEpochMilli()
         val targetHour = 15
         val targetMinute = 10
 
-        val todayTarget = java.time.LocalDateTime.now()
+        val todayTarget = now
             .withHour(targetHour)
             .withMinute(targetMinute)
             .withSecond(0)
             .withNano(0)
-            .atZone(java.time.ZoneId.systemDefault())
+            .atZone(SHANGHAI_ZONE)
             .toInstant()
             .toEpochMilli()
 
-        return if (now < todayTarget) {
-            todayTarget - now
+        return if (nowMillis < todayTarget) {
+            todayTarget - nowMillis
         } else {
-            todayTarget + 24 * 60 * 60 * 1000 - now
+            todayTarget + 24 * 60 * 60 * 1000 - nowMillis
         }
     }
 }

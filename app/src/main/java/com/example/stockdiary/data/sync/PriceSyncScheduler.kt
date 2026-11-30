@@ -76,4 +76,43 @@ object PriceSyncScheduler {
         WorkManager.getInstance(context).cancelUniqueWork(PriceSyncWorker.WORK_NAME)
         AppLogger.i("自动价格同步已取消", "PriceSyncScheduler")
     }
+
+    /**
+     * 收盘后补偿失败时的短间隔重试调度。
+     *
+     * 普通周期在非交易时段是 4 小时，21:31 失败后下一轮会拖到凌晨，重试上限就形同虚设。
+     * 这里改排 15 分钟周期、15 分钟后首跑，让同一晚还能再补 1~2 次（上限见
+     * [MAX_CLOSE_REFRESH_RETRIES]）；补偿成功或放弃后，Worker 会调用
+     * [scheduleSmartSync] 把间隔恢复成 15 分钟/4 小时自适应。
+     */
+    fun scheduleCloseRefreshRetry(context: Context) {
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .setRequiresCharging(false)
+            .setRequiresBatteryNotLow(true)
+            .build()
+
+        val jitter = Random.nextLong(0, MIN_BACKOFF_MILLIS / 2)
+        val backoffDelay = (MIN_BACKOFF_MILLIS + jitter).coerceAtMost(MAX_BACKOFF_MILLIS)
+        val intervalMinutes = SyncStrategy.MIN_SYNC_INTERVAL_MINUTES.toLong()
+
+        val request = PeriodicWorkRequestBuilder<PriceSyncWorker>(intervalMinutes, TimeUnit.MINUTES)
+            .setConstraints(constraints)
+            .setInitialDelay(intervalMinutes, TimeUnit.MINUTES)
+            .setBackoffCriteria(
+                BackoffPolicy.EXPONENTIAL,
+                backoffDelay,
+                TimeUnit.MILLISECONDS
+            )
+            .addTag(PriceSyncWorker.WORK_NAME)
+            .build()
+
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+            PriceSyncWorker.WORK_NAME,
+            ExistingPeriodicWorkPolicy.UPDATE,
+            request
+        )
+
+        AppLogger.i("收盘后补偿未完成，${intervalMinutes} 分钟后重试（同一晚最多重试 $MAX_CLOSE_REFRESH_RETRIES 次）", "PriceSyncScheduler")
+    }
 }

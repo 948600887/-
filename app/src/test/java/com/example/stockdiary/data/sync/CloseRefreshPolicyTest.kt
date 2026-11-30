@@ -1,0 +1,155 @@
+package com.example.stockdiary.data.sync
+
+import com.example.stockdiary.database.Asset
+import com.example.stockdiary.database.AssetType
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneId
+
+/**
+ * 收盘后刷新 / 15:10 兜底快照的纯策略单测。
+ *
+ * 钉死三类边界：
+ * 1. 补偿只在 21:30 后触发，且同一晚首次 + 2 次重试（共 3 轮）后必须放弃；
+ * 2. 「价格时间晚于当日 15:00」才允许 15:10 兜底落点，午间价/隔夜价一律不建；
+ * 3. 时间戳统一按 Asia/Shanghai 解释，设备时区不影响判定。
+ */
+class CloseRefreshPolicyTest {
+
+    private val zone = ZoneId.of("Asia/Shanghai")
+
+    private fun at(date: String, hour: Int, minute: Int): LocalDateTime =
+        LocalDate.parse(date).atTime(hour, minute)
+
+    private fun millisAt(date: String, hour: Int, minute: Int): Long =
+        at(date, hour, minute).atZone(zone).toInstant().toEpochMilli()
+
+    private fun asset(
+        type: AssetType = AssetType.STOCK,
+        lastSyncTime: Long = 0L,
+        balance: Double = 100.0
+    ) = Asset(
+        name = "标的-${type.name}",
+        type = type,
+        symbol = "sh600519",
+        account = "默认",
+        balance = balance,
+        lastSyncTime = lastSyncTime
+    )
+
+    // ---------- 15:00 收盘边界 ----------
+
+    @Test
+    fun `14点59不算收盘_15点整算收盘`() {
+        assertFalse(isAfterMarketClose(at("2026-11-30", 14, 59)))
+        assertTrue(isAfterMarketClose(at("2026-11-30", 15, 0)))
+        assertTrue(isAfterMarketClose(at("2026-11-30", 21, 30)))
+    }
+
+    // ---------- 21:30 补偿触发 ----------
+
+    @Test
+    fun `21点29不补偿_21点30补偿`() {
+        assertFalse(shouldAttemptCloseRefresh(at("2026-11-30", 21, 29), 0L, 0))
+        assertTrue(shouldAttemptCloseRefresh(at("2026-11-30", 21, 30), 0L, 0))
+    }
+
+    @Test
+    fun `今晚已成功补偿过则不再重复`() {
+        val success = millisAt("2026-11-30", 21, 40)
+        assertFalse(shouldAttemptCloseRefresh(at("2026-11-30", 22, 30), success, 0))
+    }
+
+    @Test
+    fun `昨天的成功标记不影响今晚补偿`() {
+        val success = millisAt("2026-11-29", 21, 40)
+        assertTrue(shouldAttemptCloseRefresh(at("2026-11-30", 21, 40), success, 0))
+    }
+
+    @Test
+    fun `今晚最多首次加两次重试_第三次后放弃`() {
+        val now = at("2026-11-30", 22, 0)
+        assertTrue("第 1 轮（首次）", shouldAttemptCloseRefresh(now, 0L, 0))
+        assertTrue("第 2 轮（重试 1）", shouldAttemptCloseRefresh(now, 0L, 1))
+        assertTrue("第 3 轮（重试 2）", shouldAttemptCloseRefresh(now, 0L, 2))
+        assertFalse("第 4 轮应放弃", shouldAttemptCloseRefresh(now, 0L, 3))
+    }
+
+    // ---------- 价格时间是否在收盘后 ----------
+
+    @Test
+    fun `今天15点后同步过价格算收盘价`() {
+        val assets = listOf(asset(lastSyncTime = millisAt("2026-11-30", 15, 1)))
+        assertTrue(hasPriceAfterMarketClose(assets, at("2026-11-30", 21, 30)))
+    }
+
+    @Test
+    fun `今天14点59或昨天收盘后同步都不算今日收盘价`() {
+        val todayLunch = listOf(asset(lastSyncTime = millisAt("2026-11-30", 14, 59)))
+        assertFalse(hasPriceAfterMarketClose(todayLunch, at("2026-11-30", 21, 30)))
+        val yesterday = listOf(asset(lastSyncTime = millisAt("2026-11-29", 15, 30)))
+        assertFalse(hasPriceAfterMarketClose(yesterday, at("2026-11-30", 21, 30)))
+    }
+
+    @Test
+    fun `纯存款没有价格时间_不算收盘价`() {
+        val assets = listOf(asset(AssetType.BANK_DEPOSIT, lastSyncTime = 0L))
+        assertFalse(hasPriceAfterMarketClose(assets, at("2026-11-30", 21, 30)))
+    }
+
+    // ---------- 15:10 兜底快照准入 ----------
+
+    @Test
+    fun `今天已有收盘点不重复建`() {
+        val assets = listOf(asset(lastSyncTime = millisAt("2026-11-30", 15, 5)))
+        assertFalse(
+            shouldCreateCloseFallbackSnapshot(
+                assets,
+                closeSnapshotExistsToday = true,
+                now = at("2026-11-30", 15, 10)
+            )
+        )
+    }
+
+    @Test
+    fun `今天15点后刷过价且无收盘点_建兜底快照`() {
+        val assets = listOf(asset(lastSyncTime = millisAt("2026-11-30", 15, 5)))
+        assertTrue(
+            shouldCreateCloseFallbackSnapshot(
+                assets,
+                closeSnapshotExistsToday = false,
+                now = at("2026-11-30", 15, 10)
+            )
+        )
+    }
+
+    @Test
+    fun `只有午间价或隔夜价_不建兜底快照`() {
+        val lunch = listOf(asset(lastSyncTime = millisAt("2026-11-30", 12, 0)))
+        assertFalse(
+            shouldCreateCloseFallbackSnapshot(lunch, false, at("2026-11-30", 15, 10))
+        )
+        val overnight = listOf(asset(lastSyncTime = millisAt("2026-11-29", 15, 30)))
+        assertFalse(
+            shouldCreateCloseFallbackSnapshot(overnight, false, at("2026-11-30", 15, 10))
+        )
+    }
+
+    @Test
+    fun `纯存款组合仍可建兜底快照`() {
+        val deposits = listOf(
+            asset(AssetType.BANK_DEPOSIT),
+            asset(AssetType.BANK_DEPOSIT)
+        )
+        assertTrue(shouldCreateCloseFallbackSnapshot(deposits, false, at("2026-11-30", 15, 10)))
+    }
+
+    @Test
+    fun `只有负余额借币不建兜底快照`() {
+        val debtOnly = listOf(asset(AssetType.CRYPTO, lastSyncTime = 0L, balance = -0.5))
+        assertFalse(shouldCreateCloseFallbackSnapshot(debtOnly, false, at("2026-11-30", 15, 10)))
+    }
+}

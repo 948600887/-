@@ -61,9 +61,26 @@ class PriceSyncWorker(
 
         return try {
             val repository = AssetRepository.getInstance(applicationContext)
+            // 收盘后补偿检测：只读一个本地时间戳，零网络、零额外任务。
+            // 21:30 后（股票已收盘、场外基金当日净值已公布）若今天还没成功补偿过，
+            // 本轮强制重抓一次并覆盖当日快照，作为「一天一次且必须是收盘后那次」的落点。
+            val now = nowShanghai()
+            val todayKey = now.toLocalDate().toString()
+            val attemptsToday = if (prefs.getCloseRefreshAttemptDate() == todayKey) {
+                prefs.getCloseRefreshAttemptCount()
+            } else {
+                0
+            }
+            val isCloseRefresh = shouldAttemptCloseRefresh(
+                now = now,
+                lastSuccessMillis = prefs.getLastCloseRefreshTimeMillis(),
+                attemptsToday = attemptsToday
+            )
             // 按用户偏好 + 交易时段分频：盘中默认不刷股票/基金、加密默认不自动刷（见 SyncStrategy.shouldAutoSyncType）。
             // 手动刷新不受此约束——用户显式点刷新，照旧全类型强制刷。
-            val inTradingHours = SyncStrategy.isInTradingHours()
+            // 补偿轮发生在非交易时段，STOCK/FUND 自然全部纳入；加密仍尊重用户的
+            // 「自动同步虚拟货币」开关（收盘补偿不该替用户打开他明确关掉的加密同步）。
+            val inTradingHours = SyncStrategy.isInTradingHours(now)
             val stockIntradaySync = prefs.isStockIntradaySyncEnabled()
             val cryptoAutoSync = prefs.isCryptoAutoSyncEnabled()
             val allAssets = repository.getAllAssets().first()
@@ -86,6 +103,12 @@ class PriceSyncWorker(
                         "（交易时段=$inTradingHours, 盘中同步股票=$stockIntradaySync, 自动同步加密=$cryptoAutoSync）",
                     "PriceSyncWorker"
                 )
+                // 没有可刷的行情资产时，收盘补偿也没有任何东西可抓：直接记为今晚已完成，
+                // 免得每个周期轮次都重复判定（零网络，但日志噪声没必要）。
+                if (isCloseRefresh) {
+                    prefs.setLastCloseRefreshTimeMillis(System.currentTimeMillis())
+                    prefs.clearCloseRefreshAttempts()
+                }
                 // 分红到账提醒是独立提醒，不该被「盘中不刷股票」这类价格同步开关连坐：
                 // 交易日白天到账的分红，原先要等到收盘后才通知。用同一份全量资产再判一次。
                 notifyTodayDividends(applicationContext, allAssets)
@@ -93,19 +116,29 @@ class PriceSyncWorker(
                 return Result.success()
             }
 
-            AppLogger.i("开始自动价格同步，资产数: ${assets.size}", "PriceSyncWorker")
+            AppLogger.i(
+                if (isCloseRefresh) "开始收盘后补偿同步，资产数: ${assets.size}" else "开始自动价格同步，资产数: ${assets.size}",
+                "PriceSyncWorker"
+            )
 
-            // 统一入口：BACKGROUND_PERIODIC 由 PriceSyncCoordinator 推导出 forceRefresh=false
-            // （分红走「24h TTL + 空结果 7 天」分层，股票仍按自身 TTL 自然刷新，不强制重抓）。
+            // 统一入口：补偿轮用独立场景推导 forceRefresh=true（绕开 TTL，拿真正的收盘价）；
+            // 普通后台轮仍为 forceRefresh=false（分红走「24h TTL + 空结果 7 天」分层，
+            // 股票按自身 TTL 自然刷新，不强制重抓）。
             val result = PriceSyncCoordinator.sync(
                 context = applicationContext,
                 repository = repository,
                 request = PriceSyncRequest(
-                    scenario = SyncScenario.BACKGROUND_PERIODIC,
+                    scenario = if (isCloseRefresh) {
+                        SyncScenario.CLOSE_REFRESH_COMPENSATION
+                    } else {
+                        SyncScenario.BACKGROUND_PERIODIC
+                    },
                     assets = assets,
                     onProgress = { },
                     startTime = startTime,
-                    timeLimitMs = WORKER_TIME_LIMIT_MS
+                    // 补偿轮要给 95 只场外基金（约 1 只/秒）留足预算，不能沿用
+                    // 手动刷新的 70 秒口径；仍在 WorkManager 约 10 分钟上限之内。
+                    timeLimitMs = if (isCloseRefresh) CLOSE_REFRESH_TIME_LIMIT_MS else WORKER_TIME_LIMIT_MS
                 )
             )
 
@@ -165,8 +198,38 @@ class PriceSyncWorker(
             if (plan.notifyTodayDividends) notifyTodayDividends(applicationContext, allAssets)
             // 跑完一轮后按「此时是否交易时段」重排下一次间隔（15分钟 ↔ 4小时自适应），
             // 否则间隔永远是上次 App 启动那一刻算出的值，智能间隔形同虚设。
-            // 失败轮次由 handleFailure 内部自行续期，这里不重复排。
-            if (plan.reschedule) rescheduleIfEnabled()
+            // 补偿轮单独收尾：成功才写「今晚已完成」标记；失败/截断按上限短间隔重试。
+            if (isCloseRefresh) {
+                val succeeded = plan.outcome == PriceSyncRoundOutcome.EFFECTIVE_UPDATE &&
+                    !result.truncatedByTimeLimit
+                if (succeeded) {
+                    prefs.setLastCloseRefreshTimeMillis(System.currentTimeMillis())
+                    prefs.clearCloseRefreshAttempts()
+                    AppLogger.i("收盘后补偿同步完成，已按规则刷新当日快照并记录今晚标记", "PriceSyncWorker")
+                    rescheduleIfEnabled()
+                } else {
+                    prefs.recordCloseRefreshAttempt(todayKey)
+                    val attempts = if (prefs.getCloseRefreshAttemptDate() == todayKey) {
+                        prefs.getCloseRefreshAttemptCount()
+                    } else {
+                        1
+                    }
+                    if (attempts > MAX_CLOSE_REFRESH_RETRIES) {
+                        // 首次 + 2 次重试都失败：放弃今晚，留 WARN 便于事后定位，
+                        // 绝不再密集压天天基金（源限流时越压越慢）。
+                        AppLogger.w(
+                            "收盘后补偿今晚已尝试 $attempts 次仍未完成（truncated=${result.truncatedByTimeLimit}, " +
+                                "success=${result.successCount}, failed=${result.failedCount}），放弃，明日再试",
+                            "PriceSyncWorker"
+                        )
+                        rescheduleIfEnabled()
+                    } else {
+                        PriceSyncScheduler.scheduleCloseRefreshRetry(applicationContext)
+                    }
+                }
+            } else if (plan.reschedule) {
+                rescheduleIfEnabled()
+            }
 
             return when (plan.outcome) {
                 // 「跳过不算失败」：全跳过照旧 success，绝不改成 Result.failure，
@@ -324,5 +387,14 @@ class PriceSyncWorker(
         private const val SUCCESS_NOTIFY_INTERVAL = 6L * 60 * 60 * 1000
         // WorkManager 后台任务限制约 10 分钟，预留 1 分钟安全余量
         private const val WORKER_TIME_LIMIT_MS = 9 * 60 * 1000L
+
+        /**
+         * 收盘后补偿轮的时间预算。
+         *
+         * 95 只场外基金按约 1 只/秒需要 ~95 秒，旧的 70 秒手动刷新预算不够；
+         * 这里给 6 分钟，既覆盖两倍于 95 只的组合，也仍在 WorkManager 10 分钟上限内。
+         * 万一仍被截断，不写「今晚已完成」标记，由 15 分钟短间隔重试接着补（最多 2 次）。
+         */
+        private const val CLOSE_REFRESH_TIME_LIMIT_MS = 6 * 60 * 1000L
     }
 }

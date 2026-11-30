@@ -39,8 +39,11 @@ class SnapshotWorker(
             }
 
             val assets = repository.getAllAssets().first()
-            if (assets.none { !it.type.isLiability }) {
-                AppLogger.i("没有任何持仓，跳过自动快照（不建 0 值快照）", "SnapshotWorker")
+            // 与 createSnapshot 的判空口径完全一致：Asset.isDebt = 负债类型 或 负余额借币。
+            // 只看 type.isLiability 会把「只有负余额加密」误判成有持仓，随后 createSnapshot
+            // 返回 null，Worker 把它当失败去 Result.retry()，形成无意义的重试循环。
+            if (assets.none { !it.isDebt }) {
+                AppLogger.i("没有任何非债务持仓，跳过自动快照（不建 0 值快照）", "SnapshotWorker")
                 return Result.success()
             }
             if (!shouldCreateAutoSnapshot(assets, System.currentTimeMillis())) {

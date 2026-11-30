@@ -51,6 +51,40 @@ class AutoSnapshotPolicyTest {
     }
 
     @Test
+    fun `只有负余额借币不建自动快照_与createSnapshot判空口径一致`() {
+        // 负余额加密是 Asset.isDebt；Worker/createSnapshot 都把它当债务。
+        // 若这里只看 type.isLiability，会误判为「有持仓」，随后 createSnapshot 返回 null，
+        // Worker 走 Result.retry()，形成无意义的重试循环。
+        val assets = listOf(
+            Asset(
+                name = "BTC 借币",
+                type = AssetType.CRYPTO,
+                symbol = "BTCUSDT",
+                account = "币安",
+                balance = -0.5,
+                lastSyncTime = now
+            )
+        )
+        assertFalse(shouldCreateAutoSnapshot(assets, now))
+    }
+
+    @Test
+    fun `负余额借币有正常持仓陪同时仍按正常持仓判定`() {
+        val assets = listOf(
+            asset(AssetType.STOCK, lastSyncTime = now),
+            Asset(
+                name = "BTC 借币",
+                type = AssetType.CRYPTO,
+                symbol = "BTCUSDT",
+                account = "币安",
+                balance = -0.5,
+                lastSyncTime = now
+            )
+        )
+        assertTrue(shouldCreateAutoSnapshot(assets, now))
+    }
+
+    @Test
     fun `全部新鲜时建自动快照`() {
         val assets = List(5) { asset(lastSyncTime = now - 60_000) }
         assertTrue(shouldCreateAutoSnapshot(assets, now))

@@ -22,7 +22,9 @@ const val AUTO_SNAPSHOT_STALE_THRESHOLD_MS: Long = 24 * 60 * 60_000L
  * 这次自动快照该不该建。
  *
  * 规则：**过半（严格多于一半）有行情资产的 `lastSyncTime` 落在 [staleThresholdMs] 内**。
- * - 没有任何非负债资产 → false（空组合建出来的净资产 0 快照会腐蚀统计，见 dropLeadingEmptySnapshots 的 KDoc）；
+ * - 没有任何非债务资产 → false（空组合建出来的净资产 0 快照会腐蚀统计，见 dropLeadingEmptySnapshots 的 KDoc）；
+ *   这里的「债务」与 `createSnapshot` 同口径（[Asset.isDebt]：负债类型或负余额借币），
+ *   不能只看 `type.isLiability`，否则只有负余额加密时两边判空结果打架。
  * - **只有银行存款等无行情资产 → true**：它们的金额是静态的，不存在“旧价”，
  *   若按 `lastSyncTime` 判会被永远判成陈旧，导致存款较多的组合长期没有自动快照；
  * - 有行情资产从没同步过（lastSyncTime 全 0）→ false，宁可没有自动快照，也不要旧价假数据；
@@ -36,7 +38,7 @@ fun shouldCreateAutoSnapshot(
     now: Long,
     staleThresholdMs: Long = AUTO_SNAPSHOT_STALE_THRESHOLD_MS
 ): Boolean {
-    val holdings = assets.filter { !it.type.isLiability }
+    val holdings = assets.filter { !it.isDebt }
     if (holdings.isEmpty()) return false
     // 只统计真正有行情的类型。存款/其它静态资产没有 lastSyncTime，
     // 把它们放进分母会让“达标线”永远够不到（典型：1 笔存款 + 1 只股票，股票刷新了仍判 false）。

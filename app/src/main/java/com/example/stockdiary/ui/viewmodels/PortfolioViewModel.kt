@@ -10,6 +10,7 @@ import com.example.stockdiary.data.sync.PriceSyncRequest
 import com.example.stockdiary.data.sync.SyncScenario
 import com.example.stockdiary.data.sync.saveTodaySnapshotIfEligible
 import com.example.stockdiary.data.prefs.DashboardPreferences
+import com.example.stockdiary.data.dividend.DividendIncomeLoader
 import com.example.stockdiary.data.dividend.DividendIncomeUseCase
 import com.example.stockdiary.data.dividend.dividendInputFingerprint
 import com.example.stockdiary.data.prefs.SortOrder
@@ -73,6 +74,63 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
     private val repository = container.assetRepository
     private val incomeUseCase = container.dividendIncomeUseCase
     private val dividendRepository = container.dividendRepository
+
+    /** 两段式刷新执行器：控制流与首页共用；本页没有额外的收入写入策略。 */
+    private val refreshRunner by lazy {
+        TwoPhaseRefreshRunner(
+            scope = viewModelScope,
+            context = container.applicationContext,
+            repository = repository,
+            incomeUseCase = incomeUseCase,
+            preferencesManager = container.dashboardPreferencesManager,
+            dividendRepository = dividendRepository,
+            exceptionHandler = refreshExceptionHandler
+        )
+    }
+
+    /** 持仓页的状态映射：执行器只推进流程，字段写在这里。 */
+    private val refreshUi = object : IncomeRefreshUi {
+        override fun setRefreshing(refreshing: Boolean) {
+            _uiState.update { it.copy(isRefreshing = refreshing) }
+        }
+
+        override fun setError(message: String?) {
+            _uiState.update { it.copy(errorMessage = message) }
+        }
+
+        override fun setErrorIfAbsent(message: String?) {
+            _uiState.update { if (it.errorMessage == null) it.copy(errorMessage = message) else it }
+        }
+
+        override fun setSyncProgress(progress: SyncProgress?) {
+            _uiState.update { it.copy(syncProgress = progress) }
+        }
+
+        override fun setPendingSyncResult(result: SyncResult) {
+            _uiState.update { it.copy(pendingSyncResult = result) }
+        }
+
+        override fun setDividendWarning(message: String) {
+            _uiState.update { it.copy(dividendWarning = message) }
+        }
+
+        override suspend fun applyIncome(
+            result: DividendIncomeLoader.IncomeResult,
+            assetsOnly: List<Asset>
+        ) {
+            _uiState.update {
+                it.copy(
+                    estimatedAnnualDividend = result.totalAnnualIncome,
+                    incomeCalculationStatus = null
+                )
+            }
+            AppLogger.i("刷新完成：年度分红 ${result.totalAnnualIncome}", "PortfolioVM")
+        }
+
+        override fun onIncomeFailed(message: String) {
+            _uiState.update { it.copy(errorMessage = "加载分红收入失败：$message") }
+        }
+    }
 
     /**
      * 持仓页状态机：一次「刷新 / 分红加载」会先后推进哪些字段，全在这里。
@@ -341,131 +399,14 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun refresh() {
-        viewModelScope.launch(refreshExceptionHandler) {
-            _uiState.update { it.copy(isRefreshing = true, errorMessage = null) }
-            // 首帧 Room 尚未发射、或确实没有任何资产时 assets 为空：此时价格同步 0 个标的、
-            // 分红计算也会把缓存覆盖成 0（把「暂无资产」当成「年度分红 0」），提示还误导成
-            // 「成功 0」。直接短路，既避免污染分红缓存，也给明确反馈。
-            if (uiState.value.assets.isEmpty()) {
-                // 区分「首帧还没到」和「真的没有资产」：前者提示加载中，后者才是暂无资产
-                val message = if (uiState.value.assetsFrameReady) "暂无资产可同步" else "资产数据加载中，请稍后再试"
-                _uiState.update { it.copy(isRefreshing = false, errorMessage = message) }
-                return@launch
-            }
-            // 两个范围，别混（与资产页 DashboardViewModel 同一套规则）：
-            // - priceAssets 用于同步，只含有行情的类型。原先只含 STOCK+FUND，
-            //   把加密货币漏了——而持仓页是显示加密货币的，于是在本页点刷新，
-            //   币价永远不更新，得跑去资产页刷；
-            // - assetsOnly 用于收入计算，必须含银行存款，否则漏掉利息收入。
-            val priceAssets = uiState.value.assets.filter { it.type.isPriceSynced }
-            val assetsOnly = uiState.value.assets.filter { !it.type.isLiability }
-            // 阶段日志：闪退发生在「运行一段时间后」，只有知道走到哪一步才能定位
-            AppLogger.i(
-                "刷新开始：待同步 ${priceAssets.size} 项，分红预取 ${priceAssets.mapNotNull { it.symbol }.size} 个代码",
-                "PortfolioVM"
-            )
-            // 两个阶段分开收尾，理由见下面两处 finally 的注释
-            var syncResult: SyncResult? = null
-            var syncError: String? = null
-            try {
-                // 统一入口：PORTFOLIO_FULL_REFRESH → 场景推导出 forceRefresh=true。
-                syncResult = PriceSyncCoordinator.sync(
-                    context = container.applicationContext,
-                    repository = repository,
-                    request = PriceSyncRequest(
-                        scenario = SyncScenario.PORTFOLIO_FULL_REFRESH,
-                        assets = priceAssets,
-                        onProgress = { progress -> _uiState.update { it.copy(syncProgress = progress) } }
-                    )
-                )
-                AppLogger.i(
-                    "价格同步完成（成功 ${syncResult.successCount}，失败 ${syncResult.failedCount}），开始计算分红",
-                    "PortfolioVM"
-                )
-                // 全量手动刷新成功 → 覆盖当日快照（补齐手动路径，后台 Worker 早已这么做）：
-                // ① 只挂全量手动刷新——batchSync/导入后同步/详情页单标的刷新都是子集刷新，
-                //    全量快照会混入大量旧价；后台 Worker 有自己的存快照，不重复；
-                // ② 截断不存——saveTodaySnapshotIfEligible 内的门槛挡掉 truncatedByTimeLimit，
-                //    避免把「部分新价 + 部分旧价」固化成当日快照、污染净值曲线；
-                // ③ 放 phase-2（分红计算）前——快照只取决于价格（sync 内已逐标的落库），
-                //    sync 一返回就能存、不必等分红；且避开「phase-2 中途协程被取消时，finally 里的
-                //    suspend 调用立刻抛 CancellationException」的坑；取消若发生在 phase-1，
-                //    上面 catch(CancellationException){复位;throw} 已直接跳出，走不到这里。
-                saveTodaySnapshotIfEligible(repository, syncResult, "PortfolioVM")
-            } catch (e: CancellationException) {
-                // 取消（退后台 onStop / VM 销毁）时 rethrow 会跳过下面第二阶段的 finally，
-                // _isRefreshing 会永远停在 true、后续刷新全被挡死、界面一直转圈——
-                // 这里补一次复位，保证取消路径刷新态也能收起（铁律：取消照旧重抛，不做吞）
-                _uiState.update { it.copy(isRefreshing = false) }
-                throw e
-            } catch (e: Exception) {
-                AppLogger.w("同步失败: ${e.message}", "PortfolioVM")
-                // 静默是最糟的反馈：用户点了刷新，转圈停下，什么也没发生
-                syncError = e.message ?: "未知错误"
-            } finally {
-                // 价格同步这一段结束就把进度清掉：后面的收入计算是另一件事。
-                // 不清的话标题会一直挂着「10 / 10」而转圈还在继续，看着像卡死
-                _uiState.update { it.copy(syncProgress = null) }
-            }
-
-            try {
-                val result = incomeUseCase.load(assetsOnly, forceRefresh = false, tag = "PortfolioVM")
-                _uiState.update {
-                    it.copy(
-                        estimatedAnnualDividend = result.totalAnnualIncome,
-                        incomeCalculationStatus = null
-                    )
-                }
-                AppLogger.i(
-                    "刷新完成：年度分红 ${result.totalAnnualIncome}",
-                    "PortfolioVM"
-                )
-
-                // 手动刷新说明用户想看最新数，抓到就更新缓存
-                // A1 统一收口：与首页、持仓进场共用 [persistAnnualDividendIncome] 唯一写入点。
-                container.dashboardPreferencesManager.persistAnnualDividendIncome(
-                    assetsOnly,
-                    result.recordsBySymbol,
-                    result.totalAnnualIncome
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                AppLogger.e("刷新失败: ${e.message}", e, "PortfolioVM")
-                _uiState.update { it.copy(errorMessage = "加载分红收入失败：${e.message ?: "未知错误"}") }
-            } finally {
-                // 结果反馈统一放到最后：转圈停下与提示出现应当同时发生。
-                // 原先在同步一结束就弹「刷新完成」，那时转圈还在为收入计算而转，
-                // 用户会看到「已完成」的提示和一个仍在转的按钮，自相矛盾
-                _uiState.update { state ->
-                    if (state.errorMessage == null) {
-                        state.copy(errorMessage = when {
-                            syncError != null -> "刷新失败：$syncError"
-                            // 时间预算兜底：超时不是失败，但要让用户知道「这次没跑完」、
-                            // 界面上是保留的上次数据，而不是转圈到天荒地老
-                            syncResult?.truncatedByTimeLimit == true ->
-                                "同步超时，已保留上次数据"
-                            else -> null
-                        })
-                    } else state
-                }
-                // 手动刷新撞过天天基金限流（514/429）→ 提示「部分场外基金分红没抓全」（非阻塞）
-                if (dividendRepository.consumeOtcRateLimitWarning()) {
-                    _uiState.update {
-                        it.copy(dividendWarning = "今日部分场外基金分红因天天基金限流未能抓取完整，可稍后手动重试")
-                    }
-                }
-                _uiState.update { it.copy(isRefreshing = false) }
-                // 刷新成功才写完成结果（syncResult 为 null 表示同步阶段已抛异常，
-                // 已走 errorMessage 反馈，不再弹「完成」以免与失败提示打架）。
-                // 写状态而不是事件流：切走标签页不丢，消费后清掉不重复。
-                syncResult?.let { result ->
-                    _uiState.update { it.copy(pendingSyncResult = result) }
-                }
-            }
-        }
+        refreshRunner.refresh(
+            tag = "PortfolioVM",
+            scenario = SyncScenario.PORTFOLIO_FULL_REFRESH,
+            currentAssets = uiState.value.assets,
+            assetsFrameReady = uiState.value.assetsFrameReady,
+            ui = refreshUi
+        )
     }
-
     suspend fun addAsset(asset: Asset) {
         if ((asset.type == AssetType.STOCK || asset.type == AssetType.FUND) && asset.symbol != null) {
             repository.addOrUpdateStockAsset(

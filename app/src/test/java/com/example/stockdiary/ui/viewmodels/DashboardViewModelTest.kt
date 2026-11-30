@@ -346,6 +346,38 @@ class DashboardViewModelTest {
     }
 
     @Test
+    fun `刷新 phase-2 分红失败时写状态文案_刷新态仍然收起`() = runTest {
+        // 两段式执行器把「同步成功、收入计算失败」的收尾收敛到一处：
+        // - 失败文案进 incomeCalculationStatus（首页语义），不能占 errorMessage；
+        // - finally 必须复位 isRefreshing，否则按钮永远转圈；
+        // - 同步结果仍应作为完成事件交给页面。
+        mockkObject(AssetSyncManager)
+        try {
+            coEvery {
+                AssetSyncManager.syncAllAssets(any(), any(), any(), any(), any(), any(), any(), any(), any())
+            } returns SyncResult(successCount = 1, failedCount = 0, truncatedByTimeLimit = false)
+
+            val vm = buildVm(initialAssets = listOf(stockAsset))
+            coEvery { useCase.load(any(), any(), any(), any()) } throws RuntimeException("分红源挂了")
+
+            val (trackJob, _) = vm.uiState.trackIn(this)
+            try {
+                vm.refresh()
+                val state = vm.uiState.first {
+                    it.incomeCalculationStatus?.startsWith("加载分红收入失败") == true
+                }
+                assertEquals(null, state.errorMessage)
+                assertFalse(state.isRefreshing)
+                assertEquals(1, state.pendingSyncResult?.successCount)
+            } finally {
+                trackJob.cancel()
+            }
+        } finally {
+            unmockkAll()
+        }
+    }
+
+    @Test
     fun `refresh 同步抛异常时只写 errorMessage，不写 pendingSyncResult`() = runTest {
         // 同步阶段抛异常走 errorMessage 反馈，不应再弹「刷新完成」（避免与失败提示打架）
         mockkObject(AssetSyncManager)

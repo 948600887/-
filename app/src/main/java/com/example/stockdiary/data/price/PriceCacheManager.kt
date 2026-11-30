@@ -14,8 +14,13 @@ object PriceCacheManager {
     private const val CACHE_FILE_NAME = "price_cache.json"
 
     private const val TRADING_HOUR_TTL = 5 * 60 * 1000L
-    private const val BEFORE_4PM_TTL = 30 * 60 * 1000L
+    // 开盘前（0–8 点）的 TTL。原名 BEFORE_4PM_TTL 有误导：calculateTTL 里
+    // isTradingHour()（9–15 点）先判走，落到本分支的只剩开盘前的 0–8 点，
+    // 并不是「16 点前」。30 分钟内复用缓存，开盘后交给 5 分钟档。
+    private const val PRE_MARKET_TTL = 30 * 60 * 1000L
+    /** 收盘后（16 点起）：当天缓存视为永久有效，次日由收盘闸刷新一次 */
     private const val AFTER_4PM_TTL = Long.MAX_VALUE
+    /** 周末/节假日：无新行情，缓存永久有效 */
     private const val WEEKEND_TTL = Long.MAX_VALUE
 
     private const val MAX_MEMORY_CACHE_SIZE = 200
@@ -131,6 +136,11 @@ object PriceCacheManager {
         return dayOfWeek != java.time.DayOfWeek.SATURDAY && dayOfWeek != java.time.DayOfWeek.SUNDAY
     }
 
+    /**
+     * 是否「16 点前」。注意在 [calculateTTL] 中本函数排在 [isTradingHour] 之后，
+     * 因此真正落到它分支的只有 0–8 点（开盘前）；9–15 点已被交易时段截走。
+     * 在 [shouldRefreshAt4PM] 中则独立使用其字面语义（16 点前后）。
+     */
     private fun isBefore4PM(): Boolean {
         val hour = java.time.LocalTime.now().hour
         return hour < 16
@@ -145,7 +155,7 @@ object PriceCacheManager {
         return when {
             !isTradingDay() -> WEEKEND_TTL
             isTradingHour() -> TRADING_HOUR_TTL
-            isBefore4PM() -> BEFORE_4PM_TTL
+            isBefore4PM() -> PRE_MARKET_TTL
             else -> AFTER_4PM_TTL
         }
     }

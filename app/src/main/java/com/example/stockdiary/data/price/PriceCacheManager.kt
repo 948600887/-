@@ -7,19 +7,59 @@ import kotlin.jvm.Volatile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
+import java.time.ZoneId
 import kotlinx.coroutines.CancellationException
+
+/** 行情时间口径统一北京时间，不跟随设备时区 */
+private val SHANGHAI_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
+private val MARKET_OPEN_TIME: LocalTime = LocalTime.of(9, 0)
+private val MARKET_CLOSE_TIME: LocalTime = LocalTime.of(15, 0)
+
+/**
+ * 缓存是否因「收盘后锚点」必须作废。
+ *
+ * 旧逻辑只比自然日：14:59 抓的午间价也算「今天已经抓过」，16:00 之后 TTL=MAX
+ * 把它锁死一整天，19 点/21:30 的轮次都复用午间价。新口径：
+ * - 15:00 之前不做收盘锚判定（交给交易时段的 5 分钟 TTL）；
+ * - 15:00 之后，只有**今天 15:00 及以后**抓到的价才算收盘价并锁定；
+ *   更早（含昨天、今天午间）的一律作废，让 16:00 那轮重新抓。
+ *
+ * 周末不判定（没有新行情，缓存本就该复用）。
+ */
+internal fun shouldInvalidateForCloseAnchor(
+    cachedTimestampMillis: Long,
+    now: LocalDateTime
+): Boolean {
+    val day = now.dayOfWeek
+    if (day == java.time.DayOfWeek.SATURDAY || day == java.time.DayOfWeek.SUNDAY) return false
+    if (now.toLocalTime().isBefore(MARKET_CLOSE_TIME)) return false
+    val cached = Instant.ofEpochMilli(cachedTimestampMillis)
+        .atZone(SHANGHAI_ZONE)
+        .toLocalDateTime()
+    val cachedAfterCloseToday = cached.toLocalDate() == now.toLocalDate() &&
+        !cached.toLocalTime().isBefore(MARKET_CLOSE_TIME)
+    return !cachedAfterCloseToday
+}
 
 object PriceCacheManager {
     private const val TAG = "PriceCacheManager"
     private const val CACHE_FILE_NAME = "price_cache.json"
 
     private const val TRADING_HOUR_TTL = 5 * 60 * 1000L
-    // 开盘前（0–8 点）的 TTL。原名 BEFORE_4PM_TTL 有误导：calculateTTL 里
-    // isTradingHour()（9–15 点）先判走，落到本分支的只剩开盘前的 0–8 点，
-    // 并不是「16 点前」。30 分钟内复用缓存，开盘后交给 5 分钟档。
+    // 开盘前（0–8 点）的 TTL。30 分钟内复用缓存，开盘后交给 5 分钟档。
     private const val PRE_MARKET_TTL = 30 * 60 * 1000L
-    /** 收盘后（16 点起）：当天缓存视为永久有效，次日由收盘闸刷新一次 */
-    private const val AFTER_4PM_TTL = Long.MAX_VALUE
+    /**
+     * 收盘后（15:00 起）：当天收盘价锁定到次日。
+     *
+     * 不是「16 点起」：15:00–15:59 也属于收盘后。配合
+     * [shouldInvalidateForCloseAnchor]，15:00 前抓的午间价会在 15:00 后被判定作废，
+     * 只有真正 15:00 后抓到的价才会吃到这个 MAX TTL。
+     */
+    private const val AFTER_CLOSE_TTL = Long.MAX_VALUE
     /** 周末/节假日：无新行情，缓存永久有效 */
     private const val WEEKEND_TTL = Long.MAX_VALUE
 
@@ -132,57 +172,27 @@ object PriceCacheManager {
     }
 
     private fun isTradingDay(): Boolean {
-        val dayOfWeek = java.time.LocalDate.now().dayOfWeek
+        val dayOfWeek = LocalDate.now(SHANGHAI_ZONE).dayOfWeek
         return dayOfWeek != java.time.DayOfWeek.SATURDAY && dayOfWeek != java.time.DayOfWeek.SUNDAY
     }
 
-    /**
-     * 是否「16 点前」。注意在 [calculateTTL] 中本函数排在 [isTradingHour] 之后，
-     * 因此真正落到它分支的只有 0–8 点（开盘前）；9–15 点已被交易时段截走。
-     * 在 [shouldRefreshAt4PM] 中则独立使用其字面语义（16 点前后）。
-     */
-    private fun isBefore4PM(): Boolean {
-        val hour = java.time.LocalTime.now().hour
-        return hour < 16
-    }
-
-    private fun isTradingHour(): Boolean {
-        val hour = java.time.LocalTime.now().hour
-        return hour in 9..15
-    }
-
     private fun calculateTTL(): Long {
+        val time = LocalTime.now(SHANGHAI_ZONE)
         return when {
             !isTradingDay() -> WEEKEND_TTL
-            isTradingHour() -> TRADING_HOUR_TTL
-            isBefore4PM() -> PRE_MARKET_TTL
-            else -> AFTER_4PM_TTL
+            // 15:00 起就是收盘后：当天收盘价锁到次日，不再按 5 分钟过期。
+            !time.isBefore(MARKET_CLOSE_TIME) -> AFTER_CLOSE_TTL
+            // 9:00–14:59：盘中/午休，5 分钟内复用。
+            !time.isBefore(MARKET_OPEN_TIME) -> TRADING_HOUR_TTL
+            else -> PRE_MARKET_TTL
         }
-    }
-
-    fun shouldRefreshAt4PM(code: String): Boolean {
-        val cached = memoryCache.get(code) ?: return true
-
-        val cachedDate = java.time.ZonedDateTime.ofInstant(
-            java.time.Instant.ofEpochMilli(cached.timestamp),
-            java.time.ZoneId.systemDefault()
-        ).toLocalDate()
-        val nowDate = java.time.LocalDate.now()
-
-        val sameDay = cachedDate == nowDate
-
-        if (isTradingDay() && !isBefore4PM()) {
-            return !sameDay
-        }
-
-        return false
     }
 
     fun isCacheValid(code: String): Boolean {
         awaitDiskLoaded()
         val cached = memoryCache.get(code) ?: return false
 
-        if (shouldRefreshAt4PM(code)) {
+        if (shouldInvalidateForCloseAnchor(cached.timestamp, LocalDateTime.now(SHANGHAI_ZONE))) {
             return false
         }
 

@@ -292,7 +292,7 @@ object FundAPI {
                 (now - cachedEntry.timestamp) < CACHE_DURATION_MS &&
                 (!forceRefresh || isTodaysNav(
                     navDate = cachedEntry.value.date,
-                    today = java.time.LocalDate.now().toString()
+                    today = LocalDate.now(NAV_SHANGHAI_ZONE).toString()
                 ))
             ) {
                 AppLogger.d(
@@ -310,10 +310,10 @@ object FundAPI {
             // 过高 → 进程被杀 → 缓存全丢 → 下次刷新全部重下」的死亡螺旋。
             // 库里那行带 navDate（净值公布日），足以判断「这是不是最新一期净值」，
             // 命中就零下载返回，同时回填内存缓存，5 分钟内连库都不用读。
-            val today = LocalDate.now()
+            val today = LocalDate.now(NAV_SHANGHAI_ZONE)
             val todayStr = today.toString()
             val dayOfWeek = today.dayOfWeek
-            val hourOfDay = LocalTime.now().hour
+            val hourOfDay = LocalTime.now(NAV_SHANGHAI_ZONE).hour
             val persisted = readPersistentNav(fundCode)?.takeIf { isUsableNavRow(it) }
 
             if (persisted != null &&
@@ -928,6 +928,9 @@ internal fun isTodaysNav(navDate: String?, today: String): Boolean {
 /** 周末复用窗口：净值在周末不可能变新，往回多少天内都认。 */
 private const val WEEKEND_REUSE_MAX_AGE_DAYS = 4L
 
+/** 净值相关的时间判定统一北京时间，不跟随设备时区。 */
+private val NAV_SHANGHAI_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
+
 /** 同一自然日内的下载节流窗口（毫秒）。 */
 private const val NAV_THROTTLE_WINDOW_MS = 30 * 60 * 1000L
 
@@ -975,8 +978,12 @@ internal fun shouldReusePersistentNav(
     val navDay = parseNavDateOrNull(navDate) ?: return false
     val todayDay = parseNavDateOrNull(today) ?: return false
 
-    // T1：同日即复用，周末也一样（周末分支本就会命中，放前面语义更直白）
-    if (navDay == todayDay) return true
+    // T1：同日即复用，但必须过了净值公布时点（20:00）。
+    //
+    // 20:00 前抓到的「今日净值」不锁定：极少数基金源会提前放出当日值，
+    // 若 10:00 就把它当最终值复用，21:30 补偿轮反而拿不到收盘后正式公布的那份。
+    // 过了 20:00 才把同日净值锁死，后续轮次零下载。
+    if (navDay == todayDay) return hourOfDay >= NAV_PUBLISH_HOUR
     // 未来日期：解析出来的脏数据，不认
     if (navDay.isAfter(todayDay)) return false
 
@@ -1169,7 +1176,7 @@ internal fun shouldThrottleNavDownload(
  */
 private fun dayOfEpochMillis(epochMillis: Long): String? {
     return try {
-        Instant.ofEpochMilli(epochMillis).atZone(ZoneId.systemDefault()).toLocalDate().toString()
+        Instant.ofEpochMilli(epochMillis).atZone(NAV_SHANGHAI_ZONE).toLocalDate().toString()
     } catch (e: Exception) {
         null
     }

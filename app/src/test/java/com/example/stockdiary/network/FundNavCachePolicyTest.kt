@@ -130,6 +130,15 @@ class FundNavCachePolicyTest {
         )
     }
 
+    @Test
+    fun `T1_同日净值但未到20点_不锁定_过20点才复用`() {
+        // 20:00 前抓到的「今日净值」不视为最终值：21:30 补偿轮还要重新确认。
+        assertFalse(shouldReusePersistentNav("2026-10-14", "2026-10-14", wednesday, 10))
+        assertFalse(shouldReusePersistentNav("2026-10-14", "2026-10-14", wednesday, 19))
+        assertTrue(shouldReusePersistentNav("2026-10-14", "2026-10-14", wednesday, 20))
+        assertTrue(shouldReusePersistentNav("2026-10-14", "2026-10-14", wednesday, 21))
+    }
+
     // ==================== T2：周末复用窗口 ====================
 
     @Test

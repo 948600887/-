@@ -68,15 +68,5 @@ data class LdSymbolRepairPlan(
     val skipped: List<Long>
 )
 
-/**
- * [AssetRepository.repairLdDirtySymbols] 的产出摘要，便于日志与测试断言。
- *
- * @param updated  实际改了 symbol 的条数
- * @param skipped  因碰撞被跳过的条数
- * @param alreadyDone 本次是否因 SharedPreferences 守卫而直接跳过（true 表示以前已修过）
- */
-data class LdRepairSummary(
-    val updated: Int,
-    val skipped: Int,
-    val alreadyDone: Boolean
-)
+// 摘要类型已统一为 RepairSummary（见 SymbolRepairRunner.kt），
+// 旧名 LdRepairSummary 由 typealias 保留，调用点无需改动。

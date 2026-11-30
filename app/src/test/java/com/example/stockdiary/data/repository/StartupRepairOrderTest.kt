@@ -91,31 +91,51 @@ class StartupRepairOrderTest {
     }
 
     @Test
-    fun 四个有skipped的repair空分支都走警告口径() {
-        // 静态钉死接线：纯函数写对了但空分支忘了调，等于没修
+    fun 四个有skipped的repair都接入统一警告口径() {
+        // 脚手架抽到 SymbolRepairRunner 后，「skipped 非空必须打 WARN」只写一处；
+        // 这里钉死这处接线，以及四个会产生 skipped 的修复确实把正确的 label 传了进去。
+        val runner = File("src/main/java/com/example/stockdiary/data/repository/SymbolRepairRunner.kt").readText()
+        assertTrue(
+            "脚手架未调用 repairSkippedLogMessage",
+            runner.contains("repairSkippedLogMessage(spec.label, plan.skipped)")
+        )
         val source = File("src/main/java/com/example/stockdiary/data/repository/AssetRepository.kt").readText()
-        val labels = listOf("LD 脏符号修复", "场外基金 symbol 形态修复", "可转债 symbol 形态修复", "老三板 symbol 形态修复")
-        labels.forEach { label ->
-            assertTrue("$label 空分支未调用 repairSkippedLogMessage",
-                source.contains("repairSkippedLogMessage(\"$label\", plan.skipped)"))
-        }
+        listOf("LD 脏符号修复", "场外基金 symbol 形态修复", "可转债 symbol 形态修复", "老三板 symbol 形态修复")
+            .forEach { label ->
+                assertTrue("$label 未接入统一脚手架", source.contains("label = \"$label\""))
+            }
     }
 
     @Test
-    fun 未收敛的空分支走累计重试_不再无条件置守卫() {
+    fun 七个修复都走统一脚手架_未收敛时累计重试() {
         // 空 plan / 仍有 skipped 时保留重试，累计 3 次才置守卫并 WARN；
         // 恢复备份时 resetRepairGuards 要连尝试计数一起清。
+        val runner = File("src/main/java/com/example/stockdiary/data/repository/SymbolRepairRunner.kt").readText()
+        assertTrue("缺少重试上限常量", runner.contains("REPAIR_MAX_ATTEMPTS = 3"))
+        assertTrue("缺少统一的重试记账", runner.contains("recordRepairAttempt("))
+        assertTrue("达到上限后才置守卫", runner.contains("putBoolean(doneKey, true)"))
+
         val source = File("src/main/java/com/example/stockdiary/data/repository/AssetRepository.kt").readText()
-        assertTrue("缺少重试上限常量", source.contains("REPAIR_MAX_ATTEMPTS = 3"))
-        assertTrue("缺少统一的重试记账", source.contains("recordRepairAttempt("))
-        assertTrue("达到上限后才置守卫", source.contains("putBoolean(doneKey, true)"))
         assertTrue("恢复备份要清尝试计数", source.contains("clearRepairAttemptKeys(editor)"))
         assertFalse(
             "不应再有空分支直接置守卫",
-            Regex("""putBoolean\(KEY_[A-Z_]+""").containsMatchIn(source)
+            Regex("""putBoolean\(KEY_[A-Z_]+""").containsMatchIn(source + runner)
         )
 
-        val lines = File("src/main/java/com/example/stockdiary/data/repository/AssetRepository.kt").readLines()
+        // 七个修复必须全部经由执行器：六个资产类 + 一个快照去重。
+        // 少接一个，该修复就退回各自手写的旧脚手架（漏记账/漏置位没人能发现）。
+        assertEquals(
+            "应有六个资产类修复接入 runAssetRepair",
+            6,
+            Regex("""symbolRepairRunner\.runAssetRepair\(""").findAll(source).count()
+        )
+        assertEquals(
+            "快照去重也必须接入执行器",
+            1,
+            Regex("""symbolRepairRunner\.runSnapshotDedup\(""").findAll(source).count()
+        )
+
+        val lines = File("src/main/java/com/example/stockdiary/data/repository/SymbolRepairRunner.kt").readLines()
         val emptyBranch = Regex("""if \((plan\.updates|duplicateIds)\.isEmpty\(\)\) \{""")
         var checked = 0
         for (i in lines.indices) {
@@ -131,9 +151,8 @@ class StartupRepairOrderTest {
             assertTrue("空分支应走累计重试：${lines[i].trim()}", hasAttempt)
             assertTrue("空分支大括号未闭合", j < lines.size)
         }
-        // CB symbol 修复已不再有「updates 为空」分支（它恒定只登记撞码清单），
-        // 其余六处空分支都必须走累计重试。
-        assertEquals("应有六处空分支", 6, checked)
+        // 资产类修复的 updates 空分支 + 快照去重的 duplicateIds 空分支，各一处。
+        assertEquals("应有两处空分支", 2, checked)
     }
 
     @Test

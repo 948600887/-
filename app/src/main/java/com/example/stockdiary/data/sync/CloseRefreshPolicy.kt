@@ -116,3 +116,49 @@ internal fun shouldCreateColdStartSnapshot(
     now: LocalDateTime
 ): Boolean =
     isSnapshotGateOpen(now) && shouldCreateCloseFallbackSnapshot(assets, closeSnapshotExistsToday, now)
+
+/** 冷启动落点层要不要覆盖今日快照的原因（供日志归因与单测，与准入层共用一套口径） */
+internal enum class TodaySnapshotReplaceReason {
+    /** 覆盖/补建今日一条（昨日点只补今天，绝不逐日回填） */
+    REPLACE,
+    /** 今日快照是手动修正点：覆盖会清掉修正，必须保留 */
+    KEEP_MANUAL_ADJUSTMENT,
+    /** 今日已有 15:00 后的收盘点：不重复覆盖 */
+    KEEP_CLOSE_SNAPSHOT,
+    /** 最新快照日期在未来：不猜、不覆盖 */
+    KEEP_FUTURE_DATE
+}
+
+/**
+ * 今日快照覆盖决策的原因（纯判定，[isManualAdjusted] 由调用方从轻量存储取值）。
+ *
+ * 准入层 [shouldCreateColdStartSnapshot] 已判定「今天 15:00 后确实刷到过价」，且把
+ * 今日午间价点当作「尚未有收盘点」放行；落点层必须同样允许同日覆盖，否则午间价点
+ * 会全天留在历史页——关闭自动同步的用户没有 21:30 补偿链路纠正。
+ *
+ * 手动修正优先级最高：`AssetRepository.createSnapshot` 会清掉该日手动修正标记，
+ * 一旦覆盖，用户刚改过的金额会被机器重算值顶掉且无法恢复。
+ */
+internal fun todaySnapshotReplaceReason(
+    latestDate: LocalDate,
+    today: LocalDate,
+    closeSnapshotExistsToday: Boolean,
+    isManualAdjusted: Boolean
+): TodaySnapshotReplaceReason = when {
+    latestDate.isAfter(today) -> TodaySnapshotReplaceReason.KEEP_FUTURE_DATE
+    latestDate == today && closeSnapshotExistsToday -> TodaySnapshotReplaceReason.KEEP_CLOSE_SNAPSHOT
+    else -> TodaySnapshotReplaceReason.REPLACE
+}
+
+/** 是否覆盖/补建今日一条（原因见 [todaySnapshotReplaceReason]） */
+internal fun shouldReplaceStaleTodaySnapshot(
+    latestDate: LocalDate,
+    today: LocalDate,
+    closeSnapshotExistsToday: Boolean,
+    isManualAdjusted: Boolean
+): Boolean = todaySnapshotReplaceReason(
+    latestDate,
+    today,
+    closeSnapshotExistsToday,
+    isManualAdjusted
+) == TodaySnapshotReplaceReason.REPLACE

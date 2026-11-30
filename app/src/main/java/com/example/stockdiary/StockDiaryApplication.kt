@@ -4,10 +4,12 @@ import android.app.Application
 import com.example.stockdiary.data.sync.DividendPrefetchScheduler
 import com.example.stockdiary.data.sync.PriceSyncScheduler
 import com.example.stockdiary.data.sync.SnapshotScheduler
+import com.example.stockdiary.data.sync.TodaySnapshotReplaceReason
 import com.example.stockdiary.data.sync.closeTimeMillis
 import com.example.stockdiary.data.sync.isSnapshotGateOpen
 import com.example.stockdiary.data.sync.nowShanghai
 import com.example.stockdiary.data.sync.shouldCreateColdStartSnapshot
+import com.example.stockdiary.data.sync.todaySnapshotReplaceReason
 import com.example.stockdiary.data.export.DataExporter
 import com.example.stockdiary.di.AppContainer
 import com.example.stockdiary.network.FundAPI
@@ -380,28 +382,62 @@ class StockDiaryApplication : Application() {
                 return
             }
 
+            // 落点层与准入层共用一套口径：今日午间价点允许被今天的收盘价覆盖，
+            // 但手动修正过的点绝不能动（createSnapshot 内部会清掉该日修正标记）。
+            val todayKey = today.toString()
+            val isManualAdjusted = todayKey in container.snapshotManualAdjustmentStore.dates.value
+            val replaceReason = todaySnapshotReplaceReason(
+                latestDate = latestDate,
+                today = today,
+                closeSnapshotExistsToday = closeSnapshotExistsToday,
+                isManualAdjusted = isManualAdjusted
+            )
+            if (replaceReason != TodaySnapshotReplaceReason.REPLACE) {
+                when (replaceReason) {
+                    TodaySnapshotReplaceReason.KEEP_MANUAL_ADJUSTMENT -> AppLogger.w(
+                        "今日快照为手动修正点，跳过收盘后覆盖以保留修正",
+                        "StockDiaryApplication"
+                    )
+                    TodaySnapshotReplaceReason.KEEP_CLOSE_SNAPSHOT -> AppLogger.i(
+                        "今日已有 15:00 后的收盘点，跳过冷启动覆盖",
+                        "StockDiaryApplication"
+                    )
+                    TodaySnapshotReplaceReason.KEEP_FUTURE_DATE -> AppLogger.i(
+                        "最新快照日期（$latestDate）晚于今天，跳过冷启动补点",
+                        "StockDiaryApplication"
+                    )
+                    TodaySnapshotReplaceReason.REPLACE -> Unit
+                }
+                return
+            }
+            // 只补今天一条，绝不逐日回填缺口。
+            //
+            // 为什么不能逐日补：repository.createSnapshot(date) 内部取的是
+            // 「当前资产」（assetDao.getAllAssets().first()），并不按 date
+            // 回放历史价格。缺快照的日子如果也补，每天都会拿到同一个
+            // 「今天」的净资产——历史净值曲线在缺口段变成一条直线
+            // （诊断日志里连续四天 netAssets 一模一样即此症状），
+            // 比缺口本身更有害：用户会误以为那几天真的没波动。
             if (latestDate.isBefore(today)) {
-                // 只补今天一条，绝不逐日回填缺口。
-                //
-                // 为什么不能逐日补：repository.createSnapshot(date) 内部取的是
-                // 「当前资产」（assetDao.getAllAssets().first()），并不按 date
-                // 回放历史价格。缺快照的日子如果也补，每天都会拿到同一个
-                // 「今天」的净资产——历史净值曲线在缺口段变成一条直线
-                // （诊断日志里连续四天 netAssets 一模一样即此症状），
-                // 比缺口本身更有害：用户会误以为那几天真的没波动。
                 val gapDays = ChronoUnit.DAYS.between(latestDate, today)
                 AppLogger.i(
                     "跳过历史快照回填：最新为 $latestDate，距今 $gapDays 天（无历史价格，不伪造净值）；已创建今日快照",
                     "StockDiaryApplication"
                 )
-                try {
-                    // LocalDate.toString() 本身就是 yyyy-MM-dd，不必再走 DateTimeFormatter
-                    repository.createSnapshot(today.toString())
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    AppLogger.e("补全今日快照失败: ${e.message}", e, "StockDiaryApplication")
-                }
+            } else {
+                // latestDate == today 且不是收盘点：今日午间价点，收盘后用当前价格覆盖
+                AppLogger.i(
+                    "今日已有午间价快照且未被手动修正，收盘后用当前价格覆盖",
+                    "StockDiaryApplication"
+                )
+            }
+            try {
+                // LocalDate.toString() 本身就是 yyyy-MM-dd，不必再走 DateTimeFormatter
+                repository.createSnapshot(todayKey)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLogger.e("补全今日快照失败: ${e.message}", e, "StockDiaryApplication")
             }
         } catch (e: CancellationException) {
             throw e

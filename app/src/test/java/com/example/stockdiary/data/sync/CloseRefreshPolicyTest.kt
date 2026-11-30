@@ -2,6 +2,7 @@ package com.example.stockdiary.data.sync
 
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -174,5 +175,98 @@ class CloseRefreshPolicyTest {
     fun `今天已有收盘点的冷启动_不重复建`() {
         val closed = listOf(asset(lastSyncTime = millisAt("2026-11-30", 15, 1)))
         assertFalse(shouldCreateColdStartSnapshot(closed, true, at("2026-11-30", 15, 10)))
+    }
+
+    // ---------- 冷启动落点层：今日午间价快照能否被收盘价覆盖 ----------
+
+    private val today = LocalDate.parse("2026-11-30")
+
+    private fun replaceReason(
+        latest: String,
+        closeSnapshotExistsToday: Boolean = false,
+        isManualAdjusted: Boolean = false
+    ): TodaySnapshotReplaceReason = todaySnapshotReplaceReason(
+        latestDate = LocalDate.parse(latest),
+        today = today,
+        closeSnapshotExistsToday = closeSnapshotExistsToday,
+        isManualAdjusted = isManualAdjusted
+    )
+
+    @Test
+    fun `今日午间价快照_非手动_允许收盘后覆盖`() {
+        // 准入层放行后落点层也必须覆盖，否则午间价点全天留在历史页。
+        assertEquals(TodaySnapshotReplaceReason.REPLACE, replaceReason("2026-11-30"))
+        assertTrue(
+            shouldReplaceStaleTodaySnapshot(
+                latestDate = today,
+                today = today,
+                closeSnapshotExistsToday = false,
+                isManualAdjusted = false
+            )
+        )
+    }
+
+    @Test
+    fun `今日午间价快照_手动修正过_不覆盖`() {
+        // createSnapshot 会清掉该日手动修正标记，用户改过的金额会被机器重算值顶掉。
+        assertEquals(
+            TodaySnapshotReplaceReason.KEEP_MANUAL_ADJUSTMENT,
+            replaceReason("2026-11-30", isManualAdjusted = true)
+        )
+        assertFalse(
+            shouldReplaceStaleTodaySnapshot(
+                latestDate = today,
+                today = today,
+                closeSnapshotExistsToday = false,
+                isManualAdjusted = true
+            )
+        )
+        // 手动修正优先级高于收盘点：即便该点已是收盘点也不能动
+        assertEquals(
+            TodaySnapshotReplaceReason.KEEP_MANUAL_ADJUSTMENT,
+            replaceReason("2026-11-30", closeSnapshotExistsToday = true, isManualAdjusted = true)
+        )
+    }
+
+    @Test
+    fun `今日收盘点_不覆盖`() {
+        assertEquals(
+            TodaySnapshotReplaceReason.KEEP_CLOSE_SNAPSHOT,
+            replaceReason("2026-11-30", closeSnapshotExistsToday = true)
+        )
+        assertFalse(
+            shouldReplaceStaleTodaySnapshot(
+                latestDate = today,
+                today = today,
+                closeSnapshotExistsToday = true,
+                isManualAdjusted = false
+            )
+        )
+    }
+
+    @Test
+    fun `昨日点_保持原有只补今天语义`() {
+        assertEquals(TodaySnapshotReplaceReason.REPLACE, replaceReason("2026-11-29"))
+        assertTrue(
+            shouldReplaceStaleTodaySnapshot(
+                latestDate = today.minusDays(1),
+                today = today,
+                closeSnapshotExistsToday = false,
+                isManualAdjusted = false
+            )
+        )
+    }
+
+    @Test
+    fun `未来日期点_不覆盖`() {
+        assertEquals(TodaySnapshotReplaceReason.KEEP_FUTURE_DATE, replaceReason("2026-12-01"))
+        assertFalse(
+            shouldReplaceStaleTodaySnapshot(
+                latestDate = today.plusDays(1),
+                today = today,
+                closeSnapshotExistsToday = false,
+                isManualAdjusted = false
+            )
+        )
     }
 }

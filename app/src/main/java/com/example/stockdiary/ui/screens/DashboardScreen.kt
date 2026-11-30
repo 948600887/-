@@ -23,10 +23,9 @@ import com.example.stockdiary.ui.dialogs.AddAssetDialog
 import com.example.stockdiary.ui.theme.*
 import com.example.stockdiary.ui.viewmodels.DashboardViewModel
 import com.example.stockdiary.utils.AppLogger
+import com.example.stockdiary.utils.PortfolioTotals
 import com.example.stockdiary.utils.sumTotalValueCny
-import com.example.stockdiary.utils.sumDebtValueCny
 import com.example.stockdiary.utils.excludingDebts
-import com.example.stockdiary.utils.debts
 import com.example.stockdiary.utils.totalValueCny
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.filterNotNull
@@ -81,17 +80,18 @@ fun DashboardScreen(
         assetsOnly.filter { it.type in visibleAssetTypes }
     }
 
-    // 总资产/总负债按「欠款」口径拆：借币不算资产（它被算进负债），否则同一笔钱两头扣。
-    // 净资产结果与旧口径完全一致（见 Asset.isDebt），历史曲线不跳变。
-    val totalAssets = remember(assetsOnly, rateRevision) { assetsOnly.excludingDebts().sumTotalValueCny() }
+    // 总资产/总负债/净资产统一走 PortfolioTotals（与持仓页、导出、快照弹窗同一份口径）：
+    // 借币不算资产（它被算进负债），否则同一笔钱两头扣。
+    val totals = remember(assets, rateRevision) { PortfolioTotals.of(assets) }
 
     // 分布图必须用「可见资产」做分母：分子是过滤后的，若分母用未过滤的总资产，
     // 用户把某类资产藏起来后各分类百分比之和会小于 100%，看起来像账算错了。
     val visibleTotalAssets = remember(visibleAssetsOnly, rateRevision) { visibleAssetsOnly.sumTotalValueCny() }
     val hasHiddenAssets = remember(visibleAssetsOnly, assetsOnly) { visibleAssetsOnly.size < assetsOnly.size }
 
-    val totalLiabilities = remember(assets, rateRevision) { assets.debts().sumDebtValueCny() }
-    val netAssets = totalAssets - totalLiabilities
+    val totalAssets = totals.totalAssets
+    val totalLiabilities = totals.totalLiabilities
+    val netAssets = totals.netAssets
 
     // R3：刷新期间冻结「年化收入率」用的分母。价格同步一轮 5~19s，Room 每批落价
     // 都会重发 assetsFlow（isDisplayEquivalentTo 含 currentPrice / millionCopiesIncome），

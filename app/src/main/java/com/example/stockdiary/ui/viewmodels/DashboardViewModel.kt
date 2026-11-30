@@ -387,7 +387,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
      *
      * ## 两个范围，别混
      *
-     * - **同步范围** = [AssetType.getPriceSyncedTypes]（STOCK/FUND/CRYPTO）：
+     * - **同步范围** = [AssetType.isPriceSynced]（STOCK/FUND/CRYPTO）：
      *   银行存款与负债没有行情，传进去会被同步器静默跳过却白占进度分母。
      * - **收入计算范围** = 全部非负债资产：必须含银行存款，否则漏掉利息收入。
      */
@@ -415,7 +415,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
             // 两个范围，别混（详见方法 KDoc）：
             // - priceAssets 用于同步，只含有行情的类型；
             // - assetsOnly 用于收入计算，必须含银行存款，否则漏掉利息收入。
-            val priceAssets = currentAssets.filter { it.type in AssetType.getPriceSyncedTypes() }
+            val priceAssets = currentAssets.filter { it.type.isPriceSynced }
             val assetsOnly = currentAssets.filter { !it.type.isLiability }
 
             // 两个阶段分开收尾，理由见下面两处 finally 的注释

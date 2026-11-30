@@ -21,10 +21,9 @@ import com.example.stockdiary.utils.MONEY_DIGITS
 import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.utils.pricePrecisionFor
 import com.example.stockdiary.utils.quantityPrecisionFor
-import com.example.stockdiary.utils.sumTotalValueCny
-import com.example.stockdiary.utils.sumDebtValueCny
-import com.example.stockdiary.utils.excludingDebts
+import com.example.stockdiary.utils.PortfolioTotals
 import com.example.stockdiary.utils.debts
+import com.example.stockdiary.utils.excludingDebts
 import com.example.stockdiary.utils.toFileTimestamp
 import com.example.stockdiary.utils.totalValueCny
 import java.io.File
@@ -725,16 +724,13 @@ internal object CsvContent {
         sb.appendLine(csvRow(*ASSET_HEADER.toTypedArray()))
         assets.forEach { sb.appendLine(assetRow(it)) }
 
-        val assetsOnly = assets.excludingDebts()
-        val liabilities = assets.debts()
-        val totalAssets = assetsOnly.sumTotalValueCny()
-        val totalLiabilities = liabilities.sumDebtValueCny()
+        val totals = PortfolioTotals.of(assets)
 
         sb.appendLine()
         sb.appendLine("汇总信息")
-        sb.appendLine("总资产(人民币),${csvNumber(totalAssets, MONEY_DIGITS)}")
-        sb.appendLine("总负债(人民币),${csvNumber(totalLiabilities, MONEY_DIGITS)}")
-        sb.appendLine("净资产(人民币),${csvNumber(totalAssets - totalLiabilities, MONEY_DIGITS)}")
+        sb.appendLine("总资产(人民币),${csvNumber(totals.totalAssets, MONEY_DIGITS)}")
+        sb.appendLine("总负债(人民币),${csvNumber(totals.totalLiabilities, MONEY_DIGITS)}")
+        sb.appendLine("净资产(人民币),${csvNumber(totals.netAssets, MONEY_DIGITS)}")
         sb.appendLine("资产数量,${assets.size}")
         return sb.toString()
     }
@@ -1062,13 +1058,10 @@ internal object CsvContent {
             )
         }
 
-        val assetsOnly = assets.excludingDebts()
-        val liabilities = assets.debts()
-        val totalAssets = assetsOnly.sumTotalValueCny()
-        val totalLiabilities = liabilities.sumDebtValueCny()
-        sb.appendLine(summaryRow("总资产(人民币)", totalAssets))
-        sb.appendLine(summaryRow("总负债(人民币)", totalLiabilities))
-        sb.appendLine(summaryRow("净资产(人民币)", totalAssets - totalLiabilities))
+        val totals = PortfolioTotals.of(assets)
+        sb.appendLine(summaryRow("总资产(人民币)", totals.totalAssets))
+        sb.appendLine(summaryRow("总负债(人民币)", totals.totalLiabilities))
+        sb.appendLine(summaryRow("净资产(人民币)", totals.netAssets))
         sb.appendLine(summaryRow("资产数量", assets.size.toDouble()))
         sb.appendLine(summaryRow("交易笔数", transactions.size.toDouble()))
         sb.appendLine(summaryRow("快照天数", snapshots.map { it.date }.distinct().size.toDouble()))
@@ -1090,14 +1083,13 @@ internal object CsvContent {
 
         val assetsOnly = assets.excludingDebts()
         val liabilities = assets.debts()
-        val totalAssets = assetsOnly.sumTotalValueCny()
-        val totalLiabilities = liabilities.sumDebtValueCny()
+        val totals = PortfolioTotals.of(assets)
 
         sb.appendLine("【净资产】")
-        sb.appendLine("  ¥${csvNumber(totalAssets - totalLiabilities, MONEY_DIGITS)}")
+        sb.appendLine("  ¥${csvNumber(totals.netAssets, MONEY_DIGITS)}")
         sb.appendLine()
-        sb.appendLine("【总资产】: ¥${csvNumber(totalAssets, MONEY_DIGITS)}")
-        sb.appendLine("【总负债】: ¥${csvNumber(totalLiabilities, MONEY_DIGITS)}")
+        sb.appendLine("【总资产】: ¥${csvNumber(totals.totalAssets, MONEY_DIGITS)}")
+        sb.appendLine("【总负债】: ¥${csvNumber(totals.totalLiabilities, MONEY_DIGITS)}")
         sb.appendLine()
         sb.appendLine("━━━━━━━━━━━━━━━━━━━━━━━━")
         sb.appendLine()

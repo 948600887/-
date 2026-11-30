@@ -1,7 +1,6 @@
 package com.example.stockdiary.data.sync
 
 import com.example.stockdiary.database.Asset
-import com.example.stockdiary.database.AssetType
 
 /**
  * 自动快照的准入判定与快照表去重计划。纯函数、无 IO 无时钟（[now] 由调用方注入）。
@@ -42,7 +41,7 @@ fun shouldCreateAutoSnapshot(
     if (holdings.isEmpty()) return false
     // 只统计真正有行情的类型。存款/其它静态资产没有 lastSyncTime，
     // 把它们放进分母会让“达标线”永远够不到（典型：1 笔存款 + 1 只股票，股票刷新了仍判 false）。
-    val priceSynced = holdings.filter { it.type in AssetType.getPriceSyncedTypes() }
+    val priceSynced = holdings.filter { it.type.isPriceSynced }
     if (priceSynced.isEmpty()) return true
     val freshCount = priceSynced.count { it.lastSyncTime > 0 && now - it.lastSyncTime <= staleThresholdMs }
     return freshCount * 2 > priceSynced.size

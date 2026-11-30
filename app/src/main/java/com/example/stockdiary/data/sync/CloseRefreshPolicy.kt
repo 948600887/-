@@ -1,7 +1,6 @@
 package com.example.stockdiary.data.sync
 
 import com.example.stockdiary.database.Asset
-import com.example.stockdiary.database.AssetType
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -74,7 +73,7 @@ internal fun shouldAttemptCloseRefresh(
  */
 internal fun hasPriceAfterMarketClose(assets: List<Asset>, now: LocalDateTime): Boolean {
     val latest = assets
-        .filter { it.type in AssetType.getPriceSyncedTypes() }
+        .filter { it.type.isPriceSynced }
         .maxOfOrNull { it.lastSyncTime }
         ?: return false
     return latest >= closeTimeMillis(now.toLocalDate())
@@ -97,7 +96,7 @@ internal fun shouldCreateCloseFallbackSnapshot(
     if (closeSnapshotExistsToday) return false
     val holdings = assets.filter { !it.isDebt }
     if (holdings.isEmpty()) return false
-    val hasPriceAssets = holdings.any { it.type in AssetType.getPriceSyncedTypes() }
+    val hasPriceAssets = holdings.any { it.type.isPriceSynced }
     if (!hasPriceAssets) return true
     return hasPriceAfterMarketClose(holdings, now)
 }

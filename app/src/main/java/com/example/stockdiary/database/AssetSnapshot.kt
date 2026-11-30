@@ -3,10 +3,9 @@ package com.example.stockdiary.database
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import com.example.stockdiary.utils.PortfolioTotals
 import com.example.stockdiary.utils.costCny
-import com.example.stockdiary.utils.sumDebtValueCny
 import com.example.stockdiary.utils.excludingDebts
-import com.example.stockdiary.utils.debts
 import com.example.stockdiary.utils.profitCny
 import com.example.stockdiary.utils.totalValueCny
 
@@ -39,8 +38,7 @@ data class AssetSnapshot(
     companion object {
         fun fromAssets(assets: List<Asset>, date: String, @Suppress("UNUSED_PARAMETER") previousSnapshot: AssetSnapshot? = null): AssetSnapshot {
             val assetsOnly = assets.excludingDebts()
-            val liabilities = assets.debts()
-            
+
             val stocks = assetsOnly.filter { it.type == AssetType.STOCK }
             val funds = assetsOnly.filter { it.type == AssetType.FUND }
             val cryptos = assetsOnly.filter { it.type == AssetType.CRYPTO }
@@ -54,16 +52,15 @@ data class AssetSnapshot(
             val totalCost = stockCost + fundCost + cryptoCost + bankDepositCost
 
             // 同一份求和只算一次：原来 totalAssets/netAssets 各写一遍 sumOf，profit 也各写一遍
-            val assetValue = assetsOnly.sumOf { it.totalValueCny }
-            val liabilityValue = liabilities.sumDebtValueCny()
+            val totals = PortfolioTotals.of(assets)
             val totalProfit = assetsOnly.sumOf { it.profitCny }
 
             return AssetSnapshot(
                 date = date,
                 timestamp = System.currentTimeMillis(),
-                totalAssets = assetValue,
-                totalLiabilities = liabilityValue,
-                netAssets = assetValue - liabilityValue,
+                totalAssets = totals.totalAssets,
+                totalLiabilities = totals.totalLiabilities,
+                netAssets = totals.netAssets,
                 totalCost = totalCost,
                 totalProfit = totalProfit,
                 yieldRate = if (totalCost > 0) (totalProfit / totalCost * 100) else 0.0,

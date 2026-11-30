@@ -357,7 +357,7 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
             //   把加密货币漏了——而持仓页是显示加密货币的，于是在本页点刷新，
             //   币价永远不更新，得跑去资产页刷；
             // - assetsOnly 用于收入计算，必须含银行存款，否则漏掉利息收入。
-            val priceAssets = uiState.value.assets.filter { it.type in AssetType.getPriceSyncedTypes() }
+            val priceAssets = uiState.value.assets.filter { it.type.isPriceSynced }
             val assetsOnly = uiState.value.assets.filter { !it.type.isLiability }
             // 阶段日志：闪退发生在「运行一段时间后」，只有知道走到哪一步才能定位
             AppLogger.i(

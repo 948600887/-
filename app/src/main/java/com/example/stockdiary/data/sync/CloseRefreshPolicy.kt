@@ -145,6 +145,7 @@ internal fun todaySnapshotReplaceReason(
     closeSnapshotExistsToday: Boolean,
     isManualAdjusted: Boolean
 ): TodaySnapshotReplaceReason = when {
+    isManualAdjusted -> TodaySnapshotReplaceReason.KEEP_MANUAL_ADJUSTMENT
     latestDate.isAfter(today) -> TodaySnapshotReplaceReason.KEEP_FUTURE_DATE
     latestDate == today && closeSnapshotExistsToday -> TodaySnapshotReplaceReason.KEEP_CLOSE_SNAPSHOT
     else -> TodaySnapshotReplaceReason.REPLACE

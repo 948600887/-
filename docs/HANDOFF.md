@@ -616,3 +616,31 @@ CODE_ARCHITECTURE.md 部分过时），一律以实际代码 + git log 为准。
 
 **已知遗留（可接受，别重复排查）**：血缘回退成功仍记 `SourceIds.BINANCE`；forceRefresh 固定 false 不透传美股源；双源失败时红字被「不可交易」分类吞；Compose 弹窗交互无 UI 测试（VM 层已被变异反证覆盖）。
 
+### 2026-11-30 · 齐活林（team-lead）— 状态更新 + 出包完成
+
+> 上一条（11-29）的「当前基线 / 待办」已过时，以本条为准。append-only，不改写上条。
+
+**当前基线**：HEAD `0a24648`（ahead **69**，未 push）。工作区干净（仅原有 `?? tools/__pycache__/`）。
+
+**上一条里"出包前待办"三项均已完成**：
+1. ✅ 全量门禁 `check_gate.sh` 跑过：**2024 例 / 0 失败 / 0 错误 / 0 跳过 / STALE=0**。
+   首跑遇已知 flaky `DashboardViewModelTest > refresh 同步抛异常时只写 errorMessage`（`UncaughtExceptionsBeforeTest`，前例协程串扰），
+   单类重跑绿、整门禁重跑绿，非回归。
+2. ✅ 已出包 `releases/GoldVault-1.0.0-release-arm64-v8a-0a24648.apk`（26,853,786B，
+   SHA `05e951a911c0626ef84146a4369eaf76a1209db8680a26db6a9acb1f1707e3e4`，11-29 18:32）。
+   v3 签名 / zipalign / 仅 arm64-v8a / dex DEFLATED / resources.arsc STORED 全部校验通过。旧包 `823dada` 已删。
+3. ✅ 完整路径已告诉梦瑶。
+
+**另一个 AI 在 a647625 之后追加的 6 笔（我未参与，勿替它解释动机，细节问它或看 commit diff）**：
+`dd187b4` 股票源网络失败不回落基金源 → `8913641` 补 fund_ 前缀但 type 非 FUND 的存量修复 →
+`7e34624` 账户记忆按类型隔离 + 撞码选择记忆 → `bc5453b` 代币化美股仅在币安明确无此交易对时回退 →
+`89e9b27` 撞码历史数据不猜类型、修复改累计三次重试 → `0a24648` 新增录入按双源命中决定撞码类型。
+这几笔与我的 `c6de7ae`（基金行情命中纠偏）有交互，**别把两边口径当成一套**：我那套是「基金源命中+股票源没命中→纠 FUND」，
+它那套是「双源命中才决定撞码类型、编辑页不自动改」。真机诊断已验证两套在 259 资产一轮同步中 258 成功、0 失败。
+
+**真机诊断（11-29 22:05，OPPO PHW110 / Android 14）**：崩溃 0、ERROR 0；SPY 回退美股源成功（$716.7）、
+`fund_003537` 走净值正常；唯一跳过是 R东方1（bj400264）退市股，有意设计。无需据此改代码。
+
+**仍未做（按梦瑶偏好，不主动推）**：69 笔本地提交未 push。要推时先 `git pull --rebase` 核对远端，
+推后用 `git status -sb` 确认无 ahead，别只凭退出码。
+

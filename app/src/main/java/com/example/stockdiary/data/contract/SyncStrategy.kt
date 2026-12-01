@@ -59,13 +59,22 @@ object SyncStrategy {
     }
 
     /**
-     * 获取当前建议的同步间隔（毫秒）
-     * 交易时段内更短，非交易时段更长
+     * 获取当前建议的同步间隔（毫秒）。
+     *
+     * 15 分钟档只在「这一轮确实有资产要在盘中自动刷」时才用：交易时段 **且**
+     * 用户打开了 `stockIntradaySync` 或 `cryptoAutoSync`。
+     *
+     * 默认两个开关都关，[shouldAutoSyncType] 会把 STOCK/FUND 全部过滤掉；此时若仍按
+     * 15 分钟唤醒，每轮只是读一遍库、把所有资产过滤掉再睡，纯属白耗电、白扰动系统。
+     * 所以默认盘中直接沿用 4 小时档，与文案「盘中不自动刷新」保持一致。
+     *
+     * 用户打开盘中同步后必须恢复 15 分钟（系统周期下限），这条路径不受影响。
      */
     fun getCurrentSyncIntervalMillis(
-        isInTradingHours: Boolean = isInTradingHours()
+        isInTradingHours: Boolean = isInTradingHours(),
+        intradaySyncActive: Boolean = false
     ): Long {
-        return if (isInTradingHours) {
+        return if (isInTradingHours && intradaySyncActive) {
             TRADING_INTERVAL_MILLIS
         } else {
             NON_TRADING_INTERVAL_MILLIS
@@ -165,6 +174,7 @@ object SyncStrategy {
         return errorType != SyncErrorType.DATA
     }
 
+    /** 盘中自动刷新档：WorkManager 周期任务下限就是 15 分钟，写更小会被静默夹取 */
     private const val TRADING_INTERVAL_MILLIS = 15 * 60 * 1000L       // 15 分钟
     private const val NON_TRADING_INTERVAL_MILLIS = 4 * 60 * 60 * 1000L // 4 小时
 

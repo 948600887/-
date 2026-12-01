@@ -324,14 +324,19 @@ fun SettingsScreen(
                 add(SettingsItemData(
                     icon = Icons.Default.Sync,
                     title = "自动刷新价格与分红",
-                    // 实际策略是 SyncStrategy：交易时段 15 分钟一次、非交易时段 4 小时一次，
-                    // 文案不能写"每日 17:15"，那会让人以为一天只更新一次。
+                    // 文案跟随 SyncStrategy 的实际间隔：15 分钟档只在打开「盘中同步股票」或
+                    // 「自动同步虚拟货币」后启用；两个都关时盘中不刷新，只按 4 小时一轮。
                     subtitle = buildString {
+                        val cadence = if (stockIntradaySyncEnabled || cryptoAutoSyncEnabled) {
+                            "盘中每 ${SyncStrategy.TRADING_INTERVAL_MINUTES} 分钟、其余时段每 ${SyncStrategy.NON_TRADING_INTERVAL_HOURS} 小时"
+                        } else {
+                            "盘中不自动刷新、其余时段每 ${SyncStrategy.NON_TRADING_INTERVAL_HOURS} 小时"
+                        }
                         append(
                             when {
                                 !autoPriceSyncEnabled -> "已关闭"
-                                lastPriceSyncTime > 0 -> "交易时段每 ${SyncStrategy.TRADING_INTERVAL_MINUTES} 分钟、其余时段每 ${SyncStrategy.NON_TRADING_INTERVAL_HOURS} 小时 · 上次: ${formatPriceSyncTime(lastPriceSyncTime)}"
-                                else -> "交易时段每 ${SyncStrategy.TRADING_INTERVAL_MINUTES} 分钟、其余时段每 ${SyncStrategy.NON_TRADING_INTERVAL_HOURS} 小时 · 尚未同步"
+                                lastPriceSyncTime > 0 -> "$cadence · 上次: ${formatPriceSyncTime(lastPriceSyncTime)}"
+                                else -> "$cadence · 尚未同步"
                             }
                         )
                         if (autoPriceSyncEnabled && !notificationsGranted) {

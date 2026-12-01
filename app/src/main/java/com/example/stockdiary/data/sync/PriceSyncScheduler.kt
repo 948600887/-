@@ -10,9 +10,14 @@ import kotlin.random.Random
 
 /**
  * 自动价格同步调度器
- * 根据是否处于交易时段采用不同同步间隔：
- * - 交易时段（工作日 9:30-11:30、13:00-15:00）每 15 分钟同步一次
- * - 非交易时段每 4 小时同步一次
+ *
+ * 间隔取决于「这一轮是否真有资产要在盘中自动刷」：
+ * - 交易时段（工作日 9:30-11:30、13:00-15:00）且打开了盘中同步股票 / 自动同步虚拟货币
+ *   → 每 15 分钟同步一次（WorkManager 周期下限）
+ * - 其余情况（含默认不刷盘中的组合）→ 每 4 小时同步一次
+ *
+ * 默认两个开关都关时，盘中把 STOCK/FUND 全过滤掉，按 15 分钟唤醒只是空转，
+ * 所以盘中同样走 4 小时档（见 [SyncStrategy.getCurrentSyncIntervalMillis]）。
  */
 object PriceSyncScheduler {
 
@@ -34,7 +39,12 @@ object PriceSyncScheduler {
      */
     fun scheduleSmartSync(context: Context, runImmediately: Boolean = true) {
         val inTrading = SyncStrategy.isInTradingHours()
-        val intervalMillis = SyncStrategy.getCurrentSyncIntervalMillis(inTrading)
+        // 盘中是否有资产真的要刷：任一子开关打开即成立。两个都关时盘中只唤醒不刷价，
+        // 没必要按 15 分钟空转（见 SyncStrategy.getCurrentSyncIntervalMillis 的说明）。
+        val prefs = PriceSyncPreferencesManager.getInstance(context)
+        val intradaySyncActive =
+            prefs.isStockIntradaySyncEnabled() || prefs.isCryptoAutoSyncEnabled()
+        val intervalMillis = SyncStrategy.getCurrentSyncIntervalMillis(inTrading, intradaySyncActive)
         // 下限复用 SyncStrategy 的单一真相源，避免在此处再硬编码「15」分钟
         val intervalMinutes = (intervalMillis / 60_000).coerceAtLeast(SyncStrategy.MIN_SYNC_INTERVAL_MINUTES.toLong())
 

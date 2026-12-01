@@ -11,13 +11,13 @@
 |---|---|---|---|
 | _(空，无在途认领)_ | | | |
 
-## 当前状态（2026-12-01 15:35）
+## 当前状态（2026-12-01 17:58）
 
-- `HEAD` = `b909261`（出包后本页更新会再 +1），`main` 比 `origin/main` **ahead 2**，尚未 push；工作区仅 `docs/方案-收盘后刷新与快照口径.md`、`tools/__pycache__/` 未跟踪。
+- `HEAD` = `950df64`，`main` 与 `origin/main` 同步（无 ahead）；工作区仅 `docs/方案-收盘后刷新与快照口径.md`、`tools/__pycache__/` 未跟踪。
 - 六条重构全部完成：`SymbolPolicy` / `PortfolioTotals` / `MarketClock` / `DividendIncomeSignature` / `TwoPhaseRefreshRunner` / `SymbolRepairRunner` + `SnapshotRepository`（`AssetRepository` 只留门面）。第 6 条拆两笔（6A 修复链、6B 快照仓库），修复顺序与幂等由 `StartupRepairOrderTest` 守着。
 - 换行已统一：`.gitattributes` 强制 `*.kt / *.kts / *.xml / *.md` 为 LF，本机 `core.autocrlf=false`。
-- 门禁：`check_gate.sh` 全绿，**2110 例 / 0 失败 / 0 错误 / 0 跳过 / 190 个结果文件**。
-- 最新出包基线：`releases/GoldVault-1.0.0-release-arm64-v8a-b909261.apk`（26,853,786B，SHA-256 `fc061e2f…6afad5`），包含截至 `b909261` 的全部改动；旧 `0a24648` 包已删。
+- 门禁：`check_gate.sh` 全绿，**2114 例 / 0 失败 / 0 错误 / 0 跳过 / 191 个结果文件**（连跑两次均绿，`GATE_EXIT=0`）。
+- 最新出包基线：`releases/GoldVault-1.0.0-release-arm64-v8a-950df64.apk`（26,853,786B，SHA-256 `e3c2aa4d…8397b`），包含截至 `950df64` 的全部改动；旧 `b909261` 包与 `.idsig` 已删。
 - 协作协议：单主清单、验证分级、审查结论归属见根目录 [`AGENTS.md`](../AGENTS.md)。
 - 本机 = `main` 持有者；另一台机器在自有分支提交，不直接改 `main`（详见下节，待对方执行）。
 
@@ -28,6 +28,14 @@
 - [ ] **待对方执行**：`git config core.autocrlf false`。仓库已用 `.gitattributes` 统一 LF，这一项不设会重新引入换行噪声。
 
 ## 最近交接
+
+### 2026-12-01 17:58 · 齐活林（本机）— 出包：`950df64`（盘中调度修正）
+
+- **包内容**：`950df64` 相对上一包多两笔 —— `0d189bb`（文档）与 `950df64`（盘中默认不刷新时不再按 15 分钟空转，设置文案改为如实描述）。`950df64` 提交时只跑了针对性单测，本轮出包前补跑全量门禁。
+- **门禁**：`check_gate.sh` 全绿 **2114 例 / 0 失败 / 0 错误 / 0 跳过 / 191 XML**，连跑两次结果一致（第二次显式记录 `GATE_EXIT=0`）。
+- **出包校验**：`assembleRelease -PabiFilter=arm64-v8a` BUILD SUCCESSFUL（7m01s）→ dex 压回 DEFLATED → `zipalign -p -f 4`（签名前）→ debug keystore 签名 → `apksigner verify`。v3 签名有效（v1/v2 未启用）、`zipalign -c -P 4 4` 通过、native-code 仅 `arm64-v8a`、`classes*.dex` DEFLATED、`resources.arsc` STORED。
+- **坑（下次别踩）**：新包体积与上一包**恰好都是 26,853,786B**，容易被误判成"没重新打"。已用两条证据确认是新包：① SHA-256 不同（`e3c2aa4d…` vs 旧 `fc061e2f…`）；② 新包 dex 命中「盘中不自动刷新」「盘中每 15 分钟」，旧包只有后者。以后遇体积相同先比 SHA 再比 dex 字符串，别直接重打。
+- **清理**：`releases/` 只留本包，旧 `b909261` 包与 `*.idsig` 已删。
 
 ### 2026-12-01 15:35 · 齐活林（本机）— 出包前复核：手动修正保护补齐 + 2110 门禁 + 出包
 

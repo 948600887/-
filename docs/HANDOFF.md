@@ -19,6 +19,13 @@
 - 门禁：`check_gate.sh` 全绿，**2104 例 / 0 失败 / 0 错误 / 0 跳过**。原先 1 号必然 skipped 的日历用例已改为只跳过单句断言（`ea48b82`），不再触发闸门的 skipped 红线。
 - 最新出包基线：`releases/GoldVault-1.0.0-release-arm64-v8a-0a24648.apk`；**包基线 = `0a24648`，未包含 `0a24648..ea48b82` 共 22 笔**。出包只允许在无 ahead 时做。
 - 协作协议：单主清单、验证分级、审查结论归属见根目录 [`AGENTS.md`](../AGENTS.md)。
+- 本机 = `main` 持有者；另一台机器在自有分支提交，不直接改 `main`（详见下节，待对方执行）。
+
+## 给对方的话（另一台机器）— 待对方执行
+
+- [ ] **待对方执行**：`git config user.name "AI-B"`（只配本仓库，别用 `--global`；`git log --format='%h %an %s'` 才能分清谁改的）。
+- [ ] **待对方执行**：在自有分支提交（如 `ai-b/<主题>`），不直接改 `main`；完成后再由本机合并或开 PR。
+- [ ] **待对方执行**：`git config core.autocrlf false`。仓库已用 `.gitattributes` 统一 LF，这一项不设会重新引入换行噪声。
 
 ## 最近交接
 

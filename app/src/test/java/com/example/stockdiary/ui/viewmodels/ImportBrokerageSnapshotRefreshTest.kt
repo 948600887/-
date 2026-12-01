@@ -74,7 +74,7 @@ class ImportBrokerageSnapshotRefreshTest {
 
         assertTrue("导入提交未完成", waitUntil { vm.uiState.value.commitResult != null })
         // 断言真实抛出、不再被 runCatching 吞成布尔：导入落库 ≠ 行情同步。
-        coVerify(exactly = 0) { refreshTodaySnapshotAfterImport(any(), any(), any()) }
+        coVerify(exactly = 0) { refreshTodaySnapshotAfterImport(any(), any(), any(), any()) }
         coVerify(exactly = 0) { repository.replaceSnapshotForDate(any()) }
     }
 
@@ -89,7 +89,7 @@ class ImportBrokerageSnapshotRefreshTest {
         vm.commit()
 
         assertTrue("导入提交未完成", waitUntil { vm.uiState.value.commitResult != null })
-        coVerify(exactly = 0) { refreshTodaySnapshotAfterImport(any(), any(), any()) }
+        coVerify(exactly = 0) { refreshTodaySnapshotAfterImport(any(), any(), any(), any()) }
         coVerify(exactly = 0) { repository.replaceSnapshotForDate(any()) }
     }
 
@@ -101,7 +101,7 @@ class ImportBrokerageSnapshotRefreshTest {
         // coVerify(exactly = 0) 不是「永远 0」的空断言：mock 生效时这次调用会被记录下来；
         // 若哪天静态 mock 失效，本例会先失败，避免护栏悄悄失灵。
         refreshTodaySnapshotAfterImport(repository, 2, "guard-selfcheck")
-        coVerify(exactly = 1) { refreshTodaySnapshotAfterImport(any(), any(), any()) }
+        coVerify(exactly = 1) { refreshTodaySnapshotAfterImport(any(), any(), any(), any()) }
     }
 
     private fun result(success: Int) = BrokerageImportService.CommitResult(

@@ -13,19 +13,51 @@
 ## 开工三步
 
 1. `git pull --rebase`，再 `git log --oneline -8` 看对方最近改了什么。
-2. 读 `docs/HANDOFF.md` 的「当前认领」表和最近 3 条交接流水。
+2. 读 `docs/HANDOFF.md` 的「当前认领」表和最近 3 条交接。
 3. 在「当前认领」里追加一行，写明你要改的文件/模块。**若与对方重叠，先等或换模块**，别两边同时改同一文件。
 
 ## 收工三步
 
-1. 跑 `bash tools/check_gate.sh`，全绿才推（gradle 任务需 `--rerun`，否则 UP-TO-DATE 假绿）。
+1. 按下方「验证分级」跑验证，全绿才推（gradle 任务需 `--rerun`，否则 UP-TO-DATE 假绿）。
 2. **立即**按主题提交并推送：`git add <具体文件>` → `git commit`（中文信息）→ `git pull --rebase` → `git push`。
    **不要攒着一起提**，攒着必冲突。交接文件的更新也一并提交。
-3. 在 `docs/HANDOFF.md` 追加一条交接记录，并删掉自己在「当前认领」里的那行。
+3. 在 `docs/HANDOFF.md` 的「最近交接」追加一条**三段式**记录——为什么（一行）/ 坑（文件:行）/ 验证边界——
+   并删掉自己在「当前认领」里的那行。历史流水归档在 `docs/history/`，只读，不再追加。
+
+## 单主清单（同一条链路只由一人改）
+
+两边同时改同一条链路，冲突不在 git，而在口径：一处改了「转债 123/127/128 判股票」，
+另一处还按 `fund_` 判基金，合并后单测全绿但线上取价错。所以按链路定主：
+
+| 链路 | 涉及文件 | 归属 |
+|---|---|---|
+| 符号归一 / 修复链 | `SymbolPolicy`、`AssetRepository` 修复段、各 `*SymbolRepair.kt`、`AddAssetDialog` / `EditAssetDialog` / `AssetInputValidation` | AI-B |
+| 收盘刷新 / 快照 / 调度 | `CloseRefreshPolicy`、`SyncSnapshotPolicy`、`PriceSync*`、`Snapshot*`、`MarketClock` | 本机 |
+
+- 非主方**不直接改**上表文件；发现问题写到 `docs/reviews/`，由主方或用户授权后实施。
+- 确需跨链路改动（比如修复链要动 `Snapshot*`），先在 `docs/HANDOFF.md`「当前认领」写明，等对方确认再动。
+
+## 验证分级（两档）
+
+| 档位 | 触发条件 | 必须跑 |
+|---|---|---|
+| 常规 | 其余所有提交 | `compileDebugKotlin` + `--tests` 命中改动所在包（如 `--tests "com.example.stockdiary.data.repository.*"`） |
+| 完整 | 命中任一：取价 / 网络；Room / 迁移；sync / worker / 并发；单笔改动跨 5 个文件 | `bash tools/check_gate.sh`（全量，含单测与 skipped 检查） |
+
+- 「常规」不是「可以不跑」：针对性测试必须真的命中改动所在包的用例，跑 0 例等于没跑。
+- 拿不准是否命中完整档 → 按完整档跑。出包前无条件跑一次完整档。
+
+## 审查结论与授权
+
+- 审查结论（代码审查 / 体检 / 安全扫描）**只写** [`docs/reviews/`](docs/reviews/)，首行固定
+  `状态：只读结论｜待授权 N 条`，条目编号固定。
+- 实施前必须在 `docs/HANDOFF.md` 写：`依据 docs/reviews/<文件> 第 N 条，用户已授权`。
+- **禁止**把审查结论写进 HANDOFF 流水；HANDOFF 只写为什么 / 坑 / 验证边界。
 
 ## 硬规则
 
-- **append-only**：`docs/HANDOFF.md` 的流水只追加、不改写历史条目；「当前认领」只增删自己的行。
+- **append-only**：`docs/HANDOFF.md` 的「最近交接」只追加、不改写别人条目；「当前认领」只增删自己的行。
+  `docs/history/` 是只读归档，不再追加；`docs/reviews/` 的结论写完即冻结。
 - **禁止抹掉对方工作区**：不要 `git checkout -- .` / `git reset --hard` / `git clean -fd` / `git commit -a`。
   改文件前先 `git status` + `git diff` 看有无对方未提交的改动；`git add` 只列自己的文件，别 `git add .`。
 - **偏好写入走 Manager**：`DashboardPreferences` 一律用 `DashboardPreferencesManager.updatePreferences { it.copy(...) }`，
@@ -33,6 +65,8 @@
 - **不要并发跑构建**：两个进程同时 `gradlew` 会抢 `app/build/`，容易出 `Unable to delete ...kotlin-classes` 假失败。
 - **出包（APK）**：产物落 `releases/`，文件名带 commit hash，用 debug keystore 签名，默认只留最新 1 个包。
   多 AI 环境下**先确认对方没在出包**；清理时只删「明确早于自己刚出的包」的旧包，**别误删对方刚出的包**。
+  **只在 `git status -sb` 无 `ahead` 时出包**；出包后在 `docs/HANDOFF.md` 写
+  `包基线 = <hash>，未包含 N 笔`（N = 基线之后的本地提交数），别让包和远端各说各话。
 - **提交信息**：中文，标题 `type(scope): 简述`，正文写清「为什么改 + 已知取舍 + 验证结果」。
 - 用户偏好：改动做完**默认只 commit、不 push**（2026-11-23 改；此前是"直接 commit + push"）。要推时等用户明确说，或交付时问一句；推前门禁必须全绿、按主题分批提交，推后用 `git status -sb` 核实无 `ahead`。
 
@@ -63,5 +97,7 @@ git clone https://github.com/948600887/-.git GoldVault-AI-B
 |---|---|
 | 构建 / 目录地图 / 已知坑 | `AI_GUIDE.md`（入口手册） |
 | 谁在改什么、交接留言 | `docs/HANDOFF.md` |
+| 历史交接流水（只读归档） | `docs/history/` |
+| 只读审查结论与授权规则 | `docs/reviews/` |
 | 项目决策快照 | `docs/PROJECT_MEMORY.md`（**快照停在 2026-10-22，别当现状**） |
 | 发版检查清单 | `docs/RELEASE_CHECKLIST.md` |

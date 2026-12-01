@@ -11,13 +11,13 @@
 |---|---|---|---|
 | _(空，无在途认领)_ | | | |
 
-## 当前状态（2026-12-01）
+## 当前状态（2026-12-01 15:35）
 
-- `HEAD` = `b2ec3a0`（写本页时的父提交；本页自身提交紧随其后），`main` 与 `origin/main` 一致（`git status -sb` 无 ahead），工作区干净（仅 `docs/方案-收盘后刷新与快照口径.md`、`tools/__pycache__/` 未跟踪，均为既有项）。
-- 六条重构全部完成并推送：`SymbolPolicy` / `PortfolioTotals` / `MarketClock` / `DividendIncomeSignature` / `TwoPhaseRefreshRunner` / `SymbolRepairRunner` + `SnapshotRepository`（`AssetRepository` 只留门面）。第 6 条拆两笔（6A 修复链、6B 快照仓库），修复顺序与幂等由 `StartupRepairOrderTest` 守着。
-- 换行已统一：`.gitattributes` 强制 `*.kt / *.kts / *.xml / *.md` 为 LF，本机 `core.autocrlf=false`，`git add --renormalize` 单独提交（`583cb0d`）。
-- 门禁：`check_gate.sh` 全绿，**2104 例 / 0 失败 / 0 错误 / 0 跳过**。原先 1 号必然 skipped 的日历用例已改为只跳过单句断言（`ea48b82`），不再触发闸门的 skipped 红线。
-- 最新出包基线：`releases/GoldVault-1.0.0-release-arm64-v8a-0a24648.apk`；**包基线 = `0a24648`，未包含 `0a24648..b2ec3a0` 共 26 笔**（本页提交再 +1）。出包只允许在无 ahead 时做。
+- `HEAD` = `b909261`（出包后本页更新会再 +1），`main` 比 `origin/main` **ahead 2**，尚未 push；工作区仅 `docs/方案-收盘后刷新与快照口径.md`、`tools/__pycache__/` 未跟踪。
+- 六条重构全部完成：`SymbolPolicy` / `PortfolioTotals` / `MarketClock` / `DividendIncomeSignature` / `TwoPhaseRefreshRunner` / `SymbolRepairRunner` + `SnapshotRepository`（`AssetRepository` 只留门面）。第 6 条拆两笔（6A 修复链、6B 快照仓库），修复顺序与幂等由 `StartupRepairOrderTest` 守着。
+- 换行已统一：`.gitattributes` 强制 `*.kt / *.kts / *.xml / *.md` 为 LF，本机 `core.autocrlf=false`。
+- 门禁：`check_gate.sh` 全绿，**2110 例 / 0 失败 / 0 错误 / 0 跳过 / 190 个结果文件**。
+- 最新出包基线：`releases/GoldVault-1.0.0-release-arm64-v8a-b909261.apk`（26,853,786B，SHA-256 `fc061e2f…6afad5`），包含截至 `b909261` 的全部改动；旧 `0a24648` 包已删。
 - 协作协议：单主清单、验证分级、审查结论归属见根目录 [`AGENTS.md`](../AGENTS.md)。
 - 本机 = `main` 持有者；另一台机器在自有分支提交，不直接改 `main`（详见下节，待对方执行）。
 
@@ -28,6 +28,14 @@
 - [ ] **待对方执行**：`git config core.autocrlf false`。仓库已用 `.gitattributes` 统一 LF，这一项不设会重新引入换行噪声。
 
 ## 最近交接
+
+### 2026-12-01 15:35 · 齐活林（本机）— 出包前复核：手动修正保护补齐 + 2110 门禁 + 出包
+
+- **复核发现（已修）**：手动修正保护此前只在冷启动链路生效；21:30 补偿、首页/持仓手动刷新、导入后刷新、15:10 兜底都直接 `createSnapshot`，覆盖成功后无条件清标记，用户改过的金额不可恢复。现在 `saveTodaySnapshotIfEligible`、`refreshTodaySnapshotAfterImport`、`SnapshotWorker` 统一先查 `SnapshotManualAdjustmentStore`，命中则跳过并记日志。历史页显式「保存快照」仍允许用户主动重存。
+- **同时修**：后台「无可同步资产」不再无条件写今晚完成。组合里有非债务行情资产但被偏好过滤（如只持加密货币且关自动同步）时只记 attempt，避免今日快照永久不落点；空仓/纯负债/纯存款仍记完成。
+- **测试**：新增 `SyncSnapshotWriteGuardTest` 5 例，`PriceSyncRoundPolicyTest` +1；`refreshTodaySnapshotAfterImport` 新增可注入 `now` 默认参数后，旧静态 mock 自检改为四参数 `any()`（`b909261`）。
+- **验证**：`check_gate.sh` 全绿 2110 例 / 0 失败 / 0 错误 / 0 跳过。release 已出并校验：仅 arm64-v8a、dex DEFLATED、resources.arsc STORED、zipalign OK、v3 签名有效。
+- **剩余已知边界（未修，下一轮再评）**：① 20:00–21:30 普通轮失败后，4 小时间隔可能让当晚没有 21:30 补偿；② 纯基金组合在 20:00 前可能把昨日净值刷成 15:00 后的 `lastSyncTime`，15:10 兜底会记成当日净值；③ 周末/节假日仍可能生成与周五等值的自动点；④ 全链路单测不覆盖真机 WorkManager 被 OPPO 压制的情况。
 
 ### 2026-12-01 · 齐活林（本机）— 六条重构收尾 + 换行归一 + 协议落地
 

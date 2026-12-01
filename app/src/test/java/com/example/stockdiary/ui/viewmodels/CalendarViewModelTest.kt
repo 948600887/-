@@ -33,7 +33,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.BeforeClass
 import org.junit.Test
 import java.time.LocalDate
@@ -433,9 +432,9 @@ class CalendarViewModelTest {
 
     @Test
     fun `过去日期仍取当日快照_只有今天走实时口径`() = runBlocking {
+        // 注入日期会绕开「今天格实时口径」的生成时序，改为按真实当天断言：
+        // 1 号时当月没有「过去的日子」，只断言今天格；过去日口径由纯函数用例覆盖。
         val today = LocalDate.now()
-        // 今天是 1 号时当月没有「过去的日子」可断言，跳过（纯函数用例已覆盖该口径）
-        assumeTrue(today.dayOfMonth > 1)
         val yesterday = today.minusDays(1)
         val priced = stockAsset.copy(currentPrice = 10.0) // 实时 1000 × 10 = 10000
         coEvery { divRepo.getDividendRecordsBatch(any()) } returns emptyMap()
@@ -461,8 +460,11 @@ class CalendarViewModelTest {
         )
         waitUntil { !vm.uiState.value.isLoading && vm.uiState.value.calendarData.isNotEmpty() }
 
-        // 昨天是历史记录：照抄当日快照，不被实时值覆盖
-        assertEquals(9999.99, vm.uiState.value.calendarData[yesterday] ?: 0.0, 1e-9)
+        // 昨天是历史记录：照抄当日快照，不被实时值覆盖。
+        // 1 号时昨天落在上个月、不在当前月视图里，这条断言跳过（不是整条用例跳过）。
+        if (today.dayOfMonth > 1) {
+            assertEquals(9999.99, vm.uiState.value.calendarData[yesterday] ?: 0.0, 1e-9)
+        }
         // 今天：实时口径（10000）覆盖当日旧快照（8888.88）
         assertEquals(10000.0, vm.uiState.value.calendarData[today] ?: 0.0, 0.001)
     }

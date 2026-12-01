@@ -13,11 +13,11 @@
 
 ## 当前状态（2026-12-01）
 
-- `HEAD` = `ea48b82`，`main` 与 `origin/main` 一致（`git status -sb` 无 ahead），工作区干净（仅 `docs/方案-收盘后刷新与快照口径.md`、`tools/__pycache__/` 未跟踪，均为既有项）。
+- `HEAD` = `b2ec3a0`（写本页时的父提交；本页自身提交紧随其后），`main` 与 `origin/main` 一致（`git status -sb` 无 ahead），工作区干净（仅 `docs/方案-收盘后刷新与快照口径.md`、`tools/__pycache__/` 未跟踪，均为既有项）。
 - 六条重构全部完成并推送：`SymbolPolicy` / `PortfolioTotals` / `MarketClock` / `DividendIncomeSignature` / `TwoPhaseRefreshRunner` / `SymbolRepairRunner` + `SnapshotRepository`（`AssetRepository` 只留门面）。第 6 条拆两笔（6A 修复链、6B 快照仓库），修复顺序与幂等由 `StartupRepairOrderTest` 守着。
 - 换行已统一：`.gitattributes` 强制 `*.kt / *.kts / *.xml / *.md` 为 LF，本机 `core.autocrlf=false`，`git add --renormalize` 单独提交（`583cb0d`）。
 - 门禁：`check_gate.sh` 全绿，**2104 例 / 0 失败 / 0 错误 / 0 跳过**。原先 1 号必然 skipped 的日历用例已改为只跳过单句断言（`ea48b82`），不再触发闸门的 skipped 红线。
-- 最新出包基线：`releases/GoldVault-1.0.0-release-arm64-v8a-0a24648.apk`；**包基线 = `0a24648`，未包含 `0a24648..ea48b82` 共 22 笔**。出包只允许在无 ahead 时做。
+- 最新出包基线：`releases/GoldVault-1.0.0-release-arm64-v8a-0a24648.apk`；**包基线 = `0a24648`，未包含 `0a24648..b2ec3a0` 共 26 笔**（本页提交再 +1）。出包只允许在无 ahead 时做。
 - 协作协议：单主清单、验证分级、审查结论归属见根目录 [`AGENTS.md`](../AGENTS.md)。
 - 本机 = `main` 持有者；另一台机器在自有分支提交，不直接改 `main`（详见下节，待对方执行）。
 

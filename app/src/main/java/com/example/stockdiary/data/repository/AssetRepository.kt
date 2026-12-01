@@ -500,6 +500,10 @@ class AssetRepository private constructor(
     suspend fun replaceSnapshotForDate(date: String): AssetSnapshot? =
         snapshotRepository.replaceSnapshotForDate(date)
 
+    /** 指定日期的快照是否有用户手动修正，自动覆盖前必须先查（门面） */
+    fun isSnapshotManuallyAdjusted(date: String): Boolean =
+        snapshotRepository.isManualAdjustment(date)
+
     suspend fun getLatestSnapshot(): AssetSnapshot? = snapshotRepository.getLatestSnapshot()
 
     suspend fun getSnapshotByDate(date: String): AssetSnapshot? = snapshotRepository.getSnapshotByDate(date)

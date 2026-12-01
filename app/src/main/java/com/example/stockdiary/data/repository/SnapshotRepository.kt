@@ -120,6 +120,16 @@ class SnapshotRepository private constructor(
      *
      * @return 是否真的写入了一行
      */
+    /**
+     * 指定日期的快照是否被用户手动修正过。
+     *
+     * 自动同步覆盖会走 [createSnapshot]，而它在成功后必须清掉手动标记（旧修正已不成立）。
+     * 因此所有「机器重算今日点」的入口都要在覆盖前先问这里，否则用户刚改过的金额会被
+     * 不可逆顶掉，标记也会一起消失。冷启动链路已按此保护；同步/导入链路同样复用。
+     */
+    fun isManualAdjustment(date: String): Boolean =
+        SnapshotManualAdjustmentStore.getInstance(context).dates.value.contains(date)
+
     suspend fun updateSnapshotAmounts(date: String, input: SnapshotAmountInput): Boolean {
         val snapshot = snapshotDao.getSnapshotByDate(date) ?: return false
         val updated = SnapshotAmountEditor.apply(snapshot, input)

@@ -57,6 +57,12 @@ class SnapshotWorker(
                 )
                 return Result.success()
             }
+            // 用户手动修正优先：15:10 兜底与后台补偿一样是机器重算，覆盖会清掉修正标记，
+            // 金额不可恢复。要重存请走历史页的显式「保存快照」。
+            if (repository.isSnapshotManuallyAdjusted(today)) {
+                AppLogger.i("今日快照已被手动修正，跳过 15:10 兜底覆盖: $today", "SnapshotWorker")
+                return Result.success()
+            }
 
             val snapshot = repository.createSnapshot(today)
             if (snapshot != null) {

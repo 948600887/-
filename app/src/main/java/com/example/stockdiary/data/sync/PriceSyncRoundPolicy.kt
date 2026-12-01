@@ -173,3 +173,15 @@ internal fun shouldMarkCloseRefreshComplete(
     snapshotSaved &&
         outcome == PriceSyncRoundOutcome.EFFECTIVE_UPDATE &&
         !truncatedByTimeLimit
+
+/**
+ * 收盘轮「一个标的都没同步」时，今晚能否记完成。
+ *
+ * 只有组合里本来就没有需要行情快照的持仓（空仓 / 纯负债 / 纯存款）才能记：
+ * 这类组合没有当日点可落，标完成不会掩盖缺口。若存在被用户偏好过滤掉的非债务行情资产
+ * （典型：只持加密货币且关了自动同步），今日快照并没有落点，记完成会让补偿永久放弃，
+ * 历史页当天和长期都没有数据。判定抽成纯函数，避免 Worker 里再写一遍布尔条件。
+ */
+internal fun shouldMarkCloseRefreshCompleteWhenNothingSynced(
+    hasPriceHoldingExcludedByPreference: Boolean
+): Boolean = !hasPriceHoldingExcludedByPreference

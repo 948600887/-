@@ -102,11 +102,24 @@ class PriceSyncWorker(
                         "（交易时段=$inTradingHours, 盘中同步股票=$stockIntradaySync, 自动同步加密=$cryptoAutoSync）",
                     "PriceSyncWorker"
                 )
-                // 没有可刷的行情资产时，收盘补偿也没有任何东西可抓：直接记为今晚已完成，
-                // 免得每个周期轮次都重复判定（零网络，但日志噪声没必要）。
+                // 没有可刷的行情资产时，只有「本来就不该有快照」才算今晚完成：
+                // 空组合 / 纯负债 / 纯存款没有需要收盘价的持仓，标记完成不会掩盖缺口。
+                // 但若组合里明明有非债务行情资产（典型：只有加密货币且用户关了自动同步），
+                // 这一轮只是被偏好过滤掉，今日快照并没有落点——此时写完成标记会让
+                // 21:30 补偿永久放弃，历史页当天/长期都没有点。只记一次尝试，不写完成。
                 if (isCloseRefresh) {
-                    prefs.setLastCloseRefreshTimeMillis(System.currentTimeMillis())
-                    prefs.clearCloseRefreshAttempts()
+                    val hasSkippedPriceHolding = allAssets.any { !it.isDebt && it.type.isPriceSynced }
+                    if (shouldMarkCloseRefreshCompleteWhenNothingSynced(hasSkippedPriceHolding)) {
+                        prefs.setLastCloseRefreshTimeMillis(System.currentTimeMillis())
+                        prefs.clearCloseRefreshAttempts()
+                    } else {
+                        prefs.recordCloseRefreshAttempt(todayKey)
+                        AppLogger.w(
+                            "收盘后无符合偏好的可同步行情资产，今日快照未落点，不记今晚完成" +
+                                "（非债务行情资产=${allAssets.count { !it.isDebt && it.type.isPriceSynced }}）",
+                            "PriceSyncWorker"
+                        )
+                    }
                 }
                 // 分红到账提醒是独立提醒，不该被「盘中不刷股票」这类价格同步开关连坐：
                 // 交易日白天到账的分红，原先要等到收盘后才通知。用同一份全量资产再判一次。

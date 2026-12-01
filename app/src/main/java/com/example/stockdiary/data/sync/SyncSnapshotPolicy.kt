@@ -99,13 +99,21 @@ internal fun snapshotSkipReason(result: SyncResult): SnapshotSkipReason {
 suspend fun saveTodaySnapshotIfEligible(
     repository: AssetRepository,
     result: SyncResult,
-    tag: String
+    tag: String,
+    now: LocalDateTime = nowShanghai()
 ): Boolean {
     // 收盘闸门：15:00 前不落点，挡住午休价伪装成当日净值。补偿轮在 21:30 后，
     // 天然满足；15:00–21:30 之间允许落临时点，供历史页/日历当天有数据可看。
-    val now = nowShanghai()
+    val today = now.toLocalDate().format(SNAPSHOT_DATE_FORMATTER)
     if (!isSnapshotGateOpen(now)) {
         AppLogger.i("未到 15:00（北京时间），本轮不写当日快照（避免午间价伪装收盘价）", tag)
+        return false
+    }
+    // 手动修正优先于任何机器重算：createSnapshot 覆盖成功后必须清标记（旧修正已不成立），
+    // 所以一旦覆盖，用户改过的金额与「手动修正」标签都不可恢复。冷启动链路早就有这道保护，
+    // 同步/刷新链路漏了——后台 21:30 补偿或用户点一次刷新就能把刚改的今日点顶掉。
+    if (repository.isSnapshotManuallyAdjusted(today)) {
+        AppLogger.i("今日快照已被手动修正，本轮不覆盖（保留用户金额）: $today", tag)
         return false
     }
     val skipReason = snapshotSkipReason(result)
@@ -124,7 +132,6 @@ suspend fun saveTodaySnapshotIfEligible(
         return false
     }
     return try {
-        val today = now.toLocalDate().format(SNAPSHOT_DATE_FORMATTER)
         val snapshot = repository.replaceSnapshotForDate(today)
         if (snapshot != null) {
             AppLogger.i("全量刷新后已刷新当日快照: ${snapshot.date}, 净资产: ¥${snapshot.netAssets}", tag)
@@ -165,13 +172,24 @@ suspend fun saveTodaySnapshotIfEligible(
 suspend fun refreshTodaySnapshotAfterImport(
     repository: AssetRepository,
     syncedCount: Int,
-    tag: String
+    tag: String,
+    now: LocalDateTime = nowShanghai()
 ) {
     if (syncedCount <= 0) return
+    val today = now.toLocalDate().format(SNAPSHOT_DATE_FORMATTER)
+    // 导入不是「收盘后刷新」的例外：上午导入同样只能拿到午间价，不能写成当日净值的点。
+    // 与手动刷新/后台轮共用同一闸门，避免一个入口把另外三条链路的口径冲掉。
+    if (!isSnapshotGateOpen(now)) {
+        AppLogger.i("未到 15:00（北京时间），导入后不写当日快照（避免午间价伪装收盘价）", tag)
+        return
+    }
+    if (repository.isSnapshotManuallyAdjusted(today)) {
+        AppLogger.i("今日快照已被手动修正，导入后不覆盖（保留用户金额）: $today", tag)
+        return
+    }
     try {
         // 与 [saveTodaySnapshotIfEligible] 同一时区口径：按 Asia/Shanghai 取今天，
         // 否则用户在境外（设备时区非北京时间）导入时，快照会落到设备时区的日期上。
-        val today = nowShanghai().toLocalDate().format(SNAPSHOT_DATE_FORMATTER)
         val snapshot = repository.replaceSnapshotForDate(today)
         if (snapshot != null) {
             AppLogger.i("导入后已刷新当日快照: ${snapshot.date}, 净资产: ¥${snapshot.netAssets}", tag)

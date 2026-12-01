@@ -244,4 +244,12 @@ class PriceSyncRoundPolicyTest {
         assertFalse(shouldMarkCloseRefreshComplete(PriceSyncRoundOutcome.NO_EFFECTIVE_UPDATE, false, true))
         assertFalse(shouldMarkCloseRefreshComplete(PriceSyncRoundOutcome.FAILURE, false, true))
     }
+
+    @Test
+    fun `无可同步标的_只在本来无需快照时记完成`() {
+        // 空仓 / 纯负债 / 纯存款：没有当日点可落，标完成不掩盖缺口
+        assertTrue(shouldMarkCloseRefreshCompleteWhenNothingSynced(false))
+        // 只持加密货币且关了自动同步：今日点确实没落，不能标完成，否则当天永久无点
+        assertFalse(shouldMarkCloseRefreshCompleteWhenNothingSynced(true))
+    }
 }

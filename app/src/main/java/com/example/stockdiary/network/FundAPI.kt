@@ -1,6 +1,7 @@
 package com.example.stockdiary.network
 
 import com.example.stockdiary.common.Result
+import com.example.stockdiary.common.ThreeStateCircuitBreaker
 import com.example.stockdiary.data.price.BoundedTtlCache
 import com.example.stockdiary.data.sync.MarketClock
 import com.example.stockdiary.data.price.RoundSourceFailureScope
@@ -130,9 +131,18 @@ object FundAPI {
         windowMs = LIGHTWEIGHT_FAILURE_WINDOW_MS
     )
 
-    /** 轻量源是否已熔断。进程级：下次启动自动重置。 */
-    @Volatile
-    private var lightweightSourceDisabled = false
+    /**
+     * 轻量源进程级禁用闸（进程级粒度）。
+     *
+     * 只借用 [ThreeStateCircuitBreaker] 的「相位 + 一次性判定」机制：`allowProbe = false`
+     * 表示禁用后本进程内永不自愈（重启才重置），阈值/时间窗仍由
+     * [ConsecutiveFailureWindow] 这套进程级策略决定，不并入主机级/源级语义。
+     */
+    private val lightweightGate = ThreeStateCircuitBreaker(
+        cooldownMs = 0L,
+        probeTimeoutMs = 0L,
+        allowProbe = { false }
+    )
 
     // 轮次级源统计（只观测，不影响回退/熔断判定）
     private val lightweightStats = SourceStatsCounter(SOURCE_LIGHTWEIGHT, host = HOST_LIGHTWEIGHT)
@@ -184,7 +194,7 @@ object FundAPI {
         return buildList {
             if (lightweightStats.hasActivity(roundId)) {
                 add(lightweight)
-            } else if (lightweightSourceDisabled && legacyStats.hasActivity(roundId)) {
+            } else if (isLightweightSourceDisabled() && legacyStats.hasActivity(roundId)) {
                 add(
                     lightweight.copy(
                         degradedReason = "连续失败已熔断，本轮直接走 legacy"
@@ -202,7 +212,7 @@ object FundAPI {
      * 靠它在下载前判断本次会走哪个源，据此选宽/窄并发闸（见那边的
      * `FUND_MAX_CONCURRENT_LIGHTWEIGHT` / `_LEGACY` 注释）。改语义或可见性前先看那边的依赖。
      */
-    internal fun isLightweightSourceDisabled(): Boolean = lightweightSourceDisabled
+    internal fun isLightweightSourceDisabled(): Boolean = lightweightGate.isUnavailable()
 
     /** 轻量源当前连续失败次数（单测用）。 */
     internal fun lightweightFailureCount(): Int = lightweightFailureWindow.count()
@@ -217,7 +227,7 @@ object FundAPI {
         lightweightNavSource = { code -> fetchFundInfoLightweight(code) }
         legacyNavSource = { code -> fetchFundInfoLegacy(code) }
         lightweightFailureWindow.reset()
-        lightweightSourceDisabled = false
+        lightweightGate.reset()
         // 主机退避窗口也是进程级单例，测试之间必须清零
         lightweightHostCooldown.reset()
         legacyHostCooldown.reset()
@@ -542,7 +552,7 @@ object FundAPI {
         val roundId = RoundSourceFailureScope.currentRoundId()
         val now = System.currentTimeMillis()
         when {
-            lightweightSourceDisabled -> {
+            isLightweightSourceDisabled() -> {
                 // 没有真实请求，只记录「本轮为什么没走轻量源」；失败计数保持 0
                 lightweightStats.markDegraded(roundId, "连续失败已熔断，本轮直接走 legacy")
             }
@@ -687,8 +697,8 @@ object FundAPI {
      */
     private fun noteLightweightFailure(fundCode: String) {
         val failures = lightweightFailureWindow.recordFailure()
-        if (failures >= LIGHTWEIGHT_FAILURE_THRESHOLD && !lightweightSourceDisabled) {
-            lightweightSourceDisabled = true
+        if (failures >= LIGHTWEIGHT_FAILURE_THRESHOLD && !isLightweightSourceDisabled()) {
+            lightweightGate.tryOpenIfClosed(System.currentTimeMillis())
             AppLogger.w(
                 "轻量净值源连续失败 $failures 次（最后一只 ${fundCode}），本进程后续基金直接走旧数据源",
                 TAG

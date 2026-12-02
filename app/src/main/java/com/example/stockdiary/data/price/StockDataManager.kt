@@ -903,7 +903,5 @@ private fun SinaStockData.toUnifiedStockData(): StockData = StockData(
  *
  * 停牌 / 退市整理期走 [QuoteSuspendedException]，由调用方在调本函数之前就分流，不走这里。
  */
-internal fun isSymbolLevelFailure(failure: Exception): Boolean {
-    val msg = failure.message ?: return false
-    return msg.contains("未获取到股票数据，请检查股票代码")
-}
+internal fun isSymbolLevelFailure(failure: Exception): Boolean =
+    com.example.stockdiary.common.FailureClassifier.isSymbolLevelFailure(failure.message)

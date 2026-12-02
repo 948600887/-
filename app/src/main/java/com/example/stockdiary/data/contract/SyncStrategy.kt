@@ -1,11 +1,8 @@
 package com.example.stockdiary.data.contract
 
 import com.example.stockdiary.common.FailureClassifier
+import com.example.stockdiary.common.FailureKind
 import com.example.stockdiary.database.AssetType
-import java.io.IOException
-import java.net.ConnectException
-import java.net.SocketTimeoutException
-import java.net.UnknownHostException
 import java.time.DayOfWeek
 import java.time.LocalDateTime
 import java.time.LocalTime
@@ -106,40 +103,16 @@ object SyncStrategy {
     }
 
     /**
-     * 分类同步异常
+     * 分类同步异常。
+     *
+     * 分类逻辑已收口到 [FailureClassifier.classify]（唯一入口），这里只做
+     * [FailureKind] → [SyncErrorType] 的公开 API 映射，保证既有调用方零改动。
      */
-    fun classifyError(error: Throwable?): SyncErrorType {
-        return when (error) {
-            is UnknownHostException,
-            is SocketTimeoutException,
-            is ConnectException -> SyncErrorType.NETWORK
-            is IOException -> {
-                val message = error.message?.lowercase() ?: ""
-                when {
-                    message.contains("timeout") -> SyncErrorType.NETWORK
-                    message.contains("unable to resolve") -> SyncErrorType.NETWORK
-                    // 5xx 服务端错误：关键字优先，其次才看独立的 5xx 状态码。
-                    // 状态码解析统一走 FailureClassifier，避免与请求级重试各写一套正则。
-                    message.contains("internal server") ||
-                        message.contains("bad gateway") ||
-                        message.contains("service unavailable") ||
-                        message.contains("gateway timeout") ||
-                        message.contains("server error") ||
-                        FailureClassifier.hasServerErrorStatus(message) -> SyncErrorType.SERVER
-                    // 4xx 数据/请求错误：同样关键字优先，其次看独立的 4xx 状态码
-                    message.contains("not found") ||
-                        message.contains("bad request") ||
-                        message.contains("no such") ||
-                        message.contains("does not exist") ||
-                        FailureClassifier.hasClientErrorStatus(message) -> SyncErrorType.DATA
-                    else -> SyncErrorType.UNKNOWN
-                }
-            }
-            is IllegalArgumentException,
-            is NumberFormatException,
-            is IndexOutOfBoundsException -> SyncErrorType.DATA
-            else -> SyncErrorType.UNKNOWN
-        }
+    fun classifyError(error: Throwable?): SyncErrorType = when (FailureClassifier.classify(error)) {
+        FailureKind.NETWORK -> SyncErrorType.NETWORK
+        FailureKind.SERVER -> SyncErrorType.SERVER
+        FailureKind.DATA -> SyncErrorType.DATA
+        FailureKind.UNKNOWN -> SyncErrorType.UNKNOWN
     }
 
     /**

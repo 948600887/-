@@ -3,16 +3,23 @@ package com.example.stockdiary.network
 import com.example.stockdiary.common.FailureClassifier
 import com.example.stockdiary.common.Result
 import com.example.stockdiary.utils.AppLogger
-import kotlinx.coroutines.delay
+import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
-import java.io.IOException
-import kotlinx.coroutines.CancellationException
 
+/**
+ * 请求级重试的兼容入口。
+ *
+ * 执行机制已抽到 [RetryExecutor] + [RetryPolicy]（唯一执行器）；本类只保留
+ * **请求级**的失败判定策略：停牌不重试、DNS 不重试、确定性业务失败不重试。
+ * 状态码 / 业务文案的解析统一走 [FailureClassifier]。
+ *
+ * 分红链路的持久退避是另一套语义（跨轮次、持久化），刻意不并入这里。
+ */
 object NetworkRetryHelper {
-    
+
     private const val TAG = "NetworkRetry"
-    
+
     suspend fun <T> executeWithRetry(
         maxRetries: Int = 3,
         initialDelayMs: Long = 1000,
@@ -21,44 +28,13 @@ object NetworkRetryHelper {
             AppLogger.w("重试 $attempt/$maxRetries", TAG)
         },
         block: suspend () -> Result<T>
-    ): Result<T> {
-        var currentDelay = initialDelayMs
-        var lastException: Exception? = null
-        
-        for (attempt in 1..maxRetries) {
-            try {
-                val result = block()
-                if (result.isSuccess) {
-                    return result
-                }
-                
-                lastException = (result.exceptionOrNull() as? Exception) ?: IOException("未知错误")
-                
-                if (attempt < maxRetries && shouldRetry(lastException)) {
-                    onRetry(attempt, lastException)
-                    delay(currentDelay)
-                    currentDelay = (currentDelay * 2).coerceAtMost(maxDelayMs)
-                } else {
-                    return Result.failure(lastException)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                lastException = e
-                
-                if (attempt < maxRetries && shouldRetry(e)) {
-                    onRetry(attempt, e)
-                    delay(currentDelay)
-                    currentDelay = (currentDelay * 2).coerceAtMost(maxDelayMs)
-                } else {
-                    return Result.failure(e)
-                }
-            }
-        }
-        
-        return Result.failure(lastException ?: IOException("达到最大重试次数"))
-    }
-    
+    ): Result<T> = RetryExecutor.execute(
+        policy = RetryPolicy(maxRetries, initialDelayMs, maxDelayMs),
+        shouldRetry = ::shouldRetry,
+        onRetry = onRetry,
+        block = block
+    )
+
     private fun shouldRetry(exception: Exception): Boolean {
         // 停牌：重试一万次这只票也没有报价，白白浪费请求额度
         if (QuoteSuspendedException.isSuspended(exception)) {
@@ -75,8 +51,7 @@ object NetworkRetryHelper {
                 // （用户没开代理、没换网络之前重试结果完全一样），而重试会把单次同步的
                 // 等待放大 maxRetries 倍——真机日志里币安主机被墙时，前三只加密资产
                 // 各等 20+ 秒、整轮开头 20 秒「已完成 0/240」就是这么来的。
-                // 恢复交给数据源级熔断器：失败计数 → 熔断冷却 → 半开探测自愈，
-                // 那条路径有 5 分钟冷却和真实请求试水，比在这里盲目重试更合适。
+                // 恢复交给数据源级熔断器：失败计数 → 熔断冷却 → 半开探测自愈。
                 AppLogger.w("无法解析域名（主机不可达），不重试", TAG)
                 false
             }
@@ -98,4 +73,3 @@ object NetworkRetryHelper {
         }
     }
 }
-

@@ -1,5 +1,18 @@
 package com.example.stockdiary.common
 
+import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+
+/**
+ * 轮次级失败类别（原 `data.contract.SyncErrorType` 的分类内核）。
+ *
+ * 放在 common 是为了让 [FailureClassifier] 成为**唯一**失败分类入口：请求级重试、
+ * 轮次级统计、数据源分流都从这里取结论，不再各自解析文案。
+ */
+enum class FailureKind { NETWORK, SERVER, DATA, UNKNOWN }
+
 /**
  * 失败文案 → 失败类别的**唯一入口**（纯函数，无 Android / 协程依赖）。
  *
@@ -76,5 +89,55 @@ object FailureClassifier {
         if (message.isNullOrBlank()) return false
         return NON_RETRYABLE_PHRASES.any { message.contains(it, ignoreCase = true) } ||
             isRateLimited(message)
+    }
+
+    /**
+     * 「这个代码不在此源支持范围」的符号级失败。
+     *
+     * 与 [isDeterministicBusinessFailure] 的区别：后者是**请求级不再重试**，
+     * 前者是**不计入源级熔断**（源已正常作答，只是没有这个标的）。两者都从文案判定，
+     * 所以一起收口在本类；股票链路据此分流，避免长期夹着零星不支持代码的源被误熔。
+     */
+    fun isSymbolLevelFailure(message: String?): Boolean =
+        message?.contains("未获取到股票数据，请检查股票代码") == true
+
+    /**
+     * 轮次级失败分类（唯一实现）。
+     *
+     * 状态码解析走本类上面的 [hasServerErrorStatus] / [hasClientErrorStatus]，
+     * 不再由各处另写正则。请求级与轮次级对 DNS 的处置差异（请求级不重试、轮次级归
+     * [FailureKind.NETWORK]）保留在各自策略层，刻意不在此合并。
+     */
+    fun classify(error: Throwable?): FailureKind {
+        return when (error) {
+            is UnknownHostException,
+            is SocketTimeoutException,
+            is ConnectException -> FailureKind.NETWORK
+            is IOException -> {
+                val message = error.message?.lowercase() ?: ""
+                when {
+                    message.contains("timeout") -> FailureKind.NETWORK
+                    message.contains("unable to resolve") -> FailureKind.NETWORK
+                    // 5xx 服务端错误：关键字优先，其次才看独立的 5xx 状态码。
+                    message.contains("internal server") ||
+                        message.contains("bad gateway") ||
+                        message.contains("service unavailable") ||
+                        message.contains("gateway timeout") ||
+                        message.contains("server error") ||
+                        hasServerErrorStatus(message) -> FailureKind.SERVER
+                    // 4xx 数据/请求错误：同样关键字优先，其次看独立的 4xx 状态码
+                    message.contains("not found") ||
+                        message.contains("bad request") ||
+                        message.contains("no such") ||
+                        message.contains("does not exist") ||
+                        hasClientErrorStatus(message) -> FailureKind.DATA
+                    else -> FailureKind.UNKNOWN
+                }
+            }
+            is IllegalArgumentException,
+            is NumberFormatException,
+            is IndexOutOfBoundsException -> FailureKind.DATA
+            else -> FailureKind.UNKNOWN
+        }
     }
 }

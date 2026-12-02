@@ -10,8 +10,9 @@ package com.example.stockdiary.network.base
  * 留着只会让人以为「新行情源应当继承它」，而真实的行情源都直接调
  * [com.example.stockdiary.network.UnifiedPriceService]（带缓存/熔断/健康度）。
  *
- * 结论：新增行情源请实现 `PriceSourceAdapter` + 注册到 `SourceRegistry`，
- * **不要**再引入「基类 + 每源自写解析」的模式。
+ * 结论：新增行情源请接入 [com.example.stockdiary.network.UnifiedPriceService] 的既有
+ * 取价链路（带缓存 / 熔断 / 健康度），**不要**再引入「基类 + 每源自写解析」的模式；
+ * 仓库里也不存在需要注册的 `SourceRegistry`（该空壳已删除）。
  */
 
 /**

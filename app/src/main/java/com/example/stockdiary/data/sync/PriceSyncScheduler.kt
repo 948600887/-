@@ -38,13 +38,23 @@ object PriceSyncScheduler {
      *   否则 UPDATE 替换后 initialDelay=0 会立刻又跑一次，形成无限紧循环）。
      */
     fun scheduleSmartSync(context: Context, runImmediately: Boolean = true) {
-        val inTrading = SyncStrategy.isInTradingHours()
+        val now = nowShanghai()
+        val inTrading = SyncStrategy.isInTradingHours(now)
         // 盘中是否有资产真的要刷：任一子开关打开即成立。两个都关时盘中只唤醒不刷价，
         // 没必要按 15 分钟空转（见 SyncStrategy.getCurrentSyncIntervalMillis 的说明）。
         val prefs = PriceSyncPreferencesManager.getInstance(context)
         val intradaySyncActive =
             prefs.isStockIntradaySyncEnabled() || prefs.isCryptoAutoSyncEnabled()
         val intervalMillis = SyncStrategy.getCurrentSyncIntervalMillis(inTrading, intradaySyncActive)
+        // 4 小时档下，20:00 那轮之后的下一轮会落到次日 00:00，把 21:30 补偿整个跳过。
+        // 这时把下一轮提前到 21:30；仍取 min(原间隔, 距 21:30 的时长)，白天轮次不受影响。
+        val preScheduled = !runImmediately && !intradaySyncActive &&
+            shouldPreScheduleCloseCompensation(now, prefs.getLastCloseRefreshTimeMillis())
+        val initialDelayMillis = if (preScheduled) {
+            millisUntilCompensation(now).coerceIn(1_000L, intervalMillis)
+        } else {
+            intervalMillis
+        }
         // 下限复用 SyncStrategy 的单一真相源，避免在此处再硬编码「15」分钟
         val intervalMinutes = (intervalMillis / 60_000).coerceAtLeast(SyncStrategy.MIN_SYNC_INTERVAL_MINUTES.toLong())
 
@@ -60,7 +70,7 @@ object PriceSyncScheduler {
 
         val request = PeriodicWorkRequestBuilder<PriceSyncWorker>(intervalMinutes, TimeUnit.MINUTES)
             .setConstraints(constraints)
-            .setInitialDelay(if (runImmediately) 0L else intervalMillis, TimeUnit.MILLISECONDS)
+            .setInitialDelay(if (runImmediately) 0L else initialDelayMillis, TimeUnit.MILLISECONDS)
             .setBackoffCriteria(
                 BackoffPolicy.EXPONENTIAL,
                 backoffDelay,
@@ -77,7 +87,14 @@ object PriceSyncScheduler {
 
         AppLogger.i(
             "智能价格同步已调度，当前${if (inTrading) "交易时段" else "非交易时段"}，" +
-                "间隔: ${intervalMinutes}分钟${if (runImmediately) "，立即执行一次" else ""}",
+                "间隔: ${intervalMinutes}分钟" +
+                if (preScheduled) {
+                    "，下一轮提前到 21:30 收盘补偿（约 ${initialDelayMillis / 60_000} 分钟后）"
+                } else if (runImmediately) {
+                    "，立即执行一次"
+                } else {
+                    ""
+                },
             "PriceSyncScheduler"
         )
     }

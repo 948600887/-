@@ -79,6 +79,78 @@ class CloseRefreshPolicyTest {
         assertFalse("第 4 轮应放弃", shouldAttemptCloseRefresh(now, 0L, 3))
     }
 
+    // ---------- 普通轮续期：是否提前到 21:30 ----------
+
+    @Test
+    fun `15点前不预排补偿_白天轮次按原周期`() {
+        assertFalse(
+            shouldPreScheduleCloseCompensation(
+                at("2026-11-30", 14, 59),
+                lastSuccessMillis = 0L
+            )
+        )
+    }
+
+    @Test
+    fun `15点到21点29之间未补偿_下一轮提前到21点30`() {
+        assertTrue(
+            shouldPreScheduleCloseCompensation(
+                at("2026-11-30", 15, 0),
+                lastSuccessMillis = 0L
+            )
+        )
+        assertTrue(
+            shouldPreScheduleCloseCompensation(
+                at("2026-11-30", 20, 0),
+                lastSuccessMillis = 0L
+            )
+        )
+        assertTrue(
+            shouldPreScheduleCloseCompensation(
+                at("2026-11-30", 21, 29),
+                lastSuccessMillis = 0L
+            )
+        )
+    }
+
+    @Test
+    fun `21点30后不再预排_本轮已进入补偿判断`() {
+        assertFalse(
+            shouldPreScheduleCloseCompensation(
+                at("2026-11-30", 21, 30),
+                lastSuccessMillis = 0L
+            )
+        )
+    }
+
+    @Test
+    fun `今晚已补偿成功_不再预排`() {
+        assertFalse(
+            shouldPreScheduleCloseCompensation(
+                at("2026-11-30", 20, 0),
+                lastSuccessMillis = millisAt("2026-11-30", 21, 40)
+            )
+        )
+        // 昨天的成功标记不影响今晚
+        assertTrue(
+            shouldPreScheduleCloseCompensation(
+                at("2026-11-30", 20, 0),
+                lastSuccessMillis = millisAt("2026-11-29", 21, 40)
+            )
+        )
+    }
+
+    @Test
+    fun `距21点30的毫秒数正确且已过为零`() {
+        val tenMinutes = 10 * 60 * 1000L
+        assertEquals(
+            tenMinutes,
+            millisUntilCompensation(at("2026-11-30", 21, 20))
+        )
+        assertEquals(0L, millisUntilCompensation(at("2026-11-30", 21, 30)))
+        assertEquals(0L, millisUntilCompensation(at("2026-11-30", 22, 0)))
+    }
+
     // ---------- 价格时间是否在收盘后 ----------
 
     @Test

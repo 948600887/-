@@ -1,6 +1,7 @@
 package com.example.stockdiary.data.sync
 
 import com.example.stockdiary.database.Asset
+import java.time.Duration
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
@@ -62,6 +63,34 @@ internal fun shouldAttemptCloseRefresh(
     if (attemptsToday > MAX_CLOSE_REFRESH_RETRIES) return false
     return !isSameShanghaiDate(lastSuccessMillis, now.toLocalDate())
 }
+
+/**
+ * 普通轮续期时，是否要把下一次唤醒从 4 小时档提前到 21:30（收盘补偿时刻）。
+ *
+ * 为什么需要：非交易时段周期是 4 小时，若最后一轮恰好落在 20:00 左右，下一次唤醒就是
+ * 次日 00:00 —— 21:30 补偿窗口被整个跳过，当天永远不会有收盘快照。这个判定只影响
+ * 「下一轮何时醒」，不改变任何取价/落库口径；21:30 之后仍由 [shouldAttemptCloseRefresh] 决定是否补偿。
+ *
+ * 窗口取 [MARKET_CLOSE_TIME]（15:00）到 [CLOSE_COMPENSATION_TIME]（21:30）：
+ * - 15:00 前不介入，白天仍按原周期跑（分红提醒等依赖这些轮次）；
+ * - 21:30 后不介入，本轮已经在补偿判断范围内，按原周期续期即可；
+ * - 今天已成功补偿过 → 不介入，避免多醒一轮。
+ */
+internal fun shouldPreScheduleCloseCompensation(
+    now: LocalDateTime,
+    lastSuccessMillis: Long
+): Boolean {
+    val time = now.toLocalTime()
+    if (time.isBefore(MARKET_CLOSE_TIME)) return false
+    if (!time.isBefore(CLOSE_COMPENSATION_TIME)) return false
+    return !isSameShanghaiDate(lastSuccessMillis, now.toLocalDate())
+}
+
+/** 距当晚 21:30 补偿时刻还有多少毫秒；已过该时刻返回 0 */
+internal fun millisUntilCompensation(now: LocalDateTime): Long =
+    Duration.between(now, now.toLocalDate().atTime(CLOSE_COMPENSATION_TIME))
+        .toMillis()
+        .coerceAtLeast(0L)
 
 /**
  * 组合里是否有「今天 15:00 之后同步到的价格」。

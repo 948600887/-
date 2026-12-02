@@ -1162,7 +1162,11 @@ object AssetSyncManager {
                                         // FundAPI 刷新失败/被节流时会回退旧净值并带 isStale：
                                         // 不能把它当新价写回库（会刷新 lastSyncTime，旧净值伪装成刚更新），
                                         // 交给下面统一的「缓存过期」分支按跳过记账。
-                                        if (price.data.isStale) {
+                                        // 同理，20:00 前复用的上一交易日净值（isFromCache 且净值日期不是今天）
+                                        // 也按「无新数据」跳过：否则 15:10 兜底会把它记成当日收盘价。
+                                        if (price.data.isStale ||
+                                            isReusedOldFundNav(price.data, MarketClock.todayKey())
+                                        ) {
                                             lastError = com.example.stockdiary.network.StalePriceCacheException(symbol)
                                         } else {
                                             withContext(NonCancellable) {

@@ -7,17 +7,16 @@ object CacheManager {
     private const val TAG = "CacheManager"
     
     private val memoryCache = ConcurrentHashMap<String, CacheEntry<*>>()
-    private const val DEFAULT_TTL = 5 * 60 * 1000L
-    
+
     data class CacheEntry<T>(
         val data: T,
         val timestamp: Long,
-        val ttl: Long = DEFAULT_TTL
+        val ttl: Long
     ) {
         val isExpired: Boolean get() = System.currentTimeMillis() - timestamp > ttl
     }
-    
-    fun <T> put(key: String, data: T, ttl: Long = DEFAULT_TTL) {
+
+    fun <T> put(key: String, data: T, ttl: Long) {
         memoryCache[key] = CacheEntry(data, System.currentTimeMillis(), ttl)
         AppLogger.d("Cache put: $key (TTL: ${ttl / 1000}s)", TAG)
     }
@@ -46,7 +45,7 @@ object CacheManager {
         AppLogger.i("All cache cleared", TAG)
     }
     
-    fun <T> getOrPut(key: String, ttl: Long = DEFAULT_TTL, factory: () -> T): T {
+    fun <T> getOrPut(key: String, ttl: Long, factory: () -> T): T {
         get<T>(key)?.let { return it }
         val data = factory()
         put(key, data, ttl)

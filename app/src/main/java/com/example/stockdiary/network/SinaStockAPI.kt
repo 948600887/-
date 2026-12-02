@@ -4,6 +4,8 @@ import android.content.Context
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.FailureLogFormat
 import com.example.stockdiary.data.price.BoundedTtlCache
+import com.example.stockdiary.data.price.PriceCacheClearRegistry
+import com.example.stockdiary.data.price.PriceFreshnessPolicy
 import com.example.stockdiary.data.price.RoundSourceFailureScope
 import com.example.stockdiary.data.price.SourceIds
 import com.example.stockdiary.common.Result
@@ -16,7 +18,6 @@ import java.nio.charset.Charset
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 import com.example.stockdiary.common.APIEndpoints
-import com.example.stockdiary.common.CacheConfig
 import com.example.stockdiary.common.RequestLimits
 import com.example.stockdiary.utils.PerformanceMonitor
 import com.example.stockdiary.utils.StockCodeManager
@@ -34,7 +35,7 @@ object SinaStockAPI : StockAPI {
     private const val TAG = "SinaStockAPI"
     private const val BASE_URL_REALTIME = APIEndpoints.Sina.HQ_API + "/list="
 
-    private const val CACHE_DURATION = CacheConfig.PORTFOLIO_CACHE_MS
+    private const val CACHE_DURATION = PriceFreshnessPolicy.SINA_MEMORY_TTL_MS
     private const val MAX_CACHE_SIZE = 200
 
     /**
@@ -49,6 +50,11 @@ object SinaStockAPI : StockAPI {
     private val pendingRequests = ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<Result<SinaStockData>>>()
     private val batchPendingRequests = ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<Result<Map<String, SinaStockData>>>>()
     private val requestLock = Any()
+
+    init {
+        // 清缓存注册制：设置页清缓存由 PriceCacheMaintenance 统一遍历，本层只登记自己的清理动作
+        PriceCacheClearRegistry.register("sina-memory") { invalidateCache() }
+    }
 
     /**
      * 批量行情的有界并发度：每轮同步里新浪批量接口原本是串行

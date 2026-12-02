@@ -3,6 +3,8 @@ package com.example.stockdiary.network
 import com.example.stockdiary.common.Result
 import com.example.stockdiary.common.ThreeStateCircuitBreaker
 import com.example.stockdiary.data.price.BoundedTtlCache
+import com.example.stockdiary.data.price.PriceCacheClearRegistry
+import com.example.stockdiary.data.price.PriceFreshnessPolicy
 import com.example.stockdiary.data.sync.MarketClock
 import com.example.stockdiary.data.price.RoundSourceFailureScope
 import com.example.stockdiary.data.price.SourceStats
@@ -50,7 +52,7 @@ object FundAPI {
     /** 轻量源必须带 UA，否则东财回 ErrCode 61136「网络繁忙」。 */
     private const val USER_AGENT = "Mozilla/5.0"
     private const val LEGACY_REFERER = "https://fund.eastmoney.com/"
-    private const val CACHE_DURATION_MS = 5 * 60 * 1000L
+    private const val CACHE_DURATION_MS = PriceFreshnessPolicy.FUND_NAV_TTL_MS
 
     /** 轻量源连续失败多少次后**整源熔断**（本进程内不再尝试）。 */
     private const val LIGHTWEIGHT_FAILURE_THRESHOLD = 3
@@ -81,6 +83,14 @@ object FundAPI {
      *    因此 maxEntries 取 [Int.MAX_VALUE]，不为「统一」而引入新的淘汰行为。
      */
     private val cache = BoundedTtlCache<String, FundInfo>(Int.MAX_VALUE)
+
+    init {
+        // 清缓存注册制：内存 + 持久化净值都登记给 PriceCacheMaintenance 统一遍历
+        PriceCacheClearRegistry.register("fund-nav") {
+            clearCache()
+            clearPersistentCache()
+        }
+    }
 
     /**
      * 净值持久化端口（由 data 层实现）。

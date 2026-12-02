@@ -75,7 +75,7 @@ class AppContainer(private val context: Context) {
     }
     /** 派生缓存清理门面：设置页只认它，不直接调各数据源单例的清除方法 */
     val priceCacheMaintenance: PriceCacheMaintenance by lazy {
-        DefaultPriceCacheMaintenance(applicationContext)
+        DefaultPriceCacheMaintenance()
     }
     val database: StockDatabase by lazy { StockDatabase.getInstance(context) }
     /** 全量 JSON 备份 / 恢复的唯一入口（Room 7 张表，走 DAO + withTransaction）。 */

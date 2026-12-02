@@ -222,9 +222,13 @@ class StockDataManager(
         private var instance: StockDataManager? = null
         
         fun getInstance(context: Context): StockDataManager {
-            return instance ?: synchronized(this) {
+            val manager = instance ?: synchronized(this) {
                 instance ?: StockDataManager(context.applicationContext).also { instance = it }
             }
+            // 清缓存注册制：本层负责内存缓存 + PriceCacheManager 持久价，登记给
+            // PriceCacheMaintenance 统一遍历，设置页不再认识具体数据源单例。
+            PriceCacheClearRegistry.register("stock-data-manager") { manager.clearCache() }
+            return manager
         }
     }
     

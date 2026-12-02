@@ -4,6 +4,8 @@ import android.content.Context
 import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.data.price.LineageOrigin
+import com.example.stockdiary.data.price.PriceCacheClearRegistry
+import com.example.stockdiary.data.price.PriceFreshnessPolicy
 import com.example.stockdiary.data.price.PriceLineage
 import com.example.stockdiary.data.price.PriceLineageRecorder
 import com.example.stockdiary.data.price.RoundSourceFailureScope
@@ -50,6 +52,11 @@ object UnifiedPriceService {
     @Volatile
     private var stockDataManager: StockDataManager? = null
 
+    init {
+        // 清缓存注册制：设置页清缓存由 PriceCacheMaintenance 统一遍历，本层只登记自己的清理动作
+        PriceCacheClearRegistry.register("unified-price") { clearCache() }
+    }
+
     /** 注入股票行情策略。在 Application.onCreate 调用一次。 */
     fun init(context: Context) {
         stockDataManager = StockDataManager.getInstance(context)
@@ -61,7 +68,7 @@ object UnifiedPriceService {
      * 缓存原本没有 TTL：同一个进程里第一次取到价格后就永远命中缓存，
      * 非 forceRefresh 的刷新（含后台定时同步）拿到的永远是启动那一刻的价。
      */
-    private const val PRICE_CACHE_TTL_MS = 60_000L
+    private const val PRICE_CACHE_TTL_MS = PriceFreshnessPolicy.QUOTE_FACADE_TTL_MS
 
     /** 进程内价格缓存上限：与 [com.example.stockdiary.data.price.PriceCacheManager] / [SinaStockAPI] 同量级（~200），避免长会话里无限增长 */
     private const val PRICE_CACHE_MAX_ENTRIES = 200

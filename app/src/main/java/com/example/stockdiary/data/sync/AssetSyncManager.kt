@@ -6,22 +6,15 @@ import com.example.stockdiary.data.contract.PendingPriceWrite
 import com.example.stockdiary.data.contract.SyncErrorType
 import com.example.stockdiary.data.contract.SyncStrategy
 import com.example.stockdiary.data.contract.withHeartbeat
-import android.app.ActivityManager
-import android.content.ComponentCallbacks2
 import android.content.Context
-import android.content.res.Configuration
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.data.price.ApiManager
-import com.example.stockdiary.data.price.LineageOrigin
-import com.example.stockdiary.data.price.PriceLineage
 import com.example.stockdiary.data.price.PriceLineageRecorder
 import com.example.stockdiary.data.price.RoundSourceFailureScope
-import com.example.stockdiary.data.price.SourceIds
 import com.example.stockdiary.data.price.StockDataManager
 import com.example.stockdiary.common.SyncLimits
 import com.example.stockdiary.network.FundAPI
-import com.example.stockdiary.network.EastmoneyDelistedQuoteApi
 import com.example.stockdiary.network.UnifiedPriceService
 import com.example.stockdiary.network.model.AssetPrice
 import com.example.stockdiary.utils.AppLogger
@@ -44,7 +37,6 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import java.time.LocalDate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -272,91 +264,6 @@ object AssetSyncManager {
      * 就逼近实测 ~83 秒的 LMK 阈值。1 秒是「及时收手」与「不空转」的折中。
      */
     private const val WATCHDOG_INTERVAL_MS = 1_000L
-
-    /**
-     * 进程级内存回收回调（整个进程只注册一次）。
-     *
-     * LMK 杀进程前系统一定会先发 [ComponentCallbacks2.onTrimMemory]，
-     * 等级到 [ComponentCallbacks2.TRIM_MEMORY_COMPLETE]（80）基本就是临死前的最后通牒。
-     * 把它记进 app.log：将来若仍出现「点刷新闪退、零崩溃报告」，
-     * 只要 log 末尾能看到这条 onTrimMemory，就能坐实是内存压力而非逻辑 bug，
-     * 省去又一轮瞎猜。只挂一次，避免重复注册导致回调翻倍。
-     */
-    @Volatile private var memoryTrimCallback: ComponentCallbacks2? = null
-
-    private fun ensureMemoryTrimLogging(context: Context) {
-        if (memoryTrimCallback != null) return
-        synchronized(this) {
-            if (memoryTrimCallback != null) return
-            val cb = object : ComponentCallbacks2 {
-                override fun onTrimMemory(level: Int) {
-                    // 不同 level 含义差很多，措辞必须分级，不能把所有回调都叫「临死前通牒」——
-                    // 那样低级别（切后台、进程入后台 LRU）会被误判成快被杀，反而误导排查。
-                    // 常量定义见 android.content.ComponentCallbacks2（数值是 API 定死的）：
-                    //   5  RUNNING_MODERATE      运行中内存偏低，系统建议释放
-                    //   10 RUNNING_LOW           运行中内存较低
-                    //   15 RUNNING_CRITICAL      运行中内存吃紧，随时可能杀 ← 这才是真压力
-                    //   20 UI_HIDDEN             切后台（最频繁，纯正常事件）
-                    //   40 BACKGROUND            进程进入后台 LRU 列表（正常事件，不是压力）
-                    //   60 MODERATE_BACKGROUND   后台且内存较紧
-                    //   80 COMPLETE              进程即将被回收——最后通牒
-                    //
-                    // ⚠️ 这里曾写成 `in TRIM_MEMORY_BACKGROUND..TRIM_MEMORY_RUNNING_CRITICAL`
-                    // （即 40..15）——**上界小于下界的 IntRange 是空区间**，恒为 false，
-                    // 于是 level=40 掉到 else 被叫成「内存压力通知」，把切后台误报成压力。
-                    // 现已改为逐个常量显式匹配，不再用区间。
-                    val desc = when (level) {
-                        ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ->
-                            "UI 不可见（切后台），正常事件"
-                        ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE ->
-                            "运行中内存偏低，系统建议释放资源"
-                        ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ->
-                            "运行中内存较低，系统建议释放资源"
-                        ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ->
-                            "运行中内存吃紧，随时可能被杀——真压力"
-                        ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ->
-                            "进程进入后台 LRU 列表，正常事件（非内存压力）"
-                        // 60 = TRIM_MEMORY_MODERATE_BACKGROUND（API 34 才引入该常量，
-                        // 但编译环境的 android.jar 里取不到，故用数值 + 注释）
-                        60 -> "后台且内存较紧，可能被回收"
-                        ComponentCallbacks2.TRIM_MEMORY_COMPLETE ->
-                            "进程即将被回收——最后通牒"
-                        else -> "onTrimMemory(level=$level)"
-                    }
-                    AppLogger.w("onTrimMemory — $desc", TAG)
-                }
-
-                override fun onConfigurationChanged(newConfig: Configuration) = Unit
-
-                override fun onLowMemory() {
-                    AppLogger.w("onLowMemory — 系统全局内存紧张", TAG)
-                }
-            }
-            // 挂在 Application 上，避免持有 Activity 造成泄漏
-            context.applicationContext.registerComponentCallbacks(cb)
-            memoryTrimCallback = cb
-        }
-    }
-
-    /**
-     * 在关键时机（刷新起点）打一帧内存水位，作为 LMK 归因的物证。
-     * 读数来自两部分：本进程堆（[Runtime]）与系统全局（[ActivityManager.MemoryInfo]）。
-     */
-    private fun logMemoryState(context: Context, phase: String) {
-        val rt = Runtime.getRuntime()
-        val maxHeapMb = rt.maxMemory() / (1024 * 1024)
-        val usedHeapMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
-        val am = context.applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val mi = ActivityManager.MemoryInfo()
-        am?.getMemoryInfo(mi)
-        val availSysMb = mi.availMem / (1024 * 1024)
-        val thresholdMb = mi.threshold / (1024 * 1024)
-        AppLogger.i(
-            "内存水位[$phase]：堆 已用=${usedHeapMb}MB/上限=${maxHeapMb}MB，" +
-                "系统 availMem=${availSysMb}MB/回收阈值=${thresholdMb}MB lowMemory=${mi.lowMemory}",
-            TAG
-        )
-    }
 
     /**
      * 同步所有资产的价格（并行版本，限流控制）
@@ -619,8 +526,8 @@ object AssetSyncManager {
         // 内存水位取证：刷新起点打一帧，并挂上进程级回收回调（只挂一次）。
         // 万一将来仍偶发「点刷新闪退、零崩溃报告」，log 末的 onTrimMemory / 内存水位
         // 就能坐实是 LMK 而非逻辑 bug，省去又一轮瞎猜。
-        ensureMemoryTrimLogging(context)
-        logMemoryState(context, "同步起点")
+        SyncMemoryDiagnostics.ensureTrimLogging(context)
+        SyncMemoryDiagnostics.logMemoryState(context, "同步起点")
 
         AppLogger.i(
             "价格同步开始 [轮次#$roundId][$syncTrigger]：${stats.totalCount} 个资产，" +
@@ -1011,90 +918,15 @@ object AssetSyncManager {
         var failureRecorded = false
 
         try {
-            // 退市标的（400xxx/420xxx 老三板）新浪 / 腾讯都没有报价，但东财 K 线仍保留
-            // 最后一根周收盘（实测 R东方1 2026-11-06 收盘 0.22）。这里做一次**隔离的兜底**：
-            // 只更新价格，不计成功、不计失败，也不喂任何数据源健康 / 熔断——东财这条链路
-            // 与正常股票的取价源完全分开，失败只回落成原来的「跳过(退市)」，价格不动。
-            //
-            // 必须走 isDelistedForSync 而不是 isDelisted：后者的「6 位数字 + 400/420 前缀」
-            // 和天天基金场外代码段是重叠的——400030（东方添益债券）、420102 都是用户
-            // 持仓里的真基金。误杀后不发行情请求、不计失败，价格永久冻结且用户端零信号，
-            // 比没有豁免更糟。isDelistedForSync 会放行 fund_ 前缀的场外份额，
-            // 同时仍能认出老三板真退市股（bj400264 / sh400123）。
-            //
-            // 还要再加一道**类型闸**：只兜底 STOCK。FUND 且不带 fund_ 前缀的 400/420
-            // （手动录入 400030/420102 后规范化成 bj400030/bj420102）仍是场外基金，
-            // 东财股票 K 线里没有它的行情；放进兜底只会拿错价或白等一次请求。
-            // 这类标的必须落到下面 FUND 分支，按纯数字代码走天天基金净值。
-            if (asset.type == AssetType.STOCK && StockCodeManager.isDelistedForSync(symbol)) {
-                val delistedSymbol = symbol ?: return
-                // 同一自然日已经确认过：不再请求东财（失败也落检查日，避免每轮重试）
-                if (delistedQuoteCache.isCheckedOn(delistedSymbol)) {
-                    AppLogger.d("跳过退市标的（今日已确认无新收盘）: ${asset.name}（$delistedSymbol）", TAG)
-                    skipReason = "退市"; stats.countSkip("退市")
-                    return
-                }
-                if (networkAvailable == false) {
-                    AppLogger.i("跳过退市标的（当前无网络，待恢复后再取历史收盘）: ${asset.name}（$delistedSymbol）", TAG)
-                    skipReason = "退市"; stats.countSkip("退市")
-                    return
-                }
-
-                val quote = EastmoneyDelistedQuoteApi.fetchLastClose(delistedSymbol)
-                if (quote != null) {
-                    // 顺序很重要：先写价、成功后再落检查日。
-                    // 反过来的话，写价被打断/失败时检查日已经记下，当天不会再重试，
-                    // 这只退市股的价格就会一直停在旧值。
-                    val written = runCatching {
-                        withContext(NonCancellable) {
-                            priceWriter.write(PendingPriceWrite(delistedSymbol, quote.price))
-                        }
-                    }.isSuccess
-                    if (written) {
-                        delistedQuoteCache.record(delistedSymbol, quote)
-                        // 兜底价也要有血缘：asOf 用行情交易日（老三板按周成交，可能滞后一周），
-                        // 不能用抓取时刻冒充。交易日是 A 股口径，时区按北京时间。
-                        val asOf = runCatching {
-                            LocalDate.parse(quote.tradeDate)
-                                .atTime(15, 0)
-                                .atZone(MarketClock.zone)
-                                .toInstant()
-                                .toEpochMilli()
-                        }.getOrDefault(System.currentTimeMillis())
-                        PriceLineageRecorder.report(
-                            delistedSymbol,
-                            PriceLineage(
-                                code = delistedSymbol,
-                                sourceId = SourceIds.EASTMONEY_DELISTED,
-                                origin = LineageOrigin.IN_MEMORY,
-                                asOf = asOf,
-                                fetchedAt = System.currentTimeMillis(),
-                                roundId = stats.roundId
-                            )
-                        )
-                        // 退市兜底也是**成功落到新价**：卡片上的「上次更新未成功」必须随之消失
-                        stats.markSucceeded(asset.id)
-                        // 交易日只进日志/缓存，界面按普通价格展示，不加「历史收盘」标注
-                        AppLogger.i(
-                            "退市标的按东财最后收盘更新: ${asset.name}（$delistedSymbol，" +
-                                "交易日 ${quote.tradeDate}，收盘 ${quote.price}）",
-                            TAG
-                        )
-                    } else {
-                        AppLogger.w(
-                            "退市兜底写价失败，保留原价、下一轮重试: ${asset.name}（$delistedSymbol）",
-                            TAG
-                        )
-                    }
-                } else {
-                    // 没拿到价也要落检查日：同一交易日不重复打东财
-                    delistedQuoteCache.record(delistedSymbol, null)
-                    AppLogger.i("跳过退市标的: ${asset.name}（$delistedSymbol，东财无可用历史收盘）", TAG)
-                }
+            // 退市股兜底：隔离链路，只更新价格、不计成功/失败、不喂数据源健康。
+            // 只服务 STOCK（isDelistedForSync + 类型闸，避免误杀 400/420 号段场外基金），
+            // 详见 [DelistedPriceFallback]。
+            val handledByDelisted = DelistedPriceFallback(priceWriter, delistedQuoteCache)
+                .handleIfDelisted(asset, stats, networkAvailable)
+            if (handledByDelisted) {
                 skipReason = "退市"; stats.countSkip("退市")
                 return
             }
-
             when (asset.type) {
                 AssetType.FUND -> {
                     val fundCode = symbol?.removePrefix("fund_")

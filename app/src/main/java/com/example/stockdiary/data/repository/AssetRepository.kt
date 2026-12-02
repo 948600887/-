@@ -15,19 +15,15 @@ import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.database.Dividend
 import com.example.stockdiary.database.StockDatabase
 import com.example.stockdiary.database.SnapshotDao
-import com.example.stockdiary.database.Transaction
 import com.example.stockdiary.database.TransactionType
 import com.example.stockdiary.data.contract.PendingPriceWrite
 import com.example.stockdiary.data.contract.planSnapshotDedup
 import com.example.stockdiary.data.calculator.SnapshotAmountEditor
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
 import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
-import com.example.stockdiary.data.sync.MarketClock
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CancellationException
-import java.util.Collections
-import kotlin.math.abs
 
 class AssetRepository private constructor(
     private val assetDao: AssetDao,
@@ -42,6 +38,9 @@ class AssetRepository private constructor(
     private val symbolRepairRunner by lazy {
         SymbolRepairRunner(context, assetDao, snapshotDao)
     }
+
+    /** 交易流水写入与短时间窗去重（进程内口径，见 [TransactionRecorder]）。 */
+    private val transactionRecorder by lazy { TransactionRecorder(context) }
     
     fun getAllAssets(): Flow<List<Asset>> = assetDao.getAllAssets()
 
@@ -59,55 +58,9 @@ class AssetRepository private constructor(
     
     suspend fun getAllAccounts(): List<String> = assetDao.getAllAccounts()
     
-    /**
-     * 写入侧合法性兜底（对应 [Asset.init] 已移除的 require 校验）。
-     *
-     * 历史脏行可能在库里（空白 name、负值 purchasePrice、非加密类的负 balance），
-     * 读路径必须永远安全；合法性改在这里落库前把关：空白 name 用 symbol 兜底、
-     * 负参考单价归零、非加密类的负数量归零。对合法数据是无操作。
-     */
-    private fun Asset.sanitizeForWrite(): Asset {
-        var a = this
-        // 存储边界统一代码形态：insert / update / import 全部经过这里，
-        // 新写入一律落成 [StockCodeManager.normalizeSymbolForType] 的结果。
-        // 存量不回填、不做迁移：旧形态仍靠既有 repair 任务处理，读侧（如日历聚合）
-        // 自己按归一键分组兜住。
-        a.symbol?.let { raw ->
-            val trimmed = raw.trim()
-            // 加密行里 `#loan` / `#collateral` 是库内**稳定唯一键**（重复导入必须命中同一行）。
-            // normalizeSymbolForType 对 CRYPTO 做字母数字过滤，会把 `#` 和后缀一起剥掉，
-            // 于是每次导入都插一条新的负债行、净值随导入次数线性崩坏。带后缀的一律原样保留。
-            val normalized = when {
-                a.type == AssetType.STOCK || a.type == AssetType.FUND ->
-                    StockCodeManager.normalizeSymbolForType(a.type, trimmed)
-                a.type == AssetType.CRYPTO && '#' !in trimmed ->
-                    StockCodeManager.normalizeSymbolForType(a.type, trimmed)
-                else -> trimmed
-            }
-            a = a.copy(symbol = normalized.takeIf { it.isNotBlank() })
-        }
-        if (a.name.isBlank()) a = a.copy(name = a.symbol ?: "未命名资产")
-        // 数值边界：只钳「非有限」与「荒谬量级」，不碰正常负数之外语义（加密的负 balance 是负债）。
-        // 为什么必须有这一层：totalValue = balance × price。输入 1e308 会让它溢出成 Infinity，
-        // 一旦写进快照的 REAL 列就永久固化 —— SUM 掺入 Infinity 后**所有历史点一起失真**，
-        // 而且 BackupCodec.requireFinitePayload 会永远拒绝这份备份（提示是
-        // 「snapshotXXX.netAssets 非有限值」，用户根本想不到是自己输的数造成的）。
-        // 价格路径（updatePriceBySymbol / updatePricesInTransaction）已有 isFinite 护栏，
-        // 这里补的是数量/参考价这一侧 —— 同一份代码里两侧口径要一致。
-        if (!a.purchasePrice.isFinite() || a.purchasePrice > MAX_SANE_PRICE || a.purchasePrice < 0) {
-            a = a.copy(purchasePrice = 0.0)
-        }
-        if (!a.balance.isFinite() || abs(a.balance) > MAX_SANE_BALANCE) {
-            a = a.copy(balance = 0.0)
-        } else if (a.balance < 0 && a.type != AssetType.CRYPTO) {
-            a = a.copy(balance = 0.0)
-        }
-        return a
-    }
-
     suspend fun insertAsset(asset: Asset): Long {
         val id = try {
-            assetDao.insertAsset(asset.sanitizeForWrite())
+            assetDao.insertAsset(AssetWriteSanitizer.sanitize(asset))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -176,18 +129,19 @@ class AssetRepository private constructor(
                     interestRate = asset.interestRate,
                     lastUpdateTime = now
                 )
-                assetDao.updateAsset(updated.sanitizeForWrite())
+                assetDao.updateAsset(AssetWriteSanitizer.sanitize(updated))
                 existing.id
             } else {
                 val newAsset = asset.copy(symbol = normalizedSymbol.takeIf { it.isNotBlank() })
-                assetDao.insertAsset(newAsset.sanitizeForWrite())
+                assetDao.insertAsset(AssetWriteSanitizer.sanitize(newAsset))
             }
         }
         refreshTodaySnapshotAfterAssetChange()
         return id
     }
     
-    suspend fun insertAssets(assets: List<Asset>) = assetDao.insertAssets(assets.map { it.sanitizeForWrite() })
+    suspend fun insertAssets(assets: List<Asset>) =
+        assetDao.insertAssets(assets.map { AssetWriteSanitizer.sanitize(it) })
 
     /**
      * 把一段写库操作包进 Room 事务：要么全成，要么全不成。
@@ -210,7 +164,7 @@ class AssetRepository private constructor(
      */
     suspend fun updateAsset(asset: Asset) {
         // 与 insert/import 同一边界：更新也走归一，避免编辑后写回旧形态
-        val sanitized = asset.sanitizeForWrite()
+        val sanitized = AssetWriteSanitizer.sanitize(asset)
         val oldSymbol = assetDao.getAssetById(asset.id)?.symbol
         val newSymbol = sanitized.symbol
         if (oldSymbol != null && newSymbol != null && oldSymbol != newSymbol) {
@@ -629,7 +583,7 @@ class AssetRepository private constructor(
             // recordTransaction 默认 true（加仓/补仓记交易）；手动「添加」路径传 false，
             // 否则补录历史持仓会被记成「今天按市价买入」，误导对账单（#5）。
             if (recordTransaction) {
-                recordTransactionInternal(normalizedSymbol, name, TransactionType.BUY.value, balance, price, fee)
+                transactionRecorder.record(normalizedSymbol, name, TransactionType.BUY.value, balance, price, fee)
             }
             resultAsset
         }
@@ -648,7 +602,7 @@ class AssetRepository private constructor(
         val result = StockDatabase.getInstance(context).withTransaction {
             if (quantity >= asset.balance) {
                 assetDao.deleteAsset(asset)
-                recordTransactionInternal(
+                transactionRecorder.record(
                     asset.symbol ?: "",
                     asset.name,
                     TransactionType.SELL.value,
@@ -660,7 +614,7 @@ class AssetRepository private constructor(
             } else {
                 val newBalance = asset.balance - quantity
                 assetDao.updateBalance(asset.id, newBalance, now)
-                recordTransactionInternal(
+                transactionRecorder.record(
                     asset.symbol ?: "",
                     asset.name,
                     TransactionType.SELL.value,
@@ -686,7 +640,7 @@ class AssetRepository private constructor(
 
     /**
      * 公开方法：在独立事务中记录交易。
-     * 注意：当与资产变更一起调用时，应优先使用 [recordTransactionInternal] 以避免事务嵌套。
+     * 注意：当与资产变更一起调用时，应优先使用 [TransactionRecorder.record] 以避免事务嵌套。
      */
     suspend fun recordTransaction(
         symbol: String,
@@ -697,84 +651,11 @@ class AssetRepository private constructor(
         fee: Double = 0.0
     ) {
         StockDatabase.getInstance(context).withTransaction {
-            recordTransactionInternal(symbol, name, type, quantity, price, fee)
+            transactionRecorder.record(symbol, name, type, quantity, price, fee)
         }
     }
 
-    /**
-     * 进程内「刚记录过」的交易指纹 → 时间戳，用于短时间窗内的重复调用去重。
-     *
-     * 旧口径是按 (symbol,type,quantity,price,date) 五元组**持久化**判重
-     * （transactionDao.findDuplicate）：用户同一天、同价位、同数量的两笔真实分批买入
-     * （例如两笔各 100 股）会被当成重复而静默丢弃 —— 交易流水与持仓数量凭空少计。
-     * 改成进程内 + 短时间窗后：误触两次仍被吃掉，真实分批买入能正常入账。
-     */
-    private val recentTransactionKeys = Collections.synchronizedMap(mutableMapOf<String, Long>())
-
-    /**
-     * 登记一条交易指纹。[key] 在 [TRANSACTION_DEDUP_WINDOW_MS] 内重复出现即判为重复。
-     * @return true 表示这条不是重复（已登记，可以落库）
-     */
-    private fun markTransactionRecent(key: String, now: Long): Boolean {
-        synchronized(recentTransactionKeys) {
-            val last = recentTransactionKeys[key]
-            if (last != null && now - last < TRANSACTION_DEDUP_WINDOW_MS) return false
-            recentTransactionKeys[key] = now
-            // 顺手清掉过期项，避免长期驻留的进程把这张表撑大
-            if (recentTransactionKeys.size > 200) {
-                recentTransactionKeys.entries.removeIf { now - it.value > TRANSACTION_DEDUP_WINDOW_MS }
-            }
-            return true
-        }
-    }
-
-    private suspend fun recordTransactionInternal(
-        symbol: String,
-        name: String,
-        type: String,
-        quantity: Double,
-        price: Double,
-        fee: Double = 0.0
-    ) {
-        val db = StockDatabase.getInstance(context)
-        // 交易日期是写入型日期：按北京时间归属，不跟随设备时区
-        val date = MarketClock.todayKey()
-        // 只在极短时间窗内去重（详见 [markTransactionRecent] 的说明）
-        val now = System.currentTimeMillis()
-        val key = "$symbol|$type|$quantity|$price|$date|$fee"
-        if (!markTransactionRecent(key, now)) {
-            AppLogger.d("跳过重复交易记录: $symbol $type $quantity@$price $date", "AssetRepository")
-            return
-        }
-        val transaction = Transaction(
-            symbol = symbol,
-            name = name,
-            type = type,
-            quantity = quantity,
-            price = price,
-            date = date,
-            fee = fee
-        )
-        db.transactionDao().insertAll(listOf(transaction))
-    }
-    
     companion object {
-        /** 交易去重的短时间窗（毫秒）：窗口内完全相同的交易才判为误触重复 */
-        private const val TRANSACTION_DEDUP_WINDOW_MS = 5_000L
-
-        /**
-         * 参考单价的上界。取 1e12：比特币量级的价格也只有 1e5，任何真实标的都远低于此。
-         * 超过它的一律视为脏输入（含 `1e308` 这类手滑），避免 `balance × price` 溢出成 Infinity。
-         */
-        private const val MAX_SANE_PRICE = 1e12
-
-        /**
-         * 持仓数量的上界。取 1e18：meme 币的天量持仓也在 1e15 量级；
-         * 1e18 × 1e12 = 1e30，离 Double 上界（1.8e308）还有 278 个数量级，
-         * 足以保证 totalValue 不会因为「两个合法上限值相乘」而溢出。
-         */
-        private const val MAX_SANE_BALANCE = 1e18
-
         @SuppressLint("StaticFieldLeak")
         @Volatile
         private var instance: AssetRepository? = null

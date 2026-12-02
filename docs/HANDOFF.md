@@ -11,13 +11,12 @@
 |---|---|---|---|
 | _(空，无在途认领)_ | | | |
 
-## 当前状态（2026-12-01 17:58）
+## 当前状态（2026-12-02）
 
-- `HEAD` = `950df64`，`main` 与 `origin/main` 同步（无 ahead）；工作区仅 `docs/方案-收盘后刷新与快照口径.md`、`tools/__pycache__/` 未跟踪。
-- 六条重构全部完成：`SymbolPolicy` / `PortfolioTotals` / `MarketClock` / `DividendIncomeSignature` / `TwoPhaseRefreshRunner` / `SymbolRepairRunner` + `SnapshotRepository`（`AssetRepository` 只留门面）。第 6 条拆两笔（6A 修复链、6B 快照仓库），修复顺序与幂等由 `StartupRepairOrderTest` 守着。
-- 换行已统一：`.gitattributes` 强制 `*.kt / *.kts / *.xml / *.md` 为 LF，本机 `core.autocrlf=false`。
-- 门禁：`check_gate.sh` 全绿，**2114 例 / 0 失败 / 0 错误 / 0 跳过 / 191 个结果文件**（连跑两次均绿，`GATE_EXIT=0`）。
-- 最新出包基线：`releases/GoldVault-1.0.0-release-arm64-v8a-950df64.apk`（26,853,786B，SHA-256 `e3c2aa4d…8397b`），包含截至 `950df64` 的全部改动；旧 `b909261` 包与 `.idsig` 已删。
+- `HEAD` = `d3dc9c6`；工作区仅 `docs/方案-收盘后刷新与快照口径.md`、`tools/__pycache__/` 未跟踪（非本任务）。
+- 四项设计债已按序提交：`f5edbb1`（重试/熔断收敛）、`4b95d0a`（价格 TTL 统一）、`36ace56`（删 SourceRegistry 空壳）、`d3dc9c6`（巨型类行为等价外提）。
+- 另有会话提交 `87e80ac`（21:30 收盘补偿窗口），本轮未触碰 `PriceSyncWorker` / `PriceSyncScheduler` / 快照链路。
+- 最新出包基线仍是 `releases/GoldVault-1.0.0-release-arm64-v8a-950df64.apk`（26,853,786B，SHA-256 `e3c2aa4d…8397b`）；本轮四项改动尚未出包。
 - 协作协议：单主清单、验证分级、审查结论归属见根目录 [`AGENTS.md`](../AGENTS.md)。
 - 本机 = `main` 持有者；另一台机器在自有分支提交，不直接改 `main`（详见下节，待对方执行）。
 
@@ -28,6 +27,17 @@
 - [ ] **待对方执行**：`git config core.autocrlf false`。仓库已用 `.gitattributes` 统一 LF，这一项不设会重新引入换行噪声。
 
 ## 最近交接
+
+### 2026-12-02 · 小伍（本机）— 四项设计债：重试/熔断、价格 TTL、SourceRegistry、巨型类
+
+- **为什么**：失败分类/熔断/重试散在多层、价格 TTL 有多个口径与死常量、SourceRegistry 是无引用空壳、三个巨型类职责过载。本轮按 P0→P3 逐项收敛，四项各一笔提交、行为等价。
+- **四笔提交**：
+  - `f5edbb1`：`FailureClassifier` 成为唯一失败分类入口；新增泛型三态 `ThreeStateCircuitBreaker`，`SourceCircuitBreaker` / `BinanceHostGate` / `FundAPI` 退化为薄策略适配器（源级/主机级/进程级粒度保留为配置）；请求级重试抽为 `RetryPolicy` + `RetryExecutor`，分红持久退避不并入；补表驱动 `ThreeStateCircuitBreakerContractTest`。
+  - `4b95d0a`：`PriceFreshnessPolicy` 成为唯一 TTL/收盘锚点口径，四层缓存保留各自角色但 TTL 从策略取；删除 `CacheManager.DEFAULT_TTL` 与 `APIConfig.PRICE_CACHE_MS`；清缓存改 `PriceCacheClearRegistry` 注册制，由 `DefaultPriceCacheMaintenance` 统一遍历。
+  - `36ace56`：删除无引用的 `SourceRegistry` / `SourceDomain` / `PriceSourceAdapter` / `NoopPriceSourceAdapter`，修正 `BaseAPI.kt` 与加源探测文档里「新增源请注册到 SourceRegistry」的误导说明。
+  - `d3dc9c6`：`AssetRepository` → `AssetWriteSanitizer` / `TransactionRecorder`，`DividendRepository` → `DividendPrefetchScheduler`，`AssetSyncManager` → `DelistedPriceFallback` / `SyncMemoryDiagnostics`；只抽接缝，编排、并发粒度、预算、退避、NonCancellable flush 与失败计数语义不变。
+- **坑**：分红预取抽取时若在 scheduler 构造期捕获仓库方法，`spyk(DividendRepository)` 的桩会失效（自调用绑到原实例）→ 预取入口改为**按调用注入**，既有 `DividendRepositoryPrefetchBudgetTest` / `DividendOtcRateLimitTest` 才能继续观测。P3 全程避开 AI-B 主清单的符号修复段与另一会话的 `PriceSync*` / 快照链路。
+- **验证边界**：每项 `:app:compileDebugKotlin` 通过 + 针对性单测（repository / dividend / AssetSyncManager* / SyncBudget / 熔断契约）全绿，**未跑全量 `check_gate.sh`**；真机 UI 与网络行为未复验（本轮无用户可见行为变更）。
 
 ### 2026-12-01 17:58 · 齐活林（本机）— 出包：`950df64`（盘中调度修正）
 

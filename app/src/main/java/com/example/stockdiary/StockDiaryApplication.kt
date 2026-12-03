@@ -111,6 +111,9 @@ class StockDiaryApplication : Application() {
             // 查 fund_ 形态永远无价。独立守卫键 + 只改 type，老用户也能跑这一次。
             // 必须排在两项 CB 修复之后，明确的可转债污染形态不能被纠成 FUND。
             repairFundPrefixTypeForms()
+            // 6 位场外基金代码被写成 sz 前缀（sz003537 / sz003316）：股票源查无此码，
+            // 行情永久失败。只修 type=FUND 的行，ETF/LOF/REIT/转债不动。
+            repairSzPrefixedFundForms()
             // 一次性把历史里形态不规范的老三板 symbol（sh400030 / 400030）归一成
             // bj400xxx：符号形态不统一会让同一只退市股被判成两条、分红/交易流水按
             // symbol 关联对不上，归一后与 normalizeSymbol 规范形态对齐
@@ -237,6 +240,19 @@ class StockDiaryApplication : Application() {
             throw e
         } catch (e: Exception) {
             AppLogger.e("修复 fund_ 前缀类型错配失败: ${e.message}", e, "StockDiaryApplication")
+        }
+    }
+
+    /**
+     * 一次性把「6 位场外基金代码被写成 sz 前缀」的存量资产改回 `fund_` 形态。
+     */
+    private suspend fun repairSzPrefixedFundForms() {
+        try {
+            container.assetRepository.repairSzPrefixedFundForms()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.e("修复 sz 前缀基金 symbol 形态失败: ${e.message}", e, "StockDiaryApplication")
         }
     }
 

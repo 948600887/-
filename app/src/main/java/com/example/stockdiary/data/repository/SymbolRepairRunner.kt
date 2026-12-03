@@ -38,10 +38,14 @@ internal object RepairGuardKeys {
     const val CB_SYMBOL = "convertible_bond_symbol_repair_v2_done"
     const val CB_TYPE = "convertible_bond_type_repair_v2_done"
     const val FUND_PREFIX_TYPE = "fund_prefix_type_repair_done"
+    const val SZ_PREFIX_FUND = "sz_prefix_fund_repair_done"
     const val DELISTED_SYMBOL = "delisted_symbol_repair_done"
     const val DUP_SNAPSHOT = "dup_snapshot_repair_done"
 
-    val all: List<String> = listOf(LD, OTC_SYMBOL, CB_SYMBOL, CB_TYPE, FUND_PREFIX_TYPE, DELISTED_SYMBOL, DUP_SNAPSHOT)
+    val all: List<String> = listOf(
+        LD, OTC_SYMBOL, CB_SYMBOL, CB_TYPE, FUND_PREFIX_TYPE,
+        SZ_PREFIX_FUND, DELISTED_SYMBOL, DUP_SNAPSHOT
+    )
 
     /** 每个守卫的尝试计数键，避免用布尔值一刀切。 */
     fun attemptsKey(doneKey: String): String = "${doneKey}_attempts"

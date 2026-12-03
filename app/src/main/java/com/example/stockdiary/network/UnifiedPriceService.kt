@@ -492,6 +492,15 @@ object UnifiedPriceService {
                 continue
             }
 
+            // 代币化美股（SPY / SPYB / SPYBUSDT 这类）在币安现货没有交易对：
+            // 放进批量会拖累整片 400（真机日志里 60 个交易对的批量请求反复 400）。
+            // 这里只把它们剔出批量；逐只 getCryptoPrice 仍按原逻辑尝试并回退美股源，
+            // 不改变 SPY 等标的的最终取价路径。
+            if (tokenizedUsStockCode(priceCode) != null) {
+                AppLogger.d("跳过代币化美股 $code，不进币安批量行情请求", TAG)
+                continue
+            }
+
             // 稳定币锚定 1 美元：币安上没有自我交易对，查价必然空——直接按 1.0 计，不进批量请求
             // 稳定币识别统一走 BinanceAPI.isLikelyStablecoin（白名单 + 命名兜底），
             // 与导入路径口径一致——白名单外、命名疑似稳定币的币（如 NEWUSD/USDG）

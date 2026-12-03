@@ -205,3 +205,49 @@ data class FundPrefixTypeRepairPlan(
     val updates: Map<Long, AssetType>,
     val skipped: List<Long> = emptyList()
 )
+
+/**
+ * 存量「6 位场外基金代码被写成 `sz` 前缀」的修复。
+ *
+ * 真机诊断里出现过 `sz003537` / `sz003316`：type 已是 FUND，symbol 却带了深市前缀，
+ * 股票源查无此码，行情永久失败。这里只处理 **type == FUND + sz + 6 位数字**：
+ * - 场内 ETF / LOF / REIT（15/16/50/51/58 号段）本来就该带 sh/sz，跳过；
+ * - 可转债（sz127110 等）跳过；
+ * - 规范形态 `fund_xxxxxx` 已被占用时跳过，不覆盖、不合并，留给用户确认。
+ *
+ * 纯函数、幂等；已带 `fund_` 前缀或不是 sz 前缀的不会产生 update。
+ */
+fun computeSzPrefixedFundRepairs(assets: List<Asset>): SzPrefixedFundRepairPlan {
+    val existingSymbols = assets.mapNotNull { it.symbol }.toSet()
+    val updates = linkedMapOf<Long, SzPrefixedFundFix>()
+    val skipped = mutableListOf<Long>()
+
+    for (asset in assets) {
+        if (asset.type != AssetType.FUND) continue
+        val symbol = asset.symbol ?: continue
+        if (!symbol.startsWith("sz") || symbol.length != 8) continue
+        val pure = symbol.substring(2)
+        if (!pure.all { it.isDigit() }) continue
+        if (StockCodeManager.isConvertibleBond(symbol)) continue
+        // 场内基金/LOF/REIT 的号段本来就带市场前缀，不能改成场外 fund_ 形态。
+        if (StockCodeManager.isETF(pure) || pure.take(2) in EXCHANGE_FUND_PREFIXES) continue
+
+        val canonical = StockCodeManager.FUND_PREFIX + pure
+        if (canonical == symbol) continue
+        if (existingSymbols.contains(canonical)) {
+            skipped.add(asset.id)
+            continue
+        }
+        updates[asset.id] = SzPrefixedFundFix(canonical, AssetType.FUND)
+    }
+    return SzPrefixedFundRepairPlan(updates, skipped)
+}
+
+private val EXCHANGE_FUND_PREFIXES = setOf("15", "16", "50", "51", "58")
+
+data class SzPrefixedFundFix(val symbol: String, val type: AssetType)
+
+data class SzPrefixedFundRepairPlan(
+    val updates: Map<Long, SzPrefixedFundFix>,
+    val skipped: List<Long> = emptyList()
+)

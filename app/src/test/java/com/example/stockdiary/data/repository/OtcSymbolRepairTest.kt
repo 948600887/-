@@ -216,4 +216,39 @@ class OtcSymbolRepairTest {
         assertTrue(plan.updates.isEmpty())
         assertEquals(listOf(1L, 2L, 3L), plan.skipped)
     }
+
+    @Test
+    fun sz前缀的场外基金改成fund形态_场内基金与转债不动() {
+        val plan = computeSzPrefixedFundRepairs(
+            listOf(
+                asset(1L, "sz003537"),                    // → fund_003537（诊断里的坏形态）
+                asset(2L, "sz003316"),                    // → fund_003316
+                asset(3L, "sz163415"),                    // LOF 场内份额，不动
+                asset(4L, "sz127110"),                    // 可转债，不动
+                asset(5L, "sz000001", type = AssetType.STOCK), // 股票，不看
+                asset(6L, "sz007467")                     // 6 位基金，改
+            )
+        )
+        assertEquals(
+            mapOf(
+                1L to SzPrefixedFundFix("fund_003537", AssetType.FUND),
+                2L to SzPrefixedFundFix("fund_003316", AssetType.FUND),
+                6L to SzPrefixedFundFix("fund_007467", AssetType.FUND)
+            ),
+            plan.updates
+        )
+        assertTrue(plan.skipped.isEmpty())
+    }
+
+    @Test
+    fun sz前缀基金撞码时跳过_不自动合并() {
+        val plan = computeSzPrefixedFundRepairs(
+            listOf(
+                asset(1L, "sz003537"),
+                asset(2L, "fund_003537")
+            )
+        )
+        assertTrue(plan.updates.isEmpty())
+        assertEquals(listOf(1L), plan.skipped)
+    }
 }

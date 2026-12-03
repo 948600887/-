@@ -418,6 +418,30 @@ class AssetRepository private constructor(
         )
     )
 
+    /**
+     * 6 位场外基金代码被写成 `sz` 前缀（`sz003537` → `fund_003537`），
+     * 同时迁移分红/交易流水。只处理 type=FUND，ETF/LOF/REIT/转债跳过。
+     */
+    suspend fun repairSzPrefixedFundForms(): OtcRepairSummary = symbolRepairRunner.runAssetRepair(
+        AssetRepairSpec(
+            doneKey = RepairGuardKeys.SZ_PREFIX_FUND,
+            label = "sz 前缀基金 symbol 形态修复",
+            emptyMessage = "无需修复（库中无 sz 前缀的场外基金）",
+            types = listOf(AssetType.FUND),
+            plan = { assets ->
+                computeSzPrefixedFundRepairs(assets).let { RepairPlan(it.updates, it.skipped) }
+            },
+            apply = { db, asset, fix ->
+                val oldSymbol = asset.symbol
+                if (oldSymbol != null) {
+                    db.assetDao().updateAsset(asset.copy(symbol = fix.symbol, type = fix.type))
+                    db.dividendDao().renameSymbolMerging(oldSymbol, fix.symbol)
+                    db.transactionDao().renameSymbol(oldSymbol, fix.symbol)
+                }
+            }
+        )
+    )
+
     /** 老三板 `sh400030` / `400030` → `bj400030`，同时迁移分红/交易流水。 */
     suspend fun repairDelistedSymbolForms(): DelistedRepairSummary = symbolRepairRunner.runAssetRepair(
         AssetRepairSpec(

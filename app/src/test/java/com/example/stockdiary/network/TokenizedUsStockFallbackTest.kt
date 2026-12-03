@@ -21,6 +21,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 币安代币化美股（用户持仓里的 SPY）取价回退的契约。
@@ -194,6 +195,27 @@ class TokenizedUsStockFallbackTest {
         assertEquals(null, UnifiedPriceService.tokenizedUsStockCode("BTC"))
         assertEquals(null, UnifiedPriceService.tokenizedUsStockCode("BTCUSDT"))
         assertEquals(null, UnifiedPriceService.tokenizedUsStockCode("UNKNOWN"))
+    }
+
+    @Test
+    fun `批量预取跳过代币化美股_SPY不触发币安批量请求`() = runBlocking {
+        val calls = AtomicInteger(0)
+        val client = fakeClient(object : Interceptor {
+            override fun intercept(chain: Interceptor.Chain): Response {
+                calls.incrementAndGet()
+                throw IOException("代币化美股不应进入批量行情")
+            }
+        })
+
+        val result = UnifiedPriceService.prewarmCryptoPrices(
+            codes = listOf("SPY"),
+            forceRefresh = true,
+            client = client
+        )
+
+        assertTrue(result.isSuccess)
+        assertTrue("SPY 已在批量层剔除，结果为空", result.getOrThrow().isEmpty())
+        assertEquals("批量请求次数必须为 0", 0, calls.get())
     }
 
     @Test

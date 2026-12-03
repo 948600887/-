@@ -34,7 +34,14 @@ class FundDividendApiServiceTest {
 
     private val service = FundDividendApiService()
 
-    /** 测试用：取页面第一张表的数据行数（生产侧分母只算解析器实际读取的那张表）。 */
+    /**
+     * 测试用：取页面**第一张**表的数据行数。
+     *
+     * 仅用于单表 fixture（`countDividendDataRows` 本身的单元契约测试）。
+     * 生产侧分母口径自 35bf16c 起改为「所有产出记录的表累加」，多表页面请直接用
+     * [FundDividendApiService.parseDividendHtmlDetailed] 返回的 `expectedRowCount`，
+     * 不要再拿「第一张表」当整页分母（那是已作废的旧口径）。
+     */
     private fun countFirstTableRows(html: String): Int =
         countDividendDataRows(org.jsoup.Jsoup.parse(html).select("table").first()!!)
 
@@ -121,19 +128,44 @@ class FundDividendApiServiceTest {
 
     // ---------- 网络层（拿到真分红页即成功） ----------
 
-    @Test
-    fun `getFundDividendHistory 真分红页 200 响应解析成功`() = runBlocking {
-        val resp = Response.Builder()
+    /**
+     * 造一个「每次 execute 都是**全新**响应对象」的假客户端。
+     *
+     * 必须每次新建 [Response]：`Response.use {}` 会关掉 body，复用同一个 Response 时
+     * 第二次读到的不是页面，OkHttp 路径会降级到 Jsoup —— 而 Jsoup 打的是**真实网络**
+     * （见下面「有表头但解析 0 条」用例的注释），单测就变成了联网测试。
+     *
+     * @param html 每次 execute 返回的响应体
+     * @param requestedUrls 按调用顺序收集请求 URL（用于断言 cache-bust 重试真的发生）
+     * @return Pair(注入用的 client, 已发起的新建 Call 计数读取器)
+     */
+    private fun mockClientReturning(
+        html: String,
+        requestedUrls: MutableList<String>
+    ): Pair<OkHttpClient, () -> Int> {
+        var newCallCount = 0
+        fun freshResponse(): Response = Response.Builder()
             .request(Request.Builder().url("https://example.com/fhsp_110011.html").build())
             .protocol(Protocol.HTTP_1_1)
             .code(200)
             .message("OK")
-            .body(ResponseBody.create("text/html; charset=utf-8".toMediaTypeOrNull(), fundHtml))
+            .body(ResponseBody.create("text/html; charset=utf-8".toMediaTypeOrNull(), html))
             .build()
         val call = mockk<Call>()
-        every { call.execute() } returns resp
+        every { call.execute() } answers { freshResponse() }
         val client = mockk<OkHttpClient>(relaxed = true)
-        every { client.newCall(any()) } returns call
+        every { client.newCall(any()) } answers {
+            newCallCount++
+            requestedUrls.add(firstArg<Request>().url.toString())
+            call
+        }
+        return client to { newCallCount }
+    }
+
+    @Test
+    fun `getFundDividendHistory 真分红页 200 响应解析成功`() = runBlocking {
+        val urls = mutableListOf<String>()
+        val (client, _) = mockClientReturning(fundHtml, urls)
         service.client = client
 
         val result = service.getFundDividendHistory("110011")
@@ -141,6 +173,8 @@ class FundDividendApiServiceTest {
         assertTrue(result.isSuccess)
         assertEquals(1, result.getOrNull()!!.size)
         assertEquals("2023-06-06", result.getOrNull()!![0].exDividendDate)
+        // 解析成功就不要再 cache-bust 重抓（重抓是残缺页的补救，不是日常路径）
+        assertEquals(1, urls.size)
     }
 
     @Test
@@ -148,29 +182,39 @@ class FundDividendApiServiceTest {
         // R1 端到端回归：真机日志里 79 次「HTTP 200 / 41KB / 含分红表格 / 解析 0 条」。
         // 旧逻辑把它当「确实无分红」返回 success(emptyList())，Repository 随即删旧记录 +
         // 写 7 天负缓存，年化收入在点刷新后当场缩水。现在必须失败，让上层保留旧记录。
+        //
+        // 注意 mock 口径：**每次 execute 都返回全新的 headerOnly 响应**。从前写成
+        // `every { call.execute() } returns resp`（同一个 Response 复用），第一次 `.use{}`
+        // 关掉 body 后第二次读不到页面 → OkHttp 路径判 NOT_A_DIVIDEND_PAGE → 落到 Jsoup
+        // 兜底打**真实网络**，真机环境下反而抓到 110011 的真分红页返回 success，
+        // 用例于是「偶发」失败并与网络状况耦合。这不是源码回归，是 mock 缺陷。
         val headerOnly = """
             <table>
               <tr><th>年份</th><th>权益登记日</th><th>除息日</th><th>每10份分红</th><th>分红发放日</th></tr>
             </table>
         """.trimIndent()
-        val resp = Response.Builder()
-            .request(Request.Builder().url("https://example.com/fhsp_110011.html").build())
-            .protocol(Protocol.HTTP_1_1)
-            .code(200)
-            .message("OK")
-            .body(ResponseBody.create("text/html; charset=utf-8".toMediaTypeOrNull(), headerOnly))
-            .build()
-        val call = mockk<Call>()
-        every { call.execute() } returns resp
-        val client = mockk<OkHttpClient>(relaxed = true)
-        every { client.newCall(any()) } returns call
+        val urls = mutableListOf<String>()
+        val (client, countCalls) = mockClientReturning(headerOnly, urls)
         service.client = client
 
         val result = service.getFundDividendHistory("110011")
 
         assertTrue("有表头但 0 条必须失败（保留旧分红记录），不能是 success(emptyList)", result.isFailure)
+        assertTrue(
+            "失败原因必须是解析可疑（上层据此保留旧记录），实际=${result.exceptionOrNull()}",
+            result.exceptionOrNull() is com.example.stockdiary.network.SuspiciousFundDividendParseException
+        )
+        // cache-bust 重试确实发生了一次：第二个 URL 带时间戳，且只重试一次（不会无限放大请求量）
+        assertEquals("解析可疑应重抓一次，实际 URL=$urls", 2, countCalls())
+        assertTrue("第二次必须是带缓存破坏参数的 URL: $urls", urls[1].contains("?t="))
+        assertFalse("第一次不应带 cache-bust 参数: $urls", urls[0].contains("?t="))
         // 解析可疑不计入整源熔断：一轮几十个空页面不该把整源静默屏蔽
         assertFalse(FundDividendApiService.fhspIsOpenForTesting())
+        assertEquals(
+            "解析可疑不是源故障，连续失败计数不该被推高",
+            0,
+            FundDividendApiService.fhspConsecutiveForTesting()
+        )
     }
 
     // ---------- 限流退避（514/429）电路熔断 ----------
@@ -292,10 +336,17 @@ class FundDividendApiServiceTest {
     }
 
     @Test
-    fun `拆分表页面_分母只算解析器实际读取的表_不误判残缺`() {
-        // 分红被拆成两张表：解析器读到第一张表产出 1 条就 break（后面的表根本不读）。
-        // 若按整页所有表做分母（3 行），1 条会被误判成 SUSPICIOUS → 反复失败 + 指数退避
-        // → 基金分红长期停更。分母必须与 break 位置一致，只算第一张表。
+    fun `多表拆分页面_分母累加全部读取的表_不误判残缺`() {
+        // 【旧口径已作废】从前解析器「遇到第一张表产出记录就 break」，分母也只算第一张表
+        // （1 行），于是下面这条 1+2 的拆分页断言的是 records=1 / expected=1。
+        //
+        // 那个口径本身就是 11-11 遗留风险的来源：天天基金把同一只基金的分红拆成多张表时，
+        // 首抓只读第一张表、只拿一部分记录，却被 A16 判定为「完整」→ 成功落库 + 24h 固化，
+        // 后面几张表的分红在一天内都不会被重抓。
+        //
+        // 35bf16c 起改为「读取所有产出记录的表、分母累加、按 (除息日, 每份分红, 发放日) 去重」：
+        // 同一页里 1 + 2 行必须全部解析出来，分母也必须是 3（合并后的行数），
+        // 3 条 / 3 行 → HAS_RECORDS，仍然不能误判残缺（否则会反复失败 + 指数退避）。
         val html = """
             <table>
               <tr><th>年份</th><th>权益登记日</th><th>除息日</th><th>每10份分红</th><th>分红发放日</th></tr>
@@ -309,9 +360,9 @@ class FundDividendApiServiceTest {
         """.trimIndent()
 
         val parsed = service.parseDividendHtmlDetailed(html, "110011")
-        assertEquals(1, parsed.records.size)
-        // 分母 = 解析器实际读取的第一张表（1 行），不是整页 3 行
-        assertEquals(1, parsed.expectedRowCount)
+        assertEquals("多张表必须全部读取，不能读到第一张就停", 3, parsed.records.size)
+        // 分母 = 所有产出记录的表的行数之和（1 + 2），不是「第一张表 1 行」
+        assertEquals(3, parsed.expectedRowCount)
         assertEquals(
             FundDividendPageVerdict.HAS_RECORDS,
             classifyFundDividendPage(html, parsed.records.size, parsed.expectedRowCount)

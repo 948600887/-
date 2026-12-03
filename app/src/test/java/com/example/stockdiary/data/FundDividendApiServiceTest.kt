@@ -8,6 +8,11 @@ import com.example.stockdiary.network.fundDividendSuspiciousMessage
 import com.example.stockdiary.network.isRealDividendPage
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.Call
@@ -137,14 +142,16 @@ class FundDividendApiServiceTest {
      * （见下面「有表头但解析 0 条」用例的注释），单测就变成了联网测试。
      *
      * @param html 每次 execute 返回的响应体
-     * @param requestedUrls 按调用顺序收集请求 URL（用于断言 cache-bust 重试真的发生）
+     * @param requestedUrls 按调用顺序收集请求 URL（用于断言 cache-bust 重试真的发生）；
+     *        并发用例要传线程安全的实现（如 `CopyOnWriteArrayList`）
      * @return Pair(注入用的 client, 已发起的新建 Call 计数读取器)
      */
     private fun mockClientReturning(
         html: String,
         requestedUrls: MutableList<String>
     ): Pair<OkHttpClient, () -> Int> {
-        var newCallCount = 0
+        // 并发用例会从多个线程进 answers，计数必须是原子的
+        val newCallCount = java.util.concurrent.atomic.AtomicInteger(0)
         fun freshResponse(): Response = Response.Builder()
             .request(Request.Builder().url("https://example.com/fhsp_110011.html").build())
             .protocol(Protocol.HTTP_1_1)
@@ -156,11 +163,11 @@ class FundDividendApiServiceTest {
         every { call.execute() } answers { freshResponse() }
         val client = mockk<OkHttpClient>(relaxed = true)
         every { client.newCall(any()) } answers {
-            newCallCount++
+            newCallCount.incrementAndGet()
             requestedUrls.add(firstArg<Request>().url.toString())
             call
         }
-        return client to { newCallCount }
+        return client to { newCallCount.get() }
     }
 
     @Test
@@ -252,6 +259,77 @@ class FundDividendApiServiceTest {
             assertEquals("降级档也必须完成一次 cache-bust 重抓", 2, countCalls())
         } finally {
             FundDividendApiService.fhspResetForTesting()
+        }
+    }
+
+    /**
+     * 同上那条死锁回归的**健康档**变体（覆盖缺口：降级档一只就必死，健康档不然）。
+     *
+     * 为什么必须 3 只并发：健康档闸门是 `Semaphore(2)`。单只基金持有 1 个 permit 后递归
+     * 再申请第 2 个，此时 2 个 permit 都还空着 → 侥幸拿到、正常返回，用例永远不会红；
+     * 2 只并发在时序上也没有保证（若第 2 只还没拿到 permit，第 1 只就能独吞两个）。
+     * 只有 3 只并发时，必然出现「2 只各持 1 个 permit、同时申请第 2 个 → 可用数 0」的
+     * 互等死锁 —— 这就是健康档的独有形态，将来谁把重试写回持锁递归，这一例必须报警。
+     *
+     * 时序保证（避免偶发假绿）：
+     * - 先把 [FundDividendApiService.lastOtcRequestAt] 预置成「刚刚」，让第一只也要等满一个
+     *   匀速闸门间隔（1s）。这段时间足够三个协程全部进入闸门，不会出现「第 3 只还没到、
+     *   第 1 只已递归完」的侥幸窗口；
+     * - 匀速闸门是进程级共享状态，用例前后都复位，避免污染相邻用例（也把它对总耗时的
+     *   影响算进 30s 护栏预算：6 次真实请求 × 1s ≈ 6s）。
+     */
+    @Test
+    fun `健康档三只并发同时命中解析可疑不死锁_释放permit后才各自重抓`() = runBlocking {
+        // 健康档 = fhspDegraded 为 false（fhspResetForTesting 会置 false）
+        FundDividendApiService.fhspResetForTesting()
+        assertFalse("本用例要求健康档，实际处于降级档", FundDividendApiService.fhspDegraded)
+        // 预置成「刚刚请求过」：三只的第一发都要等满 1 个间隔，保证它们同时卡在闸门里
+        FundDividendApiService.lastOtcRequestAt = System.currentTimeMillis()
+
+        val headerOnly = """
+            <table>
+              <tr><th>年份</th><th>权益登记日</th><th>除息日</th><th>每10份分红</th><th>分红发放日</th></tr>
+            </table>
+        """.trimIndent()
+        // 三只并发会从多线程写 url 列表：用线程安全实现
+        val urls = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val (client, countCalls) = mockClientReturning(headerOnly, urls)
+        service.client = client
+        val codes = listOf("110011", "110012", "110013")
+
+        try {
+            // withTimeout 只作测试侧护栏：死锁时让它表现为可归因的超时异常，
+            // 而不是把整个 Gradle 测试任务挂住（生产代码里刻意不加 withTimeout）。
+            val results = withTimeout(30_000L) {
+                coroutineScope {
+                    val deferred = codes.map { code ->
+                        async(Dispatchers.IO) { service.getFundDividendHistory(code) }
+                    }
+                    // 给三个协程足够时间都进入闸门（健康档 2 个 permit + 1 个排队）
+                    delay(300)
+                    deferred.awaitAll()
+                }
+            }
+
+            assertEquals("三只并发应各有一个结果", 3, results.size)
+            results.forEachIndexed { i, r ->
+                assertTrue(
+                    "第 ${i + 1} 只(${codes[i]}) 解析可疑应返回失败，实际=$r",
+                    r.isFailure
+                )
+            }
+            // 每只各抓 2 次（原始 + cache-bust）→ 6 次；permit 在重试前已释放，不会互相饿死
+            assertEquals("三只并发共应发起 6 次真实请求", 6, countCalls())
+            assertEquals("三只都要走到 cache-bust 那一发", 6, urls.size)
+            assertFalse("解析可疑不触发整源熔断", FundDividendApiService.fhspIsOpenForTesting())
+            assertEquals(
+                "解析可疑不是源故障，连续失败计数不该被推高",
+                0,
+                FundDividendApiService.fhspConsecutiveForTesting()
+            )
+        } finally {
+            FundDividendApiService.fhspResetForTesting()
+            FundDividendApiService.resetPoliteGateForTesting()
         }
     }
 

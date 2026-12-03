@@ -347,7 +347,8 @@ class FundNavParserTest {
         assertNotNull(first)
 
         // 两个源都拿不到新数据：应当回退内存旧值，但必须带 isStale，
-        // 让 AssetSyncManager 走「缓存过期」跳过、不刷新 lastSyncTime。
+        // 让 AssetSyncManager 按「基金净值未更新」跳过、不刷新 lastSyncTime。
+        // （35bf16c 起基金的陈旧不再混记普通「缓存过期」，见 SyncResult.staleFundNavCount。）
         FundAPI.lightweightNavSource = { null }
         val second = FundAPI.getFundInfoWithCache(code, forceRefresh = true).getOrNull()
         assertNotNull(second)

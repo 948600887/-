@@ -6,6 +6,7 @@ import com.example.stockdiary.data.price.StockDataManager
 import com.example.stockdiary.data.sync.AssetSyncManager
 import com.example.stockdiary.data.sync.AssetSyncFailureStore
 import com.example.stockdiary.data.sync.SyncBudget
+import com.example.stockdiary.data.sync.SKIP_REASON_FUND_NAV_STALE
 import android.content.Context
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
@@ -611,8 +612,15 @@ class AssetSyncManagerTest {
     }
 
     /**
-     * 断网但仍有可用旧价（`isStale`）属于「跳过(缓存过期)」：
+     * 断网但仍有可用旧价（`isStale`）属于「跳过」：
      * 既不置位新提示，也不清除已有的失败标记——上一次真失败仍然如实保留。
+     *
+     * 记账 key 自 35bf16c 起按资产类型分档：场外基金（本用例）的陈旧归
+     * [SKIP_REASON_FUND_NAV_STALE]（「基金净值未更新」），股票/加密的旧价仍归「缓存过期」。
+     * 分档的理由是收盘补偿要靠这个数判断「还有几只基金没拿到当日净值」，
+     * 混进股票的旧价会永远挡住「今晚已完成」标记；反过来把基金的陈旧记进「缓存过期」
+     * 会让补偿误以为基金都拿到新净值了 —— 见 `SyncResult.staleFundNavCount`。
+     * 本用例的核心意图是「跳过不清除既有失败标记」，key 名只是随口径变化。
      */
     @Test
     fun `缓存过期跳过不置位也不清除既有失败标记`() = runBlocking {
@@ -635,7 +643,16 @@ class AssetSyncManagerTest {
         )
 
         assertEquals(0, result.failedCount)
-        assertEquals(1, result.skippedByReason["缓存过期"])
+        assertEquals(
+            "场外基金的陈旧必须记进「基金净值未更新」（收盘补偿靠它判断今晚能否收工）",
+            1,
+            result.skippedByReason[SKIP_REASON_FUND_NAV_STALE]
+        )
+        assertNull(
+            "基金的陈旧不能再记成普通「缓存过期」，否则 staleFundNavCount 会漏算",
+            result.skippedByReason["缓存过期"]
+        )
+        assertEquals(1, result.skippedCount)
         assertTrue(
             "跳过不能洗白上一次真失败",
             store.failedAssetIds.value.contains(900002L)

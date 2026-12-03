@@ -1009,6 +1009,15 @@ object AssetSyncManager {
                                                 symbol = symbol,
                                                 // 只有场外基金才计入「净值未更新」覆盖率；
                                                 // 股票/加密的旧价仍归普通「缓存过期」。
+                                                //
+                                                // 上面两个来源（刷新失败回退旧值 isStale / 20:00 前主动
+                                                // 复用上一交易日净值）**都**算「今天没有新净值」，不细分：
+                                                // 收盘补偿的 `staleFundNavCount > 0 就不写「今晚已完成」`
+                                                // 必须把两种都数进去，否则刷新失败的基金会让本轮被记成
+                                                // 完成，当日快照永久停在 T-1 净值（这正是本次要堵的洞）。
+                                                // 场外基金也不存在「普通行情缓存过期」这条独立来源：
+                                                // StalePriceCacheException 只在 StockDataManager 的股票
+                                                // 取价路径构造，基金走 FundAPI（见 UnifiedPriceService.getFundPrice）。
                                                 isFundNavStale = asset.type == AssetType.FUND
                                             )
                                         } else {

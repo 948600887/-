@@ -191,6 +191,13 @@ class StalePriceCacheFallbackTest {
         FundData(code = "010001", name = "测试基金", price = 1.5, change = 0.01, changePercent = 0.67)
     )
 
+    /**
+     * 过期缓存回落：**不算失败、不写库**这条核心契约对场外基金同样成立。
+     *
+     * 记账 key 自 35bf16c 起按类型分档，本用例给的是「不带 [StalePriceCacheException.isFundNavStale]
+     * 标记」的普通陈旧（默认 false），所以仍归「缓存过期」——这条同时钉住
+     * 「不是所有基金陈旧都算『基金净值未更新』，标记才是判据」。
+     */
     @Test
     fun `过期缓存回落不刷新Asset_lastSyncTime_且不算失败`() = runBlocking {
         prepareSyncStubs()
@@ -210,6 +217,7 @@ class StalePriceCacheFallbackTest {
         assertEquals(0, result.successCount)
         assertEquals(0, result.failedCount)
         assertEquals("过期缓存按跳过记账，不能算失败", 1, result.skippedByReason["缓存过期"])
+        assertEquals("未打「净值未更新」标记的陈旧不进 staleFundNavCount", 0, result.staleFundNavCount)
         assertEquals(1, result.skippedCount)
         assertTrue(result.hasNoEffectiveUpdate)
         // 唯一会刷新 lastSyncTime 的两个写库出口都没发生
@@ -239,8 +247,18 @@ class StalePriceCacheFallbackTest {
         coVerify(atLeast = 1) { repository.updatePricesInTransaction(any()) }
     }
 
+    /**
+     * 场外基金旧净值回退：不写库这条契约不变，但**记账 key 自 35bf16c 起是
+     * 「基金净值未更新」**（[com.example.stockdiary.data.sync.SKIP_REASON_FUND_NAV_STALE]），
+     * 不再混进普通「缓存过期」。
+     *
+     * 为什么必须分档：收盘补偿用 `SyncResult.staleFundNavCount` 判断「还有几只基金没拿到
+     * 当日净值」，>0 就不写「今晚已完成」标记（见 `shouldMarkCloseRefreshComplete`）。
+     * 把基金的陈旧记成普通缓存过期，补偿就会以为基金都拿到新净值了，
+     * 今日快照会永久停在 T-1 净值——正是这条修复要堵的洞。
+     */
     @Test
-    fun `场外基金旧净值回退按缓存过期跳过_不写库`() = runBlocking {
+    fun `场外基金旧净值回退按基金净值未更新跳过_不写库`() = runBlocking {
         prepareSyncStubs()
         val staleFund = AssetPrice.Fund(fundPrice().data.copy(isStale = true, isFromCache = true))
         coEvery { UnifiedPriceService.getPrice(any(), AssetType.FUND, any()) } returns
@@ -257,9 +275,50 @@ class StalePriceCacheFallbackTest {
 
         assertEquals(0, result.successCount)
         assertEquals(0, result.failedCount)
-        assertEquals("基金旧净值不能伪装成刚更新", 1, result.skippedByReason["缓存过期"])
+        assertEquals("基金旧净值不能伪装成刚更新", 0, result.skippedByReason["缓存过期"] ?: 0)
+        assertEquals(
+            "基金陈旧必须计入 staleFundNavCount（收盘补偿靠它判断今晚能否收工）",
+            1,
+            result.staleFundNavCount
+        )
         coVerify(exactly = 0) { repository.updatePricesInTransaction(any()) }
         coVerify(exactly = 0) { repository.updatePriceBySymbol(any(), any(), any()) }
+        assertEquals(1_700_000_000_000L, asset.lastSyncTime)
+    }
+
+    /**
+     * 另一条「没有新净值」的来源：20:00 前主动复用的上一交易日净值
+     * （`isFromCache = true` 且净值日期不是今天，见 `isReusedOldFundNav`），
+     * 与上面的 `isStale` 来源**同档记账** —— 两者都意味着「今天拿不到基金净值」，
+     * 收盘补偿不能只看其中一种。
+     */
+    @Test
+    fun `基金复用上一交易日净值也记基金净值未更新_不写库`() = runBlocking {
+        prepareSyncStubs()
+        val reusedOldNav = AssetPrice.Fund(
+            fundPrice().data.copy(
+                isStale = false,
+                isFromCache = true,
+                netWorthDate = "2023-11-13"   // 非今日 → 命中 isReusedOldFundNav
+            )
+        )
+        coEvery { UnifiedPriceService.getPrice(any(), AssetType.FUND, any()) } returns
+            kotlin.Result.success(reusedOldNav)
+        val asset = fundAsset()
+
+        val result = AssetSyncManager.syncAllAssets(
+            context = context,
+            repository = repository,
+            assets = listOf(asset),
+            onProgress = {},
+            forceRefresh = true
+        )
+
+        assertEquals(0, result.successCount)
+        assertEquals(0, result.failedCount)
+        assertEquals(1, result.staleFundNavCount)
+        assertEquals("不能混记成普通缓存过期", 0, result.skippedByReason["缓存过期"] ?: 0)
+        coVerify(exactly = 0) { repository.updatePricesInTransaction(any()) }
         assertEquals(1_700_000_000_000L, asset.lastSyncTime)
     }
 

@@ -489,7 +489,7 @@ object LogDiagnostics {
     /**
      * 按级别 / 关键词 / 轮次过滤日志行（**纯函数**）。
      *
-     * @param levels 级别集合（DEBUG/INFO/WARN/ERROR/API/DB）；空集合 = 不按级别过滤
+     * @param levels 级别集合（VERBOSE/DEBUG/INFO/WARN/ERROR/API/DB）；空集合 = 不按级别过滤
      * @param keyword 关键词（忽略大小写，子串匹配）；null/空白 = 不过滤
      * @param roundId 只看某一轮；null = 全部
      * @param maxLines 过滤后仍最多显示多少行（保留尾部，保最新）

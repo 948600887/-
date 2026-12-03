@@ -704,7 +704,10 @@ object AssetSyncManager {
                             return@withPermit
                         }
                         val label = "${asset.name}（${asset.symbol ?: "无代码"}）".take(24)
-                        AppLogger.d("开始同步 $label", TAG)
+                        // 逐标的「开始同步」是纯高频流水：259 个标的 × 每一轮 × 每次刷新，
+                        // 真机 app.log 里这一行（连同上面对应的「成功」收尾行）占 52.1%。
+                        // 它的信息量是 0（下一行立刻给出结果），故降为 v() 不落盘。
+                        AppLogger.v("开始同步 $label", TAG)
                         inFlightAssets.add(label)
                         try {
                             // 把本轮「已记账源」上下文注入回落链路：门面 / StockDataManager
@@ -1210,6 +1213,8 @@ object AssetSyncManager {
         } finally {
             // 每个标的一行收尾。读日志时最缺的就是「这个标的最后怎么了」——
             // 从前只有"开始同步 XXX"，结果散在几百行之后的另一条日志里，中间夹着 OkHttp 噪音。
+            // 两边现在都是 v()（成功侧不落盘，见下方），但**收尾行本身仍保留**：
+            // debug 包 / logcat 里这依旧是「一行一个结论」的那一行。
             val outcome = when {
                 isSuccess -> "成功"
                 skipReason != null -> "跳过($skipReason)"
@@ -1220,11 +1225,13 @@ object AssetSyncManager {
                 isSuccess -> stats.markSucceeded(asset.id)
                 failureRecorded -> stats.markFailed(asset.id)
             }
-            AppLogger.d(
-                "[轮次#${stats.roundId}] $outcome ${asset.name}（${symbol ?: "无代码"}）" +
-                    " ${System.currentTimeMillis() - startedAt}ms",
-                TAG
-            )
+            val outcomeLine = "[轮次#${stats.roundId}] $outcome ${asset.name}（${symbol ?: "无代码"}）" +
+                " ${System.currentTimeMillis() - startedAt}ms"
+            // **只降成功这一条**。成功是 259 个标的 × 每轮的高频流水（连同「开始同步」
+            // 合计占真机日志 52.1%），降为 v() 不落盘。
+            // 跳过 / 失败必须留在 d()：「跳过(缓存过期)」「跳过(基金净值未更新)」
+            // 正是当前排查的重点，压掉这行等于把排障入口一起压掉。
+            if (isSuccess) AppLogger.v(outcomeLine, TAG) else AppLogger.d(outcomeLine, TAG)
         }
     }
 

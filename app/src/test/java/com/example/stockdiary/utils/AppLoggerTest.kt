@@ -395,4 +395,80 @@ class AppLoggerTest {
         every { context.getExternalFilesDir(null) } returns dir
         return context
     }
+
+    // ---- VERBOSE 的落盘开关（日志降噪方案 C 的核心语义）----
+    //
+    // 回归背景：真机 2 份 app.log 共 93581 行 / 约 11MB，其中 DEBUG/AssetSyncManager 48174 行
+    // （52.1%）、DEBUG/OkHttp 6174 行（6.7%），真正的 WARN 只有 2233 行（2.4%）。
+    // 根因是落盘完全没有级别过滤（isDebug 只管 logcat）。现在把「逐标的/逐请求的成功流水」
+    // 挪进 v()，默认不落盘；d/i/w/e 的落盘语义一个字都不能变——这是下面每条用例守的东西。
+
+    /** 跑完 init + [block] 后读回 app.log（目录临时、用例结束即删） */
+    private fun withLogFile(debug: Boolean, block: () -> Unit): String {
+        val root = Files.createTempDirectory("applog-verbose").toFile()
+        return try {
+            AppLogger.init(contextWithFilesDir(root), debug = debug)
+            block()
+            AppLogger.forceFlush()
+            File(File(root, "GoldVault"), "app.log").let { if (it.exists()) it.readText() else "" }
+        } finally {
+            AppLogger.resetForTesting()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun v_开关关闭时一行都不落盘() {
+        val text = withLogFile(debug = false) {
+            AppLogger.v("逐标的成功流水 line", "VerboseTag")
+        }
+        assertFalse("VERBOSE 关闭时不得写进 app.log，实际内容:\n$text", text.contains("逐标的成功流水 line"))
+        // 级别串也不能出现：降级失败的典型形态就是「写成了 DEBUG」
+        assertFalse("不得以 DEBUG 身份落盘", text.contains("[DEBUG/VerboseTag]"))
+    }
+
+    @Test
+    fun v_开关打开时以VERBOSE级别落盘() {
+        val text = withLogFile(debug = true) { AppLogger.v("逐标的成功流水 line", "VerboseTag") }
+        assertTrue("VERBOSE 打开时必须落盘，实际内容:\n$text", text.contains("[VERBOSE/VerboseTag] 逐标的成功流水 line"))
+    }
+
+    /**
+     * 降噪的底线：**d() 的落盘行为不受 VERBOSE 开关影响**。
+     *
+     * 用户排查分红问题全靠 FundAPI / FundDividendApi 的 DEBUG，一旦 v() 的实现
+     * 顺手给 d() 加了过滤，那些日志会静默消失，而且没有任何报错。
+     */
+    @Test
+    fun d_落盘行为不受verbose开关影响() {
+        val text = withLogFile(debug = true) {
+            AppLogger.setVerboseFileForTesting(false)   // 即使 VERBOSE 关着
+            AppLogger.d("DEBUG 仍须落盘", "DebugTag")
+        }
+        assertTrue("VERBOSE 关闭不得牵连 DEBUG，实际内容:\n$text", text.contains("[DEBUG/DebugTag] DEBUG 仍须落盘"))
+    }
+
+    /** `init(debug=…)` 的绑定关系：debug 包默认开 VERBOSE 落盘，release 默认关 */
+    @Test
+    fun init_按debug值置位verbose落盘开关() {
+        val root = Files.createTempDirectory("applog-verbose-init").toFile()
+        try {
+            AppLogger.init(contextWithFilesDir(root), debug = true)
+            assertTrue("debug=true 应默认开启 VERBOSE 落盘", AppLogger.isVerboseFileForTesting())
+
+            AppLogger.init(contextWithFilesDir(root), debug = false)
+            assertFalse("debug=false 应默认关闭 VERBOSE 落盘", AppLogger.isVerboseFileForTesting())
+        } finally {
+            AppLogger.resetForTesting()
+            root.deleteRecursively()
+        }
+    }
+
+    /** [AppLogger.resetForTesting] 必须把开关也复位，否则用例互相串味且取决于执行顺序 */
+    @Test
+    fun resetForTesting_复位verbose落盘开关() {
+        AppLogger.setVerboseFileForTesting(true)
+        AppLogger.resetForTesting()
+        assertFalse(AppLogger.isVerboseFileForTesting())
+    }
 }

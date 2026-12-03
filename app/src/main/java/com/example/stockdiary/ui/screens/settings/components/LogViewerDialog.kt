@@ -383,7 +383,11 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
 
 /** 日志行级别 → 优先级，用于界面级别过滤。未知级别按可见处理。 */
 private val LOG_LEVEL_PRIORITY = mapOf(
-    "DEBUG" to 0, "INFO" to 1, "API" to 1, "DB" to 1, "WARN" to 2, "ERROR" to 3
+    // VERBOSE 与 DEBUG 同为最低档：它是「高频流水」（逐标的/逐请求的成功行），
+    // 必须在 ALL 里可见、在 INFO+/WARN+/ERROR 里被滤掉。
+    // 不登记的后果见 [isLogLineVisible] 的 `?: return true`：未知级别一律可见，
+    // 于是切到 WARN+ 还满屏都是「成功 XXX」——正是本次降噪要消灭的那批行。
+    "VERBOSE" to 0, "DEBUG" to 0, "INFO" to 1, "API" to 1, "DB" to 1, "WARN" to 2, "ERROR" to 3
 )
 
 /**

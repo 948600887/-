@@ -96,6 +96,10 @@ object NetworkClient {
      * 同时把**非 2xx 提升到 WARN**：失败本该一眼看到，而不是和 200 成功混在同一级别里
      * 让人数。异常路径也各记一行（只记类型，不记 message——OkHttp 的 message 含设备 IP/端口）。
      *
+     * 2xx 成功行进一步降为 VERBOSE（[AppLogger.v]，默认不落盘）：一次全量同步几百个请求，
+     * 真机 app.log 里 OkHttp 占 6.7%，而「200 成功」这行不承载任何排障判断信息。
+     * 失败行（非 2xx / 异常）级别不变，514 限流排障全靠它们。
+     *
      * 脱敏口径与原实现一致：BASIC 的 message 是整行（含 query），币安账户接口的
      * signature 就在 query 里，不剥就是明文落盘，所以每条都过 [AppLogger.sanitizeForLog]。
      *
@@ -110,7 +114,11 @@ object NetworkClient {
             val bytes = runCatching { response.body?.contentLength() }.getOrNull() ?: -1L
             val line = "<-- ${response.code} ${request.method} ${request.url} (${ms}ms, ${bytes}B)"
             val safe = AppLogger.sanitizeForLog(line)
-            if (response.isSuccessful) AppLogger.d(safe, "OkHttp") else AppLogger.w(safe, "OkHttp")
+            // 2xx 是纯流水：一次全量同步几百个请求，真机日志里 OkHttp 占 6.7%，
+            // 而 200 本身不承载任何判断信息 → 降为 v() 不落盘。
+            // **非 2xx（4xx / 5xx / 514）必须留在 w()**：514 的排查完全依赖这些失败行，
+            // 降一档就等于把限流诊断的证据抹掉。
+            if (response.isSuccessful) AppLogger.v(safe, "OkHttp") else AppLogger.w(safe, "OkHttp")
             response
         } catch (e: CancellationException) {
             throw e

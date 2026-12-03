@@ -23,6 +23,25 @@ import kotlinx.coroutines.CancellationException
 
 object AppLogger {
     private var isDebug = true
+
+    /**
+     * **VERBOSE 级别是否落盘**（默认 false = 不落盘）。
+     *
+     * 与 [isDebug] 的分工必须分清：isDebug 只管「打不打 logcat」，
+     * 从前**文件落盘没有任何级别过滤**——`AppLogger.init(this, debug = BuildConfig.DEBUG)`
+     * 只关掉了 logcat，release 包里所有 DEBUG 照样全量写进 app.log。
+     *
+     * 真机量化（用户手机 2 份 app.log 共 93581 行 / 约 11MB）：
+     * `DEBUG/AssetSyncManager` 48174 行 = **52.1%**（逐资产「开始同步 X」+「[轮次#N] 成功 X」），
+     * `DEBUG/OkHttp` 6174 行 = 6.7%（`<-- 200 GET …`）。真正的 WARN 只有 2233 行 = 2.4%。
+     * 也就是说日志文件的绝大部分是「成功流水」，而排障时真正要看的是那 2.4%。
+     *
+     * 但**不能**简单地把「DEBUG 不落盘」：用户排查分红问题时依赖 FundAPI /
+     * FundDividendApi 的 DEBUG（「分红预取 参与=110 发起=58 源应答=9 未取到=49」这类）。
+     * 所以引入 VERBOSE 这一档专门装「高频流水」，`d/i/w/e` 的落盘语义一个字节都不变。
+     */
+    private var isVerboseFile = false
+
     private const val LOG_TAG = "GoldVault"
 
     /**
@@ -130,9 +149,34 @@ object AppLogger {
     fun init(context: Context, debug: Boolean = true) {
         appContext = context.applicationContext
         isDebug = debug
+        // debug 包默认把 VERBOSE 也落盘（排障时能看全量）；release 默认不落（见 [isVerboseFile]）
+        isVerboseFile = debug
         AppLogger.d("AppLogger initialized", "AppInit")
     }
-    
+
+    /**
+     * **高频流水专用级别**——不是「比 DEBUG 更详细的调试」。
+     *
+     * 存在的意义只有一个：把「逐标的 / 逐请求的成功流水」从 app.log 里摘出去。
+     * 典型调用点是 259 个标的 × 每一轮的「开始同步 X」「成功 X 12ms」，以及每个
+     * HTTP 200 的 `<-- 200 GET …`——它们在真机日志里合计占 58%+，而信息量近乎为零。
+     *
+     * **语义分界（改这里之前先想清楚）**：
+     * - `v` = 高频、成功路径、可重放、不承载判断信息 → 默认**不落盘**；
+     * - `d/i/w/e` = 承载排障判断（失败原因、跳过原因、计数口径）→ 落盘行为**完全不变**。
+     *
+     * 所以降级到 `v` 的**只能是成功路径**。跳过（`跳过(缓存过期)` /
+     * `跳过(基金净值未更新)`）与失败必须留在 `d()`：排障时「这个标的最后怎么了」
+     * 全指望那一行；非 2xx 的 HTTP 行同理（514 排查完全依赖它们）。
+     *
+     * 落盘开关见 [isVerboseFile]；logcat 侧沿用 `d/i/w/e` 同一套写法（`if (isDebug)`），
+     * 不为这一档另立风格。
+     */
+    fun v(message: String, tag: String = LOG_TAG) {
+        if (isDebug) Log.v(tag, message)
+        if (isVerboseFile) queueLog("VERBOSE", tag, message)
+    }
+
     fun d(message: String, tag: String = LOG_TAG) {
         if (isDebug) Log.d(tag, message)
         queueLog("DEBUG", tag, message)
@@ -633,8 +677,29 @@ object AppLogger {
      */
     internal fun resetForTesting() {
         appContext = null
+        // VERBOSE 落盘开关同样是 object 级状态：上一个用例开了不关，下一个用例断言
+        // 「v() 不落盘」就会飘红，而且红不红取决于执行顺序（与上面 logQueue 同一个坑）。
+        isVerboseFile = false
         synchronized(queueLock) { logQueue.clear() }
     }
+
+    /**
+     * 测试/诊断专用：直接开合 [isVerboseFile]，不必经过 [init] 的 `debug` 参数。
+     *
+     * 为什么需要：`init(debug=…)` 把「logcat 开」与「VERBOSE 落盘开」绑在一起，
+     * 而用例真正想钉住的是**落盘那一侧**的语义（开 = 写进 app.log、关 = 一行都不写）；
+     * 绑在一起就得为了测落盘去打开 logcat 分支。
+     *
+     * 命名沿用本仓库既有接缝惯例（`BinanceHostGate.resetForTesting`、
+     * `StockDataManager.failuresForTesting`）：`internal` + `ForTesting` 后缀，
+     * 不进入公开 API，release 包外部不可见。
+     */
+    internal fun setVerboseFileForTesting(enabled: Boolean) {
+        isVerboseFile = enabled
+    }
+
+    /** 测试专用：读回 [isVerboseFile] 当前值（验证 [init] 是否按 debug 置位） */
+    internal fun isVerboseFileForTesting(): Boolean = isVerboseFile
 
     /**
      * 等待清理任务完成，超时只记日志、**绝不抛给调用方**（清空是尽力而为，

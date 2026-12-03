@@ -327,29 +327,71 @@ class FundDividendApiService {
      * 三者任一命中即直接失败、绝不发起网络请求（详见各自说明）；通过后才进入两档并发闸门，
      * 把真实抓取（[fetchFundDividendInner]）的并发控在「健康 2 / 降级串行」两档，最后按抓取
      * 成败精确记账整源熔断（成功→自愈，通用失败→累计触发）。
+     *
+     * 这一层只负责「解析可疑 → 带缓存破坏参数重抓一次」的决策，**在受闸门的那次抓取返回之后**
+     * 才发起重试（原因见下方注释与 [fetchFundDividendWithGates]）。
      */
     suspend fun getFundDividendHistory(
         fundCode: String,
         cacheBust: Boolean = false
     ): Result<List<DividendRecord>> = withContext(Dispatchers.IO) {
+        val first = fetchFundDividendWithGates(fundCode, cacheBust)
+        // 页面级截断/空解析：用缓存破坏参数重抓一次。天天基金/CDN 偶尔会把
+        // 只有前几行的残缺页当 200 返回；同 URL 再抓多半还是同一份缓存，
+        // 加时间戳才能拿到完整页。只重试一次，避免放大请求量。
+        //
+        // **重试必须发生在并发 permit 释放之后**：Kotlin 的 `return expr` 先求值 expr、
+        // 再跑 finally，从前写成「在 try 块里 `return@withContext getFundDividendHistory(...)`」，
+        // 递归发生时 permit 仍被本协程持有——
+        //  · 降级档 [fhspDegradedMutex] 是不可重入的 kotlinx Mutex，递归 lock() 永久挂起、
+        //    finally 永不执行 → 必然死锁（调用方 [DividendSourceFetcher] 三处都没有
+        //    withTimeout，卡住就是整轮分红预取停摆）；
+        //  · 健康档 [fhspHealthySemaphore] 只有 2 个 permit，单只侥幸能返回，两只同时命中
+        //    解析可疑就会各吃 2 个 permit 互等。
+        // 现在把「一次受闸门的抓取」抽成 [fetchFundDividendWithGates]，它在自己内部
+        // acquire/release 配对，返回时 permit 一定已释放；重试只是再走一遍完整入口
+        // （三道退避复查 + 匀速闸门 + 并发档），设计意图不被绕过，也没有第二层持锁。
+        // 递归深度天然为 1：cacheBust = true 的这次不再重试。
+        if (!cacheBust && first.exceptionOrNull() is SuspiciousFundDividendParseException) {
+            AppLogger.w("分红页解析可疑，带缓存破坏参数重试一次: $fundCode", TAG)
+            return@withContext fetchFundDividendWithGates(fundCode, cacheBust = true)
+        }
+        first
+    }
+
+    /**
+     * 一次「走完入口闸门」的抓取：三道顶部短路 → 两档并发闸门 → 内层三道复查 → 匀速闸门
+     * → [fetchFundDividendInner]。
+     *
+     * 契约：acquire 与 release 在本函数内 `try/finally` 就地配对，**返回时并发 permit 一定
+     * 已释放**。这正是 [getFundDividendHistory] 能安全地在返回后发起 cache-bust 重试的前提
+     * （从前持锁递归会死锁，见那里的注释）。
+     *
+     * `useDegraded` 在取快照后即固定：中途即便降级标记翻转也不影响本次已选定的闸门，
+     * 避免半途切换死锁。
+     */
+    private suspend fun fetchFundDividendWithGates(
+        fundCode: String,
+        cacheBust: Boolean
+    ): Result<List<DividendRecord>> {
         val now = System.currentTimeMillis()
         // 进程级限流退避：一旦被天天基金 514/429 限流，整段时间内所有基金统一跳过，
         // 不再对同一个被限流的主机用 OkHttp 或 Jsoup 反复猛打（只会拉长封禁窗口）。
         if (now < currentRateLimitedUntil()) {
             AppLogger.w("天天基金限流退避中，跳过 $fundCode 本次抓取", TAG)
-            return@withContext Result.failure(Exception("天天基金限流退避中，跳过"))
+            return Result.failure(Exception("天天基金限流退避中，跳过"))
         }
         // 主机不可达退避：DNS 都解析不了时，后续每只基金都会走同样的失败路径，
         // 不短路就是「标的数 × 2 个超时」的纯等待
         if (now < currentHostUnreachableUntil()) {
             AppLogger.w("天天基金主机不可达退避中，跳过 $fundCode 本次抓取", TAG)
-            return@withContext Result.failure(Exception("天天基金主机不可达退避中，跳过"))
+            return Result.failure(Exception("天天基金主机不可达退避中，跳过"))
         }
         // 整源熔断（fhsp 通用失败累计触发，指数退避）：整个 fhsp 源在抖/挂时统一短路，
         // 不再对已经不健康的源反复猛打。自愈由真实取价成功驱动（见 fetchFundDividendInner）。
         if (fhspIsBlocked(now)) {
             AppLogger.w("天天基金(fhsp)整源熔断冷却中，跳过 $fundCode 本次抓取", TAG)
-            return@withContext Result.failure(Exception("天天基金整源熔断冷却中，跳过"))
+            return Result.failure(Exception("天天基金整源熔断冷却中，跳过"))
         }
 
         // 两档并发闸门：降级（刚从熔断恢复/退避中）串行（Mutex），健康档 2 并发（Semaphore）。
@@ -365,35 +407,29 @@ class FundDividendApiService {
             val nowInner = System.currentTimeMillis()
             if (nowInner < currentRateLimitedUntil()) {
                 AppLogger.w("天天基金限流退避中(内层复查)，跳过 $fundCode 本次抓取", TAG)
-                return@withContext Result.failure(Exception("天天基金限流退避中，跳过"))
+                return Result.failure(Exception("天天基金限流退避中，跳过"))
             }
             if (nowInner < currentHostUnreachableUntil()) {
                 AppLogger.w("天天基金主机不可达退避中(内层复查)，跳过 $fundCode 本次抓取", TAG)
-                return@withContext Result.failure(Exception("天天基金主机不可达退避中，跳过"))
+                return Result.failure(Exception("天天基金主机不可达退避中，跳过"))
             }
             if (fhspIsBlocked(nowInner)) {
                 AppLogger.w("天天基金(fhsp)整源熔断冷却中(内层复查)，跳过 $fundCode 本次抓取", TAG)
-                return@withContext Result.failure(Exception("天天基金整源熔断冷却中，跳过"))
+                return Result.failure(Exception("天天基金整源熔断冷却中，跳过"))
             }
             // 匀速闸门放在三道退避复查之后：退避命中的请求直接短路，不会白等一个间隔；
             // 只有真正要发 HTTP 的请求才在这里按全局间隔排队（见 OTC_POLITE_INTERVAL_MS）。
             awaitPoliteInterval()
-            val first = fetchFundDividendInner(fundCode, cacheBust)
-            // 页面级截断/空解析：用缓存破坏参数重抓一次。天天基金/CDN 偶尔会把
-            // 只有前几行的残缺页当 200 返回；同 URL 再抓多半还是同一份缓存，
-            // 加时间戳才能拿到完整页。只重试一次，避免放大请求量。
-            if (!cacheBust && first.exceptionOrNull() is SuspiciousFundDividendParseException) {
-                AppLogger.w("分红页解析可疑，带缓存破坏参数重试一次: $fundCode", TAG)
-                return@withContext getFundDividendHistory(fundCode, cacheBust = true)
-            }
-            return@withContext first
+            // 只做一次抓取就走：解析可疑的重试由 [getFundDividendHistory] 在本函数返回
+            // （permit 已释放）之后发起 —— 绝不能在这里递归，否则持锁重入必死锁。
+            return fetchFundDividendInner(fundCode, cacheBust)
         } finally {
             if (useDegraded) fhspDegradedMutex.unlock() else fhspHealthySemaphore.release()
         }
     }
 
     /**
-     * 真实抓取逻辑（OkHttp + Jsoup 兜底），不含顶部短路与并发闸门（由 [getFundDividendHistory] 负责）。
+     * 真实抓取逻辑（OkHttp + Jsoup 兜底），不含顶部短路与并发闸门（由 [fetchFundDividendWithGates] 负责）。
      *
      * 整源熔断记账在此按返回路径精确落位：
      * - HAS_RECORDS / NO_DIVIDEND_DECLARED → [fhspOnSuccess] 自愈；

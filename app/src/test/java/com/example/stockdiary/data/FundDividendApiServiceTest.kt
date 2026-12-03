@@ -9,6 +9,7 @@ import com.example.stockdiary.network.isRealDividendPage
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
@@ -215,6 +216,43 @@ class FundDividendApiServiceTest {
             0,
             FundDividendApiService.fhspConsecutiveForTesting()
         )
+    }
+
+    /**
+     * 死锁回归（2026-12 前一会话引入、本次修复）：解析可疑的重试从前写成
+     * 「try 块里 `return@withContext getFundDividendHistory(cacheBust = true)`」，
+     * Kotlin 先求值递归调用再跑 finally，于是递归时 permit 仍被持有：
+     * 降级档 [FundDividendApiService.fhspDegradedMutex] 是不可重入 Mutex → 永久挂起，
+     * 健康档 Semaphore(2) 也不够两只基金同时命中时用。
+     *
+     * 这里在**降级档**下跑一次解析可疑，断言它在超时前正常返回失败（重试已完成）。
+     * 修复前本用例会挂死在第二次 `lock()` 上（最多等到 withTimeout 抛出）。
+     */
+    @Test
+    fun `降级档解析可疑重试不死锁_释放permit后才重抓`() = runBlocking {
+        FundDividendApiService.fhspResetForTesting()
+        // 模拟「刚从熔断恢复」的降级档：并发闸门走不可重入的 Mutex
+        FundDividendApiService.fhspDegraded = true
+        FundDividendApiService.resetPoliteGateForTesting()
+        val headerOnly = """
+            <table>
+              <tr><th>年份</th><th>权益登记日</th><th>除息日</th><th>每10份分红</th><th>分红发放日</th></tr>
+            </table>
+        """.trimIndent()
+        val urls = mutableListOf<String>()
+        val (client, countCalls) = mockClientReturning(headerOnly, urls)
+        service.client = client
+
+        try {
+            // 超时只作测试侧护栏：修复前这个调用永不返回，超时能把「死锁」暴露成失败，
+            // 而不是让整个测试任务挂住。生产代码里刻意不加 withTimeout（问题不是慢，是死锁）。
+            val result = withTimeout(30_000L) { service.getFundDividendHistory("110011") }
+
+            assertTrue("降级档下解析可疑仍应返回失败", result.isFailure)
+            assertEquals("降级档也必须完成一次 cache-bust 重抓", 2, countCalls())
+        } finally {
+            FundDividendApiService.fhspResetForTesting()
+        }
     }
 
     // ---------- 限流退避（514/429）电路熔断 ----------

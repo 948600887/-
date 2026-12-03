@@ -11,13 +11,14 @@
 |---|---|---|---|
 | _(空，无在途认领)_ | | | |
 
-## 当前状态（2026-12-03）
+## 当前状态（2026-12-03 09:30）
 
-- `HEAD` = `ca37c47`；工作区仅 `docs/方案-收盘后刷新与快照口径.md`、`tools/__pycache__/` 未跟踪（非本任务）。
+- `HEAD` = `8a7bd94`；工作区仅 `docs/方案-收盘后刷新与快照口径.md`、`tools/__pycache__/` 未跟踪（非本任务）。
 - 四项设计债已按序提交：`f5edbb1`（重试/熔断收敛）、`4b95d0a`（价格 TTL 统一）、`36ace56`（删 SourceRegistry 空壳）、`d3dc9c6`（巨型类行为等价外提）。
 - `ca37c47`：非交易日快照闸门 + 行情 as-of 日期（HANDOFF 已知边界 ③），详见下方最近交接。
 - 另有会话提交 `87e80ac`（21:30 收盘补偿窗口），本轮未触碰 `PriceSyncWorker` / `PriceSyncScheduler` / 快照链路。
-- 最新出包基线仍是 `releases/GoldVault-1.0.0-release-arm64-v8a-950df64.apk`（26,853,786B，SHA-256 `e3c2aa4d…8397b`）；本轮四项改动尚未出包。
+- 门禁：`check_gate.sh` 全绿 **2144 例 / 0 失败 / 0 错误 / 0 跳过 / 195 个结果文件**（`GATE_EXIT=0`）。
+- 最新出包基线：`releases/GoldVault-1.0.0-release-arm64-v8a-8a7bd94.apk`（26,853,786B，SHA-256 `b0a2925f…e97e65`），包含截至 `8a7bd94` 的全部改动；旧 `950df64` 包已删。
 - 协作协议：单主清单、验证分级、审查结论归属见根目录 [`AGENTS.md`](../AGENTS.md)。
 - 本机 = `main` 持有者；另一台机器在自有分支提交，不直接改 `main`（详见下节，待对方执行）。
 
@@ -28,6 +29,15 @@
 - [ ] **待对方执行**：`git config core.autocrlf false`。仓库已用 `.gitattributes` 统一 LF，这一项不设会重新引入换行噪声。
 
 ## 最近交接
+
+### 2026-12-03 09:30 · 齐活林（本机）— 出包：`8a7bd94`（四项设计债 + 两处 fix）
+
+- **包内容**：相对上一包 `950df64` 多 9 笔（3 笔 docs + 2 笔 fix + 4 笔重构）：`87e80ac`（21:30 补偿窗口 + 旧净值不再刷 lastSyncTime）、`f5edbb1`（失败分类/三态熔断/重试收敛）、`4b95d0a`（价格 TTL 统一 + 清缓存注册制）、`36ace56`（删 SourceRegistry 空壳）、`d3dc9c6`（巨型类行为等价外提）、`ca37c47`（非交易日快照闸门 + 行情 as-of 日期）。生产代码 48 文件、+2295/-1377 行；这 6 笔提交时都只做了 compile + 针对性单测，**未跑全量门禁**。
+- **门禁**：出包前补跑 `check_gate.sh` 全绿 **2144 例 / 0 失败 / 0 错误 / 0 跳过 / 195 XML**，显式 `GATE_EXIT=0`。后台任务状态照旧误报 failed（连续第三次遇到），以退出码和 XML 为准。
+- **出包校验**：`assembleRelease -PabiFilter=arm64-v8a` BUILD SUCCESSFUL（8m05s）→ dex 压回 DEFLATED → `zipalign -p -f 4`（签名前）→ debug keystore 签名 → `apksigner verify`。v3 有效、`zipalign -c -P 4 4` 通过、native-code 仅 `arm64-v8a`、`classes*.dex` DEFLATED、`resources.arsc` STORED、证书 Android Debug。
+- **同体积坑第二次出现**：新包与上一包体积**又是**恰好 26,853,786B。用 SHA 不同（`b0a2925f…` vs `e3c2aa4d…`）+ dex 多 14,332 字节 + 新类名 `TradingCalendar`/`QuoteAsOfStore`/`PriceFreshnessPolicy`/`ThreeStateCircuitBreaker` 与「非交易日」字符串只在新包，确认真新包。已把这条写进长期记忆，以后按此流程核。
+- **清理**：`releases/` 只留本包，旧 `950df64` 包与 `*.idsig` 已删。
+- **真机验证边界（未做，按偏好不提醒）**：`ca37c47` 的周末/节假日后台轮与 15:10 是否不再落点；腾讯报价日归一、美股 as-of 回落；四项重构的网络/缓存行为等价性。
 
 ### 2026-12-03 · 小伍（本机）— 非交易日快照闸门 + 行情 as-of 日期
 

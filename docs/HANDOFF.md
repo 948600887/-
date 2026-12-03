@@ -11,10 +11,11 @@
 |---|---|---|---|
 | _(空，无在途认领)_ | | | |
 
-## 当前状态（2026-12-02）
+## 当前状态（2026-12-03）
 
-- `HEAD` = `d3dc9c6`；工作区仅 `docs/方案-收盘后刷新与快照口径.md`、`tools/__pycache__/` 未跟踪（非本任务）。
+- `HEAD` = `ca37c47`；工作区仅 `docs/方案-收盘后刷新与快照口径.md`、`tools/__pycache__/` 未跟踪（非本任务）。
 - 四项设计债已按序提交：`f5edbb1`（重试/熔断收敛）、`4b95d0a`（价格 TTL 统一）、`36ace56`（删 SourceRegistry 空壳）、`d3dc9c6`（巨型类行为等价外提）。
+- `ca37c47`：非交易日快照闸门 + 行情 as-of 日期（HANDOFF 已知边界 ③），详见下方最近交接。
 - 另有会话提交 `87e80ac`（21:30 收盘补偿窗口），本轮未触碰 `PriceSyncWorker` / `PriceSyncScheduler` / 快照链路。
 - 最新出包基线仍是 `releases/GoldVault-1.0.0-release-arm64-v8a-950df64.apk`（26,853,786B，SHA-256 `e3c2aa4d…8397b`）；本轮四项改动尚未出包。
 - 协作协议：单主清单、验证分级、审查结论归属见根目录 [`AGENTS.md`](../AGENTS.md)。
@@ -27,6 +28,17 @@
 - [ ] **待对方执行**：`git config core.autocrlf false`。仓库已用 `.gitattributes` 统一 LF，这一项不设会重新引入换行噪声。
 
 ## 最近交接
+
+### 2026-12-03 · 小伍（本机）— 非交易日快照闸门 + 行情 as-of 日期
+
+- **为什么**：已知边界 ③「周末/节假日仍可能生成与周五等值的自动点」。后台 Worker 在非交易日照跑，缓存复用的上一个交易日的价会被当成今天刷新过，15:10 兜底再落一个等值点，历史曲线出现一串平点。
+- **改法**：新增 `TradingCalendar`（周末 + 上交所 2024–2026 休市表），把「今天是交易日」加进共享闸门 `isSnapshotGateOpen`，后台 / 15:10 / 冷启动 / 手动刷新与导入四条链路一次收口；新增 `QuoteAsOfStore` 记录股票报价日与基金 `navDate`，`hasPriceAfterMarketClose` 优先按 as-of 判断「今天有收盘价」，缺失时回落 `lastSyncTime`；15:10 Worker 改走 `shouldCreateColdStartSnapshot`，与冷启动完全同一口径。历史页显式保存与手动修正标记保护未动。
+- **坑**：
+  - 腾讯 A 股报价日是紧凑 `yyyyMMddHHmmss`，必须经 `StockDataManager.normalizeQuoteDate` 归一成 `yyyy-MM-dd`，否则 as-of 永不等于今天，腾讯源用户会永久失去 15:10/冷启动兜底点。
+  - 美股报价日按美东交易日，不能和北京时间的「今天」做等值比较；`hasPriceAfterMarketClose` 对美股回落 `lastSyncTime`。
+  - 内置休市表只覆盖 2024–2026，跨年后需补下一年公告；表外年份按普通工作日处理，不猜未来日期。
+  - 取舍：QDII 等净值滞后一天的组合，在净值未更新到当天时不会自动落点（宁可留缺口，不拿旧净值造点）。
+- **验证边界**：`:app:compileDebugKotlin` 通过；针对性单测 115 例全绿（TradingCalendar 6 / SyncSnapshotPolicy 18 / CloseRefreshPolicy 29 / SyncSnapshotWriteGuard 6 / AutoSnapshotPolicy 22 / AssetSyncManager 20 / StockDataManager 11 / QuoteDateNormalizer 3），0 失败 0 跳过。**未跑全量 `check_gate.sh`**；真机需验证周末/节假日后台轮与 15:10 是否不再落点。
 
 ### 2026-12-02 · 小伍（本机）— 四项设计债：重试/熔断、价格 TTL、SourceRegistry、巨型类
 

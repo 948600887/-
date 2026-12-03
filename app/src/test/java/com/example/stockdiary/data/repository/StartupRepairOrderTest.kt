@@ -65,6 +65,40 @@ class StartupRepairOrderTest {
     }
 
     @Test
+    fun 新增的sz前缀基金修复没有打乱既有顺序_快照去重仍在最后() {
+        // 029073e 追加了第 7 个资产类修复（sz 前缀场外基金）。新增项允许扩展，
+        // 但不允许打乱既有约定：① 它必须排在前六个之后（不抢 CB/fund_ 前缀修复的活）；
+        // ② 老三板归一仍在它之后；③ 快照去重（唯一一个非资产类修复）必须压在最后。
+        val app = File("src/main/java/com/example/stockdiary/StockDiaryApplication.kt").readText()
+        val indices = listOf(
+            "repairOtcSymbolForms()",
+            "repairConvertibleBondSymbolForms()",
+            "repairConvertibleBondTypeForms()",
+            "repairFundPrefixTypeForms()",
+            "repairSzPrefixedFundForms()",
+            "repairDelistedSymbolForms()",
+            "repairDuplicateSnapshots()"
+        ).map { app.indexOf(it) }
+        assertTrue(
+            "源码里找不到全部七处调用（含快照去重）: $indices",
+            indices.all { it >= 0 }
+        )
+        indices.zipWithNext().forEachIndexed { i, (prev, next) ->
+            assertTrue(
+                "调用顺序被打乱：第 ${i + 1} 处必须早于第 ${i + 2} 处（$indices）",
+                prev < next
+            )
+        }
+
+        // 同一份顺序在仓储层再钉一次：runAssetRepair × 7 全部先于唯一的 runSnapshotDedup。
+        val repo = File("src/main/java/com/example/stockdiary/data/repository/AssetRepository.kt").readText()
+        val lastAssetRepair = repo.lastIndexOf("symbolRepairRunner.runAssetRepair(")
+        val snapshotDedup = repo.indexOf("symbolRepairRunner.runSnapshotDedup(")
+        assertTrue("快照去重调用缺失", snapshotDedup >= 0)
+        assertTrue("快照去重必须排在全部资产类修复之后", lastAssetRepair in 0 until snapshotDedup)
+    }
+
+    @Test
     fun 老库纯数字撞码转债不再自动改_任何顺序都留给用户确认() {
         val initial = listOf(asset(1L, "127110", "广核转债"))
         val result = applyCbType(applyCbSymbol(applyOtc(initial))).single()
@@ -122,11 +156,14 @@ class StartupRepairOrderTest {
             Regex("""putBoolean\(KEY_[A-Z_]+""").containsMatchIn(source + runner)
         )
 
-        // 七个修复必须全部经由执行器：六个资产类 + 一个快照去重。
+        // 七个修复必须全部经由执行器：七个资产类 + 一个快照去重。
         // 少接一个，该修复就退回各自手写的旧脚手架（漏记账/漏置位没人能发现）。
+        // 第 7 个（sz 前缀场外基金，029073e）是 6 位基金代码被写成 sz003537/sz003316
+        // 的存量修复：股票源查无此码、行情永久失败。它是**追加**的独立修复，
+        // 没有改动前六个的接线方式，所以这里只调数量。
         assertEquals(
-            "应有六个资产类修复接入 runAssetRepair",
-            6,
+            "应有七个资产类修复接入 runAssetRepair",
+            7,
             Regex("""symbolRepairRunner\.runAssetRepair\(""").findAll(source).count()
         )
         assertEquals(

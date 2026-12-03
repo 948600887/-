@@ -13,9 +13,10 @@
 
 ## 当前状态（2026-12-03 13:35）
 
-- `HEAD` = `90ffb57`（**未推送，ahead 6**；远端 main 停在 `99d58fd`）；工作区仅 `docs/方案-收盘后刷新与快照口径.md`、`tools/__pycache__/` 未跟踪（非本任务）。
-- 12-03 白天共 9 笔：小伍 3 笔（`35bf16c`/`029073e`/`99d58fd`，提交时未跑全量门禁，随后会话崩溃）+ 接续 6 笔（`041e5e7`/`ed1b302`/`727ad67`/`ed668f4` 修门禁与死锁、`c2cbba2` 注释订正、`90ffb57` 健康档并发用例）。详见下方 13:35 交接。
-- **当前包基线仍是 `8a7bd94`，9 笔改动尚未出包**——手机上的行为验证不到这些修复，需要新包。
+- `HEAD` = `27951b0`（**未推送，ahead 10**；远端 main 停在 `99d58fd`）；工作区仅 `docs/方案-收盘后刷新与快照口径.md`、`tools/__pycache__/` 未跟踪（非本任务）。
+- 12-03 白天共 12 笔：小伍 3 笔（`35bf16c`/`029073e`/`99d58fd`，提交时未跑全量门禁，随后会话崩溃）+ 接续 9 笔（`041e5e7`/`ed1b302`/`727ad67`/`ed668f4` 修门禁与死锁、`c2cbba2` 注释订正、`90ffb57` 健康档并发用例、`1fa624e`/`453ab64` 日志降噪、`27951b0`/`434a33d` 交接文档）。详见下方交接。
+- 门禁：`check_gate.sh` 全绿 **2161 例 / 0 失败 / 0 错误 / 0 跳过 / 195 XML**（`GATE_EXIT=0`，16:22:13 属本轮）。
+- **当前包基线仍是 `8a7bd94`，12 笔改动尚未出包**——手机上的行为验证不到这些修复，需要新包。
 - 四项设计债已按序提交：`f5edbb1`（重试/熔断收敛）、`4b95d0a`（价格 TTL 统一）、`36ace56`（删 SourceRegistry 空壳）、`d3dc9c6`（巨型类行为等价外提）。
 - `ca37c47`：非交易日快照闸门 + 行情 as-of 日期（HANDOFF 已知边界 ③），详见下方最近交接。
 - 另有会话提交 `87e80ac`（21:30 收盘补偿窗口），本轮未触碰 `PriceSyncWorker` / `PriceSyncScheduler` / 快照链路。
@@ -41,6 +42,20 @@
 - [ ] **待对方执行**：`git config core.autocrlf false`。仓库已用 `.gitattributes` 统一 LF，这一项不设会重新引入换行噪声。
 
 ## 最近交接
+
+### 2026-12-03 16:25 · 齐活林（本机）— 日志降噪（方案 C）
+
+- **为什么**：梦瑶反馈 app.log 太大（真机诊断 2 份共 **93581 行 / 约 11MB**）。量化后发现根因不是轮转参数（现为 8MB×4、轮转裁到 80000 行），而是**落盘没有级别过滤**：`AppLogger.isDebug` 只控制 logcat（`if (isDebug) Log.d`），`queueLog()` 无条件写文件，所以 release 包全量落 DEBUG。分布：`DEBUG/AssetSyncManager` 48174 行（52.1%）、`FundAPI` 10.9%、`FundDividendApi` 8.6%、`OkHttp` 6.7%，**真正的 WARN 只占 2.4%**。
+- **改法**：新增 `AppLogger.v()`（VERBOSE，落盘受 `isVerboseFile` 控制，默认 false，`init(debug)` 时 `= BuildConfig.DEBUG`），只把三类高频成功流水降级：①逐资产「开始同步」；②逐标的收尾行**仅 isSuccess 分支**；③OkHttp **仅 2xx**。失败/跳过/4xx/5xx 级别一处未降——「跳过(缓存过期)」「跳过(基金净值未更新)」与 514 的排查全指望它们。`d/i/w/e` 落盘语义一个字节未变。
+- **scopeKey 日志截断**：`DividendIncomeLoader` 三处日志的 `scopeKey=$长串`（259 个 symbol 拼接，2.8–3.7KB）改打 `scopeAssets=${assets.size}`；`:220` 那行的 `records=`（分红记录条数，实测 831）保留，两个数含义不同。**`scopeKey()` 函数体一行未改**——它是缓存分片键（`loadCached`/`save`），改了会全量 miss、冷启动每次重算。
+- **效果**：每轮由约 580 行降到约 1 行；整份 93581 行预计降到约 39200（-58%），体积降幅更大（长行是 KB 级）。刻意保留 FundAPI/FundDividendApi 的约 18k 行（19.5%）——分红排障依赖。
+- **坑**：
+  - **`LogViewerDialog` 的 `LOG_LEVEL_PRIORITY` 必须登记 `"VERBOSE" to 0`**。`isLogLineVisible` 对未登记级别走 `?: return true`（一律可见），不登记的话诊断界面切到 WARN+ 仍满屏成功行，降噪在界面上等于没做。
+  - **降噪只对 release 包生效**（`isVerboseFile = BuildConfig.DEBUG`）。debug 包仍全量落盘，开发期不丢信息；验证时必须确认装的是 release APK。
+  - `v()` 里沿用 `if (isDebug) Log.v(...)`，与 `d/i/w/e` 同一套写法；差异仅在 release 的 logcat 看不到 VERBOSE，文件侧一致。
+- **解析依赖已用 grep 证明不受影响**：`LogDiagnostics.kt:606` 的 `成功 (\d+)` 只作用于 `MARK_PRICE_SUMMARY`（`"=== 同步轮次 "`）那一条摘要行，逐资产行不含该 mark，永不进正则；`tools/*.py` 完全不解析 app.log；`buildRoundIndex` 的 `lines` 会变小但不经 UI 展示（`RoundIndexRow` 只渲染失败/跳过）。
+- **验证**：`check_gate.sh` 全绿 **2161 例 / 0 失败 / 0 错误 / 0 跳过 / 195 XML**（`GATE_EXIT=0`）。新增 `AppLoggerTest` 5 例（v 开关开/关各一、d 不受开关影响、init 按 debug 置位、reset 复位）。未单独派 QA——改动性质为日志级别，已用「门禁全绿 + 5 例新单测 + v() 调用点全文仅 3 处 grep + 失败行级别逐处确认」四层覆盖。
+- **遗留（未做）**：`FundAPI` 的 `GET https://fundmobapi...` 约 4055 行（4.4%）仍是 `d()` 落盘，属纯请求流水；若还要再降一档可同样改 `v()`，但需先确认分红排障是否依赖这一行。
 
 ### 2026-12-03 13:35 · 齐活林（本机，接续崩溃会话）— 补全小伍 3 笔的验证 + 修掉它引入的分红死锁
 

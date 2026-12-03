@@ -162,4 +162,13 @@ class SyncSnapshotPolicyTest {
         assertFalse(isSnapshotGateOpen(lunch))
         assertTrue(shouldSaveSnapshotAfterSync(result(success = 5, failed = 0)))
     }
+
+    @Test
+    fun `历史页手动保存提示_只在交易日15点前出现`() {
+        assertTrue(shouldWarnIntradaySnapshot(LocalDateTime.of(2026, 12, 3, 10, 12))) // 周四盘中
+        assertTrue(shouldWarnIntradaySnapshot(LocalDateTime.of(2026, 12, 3, 9, 30)))
+        assertFalse(shouldWarnIntradaySnapshot(LocalDateTime.of(2026, 12, 3, 15, 0)))
+        assertFalse(shouldWarnIntradaySnapshot(LocalDateTime.of(2026, 12, 5, 10, 12))) // 周六
+        assertFalse(shouldWarnIntradaySnapshot(LocalDateTime.of(2026, 10, 1, 10, 12))) // 国庆
+    }
 }

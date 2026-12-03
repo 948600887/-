@@ -9,6 +9,9 @@ import com.example.stockdiary.data.price.SourceStats
  * 仍位于 data.sync 包，调用方 import 路径不变。
  */
 
+/** 场外基金仍在复用上一交易日净值（不是普通行情缓存过期）的跳过原因。 */
+internal const val SKIP_REASON_FUND_NAV_STALE = "基金净值未更新"
+
 data class SyncProgress(
     val current: Int,
     val total: Int,
@@ -65,6 +68,15 @@ data class SyncResult(
         get() = skippedByReason.values.sum()
 
     /**
+     * 本轮仍在使用上一交易日净值的基金数。
+     *
+     * 收盘补偿用它判断「股票成功」是否足以代表整轮完成：只要还有基金没拿到当日
+     * navDate，就不能写今晚已完成标记，否则今日快照会永久停在 T-1 净值。
+     */
+    val staleFundNavCount: Int
+        get() = skippedByReason[SKIP_REASON_FUND_NAV_STALE] ?: 0
+
+    /**
      * 「本轮无有效更新」：0 成功 / 0 失败 / 有跳过。
      *
      * 这是后台成功判定必须让出来的分支：这一轮一个价格都没更新，
@@ -94,6 +106,7 @@ data class SyncResult(
             if (skippedByReason.isEmpty()) return ""
             val gated = skippedByReason["币安熔断"] ?: 0
             val stale = skippedByReason["缓存过期"] ?: 0
+            val staleFundNav = skippedByReason[SKIP_REASON_FUND_NAV_STALE] ?: 0
             // 时间预算截断 / 看门狗取消级联：这两类既不是「无需更新」，也不是源故障，
             // 单独说清「没轮到它、可稍后重试」，不要混进退市/停牌那一句。
             val truncated = (skippedByReason["超时截断"] ?: 0) +
@@ -101,12 +114,14 @@ data class SyncResult(
             val others = skippedByReason
                 .filterKeys {
                     it != "币安熔断" && it != "缓存过期" &&
+                        it != SKIP_REASON_FUND_NAV_STALE &&
                         it != "超时截断" && it != "取消级联"
                 }
                 .values.sum()
             return buildString {
                 if (gated > 0) append("；$gated 个加密货币行情源不可达，本次未更新")
                 if (stale > 0) append("；$stale 个仅有过期的旧价，本次未更新（价格保持上次的值）")
+                if (staleFundNav > 0) append("；$staleFundNav 只基金净值仍是上一交易日，本次未更新")
                 if (truncated > 0) append("；$truncated 个因本轮时间预算未更新（可稍后重试）")
                 if (others > 0) append("；$others 个无需更新（退市/停牌等）")
             }

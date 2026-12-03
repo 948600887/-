@@ -225,7 +225,8 @@ class PriceSyncWorker(
                 val succeeded = shouldMarkCloseRefreshComplete(
                     outcome = plan.outcome,
                     truncatedByTimeLimit = result.truncatedByTimeLimit,
-                    snapshotSaved = snapshotSaved
+                    snapshotSaved = snapshotSaved,
+                    staleFundNavCount = result.staleFundNavCount
                 )
                 if (succeeded) {
                     prefs.setLastCloseRefreshTimeMillis(System.currentTimeMillis())
@@ -233,6 +234,13 @@ class PriceSyncWorker(
                     AppLogger.i("收盘后补偿同步完成，已按规则刷新当日快照并记录今晚标记", "PriceSyncWorker")
                     rescheduleIfEnabled()
                 } else {
+                    if (result.staleFundNavCount > 0) {
+                        AppLogger.w(
+                            "收盘后补偿仍有 ${result.staleFundNavCount} 只基金净值未更新到今日，" +
+                                "当日快照可能是混合日期，不记今晚完成并安排重试",
+                            "PriceSyncWorker"
+                        )
+                    }
                     prefs.recordCloseRefreshAttempt(todayKey)
                     val attempts = if (prefs.getCloseRefreshAttemptDate() == todayKey) {
                         prefs.getCloseRefreshAttemptCount()
@@ -244,7 +252,8 @@ class PriceSyncWorker(
                         // 绝不再密集压天天基金（源限流时越压越慢）。
                         AppLogger.w(
                             "收盘后补偿今晚已尝试 $attempts 次仍未完成（truncated=${result.truncatedByTimeLimit}, " +
-                                "success=${result.successCount}, failed=${result.failedCount}），放弃，明日再试",
+                                "success=${result.successCount}, failed=${result.failedCount}, " +
+                                "staleFundNav=${result.staleFundNavCount}），放弃，明日再试",
                             "PriceSyncWorker"
                         )
                         rescheduleIfEnabled()

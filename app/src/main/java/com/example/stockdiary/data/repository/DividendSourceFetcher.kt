@@ -122,6 +122,26 @@ internal class DividendSourceFetcher(
         }
     }
 
+    /** 带缓存破坏参数重抓一次，专用于「解析条数明显少于库里」的场外基金。 */
+    suspend fun fetchFromFundApiFresh(fundCode: String): List<DividendRecord> {
+        return try {
+            AppLogger.d("天天基金分红数据 cache-bust 重抓: $fundCode", "DividendRepository")
+            val result = fundDividendApi.getFundDividendHistory(fundCode, cacheBust = true)
+            if (result.isSuccess) {
+                result.getOrNull() ?: emptyList()
+            } else {
+                throw DividendSourceUnavailableException("天天基金分红接口未应答(cache-bust)[$fundCode]")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: DividendSourceUnavailableException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.w("天天基金分红数据 cache-bust 重抓失败: ${e.message}", "DividendRepository")
+            throw DividendSourceUnavailableException("天天基金分红数据获取失败(cache-bust)[$fundCode]")
+        }
+    }
+
     suspend fun fetchFromFundApi(fundCode: String): List<DividendRecord> {
         return try {
             AppLogger.d("天天基金分红数据获取: $fundCode", "DividendRepository")

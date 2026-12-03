@@ -1,5 +1,6 @@
 package com.example.stockdiary.data
 
+import com.example.stockdiary.network.FundDividendApiService
 import com.example.stockdiary.network.FundDividendPageVerdict
 import com.example.stockdiary.network.classifyFundDividendPage
 import com.example.stockdiary.network.isRealDividendPage
@@ -141,5 +142,22 @@ class FundDividendPageShapeTest {
             FundDividendPageVerdict.SUSPICIOUS_EMPTY_PARSE,
             classifyFundDividendPage(bigPage, 0)
         )
+    }
+
+    @Test
+    fun 分红拆成多张表_读取全部表且分母按合并行数统计() {
+        val twoTables = """
+            <table>
+            <tr><th>年份</th><th>权益登记日</th><th>除息日</th><th>每10份分红</th><th>分红发放日</th></tr>
+            <tr><td>2024年</td><td>2024-06-20</td><td>2024-06-21</td><td>每10份派现金0.5000元</td><td>2024-06-24</td></tr>
+            </table>
+            <table>
+            <tr><th>年份</th><th>权益登记日</th><th>除息日</th><th>每10份分红</th><th>分红发放日</th></tr>
+            <tr><td>2023年</td><td>2023-06-20</td><td>2023-06-21</td><td>每10份派现金0.3000元</td><td>2023-06-26</td></tr>
+            </table>
+        """.trimIndent()
+        val parsed = FundDividendApiService().parseDividendHtmlDetailed(twoTables, "007467")
+        assertEquals(2, parsed.records.size)
+        assertEquals(2, parsed.expectedRowCount)
     }
 }

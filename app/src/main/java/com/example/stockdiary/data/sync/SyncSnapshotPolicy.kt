@@ -41,6 +41,18 @@ internal fun isSnapshotGateOpen(now: LocalDateTime = nowShanghai()): Boolean =
         !now.toLocalTime().isBefore(LocalTime.of(15, 0))
 
 /**
+ * 历史页手动保存快照前是否需要提示「当前是盘中/隔夜价」。
+ *
+ * 只判定「交易日 + 15:00 前」：此时行情要么是盘中价、要么是上一交易日的隔夜价，
+ * 保存会把它们记成今日快照。提示只在用户点保存时出现一次，不生成常驻标签，
+ * 也不计算「几分钟前」这类相对时间。非交易日不提示：本来就没有当日行情，
+ * 用户手动保存的是自己确认的持仓口径。
+ */
+internal fun shouldWarnIntradaySnapshot(now: LocalDateTime = nowShanghai()): Boolean =
+    TradingCalendar.isTradingDay(now) &&
+        now.toLocalTime().isBefore(LocalTime.of(15, 0))
+
+/**
  * 纯判定：这次同步成功后该不该覆盖当日快照。
  *
  * 门槛与后台 [PriceSyncWorker] 对齐（`successCount > 0 || failedCount == 0`），

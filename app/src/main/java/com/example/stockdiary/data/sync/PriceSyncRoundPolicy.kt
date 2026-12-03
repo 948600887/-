@@ -168,11 +168,15 @@ fun buildRoundSyncLog(result: SyncResult, baseMessage: String): String {
 internal fun shouldMarkCloseRefreshComplete(
     outcome: PriceSyncRoundOutcome,
     truncatedByTimeLimit: Boolean,
-    snapshotSaved: Boolean
+    snapshotSaved: Boolean,
+    staleFundNavCount: Int = 0
 ): Boolean =
     snapshotSaved &&
         outcome == PriceSyncRoundOutcome.EFFECTIVE_UPDATE &&
-        !truncatedByTimeLimit
+        !truncatedByTimeLimit &&
+        // 只要还有基金复用上一交易日净值，就不能记「今晚已完成」：
+        // 股票成功会落一张快照，但基金部分仍是 T-1，记完成会永久放弃后续重试。
+        staleFundNavCount == 0
 
 /**
  * 收盘轮「一个标的都没同步」时，今晚能否记完成。

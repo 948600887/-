@@ -246,6 +246,28 @@ class PriceSyncRoundPolicyTest {
     }
 
     @Test
+    fun `仍有基金复用旧净值_即便股票成功且快照落点也不记完成`() {
+        // 典型场景：12 只股票成功 + 95 只基金 navDate 仍是 T-1，
+        // 快照会落点但基金部分是旧值，不能写「今晚已完成」。
+        assertFalse(
+            shouldMarkCloseRefreshComplete(
+                outcome = PriceSyncRoundOutcome.EFFECTIVE_UPDATE,
+                truncatedByTimeLimit = false,
+                snapshotSaved = true,
+                staleFundNavCount = 95
+            )
+        )
+        assertTrue(
+            shouldMarkCloseRefreshComplete(
+                outcome = PriceSyncRoundOutcome.EFFECTIVE_UPDATE,
+                truncatedByTimeLimit = false,
+                snapshotSaved = true,
+                staleFundNavCount = 0
+            )
+        )
+    }
+
+    @Test
     fun `无可同步标的_只在本来无需快照时记完成`() {
         // 空仓 / 纯负债 / 纯存款：没有当日点可落，标完成不掩盖缺口
         assertTrue(shouldMarkCloseRefreshCompleteWhenNothingSynced(false))

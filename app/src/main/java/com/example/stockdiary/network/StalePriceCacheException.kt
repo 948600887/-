@@ -29,7 +29,14 @@ import java.io.IOException
  */
 class StalePriceCacheException(
     val symbol: String,
-    message: String = "价格缓存已过期且无新鲜行情: $symbol"
+    message: String = "价格缓存已过期且无新鲜行情: $symbol",
+    /**
+     * 这次陈旧是否来自「场外基金净值仍是上一交易日」。
+     *
+     * 与普通行情缓存过期分开记账：收盘补偿需要知道还有多少只基金没拿到当日净值，
+     * 不能只因股票成功就把整轮记成完成（否则当日快照会永久混合 T-1 净值）。
+     */
+    val isFundNavStale: Boolean = false
 ) : IOException(message) {
 
     companion object {
@@ -38,6 +45,16 @@ class StalePriceCacheException(
             var e: Throwable? = error
             while (e != null) {
                 if (e is StalePriceCacheException) return true
+                e = e.cause
+            }
+            return false
+        }
+
+        /** 是否属于「基金净值未更新到今日」这一类陈旧（而非普通行情缓存过期）。 */
+        fun isStaleFundNav(error: Throwable?): Boolean {
+            var e: Throwable? = error
+            while (e != null) {
+                if (e is StalePriceCacheException) return e.isFundNavStale
                 e = e.cause
             }
             return false

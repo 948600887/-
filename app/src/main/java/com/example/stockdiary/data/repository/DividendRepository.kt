@@ -291,7 +291,41 @@ class DividendRepository private constructor(
         val isIncremental = !forceRefresh && existingEntry != null && !existingEntry.needsFullFetch()
 
         return try {
-            val data = fetchDividendData(normalizedSymbol, batchResults)
+            var data = fetchDividendData(normalizedSymbol, batchResults)
+
+            // 诊断暴露的「有效记录(5) 远少于库里(38)」「空结果但库里有 10 条」：
+            // 页面可能只返回了前几行，或 CDN 把残缺页缓存住了。此处按库里自动记录数
+            // 做一次 cache-bust 重抓；拿到更多记录就用新结果，仍少则交给 writer 保留旧值。
+            val isOtcFund = StockCodeManager.isOTCFund(normalizedSymbol)
+            val existingAutoCount = if (isOtcFund) {
+                dividendDao.getBySymbol(normalizedSymbol).count { !it.isManual }
+            } else {
+                0
+            }
+            if (isOtcFund && (data.isEmpty() || data.size < existingAutoCount)) {
+                val pureCode = StockCodeManager.extractPureCode(
+                    StockCodeManager.stripFundPrefix(normalizedSymbol)
+                )
+                AppLogger.w(
+                    "分红页记录(${data.size})少于库里自动记录($existingAutoCount)，cache-bust 重抓一次: $normalizedSymbol",
+                    "DividendRepository"
+                )
+                val retried = try {
+                    fetchFromFundApiFresh(pureCode)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    AppLogger.w("cache-bust 重抓失败，保留本次结果: ${e.message}", "DividendRepository")
+                    emptyList()
+                }
+                if (retried.size > data.size) {
+                    AppLogger.i(
+                        "cache-bust 重抓补回 ${retried.size - data.size} 条分红: $normalizedSymbol",
+                        "DividendRepository"
+                    )
+                    data = retried
+                }
+            }
 
             if (data.isNotEmpty()) {
                 writer.saveFromFetch(normalizedSymbol, data, isIncremental)
@@ -436,6 +470,9 @@ class DividendRepository private constructor(
         AppLogger.w("${sourceName}分红源未应答[$code]: ${e.message}", "DividendRepository")
         emptyList()
     }
+
+    internal suspend fun fetchFromFundApiFresh(fundCode: String): List<DividendRecord> =
+        sourceFetcher.fetchFromFundApiFresh(fundCode)
 
     internal suspend fun fetchDividendData(
         normalizedSymbol: String,

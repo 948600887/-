@@ -1005,7 +1005,12 @@ object AssetSyncManager {
                                         if (price.data.isStale ||
                                             isReusedOldFundNav(price.data, MarketClock.todayKey())
                                         ) {
-                                            lastError = com.example.stockdiary.network.StalePriceCacheException(symbol)
+                                            lastError = com.example.stockdiary.network.StalePriceCacheException(
+                                                symbol = symbol,
+                                                // 只有场外基金才计入「净值未更新」覆盖率；
+                                                // 股票/加密的旧价仍归普通「缓存过期」。
+                                                isFundNavStale = asset.type == AssetType.FUND
+                                            )
                                         } else {
                                             withContext(NonCancellable) {
                                                 priceWriter.write(
@@ -1133,8 +1138,17 @@ object AssetSyncManager {
                 // 旧价**不能**重新落库——AssetDao.updatePriceBySymbol 会把 lastSyncTime
                 // 刷成「刚刚」，三天前的收盘价就伪装成刚抓的新价。归到「跳过」（不算失败），
                 // 库里的旧价原样保留（不清空、不写 0），等网络恢复后自然更新。
-                AppLogger.i("过期缓存回落，跳过且不刷新 lastSyncTime: ${asset.name}（${lastError?.message}）", TAG)
-                skipReason = "缓存过期"; stats.countSkip("缓存过期")
+                if (com.example.stockdiary.network.StalePriceCacheException.isStaleFundNav(lastError)) {
+                    AppLogger.i(
+                        "基金净值未更新到今日，跳过且不刷新 lastSyncTime: ${asset.name}（${lastError?.message}）",
+                        TAG
+                    )
+                    skipReason = SKIP_REASON_FUND_NAV_STALE
+                    stats.countSkip(SKIP_REASON_FUND_NAV_STALE)
+                } else {
+                    AppLogger.i("过期缓存回落，跳过且不刷新 lastSyncTime: ${asset.name}（${lastError?.message}）", TAG)
+                    skipReason = "缓存过期"; stats.countSkip("缓存过期")
+                }
             } else {
                 // 仅当协程仍活跃时才把这次记为同步失败。协程已被取消（切后台 / VM 销毁 /
                 // 看门狗超预算）时，lastError 多半是「我们自己放弃」的产物（如币安抓取层把

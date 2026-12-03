@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -22,6 +23,7 @@ import com.example.stockdiary.utils.format
 fun HistorySaveSnapshotDialog(
     assets: List<Asset>,
     isSaving: Boolean,
+    warnIntradayPrice: Boolean,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit
 ) {
@@ -38,6 +40,13 @@ fun HistorySaveSnapshotDialog(
         text = {
             Column {
                 Text("确定要保存当前资产快照吗？")
+                if (warnIntradayPrice) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        "当前是交易日盘中/隔夜价，保存后会把该价格记为今日快照。",
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
                 Spacer(modifier = Modifier.height(8.dp))
 
                 Text("净资产: ¥${netAssets.format(2)}", fontWeight = FontWeight.Bold)

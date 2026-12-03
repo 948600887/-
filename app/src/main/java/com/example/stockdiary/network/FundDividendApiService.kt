@@ -328,7 +328,10 @@ class FundDividendApiService {
      * 把真实抓取（[fetchFundDividendInner]）的并发控在「健康 2 / 降级串行」两档，最后按抓取
      * 成败精确记账整源熔断（成功→自愈，通用失败→累计触发）。
      */
-    suspend fun getFundDividendHistory(fundCode: String): Result<List<DividendRecord>> = withContext(Dispatchers.IO) {
+    suspend fun getFundDividendHistory(
+        fundCode: String,
+        cacheBust: Boolean = false
+    ): Result<List<DividendRecord>> = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         // 进程级限流退避：一旦被天天基金 514/429 限流，整段时间内所有基金统一跳过，
         // 不再对同一个被限流的主机用 OkHttp 或 Jsoup 反复猛打（只会拉长封禁窗口）。
@@ -375,7 +378,15 @@ class FundDividendApiService {
             // 匀速闸门放在三道退避复查之后：退避命中的请求直接短路，不会白等一个间隔；
             // 只有真正要发 HTTP 的请求才在这里按全局间隔排队（见 OTC_POLITE_INTERVAL_MS）。
             awaitPoliteInterval()
-            return@withContext fetchFundDividendInner(fundCode)
+            val first = fetchFundDividendInner(fundCode, cacheBust)
+            // 页面级截断/空解析：用缓存破坏参数重抓一次。天天基金/CDN 偶尔会把
+            // 只有前几行的残缺页当 200 返回；同 URL 再抓多半还是同一份缓存，
+            // 加时间戳才能拿到完整页。只重试一次，避免放大请求量。
+            if (!cacheBust && first.exceptionOrNull() is SuspiciousFundDividendParseException) {
+                AppLogger.w("分红页解析可疑，带缓存破坏参数重试一次: $fundCode", TAG)
+                return@withContext getFundDividendHistory(fundCode, cacheBust = true)
+            }
+            return@withContext first
         } finally {
             if (useDegraded) fhspDegradedMutex.unlock() else fhspHealthySemaphore.release()
         }
@@ -391,8 +402,16 @@ class FundDividendApiService {
      * - 特定短退避（514/429、DNS）由各自窗口处理、不计入本熔断；
      * - 其余通用失败（5xx 落到反爬页、超时、非分红页）→ 累计触发整源熔断。
      */
-    private suspend fun fetchFundDividendInner(fundCode: String): Result<List<DividendRecord>> {
-        val url = FHSP_URL.replace("{code}", fundCode)
+    private suspend fun fetchFundDividendInner(
+        fundCode: String,
+        cacheBust: Boolean = false
+    ): Result<List<DividendRecord>> {
+        val baseUrl = FHSP_URL.replace("{code}", fundCode)
+        val url = if (cacheBust) {
+            "$baseUrl?t=${System.currentTimeMillis()}"
+        } else {
+            baseUrl
+        }
 
         // 第一次尝试：使用 OkHttp
         try {
@@ -447,8 +466,8 @@ class FundDividendApiService {
                                 TAG
                             )
                             // 不计入整源熔断：这是解析问题，不是源健康问题。
-                            // Result.failure 会让 Repository 走「源未应答」路径，保留旧记录。
-                            return Result.failure(Exception(message))
+                            // 自定义异常让上层识别为「可 cache-bust 重试」，而不是普通源失败。
+                            return Result.failure(SuspiciousFundDividendParseException(message))
                         }
                         FundDividendPageVerdict.NOT_A_DIVIDEND_PAGE -> {
                             // 唯一还值得换 Jsoup 重试的情况：拿到的根本不是分红页（反爬页/错误页）
@@ -518,7 +537,7 @@ class FundDividendApiService {
                         "$message，按解析可疑处理（保留旧分红记录）: html长度=${html.length}",
                         TAG
                     )
-                    return Result.failure(Exception(message))
+                    return Result.failure(SuspiciousFundDividendParseException(message))
                 }
                 FundDividendPageVerdict.NOT_A_DIVIDEND_PAGE -> Unit
             }
@@ -558,28 +577,20 @@ class FundDividendApiService {
      * 解析天天基金分红配股HTML页面
      * 表头示例：年份 | 权益登记日 | 除息日 | 每10份分红 | 分红发放日
      *
-     * 同时给出**解析器实际读取的那张表**的数据行数作为 A16 残缺判定的分母。
-     * 为什么不能按整页所有表统计：解析器遇到第一张能产出记录的表就 `break`（页面把分红
-     * 拆成多张表时，后面的表根本不读）。若分母按整页所有表求和，拆分表页面的分母会虚高，
-     * 完整解析也会被误判成「残缺」→ 反复失败 + 指数退避 → 基金分红长期停更。
-     *
-     * ## 已知取舍 / 待真机验证（2026-11-11 审查，R4）
-     *
-     * 分母改成「单张表」后有个反向风险：若天天基金真的把某只基金的分红**拆成多张表**，
-     * 解析器只读第一张就 break，首抓可能只拿到部分记录，却因分母也只数这张表而被判成
-     * `HAS_RECORDS` 放行；随后 `markFetched` 记 24h，该基金在窗口内不再重抓 —— 首抓残缺被
-     * 固化。是否真实存在这类多表拆分页面，**尚未经真机 / 抓包确认**。
-     * 在确认前刻意**不调整解析逻辑**（改分母口径或强制翻页都会引入新的误判与请求量风险）。
-     * 待验证：抓包确认真实多表分红页是否存在、首抓是否残缺、24h 内是否停更；
-     * 若确认存在，再评估「多表全部读取 + 分母按合并表统计」的方案。
+     * 同时给出**所有真正产出记录的分红表**的数据行数之和作为 A16 残缺判定的分母。
+     * 2026-12 起不再遇到第一张表就 `break`：天天基金把同一只基金的分红拆成多张表时，
+     * 后面的表会继续读取，避免首抓只拿一部分却被记为完整、24h 内不再重抓。
+     * 分母只累加「产出了新记录」的表，并对 (除息日, 每份分红, 发放日) 去重，
+     * 防止同一张表重复出现时把分母翻倍、把完整解析误判成残缺。
      */
     internal fun parseDividendHtmlDetailed(
         html: String,
         @Suppress("UNUSED_PARAMETER") fundCode: String
     ): FundDividendParseResult {
         val records = mutableListOf<DividendRecord>()
-        // 解析器实际读取的那张表的数据行数；0 表示没走到表路径（或表路径没产出记录）
+        // 所有真正产出记录的分红表的数据行数之和；多表拆分页也能给出正确分母。
         var expectedRowCount = 0
+        val seenRecordKeys = mutableSetOf<String>()
 
         try {
             val doc = Jsoup.parse(html)
@@ -599,6 +610,7 @@ class FundDividendApiService {
                     continue
                 }
 
+                val recordsBeforeTable = records.size
                 val rows = table.select("tr")
                 for (i in 1 until rows.size) {
                     val row = rows[i]
@@ -619,16 +631,20 @@ class FundDividendApiService {
                         val dividendPerShare = parseFundDividendAmount(dividendText)
                         if (dividendPerShare > 0 && dividendPerShare <= MAX_DIVIDEND_PER_TEN_SHARES) {
                             val fiscalYear = exDate.substring(0, 4)
-                            records.add(
-                                DividendRecord(
-                                    exDividendDate = exDate,
-                                    dividendPerShare = dividendPerShare.toString(),
-                                    announceDate = regDate,
-                                    fiscalYear = fiscalYear,
-                                    // 钱真正到账的日子，比除息日通常晚 1~4 周
-                                    paymentDate = parsePayDate(cells, headerIndices.payDateIndex)
+                            val paymentDate = parsePayDate(cells, headerIndices.payDateIndex)
+                            val key = "$exDate|$dividendPerShare|$paymentDate"
+                            if (seenRecordKeys.add(key)) {
+                                records.add(
+                                    DividendRecord(
+                                        exDividendDate = exDate,
+                                        dividendPerShare = dividendPerShare.toString(),
+                                        announceDate = regDate,
+                                        fiscalYear = fiscalYear,
+                                        // 钱真正到账的日子，比除息日通常晚 1~4 周
+                                        paymentDate = paymentDate
+                                    )
                                 )
-                            )
+                            }
                         }
                     } catch (e: CancellationException) {
                         throw e
@@ -638,10 +654,10 @@ class FundDividendApiService {
                     }
                 }
 
-                if (records.isNotEmpty()) {
-                    // 分母只取这张表：与下面的 break 位置严格一致
-                    expectedRowCount = countDividendDataRows(table)
-                    break
+                if (records.size > recordsBeforeTable) {
+                    // 只统计真正产出新记录的表，避免「同一张表重复出现」把分母翻倍。
+                    // 不再 break：天天基金把分红拆成多张表时，后续表也要读。
+                    expectedRowCount += countDividendDataRows(table)
                 }
             }
 
@@ -672,14 +688,17 @@ class FundDividendApiService {
                         val dividendPerShare = parseFundDividendAmount(dividendText)
                         if (dividendPerShare > 0 && dividendPerShare <= MAX_DIVIDEND_PER_TEN_SHARES) {
                             val fiscalYear = if (date.length >= 4) date.substring(0, 4) else ""
-                            records.add(
-                                DividendRecord(
-                                    exDividendDate = date,
-                                    dividendPerShare = dividendPerShare.toString(),
-                                    announceDate = "",
-                                    fiscalYear = fiscalYear
+                            val key = "$date|$dividendPerShare|"
+                            if (seenRecordKeys.add(key)) {
+                                records.add(
+                                    DividendRecord(
+                                        exDividendDate = date,
+                                        dividendPerShare = dividendPerShare.toString(),
+                                        announceDate = "",
+                                        fiscalYear = fiscalYear
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
                 }
@@ -782,6 +801,9 @@ internal data class FundDividendParseResult(
     val records: List<DividendRecord>,
     val expectedRowCount: Int
 )
+
+/** 分红页解析可疑（截断/空解析），用于触发一次 cache-bust 重抓，而不是直接当成源故障。 */
+internal class SuspiciousFundDividendParseException(message: String) : java.io.IOException(message)
 
 /**
  * A16 解析可疑的统一文案：必须同时给出「实际解析 N 条」与「预期 M 条」，

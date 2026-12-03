@@ -42,6 +42,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.stockdiary.data.sync.nowShanghai
+import com.example.stockdiary.data.sync.shouldWarnIntradaySnapshot
 import com.example.stockdiary.di.LocalAppContainer
 import com.example.stockdiary.ui.components.LocalAppSnackbar
 import com.example.stockdiary.ui.screens.history.components.HistorySaveSnapshotDialog
@@ -225,9 +227,14 @@ fun HistoryScreen(
     }
 
     if (showSaveDialog) {
+        // 提示只在点保存时计算一次：不在页面放常驻标签，也不显示相对时间。
+        val warnIntradayPrice = remember(showSaveDialog) {
+            shouldWarnIntradaySnapshot(nowShanghai())
+        }
         HistorySaveSnapshotDialog(
             assets = uiState.assets,
             isSaving = uiState.isSaving,
+            warnIntradayPrice = warnIntradayPrice,
             onDismiss = { showSaveDialog = false },
             onConfirm = { viewModel.saveSnapshot() }
         )

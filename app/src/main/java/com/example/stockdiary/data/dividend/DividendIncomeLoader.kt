@@ -106,8 +106,11 @@ class DividendIncomeLoader(
                 // 同日 + 底层数据未变 → 直接复用缓存的 IncomeResult，彻底消掉同日抖动
                 if (cached != null && cached.dataHash == currentHash && cached.date == today) {
                     AppLogger.d(
+                        // 日志只打**标的数**，不打 scopeKey 本身：scopeKey 是排序后 259 个 symbol
+                        // 拼成的长串（实测 2.8~3.7KB 一行），一份日志里出现几次就把文件撑爆。
+                        // 缓存分片键（loadCached / save 的入参）照旧用完整 scopeKey，不受影响。
                         "同日且底层分红数据未变，复用缓存的预计收入（不重算）" +
-                            "（tag=$tag, cacheOnly=$cacheOnly, scopeKey=${scopeKey(assets)}, " +
+                            "（tag=$tag, cacheOnly=$cacheOnly, scopeAssets=${assets.size}, " +
                             "dataHash=$currentHash, I=${cached.totalAnnualIncome}）",
                         tag
                     )
@@ -211,8 +214,10 @@ class DividendIncomeLoader(
         )
         // R6：把「本次落盘的分子」与指纹打到同一行，下一份真机日志可直接比对
         // 刷新前后 I 是否变化，不必再靠代码推断。
+        // 日志打**标的数**（scopeAssets）而不是 scopeKey 长串；`records` 是本次分红记录
+        // 条数（实测 831），与标的数（259）含义不同，两个都要留，别混成一个数。
         AppLogger.d(
-            "预计收入已落盘: tag=$tag, cacheOnly=$cacheOnly, scopeKey=$savedScope, " +
+            "预计收入已落盘: tag=$tag, cacheOnly=$cacheOnly, scopeAssets=${assets.size}, " +
                 "dataHash=$savedHash, I=${result.totalAnnualIncome}, " +
                 "records=${recordsBySymbol.values.sumOf { it.size }}",
             tag
@@ -238,7 +243,7 @@ class DividendIncomeLoader(
         incomeCache?.save(result, dataHash, date, scopeKey(assets))
         AppLogger.d(
             "冷启动零请求重算预计收入并落盘（date=$date, tag=$tag, " +
-                "scopeKey=${scopeKey(assets)}, dataHash=$dataHash, I=${result.totalAnnualIncome}）",
+                "scopeAssets=${assets.size}, dataHash=$dataHash, I=${result.totalAnnualIncome}）",
             tag
         )
         return result
@@ -298,6 +303,12 @@ class DividendIncomeLoader(
      *
      * 只取 symbol 集合（去重 + 排序保证确定性）：预计收入的计算范围由「有哪些标的」
      * 决定，持仓数量的变化由 [computeDataHash] 负责判重，这里不重复计入。
+     *
+     * **不要把返回值打进日志**：259 个标的拼出来是 2.8~3.7KB 的一行，一份 app.log 里
+     * 出现几次就多几 KB 纯噪音。日志口径统一用 `scopeAssets=${assets.size}`（见各调用点的
+     * 「预计收入已落盘」/「复用缓存」/「冷启动零请求重算」三行）。
+     * 这个函数本身只服务于缓存分片（[DividendIncomeCache.loadCached] / `save`），
+     * 改它 = 所有已有分片键全部失配，冷启动每次都要整批重算，别动。
      */
     private fun scopeKey(assets: List<Asset>): String {
         val symbols = assets.mapNotNull { it.symbol }.distinct().sorted()

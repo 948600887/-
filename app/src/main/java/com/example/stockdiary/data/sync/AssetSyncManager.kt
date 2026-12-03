@@ -999,7 +999,8 @@ object AssetSyncManager {
                                     is AssetPrice.Fund -> {
                                         // FundAPI 刷新失败/被节流时会回退旧净值并带 isStale：
                                         // 不能把它当新价写回库（会刷新 lastSyncTime，旧净值伪装成刚更新），
-                                        // 交给下面统一的「缓存过期」分支按跳过记账。
+                                        // 交给下面统一的陈旧分支按跳过记账（本分支会带 isFundNavStale，
+                                        // 因此记进「基金净值未更新」而不是普通「缓存过期」）。
                                         // 同理，20:00 前复用的上一交易日净值（isFromCache 且净值日期不是今天）
                                         // 也按「无新数据」跳过：否则 15:10 兜底会把它记成当日收盘价。
                                         if (price.data.isStale ||
@@ -1007,17 +1008,34 @@ object AssetSyncManager {
                                         ) {
                                             lastError = com.example.stockdiary.network.StalePriceCacheException(
                                                 symbol = symbol,
-                                                // 只有场外基金才计入「净值未更新」覆盖率；
-                                                // 股票/加密的旧价仍归普通「缓存过期」。
+                                                // 只有走净值的场外基金才计入「净值未更新」覆盖率；
+                                                // 股票/加密/场内基金的旧价仍归普通「缓存过期」。
                                                 //
                                                 // 上面两个来源（刷新失败回退旧值 isStale / 20:00 前主动
-                                                // 复用上一交易日净值）**都**算「今天没有新净值」，不细分：
-                                                // 收盘补偿的 `staleFundNavCount > 0 就不写「今晚已完成」`
-                                                // 必须把两种都数进去，否则刷新失败的基金会让本轮被记成
-                                                // 完成，当日快照永久停在 T-1 净值（这正是本次要堵的洞）。
-                                                // 场外基金也不存在「普通行情缓存过期」这条独立来源：
-                                                // StalePriceCacheException 只在 StockDataManager 的股票
-                                                // 取价路径构造，基金走 FundAPI（见 UnifiedPriceService.getFundPrice）。
+                                                // 复用上一交易日净值）**都**算「今天没有新净值」，不细分。
+                                                // 三点依据（任一条都可用 grep 复核）：
+                                                // ① 这条分支本身只服务走净值的场外基金：场内基金
+                                                //    （ETF/LOF/可转债，priceSourceForFundSymbol 判成
+                                                //    STOCK_QUOTE）在上面的 useStockQuote 分支就分流到
+                                                //    UnifiedPriceService.getPrice(..., STOCK)，那里的陈旧来自
+                                                //    StockDataManager.kt:403 的 StalePriceCacheException，
+                                                //    isFundNavStale 恒为默认 false → 仍记「缓存过期」，
+                                                //    语义正确：场内是实时行情，不是「净值没更新」。
+                                                // ② 场外基金走 UnifiedPriceService.kt:213 的 getFundPrice
+                                                //    → FundAPI；FundAPI 只把 FundInfo.isStale 置真，既不构造
+                                                //    也不透传本异常，所以场外基金拿到它的唯一出口就是这里，
+                                                //    而这里恒填 isFundNavStale = (asset.type == FUND)。
+                                                // ③ 不能收窄成「只认 isReusedOldFundNav」的硬理由：
+                                                //    isReusedOldFundNav 的定义里含 !data.isStale
+                                                //    （FundPriceWritePolicy.kt:23），收窄等于把 isStale = true
+                                                //    这一整类基金排除出 staleFundNavCount —— 而那恰恰就是
+                                                //    「刷新失败回退旧值 = 今天没有新净值」，会让下面的闸门失效。
+                                                // 为什么这个闸门不可替代：snapshotSkipReason
+                                                // （SyncSnapshotPolicy.kt:88）只用 successCount/failedCount，
+                                                // skipped 不进分母，所以「股票成功 + 一只基金陈旧」照样能凑齐
+                                                // snapshotSaved + EFFECTIVE_UPDATE + 未截断；
+                                                // 此时唯一拦得住「今晚已完成」标记的就是
+                                                // staleFundNavCount == 0（见 shouldMarkCloseRefreshComplete）。
                                                 isFundNavStale = asset.type == AssetType.FUND
                                             )
                                         } else {

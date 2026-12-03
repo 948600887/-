@@ -1,5 +1,6 @@
 package com.example.stockdiary.data.sync
 
+import com.example.stockdiary.data.contract.TradingCalendar
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.utils.StockCodeManager
 import java.time.Duration
@@ -58,8 +59,12 @@ internal fun closeTimeMillis(date: LocalDate): Long = MarketClock.closeTimeMilli
 internal fun shouldAttemptCloseRefresh(
     now: LocalDateTime,
     lastSuccessMillis: Long,
-    attemptsToday: Int
+    attemptsToday: Int,
+    isTradingDay: Boolean = TradingCalendar.isTradingDay(now)
 ): Boolean {
+    // 周末/节假日 21:30 不该 force 刷 110 只基金：快照闸门本来也会挡住，
+    // 白刷只会增加 514 风险。交易日判断放在最前，先于时间窗。
+    if (!isTradingDay) return false
     if (now.toLocalTime().isBefore(CLOSE_COMPENSATION_TIME)) return false
     if (attemptsToday > MAX_CLOSE_REFRESH_RETRIES) return false
     return !isSameShanghaiDate(lastSuccessMillis, now.toLocalDate())
@@ -79,8 +84,11 @@ internal fun shouldAttemptCloseRefresh(
  */
 internal fun shouldPreScheduleCloseCompensation(
     now: LocalDateTime,
-    lastSuccessMillis: Long
+    lastSuccessMillis: Long,
+    isTradingDay: Boolean = TradingCalendar.isTradingDay(now)
 ): Boolean {
+    // 非交易日不预排：否则周末 21:30 会白醒一轮 force 刷新。
+    if (!isTradingDay) return false
     val time = now.toLocalTime()
     if (time.isBefore(MARKET_CLOSE_TIME)) return false
     if (!time.isBefore(CLOSE_COMPENSATION_TIME)) return false

@@ -53,6 +53,15 @@ class TradingCalendarTest {
     }
 
     @Test
+    fun `内置表覆盖年份可查询_2027起应触发启动WARN`() {
+        assertTrue(TradingCalendar.coversYear(2024))
+        assertTrue(TradingCalendar.coversYear(2025))
+        assertTrue(TradingCalendar.coversYear(2026))
+        assertFalse(TradingCalendar.coversYear(2027))
+        assertTrue(TradingCalendar.latestCoveredYear == 2026)
+    }
+
+    @Test
     fun `额外休市日只做补充_不能把内置休市日改回交易日`() {
         assertTrue(TradingCalendar.isTradingDay(day("2026-12-04")))
         assertFalse(

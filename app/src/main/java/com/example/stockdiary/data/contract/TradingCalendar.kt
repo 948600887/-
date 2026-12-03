@@ -60,6 +60,17 @@ object TradingCalendar {
     private val CLOSED_DATES: Set<LocalDate> =
         CLOSED_RANGES.flatMap { (start, end) -> datesBetween(start, end) }.toSet()
 
+    /** 内置表实际覆盖的年份（取休市区间起点年份）。 */
+    private val COVERED_YEARS: Set<Int> =
+        CLOSED_RANGES.map { (start, _) -> LocalDate.parse(start).year }.toSet()
+
+    /** 内置表覆盖到的最晚年份；2027 起需要补公告。 */
+    val latestCoveredYear: Int
+        get() = COVERED_YEARS.maxOrNull() ?: 0
+
+    /** 当前年份是否已被内置节假日表覆盖；false 时调用方应打 WARN。 */
+    fun coversYear(year: Int): Boolean = year in COVERED_YEARS
+
     /** 是否周末（A 股周末从不开市，调休上班日也不开市） */
     fun isWeekend(date: LocalDate): Boolean =
         date.dayOfWeek == DayOfWeek.SATURDAY || date.dayOfWeek == DayOfWeek.SUNDAY

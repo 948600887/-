@@ -1,6 +1,7 @@
 package com.example.stockdiary
 
 import android.app.Application
+import com.example.stockdiary.data.contract.TradingCalendar
 import com.example.stockdiary.data.sync.DividendPrefetchScheduler
 import com.example.stockdiary.data.sync.PriceSyncScheduler
 import com.example.stockdiary.data.sync.SnapshotScheduler
@@ -122,6 +123,7 @@ class StockDiaryApplication : Application() {
             // createSnapshot 已改为按 date 删全量防止再生产，但存量行不清，历史页
             // 「选1周却显示十天」那类幽灵行还会继续污染图表与统计
             repairDuplicateSnapshots()
+            warnIfTradingCalendarOutdated()
             // 崩溃日志的磁盘裁剪挪到启动阶段：崩溃现场多一次目录遍历与排序，
             // 在 OOM/StackOverflow 时只会火上浇油。
             GlobalExceptionHandler.pruneCrashFiles()
@@ -244,6 +246,21 @@ class StockDiaryApplication : Application() {
     }
 
     /**
+     * 内置节假日表只写到 2026 年；2027 起如果没人补表，会静默退化成「只判断周末」，
+     * 节假日会被当成交易日。启动时打一条明确 WARN，避免无声失效。
+     */
+    private fun warnIfTradingCalendarOutdated() {
+        val year = nowShanghai().year
+        if (!TradingCalendar.coversYear(year)) {
+            AppLogger.w(
+                "交易日历内置节假日表未覆盖 $year 年（最新 ${TradingCalendar.latestCoveredYear}），" +
+                    "当前只会按周末判断，节假日可能被误当交易日；请补充当年休市公告",
+                "TradingCalendar"
+            )
+        }
+    }
+
+    /**
      * 一次性把「6 位场外基金代码被写成 sz 前缀」的存量资产改回 `fund_` 形态。
      */
     private suspend fun repairSzPrefixedFundForms() {
@@ -332,8 +349,13 @@ class StockDiaryApplication : Application() {
             // 否则早上打开 App 就会把隔夜价/午间价固化成当日净值，历史页一整天都是假点。
             val now = nowShanghai()
             if (!isSnapshotGateOpen(now)) {
+                val reason = if (!TradingCalendar.isTradingDay(now)) {
+                    "非交易日"
+                } else {
+                    "未到 15:00（北京时间）"
+                }
                 AppLogger.i(
-                    "未到 15:00（北京时间），跳过冷启动补今日快照，避免午间/隔夜价落点",
+                    "$reason，跳过冷启动补今日快照，避免午间/隔夜价落点",
                     "StockDiaryApplication"
                 )
                 return

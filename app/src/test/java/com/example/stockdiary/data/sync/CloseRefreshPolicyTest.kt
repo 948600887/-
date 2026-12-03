@@ -390,4 +390,19 @@ class CloseRefreshPolicyTest {
             )
         )
     }
+
+    @Test
+    fun `周末21点半不补偿也不预排_交易日恢复`() {
+        val saturday2130 = LocalDateTime.of(2026, 12, 5, 21, 30) // 周六
+        val monday2130 = LocalDateTime.of(2026, 12, 7, 21, 30)   // 周一
+        val saturday1800 = LocalDateTime.of(2026, 12, 5, 18, 0)
+        val monday1800 = LocalDateTime.of(2026, 12, 7, 18, 0)
+        val lastNight = LocalDateTime.of(2026, 12, 4, 21, 30)
+            .atZone(java.time.ZoneId.of("Asia/Shanghai")).toInstant().toEpochMilli()
+
+        assertFalse(shouldAttemptCloseRefresh(saturday2130, lastNight, 0))
+        assertTrue(shouldAttemptCloseRefresh(monday2130, lastNight, 0))
+        assertFalse(shouldPreScheduleCloseCompensation(saturday1800, lastNight))
+        assertTrue(shouldPreScheduleCloseCompensation(monday1800, lastNight))
+    }
 }

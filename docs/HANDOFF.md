@@ -11,9 +11,11 @@
 |---|---|---|---|
 | _(空，无在途认领)_ | | | |
 
-## 当前状态（2026-12-03 09:30）
+## 当前状态（2026-12-03 13:35）
 
-- `HEAD` = `8a7bd94`；工作区仅 `docs/方案-收盘后刷新与快照口径.md`、`tools/__pycache__/` 未跟踪（非本任务）。
+- `HEAD` = `90ffb57`（**未推送，ahead 6**；远端 main 停在 `99d58fd`）；工作区仅 `docs/方案-收盘后刷新与快照口径.md`、`tools/__pycache__/` 未跟踪（非本任务）。
+- 12-03 白天共 9 笔：小伍 3 笔（`35bf16c`/`029073e`/`99d58fd`，提交时未跑全量门禁，随后会话崩溃）+ 接续 6 笔（`041e5e7`/`ed1b302`/`727ad67`/`ed668f4` 修门禁与死锁、`c2cbba2` 注释订正、`90ffb57` 健康档并发用例）。详见下方 13:35 交接。
+- **当前包基线仍是 `8a7bd94`，9 笔改动尚未出包**——手机上的行为验证不到这些修复，需要新包。
 - 四项设计债已按序提交：`f5edbb1`（重试/熔断收敛）、`4b95d0a`（价格 TTL 统一）、`36ace56`（删 SourceRegistry 空壳）、`d3dc9c6`（巨型类行为等价外提）。
 - `ca37c47`：非交易日快照闸门 + 行情 as-of 日期（HANDOFF 已知边界 ③），详见下方最近交接。
 - 另有会话提交 `87e80ac`（21:30 收盘补偿窗口），本轮未触碰 `PriceSyncWorker` / `PriceSyncScheduler` / 快照链路。
@@ -29,6 +31,26 @@
 - [ ] **待对方执行**：`git config core.autocrlf false`。仓库已用 `.gitattributes` 统一 LF，这一项不设会重新引入换行噪声。
 
 ## 最近交接
+
+### 2026-12-03 13:35 · 齐活林（本机，接续崩溃会话）— 补全小伍 3 笔的验证 + 修掉它引入的分红死锁
+
+- **为什么接手**：小伍在 11:32 提交 `99d58fd` 后会话崩溃，位置是「三笔都已提交并推送、还没验证完」。它的三笔**提交正文全为空**（只有标题），取舍无从查证，只能从 diff 反推；本条目把它们补记下来。
+- **小伍 3 笔的内容与取舍（从 diff 反推）**：
+  - `35bf16c` 快照/分红四处：①`shouldWarnIntradaySnapshot` 历史页手动保存前提示「当前是盘中价」；②`shouldMarkCloseRefreshComplete` 增加 `staleFundNavCount == 0`，只要还有基金复用上一交易日净值就不记「今晚已完成」（否则快照永久停在 T-1）；③分红页改「读取所有产出记录的表 + 分母累加 + 按 (除息日,每份分红,发放日) 去重」，**推翻了 11-11 R4 的「只读第一张表」旧口径**（旧口径会让多表拆分页首抓残缺被 24h 固化）；④`SuspiciousFundDividendParseException` + cache-bust 重抓一次。第 ③ 项是设计口径变更，原 R4 注释写着「确认前刻意不改」，本轮直接改了但**没写证据来源**，若日后翻案需先查 12-03 的真机诊断（工作区根目录 `gv_diag_part0~2.txt`，共约 11MB，尚未清理）。
+  - `029073e`：币安批量过滤代币化美股（补 `0ca6ded` 遗留的「批量表方案未接入」）；新增第 7 个启动修复 `computeSzPrefixedFundRepairs`——只处理 `type==FUND + sz + 6 位数字`，排除转债、ETF/LOF/场内号段（15/16/50/51/58），规范形态已被占用时跳过不合并。
+  - `99d58fd`：`shouldAttemptCloseRefresh` / `shouldPreScheduleCloseCompensation` 增加 `isTradingDay` 前置判断（周末 21:30 不再白刷 110 只基金、不预排唤醒）；`TradingCalendar.coversYear` + 启动 WARN 提示日历过期（内置表只到 2026）；冷启动跳过日志区分「非交易日 / 未到 15:00」。
+- **门禁发现的 5 例失败**（补跑 `check_gate.sh` 才暴露，小伍没跑）：`AssetSyncManagerTest:618` 与 `StalePriceCacheFallbackTest:243`（基金陈旧改记新 key `SKIP_REASON_FUND_NAV_STALE`，断言仍查「缓存过期」）、`FundDividendApiServiceTest:147`（mock 复用同一个 `Response`，第二次读不到 body）、`FundDividendApiServiceTest:312`（拆分表旧口径作废）、`StartupRepairOrderTest:127`（6→7）。
+- **修掉的真 bug（最重要）**：`35bf16c` 的 cache-bust 重试写成 `try` 块内 `return@withContext getFundDividendHistory(...)`。Kotlin 的 `return expr` 先求值 expr 再跑 `finally`，所以递归时并发 permit 仍被持有：降级档 `fhspDegradedMutex` 不可重入 → **必然死锁**；健康档 `Semaphore(2)` 需两只同时命中才互等；调用方 `DividendSourceFetcher` 三处都无 `withTimeout`，卡住就是整轮分红预取停摆。修法：抽出 `fetchFundDividendWithGates`（acquire/release 函数内 `try/finally` 就地配对，返回时 permit 必已释放），公开入口在它返回后重试；重试仍完整重走三道退避 + 匀速闸门 + 两档并发，递归深度天然为 1。**未加 withTimeout、未动 `Semaphore(2)`、未加任何请求头**。
+- **6 笔提交**：`041e5e7`（陈旧归因改用新 key，补两条覆盖）、`ed1b302`（修复数量契约 6→7 + 顺序断言）、`727ad67`（修 mock 缺陷 + 多表口径）、`ed668f4`（死锁修复 + 降级档回归）、`c2cbba2`（注释订正）、`90ffb57`（健康档三只并发回归）。
+- **坑（下次别踩）**：
+  - **持锁递归判断法**：写「失败后重试」前先看 retry 是否在 `try` 内 `return`。`return expr` 的求值早于 `finally`，任何「持锁调自己」都会踩这个坑，单测不并发就测不出来。
+  - **mock 复用 `Response` 会退化成真联网**：`every { call.execute() } returns resp` 只建一个 body，第二次 `.use{}` 读到空 → 判 `NOT_A_DIVIDEND_PAGE` → 落 Jsoup 兜底 → **真的打 fundf10 外网**。该用例此前一直如此，换环境/断网会偶发红绿。现改为每次 `answers { freshResponse() }`，并用死代理（`http.proxyHost=127.0.0.1:1`）反证 33 例 0 失败。
+  - **注释不得比实现强**：`AssetSyncManager` 原写「该异常只在 StockDataManager 构造」，而该文件 `:1008` 自己就在构造；且场内基金（`useStockQuote==true`）走 STOCK 路径恒 `isFundNavStale=false`。已在 `c2cbba2` 按 grep 事实重写，勿改回。
+  - **不能把 `isFundNavStale` 收窄成只认 `isReusedOldFundNav`**：后者定义含 `!data.isStale`（`FundPriceWritePolicy.kt:23-27`），收窄等于把 `isStale=true`（刷新失败回退旧值）整类排除出 `staleFundNavCount`，而 `snapshotSkipReason` 的 `skipped` 不进分母，唯一拦得住「今晚已完成」的就是它 → 快照重新停在 T-1。
+  - 门禁后台任务**又一次**报 `Status: failed`，实际 `GATE_EXIT=0` + `GATE PASSED`。以退出码和 XML 为准，已第四次。
+- **验证**：`check_gate.sh` 全绿 **2156 例 / 0 失败 / 0 错误 / 0 跳过 / 195 XML**（`GATE_EXIT=0`，最新 XML 13:30:12 属本轮）。QA 独立做了两次变异（还原死锁 / 破坏 finally 配对），两条死锁用例均以 `TimeoutCancellationException` 失败并停在 `fhspDegradedMutex.lock()`，证明非假绿。
+- **遗留风险（未修，留档）**：①`Jsoup.connect` 在 main 只有 1 处调用（`FundDividendApiService.kt:549`），static 不可注入、零覆盖——今后若有用例 stub 5xx 或反爬页就会静默真联网，建议抽成可注入 fetcher；②`FundDividendApiServiceTest` 的 `@After` 未复位 `lastOtcRequestAt`，各例白等最多 1s（慢不是错，但顺序一变易变偶发超时）；③真机未验（WorkManager 被 OPPO 压制、20:00 后净值落库时序、514 真实命中率）。
+- **出包状态**：9 笔改动**尚未出包**，`releases/` 仍是 `8a7bd94` 的包。
 
 ### 2026-12-03 09:30 · 齐活林（本机）— 出包：`8a7bd94`（四项设计债 + 两处 fix）
 

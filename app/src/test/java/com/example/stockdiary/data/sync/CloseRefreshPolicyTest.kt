@@ -168,6 +168,55 @@ class CloseRefreshPolicyTest {
     }
 
     @Test
+    fun `as-of是今天才算今天的收盘价_旧报价日即使刚刷新也不算`() {
+        val refreshedNow = listOf(asset(lastSyncTime = millisAt("2026-12-03", 18, 0)))
+        // 抓取时刻是今天 18:00，但行情 as-of 是昨天（周末/节假日复用的旧价）
+        assertFalse(
+            hasPriceAfterMarketClose(
+                refreshedNow,
+                at("2026-12-03", 21, 30),
+                mapOf("sh600519" to "2026-12-02")
+            )
+        )
+        assertTrue(
+            hasPriceAfterMarketClose(
+                refreshedNow,
+                at("2026-12-03", 21, 30),
+                mapOf("sh600519" to "2026-12-03")
+            )
+        )
+    }
+
+    @Test
+    fun `as-of缺失时回落lastSyncTime口径`() {
+        val closed = listOf(asset(lastSyncTime = millisAt("2026-12-03", 15, 1)))
+        assertTrue(hasPriceAfterMarketClose(closed, at("2026-12-03", 21, 30)))
+        assertFalse(
+            hasPriceAfterMarketClose(closed, at("2026-12-03", 21, 30), mapOf("sh600519" to "2026-12-02"))
+        )
+    }
+
+    @Test
+    fun `美股报价日按美东交易日_不按北京时间的今天等值判断`() {
+        val us = Asset(
+            name = "SPY",
+            type = AssetType.STOCK,
+            symbol = "usSPY",
+            account = "默认",
+            balance = 1.0,
+            lastSyncTime = millisAt("2026-12-03", 16, 0)
+        )
+        // 报价日 2026-12-02 是美东日期，不能因此判成「今天没有收盘价」
+        assertTrue(
+            hasPriceAfterMarketClose(
+                listOf(us),
+                at("2026-12-03", 21, 30),
+                mapOf("usSPY" to "2026-12-02")
+            )
+        )
+    }
+
+    @Test
     fun `纯存款没有价格时间_不算收盘价`() {
         val assets = listOf(asset(AssetType.BANK_DEPOSIT, lastSyncTime = 0L))
         assertFalse(hasPriceAfterMarketClose(assets, at("2026-11-30", 21, 30)))

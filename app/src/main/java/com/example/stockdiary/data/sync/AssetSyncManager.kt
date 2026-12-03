@@ -958,7 +958,13 @@ object AssetSyncManager {
                             when (price) {
                                 is AssetPrice.Stock -> {
                                     withContext(NonCancellable) {
-                                        priceWriter.write(PendingPriceWrite(symbol, price.data.price))
+                                        priceWriter.write(
+                                            PendingPriceWrite(
+                                                symbol = symbol,
+                                                price = price.data.price,
+                                                asOfDate = price.data.quoteDate
+                                            )
+                                        )
                                     }
                                     if (correctNames) correctAssetName(asset, price.data.name, repository)
                                     isSuccess = true
@@ -1003,7 +1009,14 @@ object AssetSyncManager {
                                         } else {
                                             withContext(NonCancellable) {
                                                 priceWriter.write(
-                                                    PendingPriceWrite(symbol, price.data.price, price.data.millionCopiesIncome)
+                                                    PendingPriceWrite(
+                                                        symbol = symbol,
+                                                        price = price.data.price,
+                                                        millionCopiesIncome = price.data.millionCopiesIncome,
+                                                        // 场外基金的 as-of 是净值公布日；QDII 可能滞后，照样记录，
+                                                        // 由快照准入按「是否等于今天」判断，不再看抓取时刻。
+                                                        asOfDate = price.data.netWorthDate
+                                                    )
                                                 )
                                             }
                                             isSuccess = true
@@ -1037,7 +1050,13 @@ object AssetSyncManager {
                         when (price) {
                             is AssetPrice.Stock -> {
                                 withContext(NonCancellable) {
-                                    priceWriter.write(PendingPriceWrite(stockSymbol, price.data.price))
+                                    priceWriter.write(
+                                        PendingPriceWrite(
+                                            symbol = stockSymbol,
+                                            price = price.data.price,
+                                            asOfDate = price.data.quoteDate
+                                        )
+                                    )
                                 }
                                 if (correctNames) correctAssetName(asset, price.data.name, repository)
                                 isSuccess = true

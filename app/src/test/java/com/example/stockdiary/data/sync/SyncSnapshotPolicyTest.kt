@@ -146,6 +146,15 @@ class SyncSnapshotPolicyTest {
     }
 
     @Test
+    fun `周末与节假日闸门关闭_节后交易日15点恢复`() {
+        assertFalse(isSnapshotGateOpen(LocalDateTime.of(2026, 12, 5, 21, 30))) // 周六
+        assertFalse(isSnapshotGateOpen(LocalDateTime.of(2026, 12, 6, 15, 10))) // 周日
+        assertFalse(isSnapshotGateOpen(LocalDateTime.of(2026, 10, 1, 21, 30))) // 国庆
+        assertFalse(isSnapshotGateOpen(LocalDateTime.of(2025, 1, 26, 21, 30))) // 调休上班的周日
+        assertTrue(isSnapshotGateOpen(LocalDateTime.of(2026, 10, 8, 15, 0))) // 节后首日
+    }
+
+    @Test
     fun `午休轮次即便同步成功也不该落点`() {
         // 闸门判定与同步结果无关：11:40 这轮哪怕「成功 5 只、无失败」，
         // 也不允许覆盖当日快照（否则午间价伪装成收盘价）。

@@ -13,9 +13,11 @@ import kotlinx.coroutines.flow.first
  * 每日 15:10 兜底快照。
  *
  * 只服务「关闭自动价格同步」的用户：他们当天在收盘后手动刷过价，但没有其他链路落点。
- * 准入见 [shouldCreateCloseFallbackSnapshot]：
+ * 准入与冷启动共用 [shouldCreateColdStartSnapshot]，先过共享的 [isSnapshotGateOpen]
+ * （今天必须是 A 股交易日且已过 15:00），再看：
  * - 今天已有 15:00 后的收盘点 → 跳过（不重复覆盖）；
- * - 最新价格时间不在今天 15:00 后 → 跳过（宁可留缺口，也不把午间价/隔夜价当局势净值）；
+ * - 组合里没有「as-of 是今天」的行情（周末/节假日复用的旧价、午间价、隔夜价）
+ *   → 跳过（宁可留缺口，也不把旧价固化成当日净值）；
  * - 纯存款等静态资产没有「收盘价」概念，仍按原行为落点。
  *
  * 另外空组合直接跳过：createSnapshot 对空组合同样返回 null，但在这里先拦一道，
@@ -49,10 +51,18 @@ class SnapshotWorker(
                 AppLogger.i("没有任何非债务持仓，跳过自动快照（不建 0 值快照）", "SnapshotWorker")
                 return Result.success()
             }
-            if (!shouldCreateCloseFallbackSnapshot(assets, closeSnapshotExistsToday, now)) {
+            // 与冷启动完全同一道闸门：非交易日（周末/节假日）在这里就被挡掉，
+            // 不再靠「今天有没有快照」这种会随缓存命中而失真的判据。
+            if (!shouldCreateColdStartSnapshot(
+                    assets,
+                    closeSnapshotExistsToday,
+                    now,
+                    repository.getQuoteAsOfDates()
+                )
+            ) {
                 AppLogger.i(
-                    "没有今天 15:00 后的价格或今天已有收盘点，跳过 15:10 兜底快照" +
-                        "（避免把午间价/隔夜价固化成当日净值）",
+                    "非交易日、没有今天的收盘价或今天已有收盘点，跳过 15:10 兜底快照" +
+                        "（避免把午间价/隔夜价/上一个交易日的价固化成当日净值）",
                     "SnapshotWorker"
                 )
                 return Result.success()

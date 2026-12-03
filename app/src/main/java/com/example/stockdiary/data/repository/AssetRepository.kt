@@ -20,6 +20,7 @@ import com.example.stockdiary.data.contract.PendingPriceWrite
 import com.example.stockdiary.data.contract.planSnapshotDedup
 import com.example.stockdiary.data.calculator.SnapshotAmountEditor
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
+import com.example.stockdiary.data.prefs.QuoteAsOfStore
 import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -35,6 +36,9 @@ class AssetRepository private constructor(
     /** 快照读写已拆成独立仓库；这里保留同名门面，调用点无需改动。 */
     private val snapshotRepository by lazy { SnapshotRepository.getInstance(context) }
 
+    /** 行情 as-of 日期（symbol → yyyy-MM-dd），快照准入用；写入口径见 [updatePricesInTransaction] */
+    private val quoteAsOfStore by lazy { QuoteAsOfStore.getInstance(context) }
+
     private val symbolRepairRunner by lazy {
         SymbolRepairRunner(context, assetDao, snapshotDao)
     }
@@ -43,6 +47,12 @@ class AssetRepository private constructor(
     private val transactionRecorder by lazy { TransactionRecorder(context) }
     
     fun getAllAssets(): Flow<List<Asset>> = assetDao.getAllAssets()
+
+    /**
+     * 当前各标的的行情 as-of 日期（symbol → yyyy-MM-dd）。
+     * 快照准入一次取完，避免在判定里逐资产读 SharedPreferences。
+     */
+    fun getQuoteAsOfDates(): Map<String, String> = quoteAsOfStore.readAll()
 
     /** 日历等只关心部分资产类型的场景：把类型过滤下推到 SQL，避免全表拉取后在内存里 filter */
     fun getAssetsByTypesFlow(types: List<AssetType>): Flow<List<Asset>> = assetDao.getAssetsByTypesFlow(types)
@@ -247,6 +257,11 @@ class AssetRepository private constructor(
                     System.currentTimeMillis(),
                     mci
                 )
+                // 只有真的写进库的价格才记 as-of：周末/节假日命中的缓存价也会带
+                // 上一个交易日的报价日，快照准入据此拒绝「拿周五的价给今天造点」。
+                write.asOfDate?.takeIf { it.isNotBlank() }?.let { asOf ->
+                    quoteAsOfStore.mark(write.symbol, asOf)
+                }
             }
         }
     }
@@ -318,6 +333,8 @@ class AssetRepository private constructor(
         }
         // 快照都没了，手动修正标记也没有指向对象
         SnapshotManualAdjustmentStore.getInstance(context).clearAll()
+        // as-of 日期同样指向已不存在的持仓，留着只会在重新录入同代码时误判「今天有收盘价」
+        quoteAsOfStore.clearAll()
     }
     
     suspend fun getAssetsByTypes(types: List<AssetType>): List<Asset> {

@@ -40,6 +40,21 @@ class SyncSnapshotWriteGuardTest {
     }
 
     @Test
+    fun `非交易日21点40也不落点_且不查手动标记`() = runBlocking {
+        val repository = mockk<AssetRepository>(relaxed = true)
+        val saved = saveTodaySnapshotIfEligible(
+            repository = repository,
+            result = result(),
+            tag = "test",
+            now = LocalDateTime.of(2026, 10, 1, 21, 40) // 国庆
+        )
+
+        assertFalse(saved)
+        verify(exactly = 0) { repository.isSnapshotManuallyAdjusted(any()) }
+        coVerify(exactly = 0) { repository.replaceSnapshotForDate(any()) }
+    }
+
+    @Test
     fun `手动修正过的今日点_自动刷新不得覆盖`() = runBlocking {
         val repository = mockk<AssetRepository>(relaxed = true)
         every { repository.isSnapshotManuallyAdjusted("2026-11-30") } returns true

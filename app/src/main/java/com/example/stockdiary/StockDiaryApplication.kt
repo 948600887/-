@@ -341,10 +341,16 @@ class StockDiaryApplication : Application() {
             // 冷启动补快照也走与 15:10 Worker 相同的收盘点新鲜度口径（见
             // shouldCreateColdStartSnapshot）：14:00 的午间价即便在 24h 内也不能在
             // 15:00 后固化成当日净值——关闭自动同步的用户没有 21:30 补偿链路纠正。
-            if (!shouldCreateColdStartSnapshot(assets, closeSnapshotExistsToday, now)) {
+            if (!shouldCreateColdStartSnapshot(
+                    assets,
+                    closeSnapshotExistsToday,
+                    now,
+                    repository.getQuoteAsOfDates()
+                )
+            ) {
                 AppLogger.i(
-                    "没有今天 15:00 后的价格或今天已有收盘点，跳过冷启动补今日快照" +
-                        "（避免把午间价/隔夜价固化成当日净值）",
+                    "非交易日、没有今天的收盘价或今天已有收盘点，跳过冷启动补今日快照" +
+                        "（避免把午间价/隔夜价/上一个交易日的价固化成当日净值）",
                     "StockDiaryApplication"
                 )
                 return

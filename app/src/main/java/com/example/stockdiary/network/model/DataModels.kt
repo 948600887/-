@@ -17,7 +17,14 @@ data class StockData(
     override val volume: Long? = null,
     override val amount: Double? = null,
     val yesterdayClose: Double? = null,
-    val market: String? = null
+    val market: String? = null,
+    /**
+     * 行情源返回的报价日（yyyy-MM-dd），不是抓取时刻。
+     *
+     * 快照准入用它判断「今天有没有真的收盘价」：周末/节假日缓存命中的是上一个交易日
+     * 的价，报价日会明显早于今天。源不返回日期时为 null，调用方回落到 `lastSyncTime`。
+     */
+    val quoteDate: String? = null
 ) : PriceData, MarketData {
     
     val isUp: Boolean get() = (change ?: 0.0) > 0

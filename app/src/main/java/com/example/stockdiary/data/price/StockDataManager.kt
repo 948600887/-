@@ -362,6 +362,9 @@ class StockDataManager(
                     volume = persistedCache.volume,
                     amount = persistedCache.amount,
                     yesterdayClose = persistedCache.prevClose,
+                    // 持久缓存里保留了源返回的报价日：周末/节假日命中的就是上一个
+                    // 交易日的价，快照准入必须看到这个日期，而不是「刚刚读缓存」的时刻。
+                    quoteDate = normalizeQuoteDate(persistedCache.date),
                     timestamp = System.currentTimeMillis()
                 )
                 cache.put(symbol, stockData)
@@ -891,8 +894,32 @@ private fun SinaStockData.toUnifiedStockData(): StockData = StockData(
     volume = volume,
     amount = amount,
     yesterdayClose = prevClose,
+    quoteDate = normalizeQuoteDate(date),
     timestamp = System.currentTimeMillis()
 )
+
+/**
+ * 报价日统一成 `yyyy-MM-dd`，供快照准入做「是不是今天」的等值判断。
+ *
+ * 各源格式不同：新浪 A 股/美股是 `yyyy-MM-dd`；腾讯 A 股是紧凑时间戳
+ * `yyyyMMddHHmmss`（14 位）。不归一化的话，腾讯源的报价日永远不等于今天的
+ * 标准日期串，15:10 兜底与冷启动会永久判成「没有今天的收盘价」。
+ *
+ * 解析失败返回 null，调用方回落到 `lastSyncTime` 口径——宁可退回旧判据，
+ * 也不要把原始时间戳当日期比较。
+ */
+internal fun normalizeQuoteDate(raw: String?): String? {
+    val text = raw?.trim().orEmpty()
+    if (text.isEmpty()) return null
+    if (text.length >= 10 && text[4] == '-' && text[7] == '-') {
+        return text.substring(0, 10)
+    }
+    if (text.length >= 8 && text.take(8).all { it.isDigit() }) {
+        val d = text.substring(0, 8)
+        return "${d.substring(0, 4)}-${d.substring(4, 6)}-${d.substring(6, 8)}"
+    }
+    return null
+}
 
 /**
  * 是否是「符号级确定性失败」——即**这个代码不在此源支持范围**，而不是「源不健康」。

@@ -30,11 +30,15 @@ import kotlinx.coroutines.launch
  * @param symbol 落价按代码匹配（与单条 `AssetRepository.updatePriceBySymbol` 同一口径）
  * @param price 现价；非正/NaN 在落库前被拦，不会把市值清零
  * @param millionCopiesIncome 场外基金的万份收益，股票/加密为 null
+ * @param asOfDate 行情源返回的报价日 / 基金净值日（yyyy-MM-dd），不是抓取时刻。
+ *   落库时同步记进 `QuoteAsOfStore`，快照准入据此判断「今天有没有真的收盘价」；
+ *   加密、退市兜底等没有交易日的标的传 null（读取时回落 `lastSyncTime`）。
  */
 data class PendingPriceWrite(
     val symbol: String,
     val price: Double,
-    val millionCopiesIncome: Double? = null
+    val millionCopiesIncome: Double? = null,
+    val asOfDate: String? = null
 )
 
 /** 心跳日志的默认间隔：5 秒一条，既不刷屏又能把「卡死」定位到分钟级以内 */

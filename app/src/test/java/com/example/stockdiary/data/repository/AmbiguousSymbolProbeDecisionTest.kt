@@ -2,6 +2,7 @@ package com.example.stockdiary.data.repository
 
 import com.example.stockdiary.database.AssetType
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
@@ -26,12 +27,28 @@ class AmbiguousSymbolProbeDecisionTest {
     private val miss = SourceProbe.Miss("查无")
     private val unknown = SourceProbe.Unknown("超时")
 
+    private fun candidate(
+        code: String,
+        kind: AmbiguousSymbolKind = AmbiguousSymbolKind.MARKET_PREFIX_FUND_TYPE,
+        name: String = "某场外基金"
+    ) = AmbiguousSymbolCandidate(
+        assetId = 1L,
+        oldSymbol = "sz$code",
+        code = code,
+        name = name,
+        kind = kind,
+        staticGuessSymbol = "fund_$code",
+        staticGuessType = AssetType.FUND
+    )
+
     private fun decide(
         sh: SourceProbe = miss,
         sz: SourceProbe = miss,
         fund: SourceProbe = miss,
-        code: String = "003537"
-    ) = decideAmbiguousProbe(code, sh, sz, fund)
+        code: String = "003537",
+        kind: AmbiguousSymbolKind = AmbiguousSymbolKind.MARKET_PREFIX_FUND_TYPE,
+        name: String = "某场外基金"
+    ) = decideAmbiguousProbe(candidate(code, kind, name), sh, sz, fund)
 
     @Test
     fun 股票源唯一命中_sh有行情基金查无_改成sh加STOCK() {
@@ -115,6 +132,89 @@ class AmbiguousSymbolProbeDecisionTest {
         assertTrue(decision.evidence.contains("sh=命中"))
         assertTrue(decision.evidence.contains("sz=查无"))
         assertTrue(decision.evidence.contains("fund=未定"))
+    }
+
+    // ---- 名称证据：只否决、不肯定 -------------------------------------------
+
+    @Test
+    fun fund加债号段且名称无转债证据时_股票源唯一命中也不改() {
+        // 真基金 fund_110022（易方达消费）与污染形态 fund_110059（浦发转债）号段相同：
+        // 基金源一时查无 + 沪市有行情，若照双源结论改，真基金就被改成沪市转债了
+        val decision = decide(
+            sh = hit,
+            sz = miss,
+            fund = miss,
+            code = "110022",
+            kind = AmbiguousSymbolKind.FUND_MARKER_ON_BOND_RANGE,
+            name = "易方达消费行业"
+        )
+        assertTrue(
+            "名称无「转债」证据必须否决股票源改写",
+            decision is AmbiguousProbeDecision.StockHitWithoutNameEvidence
+        )
+    }
+
+    @Test
+    fun fund加债号段且名称含转债时_唯一命中才改() {
+        val decision = decide(
+            sh = hit,
+            sz = miss,
+            fund = miss,
+            code = "110059",
+            kind = AmbiguousSymbolKind.FUND_MARKER_ON_BOND_RANGE,
+            name = "浦发转债"
+        )
+        assertTrue(decision is AmbiguousProbeDecision.Rewrite)
+        decision as AmbiguousProbeDecision.Rewrite
+        assertEquals("sh110059", decision.newSymbol)
+        assertEquals(AssetType.STOCK, decision.newType)
+    }
+
+    @Test
+    fun 名称含转债但不是唯一命中时仍然不改() {
+        // 名称证据只是**否决**项，不是肯定项：双命中 / 双查无 仍按原规则处理
+        val both = decide(
+            sh = hit,
+            sz = miss,
+            fund = hit,
+            code = "110059",
+            kind = AmbiguousSymbolKind.FUND_MARKER_ON_BOND_RANGE,
+            name = "浦发转债"
+        )
+        assertTrue(both is AmbiguousProbeDecision.BothHit)
+
+        val neither = decide(
+            sh = miss,
+            sz = miss,
+            fund = miss,
+            code = "110059",
+            kind = AmbiguousSymbolKind.FUND_MARKER_ON_BOND_RANGE,
+            name = "浦发转债"
+        )
+        assertTrue(neither is AmbiguousProbeDecision.NeitherHit)
+    }
+
+    @Test
+    fun 名称证据不约束市场前缀型候选() {
+        // sz003537 + FUND 的矛盾与债号段无关，名称不参与判定
+        val decision = decide(
+            sh = miss,
+            sz = hit,
+            fund = miss,
+            code = "003537",
+            kind = AmbiguousSymbolKind.MARKET_PREFIX_FUND_TYPE,
+            name = "随便什么名字"
+        )
+        assertTrue(decision is AmbiguousProbeDecision.Rewrite)
+    }
+
+    @Test
+    fun 名称证据判定是纯函数_只认转债两个字() {
+        assertTrue(hasBondNameEvidence("浦发转债"))
+        assertTrue(hasBondNameEvidence("广核转债A"))
+        assertFalse(hasBondNameEvidence("易方达消费行业"))
+        assertFalse(hasBondNameEvidence(""))                      // 空名不构成证据
+        assertFalse(hasBondNameEvidence("可转换公司债券"))          // 只认「转债」，不做同义扩展
     }
 
     @Test

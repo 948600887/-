@@ -95,17 +95,31 @@ private val MISS_PHRASES = listOf(
  * 「没查出来」只在**挡住结论**时才否决：例如 `sz` 命中而 `sh` 超时，基金源查无，
  * 结论仍然是确定的（深市有这只股票、基金源没有），不该因为一个无关的沪市超时放弃。
  *
- * @param code 6 位纯数字代码
+ * ## 名称证据：只否决、不肯定（防「真基金被改成转债」）
+ *
+ * `fund_110022` 是易方达消费（真基金），`fund_110059` 是浦发转债（被污染）：两者号段
+ * 完全一样。若基金源一时查无、而沪市恰好有 110022 的行情，纯双源判定就会把**真基金
+ * 改成沪市转债** —— 这比「修不好」严重得多（用户资产品种被悄悄改错）。
+ *
+ * 所以对 [AmbiguousSymbolKind.FUND_MARKER_ON_BOND_RANGE] 这类「显式基金标记 vs 债号段」
+ * 的候选再加一道否决：资产名不含「转债」时，即使股票源唯一命中也不改
+ * （[AmbiguousProbeDecision.StockHitWithoutNameEvidence]）。
+ *
+ * 名称是**用户可改的自由文本**，所以它只作否决证据：含「转债」也不单独构成改的理由
+ * （仍必须唯一命中）；不含「转债」则一律否决。
+ *
+ * @param candidate 候选（判定要用到 code / kind / 资产名称）
  * @param shProbe `sh` + code 的股票源实测结果
  * @param szProbe `sz` + code 的股票源实测结果
  * @param fundProbe 纯 code 的基金源实测结果
  */
 internal fun decideAmbiguousProbe(
-    code: String,
+    candidate: AmbiguousSymbolCandidate,
     shProbe: SourceProbe,
     szProbe: SourceProbe,
     fundProbe: SourceProbe
 ): AmbiguousProbeDecision {
+    val code = candidate.code
     val evidence = "sh=${label(shProbe)},sz=${label(szProbe)},fund=${label(fundProbe)}"
     // sh 在前：同一代码在沪深两市同时有行情的概率极低，固定顺序只为让结论可复现
     val stockHitPrefix = when {
@@ -130,16 +144,25 @@ internal fun decideAmbiguousProbe(
         }
 
         is SourceProbe.Miss -> when {
-            stockHitPrefix != null -> AmbiguousProbeDecision.Rewrite(
+            stockHitPrefix == null ->
+                if (stockUnknown) AmbiguousProbeDecision.Inconclusive(evidence)
+                else AmbiguousProbeDecision.NeitherHit(evidence)
+            // 股票源唯一命中，但形态是「fund_ + 债号段」且名称没有转债证据：
+            // 真基金被悄悄改成转债的代价远大于修不好，宁可不改（WARN 让用户到编辑页确认）
+            candidate.kind == AmbiguousSymbolKind.FUND_MARKER_ON_BOND_RANGE &&
+                !hasBondNameEvidence(candidate.name) ->
+                AmbiguousProbeDecision.StockHitWithoutNameEvidence(evidence)
+            else -> AmbiguousProbeDecision.Rewrite(
                 newSymbol = stockHitPrefix + code,
                 newType = AssetType.STOCK,
                 evidence = evidence
             )
-            stockUnknown -> AmbiguousProbeDecision.Inconclusive(evidence)
-            else -> AmbiguousProbeDecision.NeitherHit(evidence)
         }
     }
 }
+
+/** 名称里是否带「转债」证据。只用于**否决**股票源改写，见 [decideAmbiguousProbe] 的说明。 */
+internal fun hasBondNameEvidence(name: String): Boolean = name.contains("转债")
 
 /** 探测结论。 */
 internal sealed interface AmbiguousProbeDecision {
@@ -155,6 +178,12 @@ internal sealed interface AmbiguousProbeDecision {
 
     /** 两个源都没有：代码本身无效：不改，打 WARN。 */
     data class NeitherHit(val evidence: String) : AmbiguousProbeDecision
+
+    /**
+     * 股票源唯一命中，但 `fund_` + 债号段的候选名称里没有「转债」证据：
+     * 可能是真基金一时查不到净值，不改；打 WARN 让用户到编辑页确认。
+     */
+    data class StockHitWithoutNameEvidence(val evidence: String) : AmbiguousProbeDecision
 
     /** 有源没查出来，挡不住结论：不改、不记守卫键，下次启动重试。 */
     data class Inconclusive(val evidence: String) : AmbiguousProbeDecision
@@ -327,6 +356,8 @@ internal const val AMBIGUOUS_PROBE_ROUND_BUDGET_MS = 10_000L
  * @param unchanged 实测结论与现状完全一致、无需改动的条数
  * @param bothHit 股票源与基金源双命中、未改动的条数
  * @param neitherHit 两个源都查无、未改动的条数
+ * @param noNameEvidence 股票源唯一命中但名称无「转债」证据、被否决未改动的条数
+ *   （`fund_` + 债号段的真基金走这条路，见 [decideAmbiguousProbe]）
  * @param inconclusive 「没查出来」导致本轮无结论的条数（下次启动重试）
  * @param abandoned 落库未生效的条数（目标符号被占 / 分红撞唯一索引 / 事务失败回滚）
  * @param truncated 因整轮预算用尽而留到下次的候选数
@@ -339,6 +370,7 @@ data class AmbiguousProbeSummary(
     val unchanged: Int = 0,
     val bothHit: Int = 0,
     val neitherHit: Int = 0,
+    val noNameEvidence: Int = 0,
     val inconclusive: Int = 0,
     val abandoned: Int = 0,
     val truncated: Int = 0,
@@ -347,9 +379,10 @@ data class AmbiguousProbeSummary(
 ) {
     /** 本轮的汇总日志文案（单行，便于从诊断里 grep「歧义符号探测」）。 */
     fun toLogLine(): String {
-        val skipped = unchanged + bothHit + neitherHit + abandoned
+        val skipped = unchanged + bothHit + neitherHit + noNameEvidence + abandoned
         val head = "歧义符号探测完成：候选 $candidates 个，改动 $rewritten 条，跳过 $skipped 条" +
-            "（无需改动 $unchanged，双命中 $bothHit，双查无 $neitherHit，落库放弃 $abandoned），" +
+            "（无需改动 $unchanged，双命中 $bothHit，双查无 $neitherHit，" +
+            "名称无转债证据 $noNameEvidence，落库放弃 $abandoned），" +
             "未定 $inconclusive，预算截断 $truncated，耗时 ${elapsedMillis}ms"
         if (changes.isEmpty()) return head
         return "$head；改动明细 ${changes.joinToString("，")}"
@@ -422,13 +455,23 @@ internal class AmbiguousSymbolProbe(
         // 已加载的快照在本轮内就地更新：同一轮里两条候选可能改到同一个目标符号，
         // 不更新快照就会让后一条撞上前面刚改写出来的 symbol 而不自知。
         val working = assets.toMutableList()
-        val candidates = computeAmbiguousSymbolCandidates(assets, failedAssetIds)
-            .filter { !guard.isSettled(it.assetId) && guard.attempts(it.assetId) < MAX_AMBIGUOUS_PROBE_ATTEMPTS }
+        // 已有结论的资产在**截断之前**排除。反过来先截断再过滤会饥饿：
+        // 库里 id 小的 10 条脏数据一旦判完，就会永久占满 10 个名额，
+        // id 更大的候选每轮都被过滤掉、一次请求也发不出去。
+        val excluded = assets
+            .filter { guard.isSettled(it.id) || guard.attempts(it.id) >= MAX_AMBIGUOUS_PROBE_ATTEMPTS }
+            .mapTo(mutableSetOf()) { it.id }
+        val candidates = computeAmbiguousSymbolCandidates(
+            assets = assets,
+            failedAssetIds = failedAssetIds,
+            excludeAssetIds = excluded
+        )
 
         var rewritten = 0
         var unchanged = 0
         var bothHit = 0
         var neitherHit = 0
+        var noNameEvidence = 0
         var inconclusive = 0
         var abandoned = 0
         var truncated = 0
@@ -486,6 +529,21 @@ internal class AmbiguousSymbolProbe(
                     guard.markSettled(candidate.assetId, REASON_NEITHER_HIT)
                 }
 
+                is AmbiguousProbeDecision.StockHitWithoutNameEvidence -> {
+                    // 股票源说「有」，但 fund_ + 债号段的候选名称里没有「转债」证据：
+                    // 很可能是真基金一时查不到净值。真基金被改成转债的代价远大于修不好，
+                    // 所以不改，只 WARN + 记结论（grep「歧义符号探测：股票源唯一命中但名称无转债证据，不改」）。
+                    noNameEvidence++
+                    AppLogger.w(
+                        "歧义符号探测：股票源唯一命中但名称无转债证据，不改" +
+                            "（fund_ 前缀可能是真基金；如确为转债，请把资产名改成含「转债」后到编辑页确认）" +
+                            " assetId=${candidate.assetId} symbol=${candidate.oldSymbol}" +
+                            " code=${candidate.code} name=${candidate.name} ${decision.evidence}",
+                        TAG
+                    )
+                    guard.markSettled(candidate.assetId, REASON_NO_NAME_EVIDENCE)
+                }
+
                 is AmbiguousProbeDecision.Inconclusive -> {
                     inconclusive++
                     // 网络/超时：不记结论，下次启动还能重试；但也不能无限重试
@@ -517,6 +575,7 @@ internal class AmbiguousSymbolProbe(
             unchanged = unchanged,
             bothHit = bothHit,
             neitherHit = neitherHit,
+            noNameEvidence = noNameEvidence,
             inconclusive = inconclusive,
             abandoned = abandoned,
             truncated = truncated,
@@ -553,7 +612,7 @@ internal class AmbiguousSymbolProbe(
                 TAG
             )
         }
-        return decideAmbiguousProbe(code, sh, sz, fund)
+        return decideAmbiguousProbe(candidate, sh, sz, fund)
     }
 
     /** 单源探测，异常一律折算成 [SourceProbe.Unknown]（证明不了任何事）。 */
@@ -668,6 +727,7 @@ internal class AmbiguousSymbolProbe(
         const val REASON_UNCHANGED = "unchanged"
         const val REASON_BOTH_HIT = "both_hit"
         const val REASON_NEITHER_HIT = "neither_hit"
+        const val REASON_NO_NAME_EVIDENCE = "no_name_evidence"
         const val REASON_COLLISION = "collision"
         const val REASON_GIVEN_UP = "given_up"
     }

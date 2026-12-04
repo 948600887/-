@@ -83,7 +83,7 @@ class StockDiaryApplication : Application() {
             ExchangeRateManager.refresh()
         }
 
-        applicationScope.launch {
+        val repairJob = applicationScope.launch {
             scheduleDailySnapshot()
             fillMissingSnapshots()
             scheduleAutoPriceSync()
@@ -135,12 +135,18 @@ class StockDiaryApplication : Application() {
         // 「symbol 形态与 type 自相矛盾、离线无法判定该问哪个源」的存量资产）。
         // 判据是股票源与基金源的**实测结果**，不是号段表 —— 见 AmbiguousSymbolCandidates 的 KDoc。
         //
-        // 位置硬约束：必须在上面那次 launch 里的全部一次性修复（含快照去重）**之后**单独起协程。
+        // 位置硬约束：必须在上面那次 launch 里的全部一次性修复（含快照去重）**跑完之后**。
         // ① 它读的是修复之后的形态（前七个修复给出的 symbol/type 是它的起点）；
         // ② 判「分红会不会撞唯一索引」依赖已经迁移好的分红行；
         // ③ 整轮预算 10s，不能占着启动修复序列那份协程。
-        // IO 派发且不 join：不阻塞首屏，用户看到的是已就绪的资产列表。
+        //
+        // 这里用 `repairJob.join()` 拿到**真实时序**，不是「另起一个协程、恰好排在后面」：
+        // 两个 launch 并发跑在 IO 上时，探测完全可能在修复还没写完时就读完资产表，
+        // 于是按旧形态判定、按旧 symbol 查分红 —— KDoc 写着「之后」而实现是「并发」，
+        // 正是「注释不得比实现强」要禁止的那种写法。
+        // join() 在 IO 协程里挂起，不阻塞主线程；首屏不等待这条链。
         applicationScope.launch {
+            repairJob.join()
             probeAmbiguousSymbols()
         }
     }

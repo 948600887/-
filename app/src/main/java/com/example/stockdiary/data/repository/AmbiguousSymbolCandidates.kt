@@ -51,6 +51,9 @@ enum class AmbiguousSymbolKind {
  * @param assetId 资产主键（探测结论要落回这条记录）
  * @param oldSymbol 探测前库里存的 symbol，改写时作为分红/流水改名的旧键
  * @param code 6 位纯数字代码；股票源与基金源都用它（前缀由探测结果决定）
+ * @param name 资产名称。[decideAmbiguousProbe] 用它做「转债」证据的**否决**判定
+ *   （`fund_110022` 易方达消费 vs `fund_110059` 浦发转债 号段相同，只能靠它防误改）。
+ *   名称是用户可改的自由文本，所以只作否决证据、不作肯定证据。
  * @param kind 矛盾形态的来源，写进日志便于区分批次
  * @param staticGuessSymbol 按**旧号段表**它「最像」的形态。本任务的核心动机就是号段不可信，
  *   所以 [AmbiguousSymbolProbe] **只把它当候选自检**、不读这里做任何判定：
@@ -62,6 +65,7 @@ data class AmbiguousSymbolCandidate(
     val assetId: Long,
     val oldSymbol: String,
     val code: String,
+    val name: String,
     val kind: AmbiguousSymbolKind,
     val staticGuessSymbol: String,
     val staticGuessType: AssetType
@@ -88,21 +92,32 @@ internal val EXCHANGE_TRADED_FUND_PREFIXES = setOf("15", "16", "50", "51", "58")
  * [failedAssetIds] 只用来**排优先级**：预算只有 [MAX_AMBIGUOUS_PROBE_CANDIDATES] 个，
  * 最近确实失败过的排前面，先修用户看得见的问题；它不改变「谁有资格入选」。
  *
+ * ## [excludeAssetIds] 必须在截断之前生效
+ *
+ * 已有结论（改成功 / 双命中 / 双查无 / 已放弃）的资产不该再占名额。若先 `take(limit)`
+ * 再过滤，库里 id 小的 10 条脏数据会把预算永久占满，id 大的候选**永远探不到**
+ * （饥饿：每轮 candidates 都被过滤成空，一次请求都不发）。
+ * 所以排除集是入参、在 `take(limit)` 之前生效。
+ *
  * ## 幂等 / 纯函数
  *
  * 输出只取决于入参，同一份资产列表调两次结果完全一致；无副作用、无 IO。
  *
  * @param assets 全部资产（调用方按 STOCK/FUND 过滤即可，本函数也只看这两类形态）
  * @param failedAssetIds 最近一次同步失败的资产 id，仅用于排序
+ * @param excludeAssetIds 已有结论、本轮不再探测的资产 id（在截断之前排除）
  * @param limit 候选上限，默认 [MAX_AMBIGUOUS_PROBE_CANDIDATES]
  */
 internal fun computeAmbiguousSymbolCandidates(
     assets: List<Asset>,
     failedAssetIds: Set<Long> = emptySet(),
+    excludeAssetIds: Set<Long> = emptySet(),
     limit: Int = MAX_AMBIGUOUS_PROBE_CANDIDATES
 ): List<AmbiguousSymbolCandidate> {
     if (limit <= 0) return emptyList()
-    val found = assets.mapNotNull { candidateOf(it) }
+    val found = assets
+        .mapNotNull { candidateOf(it) }
+        .filter { it.assetId !in excludeAssetIds }
     // 先按「是否最近失败过」降序，再按 id 升序：排序是确定的，不依赖 List 输入顺序，
     // 因此同一批资产无论从库里以什么顺序读出，本轮探测的都是同一批候选。
     val ordered = found.sortedWith(
@@ -127,6 +142,7 @@ private fun candidateOf(asset: Asset): AmbiguousSymbolCandidate? {
             assetId = asset.id,
             oldSymbol = symbol,
             code = code,
+            name = asset.name,
             kind = AmbiguousSymbolKind.FUND_MARKER_ON_BOND_RANGE,
             staticGuessSymbol = guessPrefix + code,
             staticGuessType = AssetType.STOCK
@@ -153,6 +169,7 @@ private fun candidateOf(asset: Asset): AmbiguousSymbolCandidate? {
         assetId = asset.id,
         oldSymbol = symbol,
         code = code,
+        name = asset.name,
         kind = AmbiguousSymbolKind.MARKET_PREFIX_FUND_TYPE,
         staticGuessSymbol = StockCodeManager.FUND_PREFIX + code,
         staticGuessType = AssetType.FUND

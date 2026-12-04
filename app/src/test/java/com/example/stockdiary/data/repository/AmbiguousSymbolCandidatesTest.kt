@@ -182,4 +182,41 @@ class AmbiguousSymbolCandidatesTest {
         val assets = listOf(asset(1L, "fund_127110"))
         assertTrue(computeAmbiguousSymbolCandidates(assets, limit = 0).isEmpty())
     }
+
+    @Test
+    fun 名称随候选透传_供判定做转债证据否决() {
+        // fund_110022 与 fund_110059 号段相同，只有名称能区分真基金与污染转债，
+        // 所以候选必须把名称带到判定层（不要在判定时回库再查一次）
+        val candidates = computeAmbiguousSymbolCandidates(
+            listOf(
+                asset(1L, "fund_110022", AssetType.FUND, "易方达消费行业"),
+                asset(2L, "fund_110059", AssetType.STOCK, "浦发转债")
+            )
+        )
+        assertEquals(listOf("易方达消费行业", "浦发转债"), candidates.map { it.name })
+    }
+
+    @Test
+    fun 已结算的资产在截断之前被排除_不会饿死后面的候选() {
+        // 饥饿：11 条候选、id 1..10 已判结论。若先 take(10) 再过滤，本轮返回空，
+        // id 11 永远探不到。excludeAssetIds 是入参，在 take(limit) 之前生效。
+        val assets = (1L..11L).map { asset(it, "sz" + (350_000L + it)) }
+        val candidates = computeAmbiguousSymbolCandidates(
+            assets = assets,
+            excludeAssetIds = (1L..10L).toSet()
+        )
+        assertEquals(listOf(11L), candidates.map { it.assetId })
+    }
+
+    @Test
+    fun 排除集不占用上限名额() {
+        // 12 条候选，排除 1、2 之后仍然要返回满 10 个（3..12），而不是只剩 8 个
+        val assets = (1L..12L).map { asset(it, "sz" + (350_000L + it)) }
+        val candidates = computeAmbiguousSymbolCandidates(
+            assets = assets,
+            excludeAssetIds = setOf(1L, 2L)
+        )
+        assertEquals(MAX_AMBIGUOUS_PROBE_CANDIDATES, candidates.size)
+        assertEquals((3L..12L).toList(), candidates.map { it.assetId })
+    }
 }

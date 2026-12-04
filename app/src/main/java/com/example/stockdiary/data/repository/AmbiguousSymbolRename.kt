@@ -74,8 +74,8 @@ internal fun checkSymbolRename(
 /**
  * 落库侧：把一次已判定安全的 symbol 改写写成三张表的一致变更。
  *
- * 抽成接口只为让它可被单测替换（见 `AmbiguousSymbolProbeRunTest` 里的三表假库），
- * 生产实现是 [RoomSymbolRenamePort]。
+ * 抽成接口是为了让 [AmbiguousSymbolProbe] 只依赖「能不能改」而不依赖 Room；
+ * 生产实现是 [RoomSymbolRenamePort]，它自身也被单测完整覆盖（见 `AmbiguousSymbolRenameTest`）。
  */
 internal interface SymbolRenamePort {
     /**
@@ -94,13 +94,95 @@ internal interface SymbolRenamePort {
 }
 
 /**
- * [SymbolRenamePort] 的生产实现：一个 Room 事务里改完三张表。
+ * 三表级联改写的**窄 DAO 端口**：只暴露这次改写要用的三个写操作。
+ *
+ * ## 为什么需要这一层（不是为抽象而抽象）
+ *
+ * 本文件是整个任务里唯一「做错了用户会静默丢数据」的地方：`dividend.symbol` 与
+ * `transactions.symbol` 是字符串外键，改资产 symbol 而漏改任一张表，历史分红或流水
+ * 就在那一刻整段失联 —— 不报错、不崩溃，只表现为「这只标的没有历史记录」。
+ *
+ * 之前的写法（[RoomSymbolRenamePort] 直接调 `db.dividendDao().renameSymbol(...)`）
+ * **无法被单测覆盖**：真 Room 要 Robolectric/真机，本项目没有 adb（见
+ * `tools/check_invariants.py` 的 A7）。结果是「删掉级联那一行，2126 个用例全绿」——
+ * 最高风险点成了唯一零覆盖点。
+ *
+ * 把三个写操作抽成这个窄接口后，单测可以注入记录型假实现，直接断言
+ * 「三个方法都被调用、参数正确、顺序正确、都在事务内」；
+ * 生产实现 [RoomSymbolCascadeDao] 退化成三行委托，删掉任一行都会让测试红。
+ */
+internal interface SymbolCascadeDao {
+    /** `UPDATE assets SET symbol, type WHERE id`（不整行写回，见 [RoomSymbolCascadeDao] 的说明）。 */
+    suspend fun updateAssetSymbolAndType(
+        assetId: Long,
+        symbol: String,
+        type: AssetType,
+        updateTime: Long
+    )
+
+    /** `UPDATE dividend SET symbol = :newSymbol WHERE symbol = :oldSymbol`。 */
+    suspend fun renameDividend(oldSymbol: String, newSymbol: String)
+
+    /** `UPDATE transactions SET symbol = :newSymbol WHERE symbol = :oldSymbol`。 */
+    suspend fun renameTransaction(oldSymbol: String, newSymbol: String)
+}
+
+/**
+ * [SymbolCascadeDao] 的生产实现：三个方法各自不过是一行 DAO 委托。
  *
  * 用 [com.example.stockdiary.database.AssetDao.updateSymbolAndTypeById] 而不是
- * `updateAsset(asset.copy(...))`：后者要先读整行再整行写回，启动期另一个协程刚写进去的
+ * `updateAsset(asset.copy(...))`：后者要先读整行再整行写回，启动期同步协程刚写进去的
  * `currentPrice` 会被旧快照覆盖掉（写回丢失）。定向 UPDATE 只碰 symbol / type 两列。
+ *
+ * 分红走 [com.example.stockdiary.database.DividendDao.renameSymbol] 而**不是**
+ * `renameSymbolMerging`：后者会先 DELETE 同名同日的行来让路，启动期后台任务无权删用户的分红。
  */
-internal class RoomSymbolRenamePort(private val db: StockDatabase) : SymbolRenamePort {
+internal class RoomSymbolCascadeDao(private val db: StockDatabase) : SymbolCascadeDao {
+
+    override suspend fun updateAssetSymbolAndType(
+        assetId: Long,
+        symbol: String,
+        type: AssetType,
+        updateTime: Long
+    ) {
+        db.assetDao().updateSymbolAndTypeById(
+            id = assetId,
+            symbol = symbol,
+            type = type,
+            updateTime = updateTime
+        )
+    }
+
+    override suspend fun renameDividend(oldSymbol: String, newSymbol: String) {
+        db.dividendDao().renameSymbol(oldSymbol, newSymbol)
+    }
+
+    override suspend fun renameTransaction(oldSymbol: String, newSymbol: String) {
+        db.transactionDao().renameSymbol(oldSymbol, newSymbol)
+    }
+}
+
+/**
+ * [SymbolRenamePort] 的生产实现：一个 Room 事务里改完三张表。
+ *
+ * 依赖全部收在 [SymbolCascadeDao] 与 [inTransaction] 两个窄口子上，因此本类
+ * **可以被单测完整覆盖**（见 `AmbiguousSymbolRenameTest`）：注入记录型假 DAO 与
+ * 直通事务执行器，就能断言三次调用的参数、顺序与事务边界。
+ *
+ * @param cascade 三个写操作的窄端口
+ * @param inTransaction 事务执行器；生产是 `db.withTransaction { ... }`，
+ *   单测注入直通实现 + 记录器即可断言「三张表都在同一个事务内改」
+ */
+internal class RoomSymbolRenamePort(
+    private val cascade: SymbolCascadeDao,
+    private val inTransaction: suspend (suspend () -> Unit) -> Unit
+) : SymbolRenamePort {
+
+    /** 生产入口：真 DAO + 真事务。 */
+    constructor(db: StockDatabase) : this(
+        cascade = RoomSymbolCascadeDao(db),
+        inTransaction = { block -> db.withTransaction { block() } }
+    )
 
     override suspend fun renameSymbol(
         assetId: Long,
@@ -109,20 +191,21 @@ internal class RoomSymbolRenamePort(private val db: StockDatabase) : SymbolRenam
         newType: AssetType
     ) {
         val now = System.currentTimeMillis()
-        db.withTransaction {
-            db.assetDao().updateSymbolAndTypeById(
-                id = assetId,
+        inTransaction {
+            // ① 资产：symbol + type
+            cascade.updateAssetSymbolAndType(
+                assetId = assetId,
                 symbol = newSymbol,
                 type = newType,
                 updateTime = now
             )
             // symbol 没变（只纠 type）时不必动流水：它们只认 symbol，改了反而是噪声
             if (oldSymbol != newSymbol) {
-                // 不用 renameSymbolMerging：判定阶段已确认无同日冲突。万一并发下仍然撞了
-                // (symbol,date) 唯一索引，这里抛错回滚整个事务 —— 调用方记 ERROR、
-                // 不记结论、下次启动再试；宁可这次不做，也不删用户的分红行。
-                db.dividendDao().renameSymbol(oldSymbol, newSymbol)
-                db.transactionDao().renameSymbol(oldSymbol, newSymbol)
+                // ② 分红、③ 交易流水：字符串外键必须跟着改，漏一处就整段失联。
+                // 万一并发下撞了 (symbol,date) 唯一索引，这里抛错回滚整个事务 ——
+                // 调用方记 ERROR、不记结论、下次启动再试；宁可这次不做，也不删用户的分红行。
+                cascade.renameDividend(oldSymbol, newSymbol)
+                cascade.renameTransaction(oldSymbol, newSymbol)
             }
         }
     }

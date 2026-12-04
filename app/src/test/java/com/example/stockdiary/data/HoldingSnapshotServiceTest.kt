@@ -13,6 +13,7 @@ import io.mockk.mockk
 import io.mockk.slot
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -388,4 +389,114 @@ class HoldingSnapshotServiceTest {
         val preview = service.buildPreview(withIncomplete)
         assertEquals(listOf("160719"), preview.incomplete)
     }
+
+    // ---------- 疑似截图未截全（条数比对） ----------
+
+    @Test
+    fun 库中没有场外基金时不做条数比对() = runBlocking {
+        coEvery { repo.getAssetsBySymbols(any()) } returns emptyList()
+        coEvery { repo.getAssetsByTypes(any()) } returns emptyList()
+
+        val preview = service.buildPreview(
+            parsed(holding("004502", "中银如意宝货币A", 100.0)),
+            checkTruncation = true
+        )
+        assertNull("首次导入没有参照物，不能猜", preview.truncation)
+    }
+
+    @Test
+    fun 差额达到阈值时给出疑似未截全() = runBlocking {
+        coEvery { repo.getAssetsBySymbols(any()) } returns emptyList()
+        // 库里 136 条场外基金，本次只识别 50 条 —— 正是「长截图装不下」的真实场景
+        coEvery { repo.getAssetsByTypes(any()) } returns (0 until 136).map {
+            otcFundAssetOf(it.toLong() + 1, "0%05d".format(it))
+        }
+
+        val preview = service.buildPreview(
+            parsed(holding("004502", "中银如意宝货币A", 100.0)),
+            checkTruncation = true
+        )
+        val hint = preview.truncation
+        assertEquals(1, hint?.recognized)
+        assertEquals(136, hint?.libraryCount)
+        assertEquals(135, hint?.missing)
+    }
+
+    @Test
+    fun 少量差额不报警_避免卖光一只就弹提示() = runBlocking {
+        coEvery { repo.getAssetsBySymbols(any()) } returns emptyList()
+        // 库里 30 条、本次识别 29 条：只差 1 条，阈值是 max(3, 3) = 3，不该提示
+        val library = (0 until 30).map { otcFundAssetOf(it.toLong() + 1, "0%05d".format(it)) }
+        coEvery { repo.getAssetsByTypes(any()) } returns library
+
+        // 识别到 29 条（卖掉一只），条数差 1
+        val recognized = library.take(29).map { holding(it.symbol.orEmpty(), it.name, 1.0) }
+        val preview = service.buildPreview(parsed(*recognized.toTypedArray()), checkTruncation = true)
+
+        assertNull(preview.truncation)
+    }
+
+    @Test
+    fun 只数场外基金_股票与场内ETF不算参照物() = runBlocking {
+        coEvery { repo.getAssetsBySymbols(any()) } returns emptyList()
+        // 100 条股票 + 1 条场外基金：拿 101 当参照会天天误报，
+        // 必须只数「type == FUND 且 isOTCFund」的那些
+        val stocks = (0 until 100).map { stockAssetOf(it.toLong() + 1, "6%05d".format(it)) }
+        coEvery { repo.getAssetsByTypes(any()) } returns
+            stocks + otcFundAssetOf(999L, "004502")
+
+        val preview = service.buildPreview(
+            parsed(holding("004502", "中银如意宝货币A", 100.0)),
+            checkTruncation = true
+        )
+        assertNull(preview.truncation)
+    }
+
+    @Test
+    fun 不要求比对时不查库() = runBlocking {
+        coEvery { repo.getAssetsBySymbols(any()) } returns emptyList()
+
+        service.buildPreview(parsed(holding("601988", "中国银行", 900.0)))
+
+        coVerify(exactly = 0) { repo.getAssetsByTypes(any()) }
+    }
+
+    @Test
+    fun 条数比对阈值本身() {
+        // 首次导入：库里 0 条，恒不提示
+        assertTrue(!HoldingSnapshotService.shouldWarnTruncation(recognized = 0, libraryCount = 0))
+        // 差 1、差 2 都不够 MIN_TRUNCATION_MISSING = 3
+        assertTrue(!HoldingSnapshotService.shouldWarnTruncation(recognized = 99, libraryCount = 100))
+        assertTrue(!HoldingSnapshotService.shouldWarnTruncation(recognized = 98, libraryCount = 100))
+        // 差 3 且 3 >= 100 × 10% = 10 不成立 → 不提示；差 10 才提示
+        assertTrue(!HoldingSnapshotService.shouldWarnTruncation(recognized = 97, libraryCount = 100))
+        assertTrue(!HoldingSnapshotService.shouldWarnTruncation(recognized = 91, libraryCount = 100))
+        assertTrue(HoldingSnapshotService.shouldWarnTruncation(recognized = 90, libraryCount = 100))
+        // 库里 20 条：10% = 2，被下限 3 顶上去，差 3 才提示
+        assertTrue(!HoldingSnapshotService.shouldWarnTruncation(recognized = 18, libraryCount = 20))
+        assertTrue(HoldingSnapshotService.shouldWarnTruncation(recognized = 17, libraryCount = 20))
+        // 识别到比库里还多（新买了基金）绝不提示
+        assertTrue(!HoldingSnapshotService.shouldWarnTruncation(recognized = 200, libraryCount = 100))
+    }
+
+    private fun otcFundAssetOf(id: Long, code: String) = Asset(
+        id = id,
+        name = "基金$code",
+        type = AssetType.FUND,
+        // 场外基金在库里存的是 fund_ 前缀形态，判据走 StockCodeManager.isOTCFund
+        symbol = "fund_$code",
+        account = "老账户",
+        balance = 1.0,
+        purchasePrice = 1.0
+    )
+
+    private fun stockAssetOf(id: Long, code: String) = Asset(
+        id = id,
+        name = "股票$code",
+        type = AssetType.STOCK,
+        symbol = StockCodeManager.normalizeSymbol(code),
+        account = "老账户",
+        balance = 100.0,
+        purchasePrice = 10.0
+    )
 }

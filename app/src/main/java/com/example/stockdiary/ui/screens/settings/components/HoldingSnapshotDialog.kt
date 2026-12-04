@@ -356,6 +356,54 @@ private fun SnapshotPreviewStep(
             }
         }
 
+        // 疑似没截全：每张卡片都读懂了，只是根本没截到后面那些。
+        // 这种情况既没有「没读懂的行」也没有「数字对不上」，不提示就等于骗用户说导完了。
+        preview.truncation?.let { hint ->
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.45f)
+                    )
+                ) {
+                    Row(modifier = Modifier.padding(12.dp)) {
+                        Icon(
+                            Icons.Default.Info,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                "疑似截图未截全",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "本次识别 ${hint.recognized} 条，库中已有 ${hint.libraryCount} 条，" +
+                                    "可能少了 ${hint.missing} 条。",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "建议改用导出文件（更完整）：基金E账户 →「公募基金查询」→ 右上角导出 .xlsx。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "确实清空过持仓的话，可以照常继续导入——这只是一句提醒，不会拦你。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // 没读懂的行单独提示：多半是截图被裁在中间，让用户知道少了什么而不是静默丢
         if (preview.incomplete.isNotEmpty()) {
             item {
@@ -386,7 +434,55 @@ private fun SnapshotPreviewStep(
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                "通常是截图被裁掉了半截，补一张完整的再导一次。",
+                                // 场外基金还有「改用导出文件」这条更稳的路，别只让用户重截
+                                if (preview.items.any { it.nav != null }) {
+                                    "通常是截图被裁掉了半截。建议改用导出文件（更完整）：" +
+                                        "基金E账户 →「公募基金查询」→ 右上角导出 .xlsx。"
+                                } else {
+                                    "通常是截图被裁掉了半截，补一张完整的再导一次。"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 数字对不上：与「没读懂」是两件事——这些行**已经解析成功**，
+        // 可疑的是三个数本身（OCR 错一位就静默入库）。所以用不同颜色 + 不同动词：核对，不是重截。
+        if (preview.suspicious.isNotEmpty()) {
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
+                    )
+                ) {
+                    Row(modifier = Modifier.padding(12.dp)) {
+                        Icon(
+                            Icons.Default.Info,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                "有 ${preview.suspicious.size} 行数字对不上",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                preview.suspicious.joinToString("\n"),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "这些行按截图原样保留了（份额 × 净值 应等于资产情况，差超过 1%）。" +
+                                    "请逐条核对：数字错一位，资产就差一个数量级。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

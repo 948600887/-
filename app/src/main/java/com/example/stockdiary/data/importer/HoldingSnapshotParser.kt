@@ -92,7 +92,19 @@ data class HoldingSnapshotResult(
     /** 数据日期，如 "2026-10-09"；截图里没有则为 null */
     val dataDate: String?,
     /** 有代码但缺名称或数量的行，原样保留以便在预览页提示「这几行没读懂」 */
-    val incomplete: List<String>
+    val incomplete: List<String>,
+    /**
+     * **数字对不上**的行，原样保留（解析成功、已进 [holdings]，只是勾稽没通过）。
+     *
+     * 与 [incomplete] 是两件事，界面必须分开说：
+     * - [incomplete]：这一行读不懂 → 重截一张更完整的；
+     * - [suspicious]：三个数都读到了，但「份额 × 净值」与「资产情况」差超过 1% →
+     *   数字本身可疑，要**核对**（OCR 错一位就静默入库，资产差一个数量级）。
+     *
+     * 只有基金E账户截图这条路能算：那张表有「持有份额 / 参考净值 / 资产情况」三列。
+     * 一码通持仓页没有价格列，恒为空。
+     */
+    val suspicious: List<String> = emptyList()
 )
 
 object HoldingSnapshotParser {

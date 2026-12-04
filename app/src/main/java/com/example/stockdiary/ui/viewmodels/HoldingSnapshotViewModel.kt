@@ -134,14 +134,7 @@ open class HoldingSnapshotViewModel(
                 updateState { state ->
                     state.copy(
                         recognizing = false,
-                        error = when (source) {
-                            Source.STOCK_SNAPSHOT ->
-                                "没从这张图里读到持仓。请确认截的是「中国结算 · 一码通持有查询」" +
-                                    "的持仓列表，并且完整包含名称与代码两行。"
-                            Source.FUND_EXPORT ->
-                                "没从这张图里读到持仓。请确认截的是基金E账户「公募基金查询」" +
-                                    "的资产列表，并且每张卡片完整包含名称、代码、份额和净值。"
-                        } + "\n\n可点「查看识别原文」，把内容发出来便于定位格式差异。",
+                        error = zeroHoldingMessage(source, parsed.incomplete.size),
                         recognizedText = recognized.text,
                         lines = recognized.lines
                     )
@@ -149,7 +142,12 @@ open class HoldingSnapshotViewModel(
                 return@launchIo
             }
 
-            val preview = service.buildPreview(parsed)
+            val preview = service.buildPreview(
+                parsed,
+                // 条数比对只对「基金E账户截图」有意义：导出文件是完整明细，
+                // 一码通那批是证券，跟库里的场外基金不是同一类资产，比了就是乱报
+                checkTruncation = source == Source.FUND_EXPORT
+            )
             AppLogger.i(
                 "持仓截图解析（$source）：${parsed.holdings.size} 条 → 合并后 ${preview.items.size} 条",
                 "HoldingSnapshotVM"
@@ -389,6 +387,44 @@ open class HoldingSnapshotViewModel(
     }
 
     companion object {
+        /**
+         * 解析出 0 条时的文案。
+         *
+         * 「一条都没读到」有三种成因，处置完全不同，必须分开说——否则用户只看到
+         * 一句泛泛的「没有识别到持仓」，不知道该重截、该换导出、还是该怀疑图片糊了：
+         *
+         * 1. 一个表头都没认出（[incompleteCount] == 0）：**版式不符或图片太糊**，
+         *    多半根本不是这个页面的截图；
+         * 2. 认出了表头但一条都配不全（[incompleteCount] > 0）：**版式对了、图不完整**，
+         *    截图被裁在卡片中间或分辨率过低；
+         * 3. 有读出、只有部分读不懂：走预览页的部分成功提示（不经过本函数）。
+         *
+         * 基金E账户这条路额外给出「改用导出文件」这个下一步——导出明细比截图完整，
+         * 这是本任务里唯一能根治「截图装不下」的办法。
+         *
+         * 纯函数（只拼字符串、不碰 Android），便于 JVM 单测直接钉文案。
+         */
+        internal fun zeroHoldingMessage(source: Source, incompleteCount: Int): String {
+            val page = when (source) {
+                Source.STOCK_SNAPSHOT -> "「中国结算 · 一码通持有查询」持仓列表"
+                Source.FUND_EXPORT -> "基金E账户「公募基金查询」资产列表"
+            }
+            val reason = if (incompleteCount == 0) {
+                "没找到持仓表格，可能不是${page}截图，或图片太糊。"
+            } else {
+                "认出了表格但读不全（$incompleteCount 行），截图可能被裁或分辨率过低。"
+            }
+            val next = when (source) {
+                Source.STOCK_SNAPSHOT ->
+                    "建议重新截图：从第一条持仓截到最后一条，中间不要折叠分组。"
+                Source.FUND_EXPORT ->
+                    "建议改用导出文件（更完整）：基金E账户 →「公募基金查询」→ 右上角导出 .xlsx，" +
+                        "再选「导入场外基金」。"
+            }
+            return "没从这张图里读到持仓。$reason\n\n$next" +
+                "\n\n可点「查看识别原文」，把内容发出来便于定位格式差异。"
+        }
+
         /**
          * 工厂统一用 lifecycle 的 viewModelFactory DSL：initializer 按请求的 modelClass 自动匹配，
          * 免去手写 create(modelClass) 逐个 cast 的样板（原 9 个 VM 各一份，漏改一个就是运行期 ClassCastException）。

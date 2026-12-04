@@ -108,11 +108,39 @@ class HoldingSnapshotService(
             get() = quantity - (existing?.balance ?: 0.0)
     }
 
+    /**
+     * 「本次识别条数 < 库里已有条数」的结论。
+     *
+     * 只在**库中本来就有同类资产**、且差额够大时才产出（判定见 [shouldWarnTruncation]）。
+     * 它是一句**提示**，不是闸门：用户真的可能删过持仓，所以照常允许导入。
+     */
+    data class TruncationHint(
+        /** 本次识别/解析出的条数 */
+        val recognized: Int,
+        /** 库里已有的场外基金条数 */
+        val libraryCount: Int
+    ) {
+        /** 疑似漏掉的条数 */
+        val missing: Int get() = libraryCount - recognized
+    }
+
     data class Preview(
         val items: List<SnapshotItem>,
         val dataDate: String?,
         /** 认得出代码却没配全的行（截图被裁、OCR 漏行），原样带给界面提示 */
-        val incomplete: List<String>
+        val incomplete: List<String>,
+        /**
+         * 「份额 × 净值」与「资产情况」对不上的行，原样带给界面提示。
+         *
+         * 与 [incomplete] 分开传：处置方式不同——[incomplete] 要重截，
+         * [suspicious] 要逐条核对数字。合成一个列表会让界面只能说一句含糊的「有问题」。
+         */
+        val suspicious: List<String> = emptyList(),
+        /**
+         * 疑似截图未截全。null 表示没有这个结论：首次导入（库里没有同类资产）、
+         * 差额没到阈值、或本次来源不是截图（导出文件天然完整）。
+         */
+        val truncation: TruncationHint? = null
     ) {
         val newItems: List<SnapshotItem> get() = items.filter { it.status == ItemStatus.NEW }
         val updatedItems: List<SnapshotItem> get() = items.filter { it.status == ItemStatus.UPDATE }
@@ -139,8 +167,15 @@ class HoldingSnapshotService(
 
     /**
      * 把解析结果对齐到库里的资产，产出预览。**不写库**。
+     *
+     * @param checkTruncation 是否比对「本次识别条数」与「库里已有场外基金条数」，
+     *        用来提示「疑似截图未截全」。**只对基金E账户截图这条路过**——
+     *        导出文件是完整明细，一码通那批是证券、跟场外基金不是同一类资产。
      */
-    suspend fun buildPreview(parsed: HoldingSnapshotResult): Preview {
+    suspend fun buildPreview(
+        parsed: HoldingSnapshotResult,
+        checkTruncation: Boolean = false
+    ): Preview {
         // 一次批量查完，避免每个代码查一次库（截图几十条会变成几十次查询）。
         // 分片是因为 SQLite 的 IN 子句有变量个数上限；长截图上百条，不能赌「用户不会截那么长」
         val existing = parsed.holdings
@@ -192,7 +227,54 @@ class HoldingSnapshotService(
             "HoldingSnapshot"
         )
 
-        return Preview(items = items, dataDate = parsed.dataDate, incomplete = parsed.incomplete)
+        val truncation = if (checkTruncation) detectTruncation(parsed.holdings.size) else null
+        if (truncation != null) {
+            AppLogger.w(
+                "疑似截图未截全：本次识别 ${truncation.recognized} 条，" +
+                    "库中已有 ${truncation.libraryCount} 条场外基金",
+                "HoldingSnapshot"
+            )
+        }
+
+        return Preview(
+            items = items,
+            dataDate = parsed.dataDate,
+            incomplete = parsed.incomplete,
+            suspicious = parsed.suspicious,
+            truncation = truncation
+        )
+    }
+
+    /**
+     * 条数比对：本次识别 [recognized] 条 vs 库里已有场外基金条数。
+     *
+     * ## 为什么要比
+     *
+     * 一张长截图约装 50 张卡片，而导出明细有 136 条——**每张卡都完整解析、
+     * 只是根本没截到**时，用户以为导完了，持仓少一半。这种情况既没有
+     * [Preview.incomplete]（没有读不懂的行），也没有勾稽可疑行，静默无声。
+     *
+     * ## 为什么要阈值（不是差一条就报警）
+     *
+     * 用户确实会卖光一只基金，库里的条数天然会多出来。差 1 条就弹「疑似没截全」
+     * 会让这个提示天天出现，最后被无视。差额取 `max(3, 库中条数 × 10%)`：
+     * 136 条要差 14 条才提示，30 条要差 3 条。
+     *
+     * ## 为什么依赖「库中已有条数」
+     *
+     * 首次导入（库里 0 条场外基金）没有任何参照物，不能猜——静默返回 null。
+     */
+    private suspend fun detectTruncation(recognized: Int): TruncationHint? {
+        // 走既有 Repository 查询（getAssetsByTypes），不新开 SQL 层：
+        // 「场外基金」的判定必须用 StockCodeManager.isOTCFund（含 fund_ 前缀这条），
+        // 号段那套规则判不出 400030/420102 这类真基金
+        val libraryCount = assetRepository.getAssetsByTypes(listOf(AssetType.FUND))
+            .count { StockCodeManager.isOTCFund(it.symbol) }
+        return if (shouldWarnTruncation(recognized, libraryCount)) {
+            TruncationHint(recognized = recognized, libraryCount = libraryCount)
+        } else {
+            null
+        }
     }
 
     /**
@@ -280,5 +362,24 @@ class HoldingSnapshotService(
          * 超过就分批查再合并——长截图上百条持仓是真实存在的场景。
          */
         private const val SQL_IN_CHUNK = 500
+
+        /** 「疑似未截全」至少要差这么多条才提示（见 [detectTruncation] 的说明） */
+        internal const val MIN_TRUNCATION_MISSING = 3
+
+        /** 差额占库中条数的比例下限，与 [MIN_TRUNCATION_MISSING] 取较大者 */
+        internal const val TRUNCATION_RATIO = 0.10
+
+        /**
+         * 条数比对是否够格提示「疑似截图未截全」。纯函数，便于直接单测。
+         *
+         * 阈值 = `max(3, libraryCount × 10%)`，差额达到阈值才提示。
+         * 库中一条都没有（首次导入）时恒为 false：没有参照物，不能猜。
+         */
+        internal fun shouldWarnTruncation(recognized: Int, libraryCount: Int): Boolean {
+            if (libraryCount <= 0) return false
+            val missing = libraryCount - recognized
+            if (missing < MIN_TRUNCATION_MISSING) return false
+            return missing >= libraryCount * TRUNCATION_RATIO
+        }
     }
 }

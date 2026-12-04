@@ -194,6 +194,65 @@ class FundSnapshotParserTest {
         assertTrue(r.incomplete.isEmpty())
     }
 
+    // ---------- 勾稽校验：份额 × 净值 ≈ 资产情况 ----------
+
+    @Test
+    fun 勾稽对得上时不标可疑() {
+        // 189.37 × 1.1093 = 210.068 → 截图给 210.07，四舍五入的正常误差
+        val r = parseSingle("189.37 1.1093 210.07")
+        assertEquals(1, r.holdings.size)
+        assertTrue(r.suspicious.isEmpty())
+    }
+
+    @Test
+    fun 勾稽超容差时标可疑但保留该行() {
+        // 前两列读对、第三列错位：189.37 × 1.1093 = 210.07，而截图读到 120.07（差 42%）。
+        // 这种行**必须保留**：解析是成功的，可疑的只是数字，用户可能真有特殊份额。
+        val r = parseSingle("189.37 1.1093 120.07")
+        assertEquals("超容差也必须保留这条，只是标记", 1, r.holdings.size)
+        assertEquals(listOf("189.37 1.1093 120.07"), r.suspicious)
+        assertTrue("勾稽失败不该进 incomplete（处置是核对不是重裁）", r.incomplete.isEmpty())
+    }
+
+    @Test
+    fun 勾稽容差边界_恰好百分之一内通过_超过则可疑() {
+        // 份额 100、净值 1，资产 100 → 差 1% 恰好等于容差，按 <= 判为通过
+        assertTrue(FundSnapshotParser.valuationMatches(100.0, 1.0, 101.0))
+        // 差 1.01% 已超容差
+        assertTrue(!FundSnapshotParser.valuationMatches(100.0, 1.0, 101.01))
+    }
+
+    @Test
+    fun 勾稽校验_极小份额不会因除零被误判() {
+        // 0.01 × 0.0001 = 1e-6，分母取 max(expected, 0.01) 后 0.005 元的差额仍是 50%，
+        // 但绝不允许出现 NaN/Infinity 这种「永远判失败」的形态
+        assertTrue(FundSnapshotParser.valuationMatches(0.01, 0.0001, 0.000001))
+        assertTrue(!FundSnapshotParser.valuationMatches(0.01, 0.0001, 0.5))
+    }
+
+    @Test
+    fun 数值行不是三个数时整行跳过_既不进holdings也不进suspicious() {
+        // 刻意「宁可放过别硬猜」：少一个数就无从勾稽，也不该把残行报成可疑
+        val r = FundSnapshotParser.parse(
+            noise + listOf(
+                "中银如意宝货币A (004502)",
+                "持有份额 参考净值 资产情况",
+                "10,025.31 1.0000"
+            )
+        )
+        assertTrue(r.holdings.isEmpty())
+        assertTrue(r.suspicious.isEmpty())
+        assertTrue(r.incomplete.isEmpty())
+    }
+
+    private fun parseSingle(valueLine: String) = FundSnapshotParser.parse(
+        noise + listOf(
+            "汇添富货币市场基金A（519518）",
+            "持有份额 参考净值 资产情况",
+            valueLine
+        )
+    )
+
     // ---------- 辅助函数 ----------
 
     @Test

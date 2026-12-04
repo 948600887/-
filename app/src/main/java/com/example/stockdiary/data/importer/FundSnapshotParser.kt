@@ -2,6 +2,7 @@ package com.example.stockdiary.data.importer
 
 import com.example.stockdiary.data.dividend.DividendDateValidator
 import com.example.stockdiary.utils.NumberFormatUtils
+import kotlin.math.abs
 
 /**
  * 「基金E账户」持仓截图解析器（纯函数，可直接 JVM 单测）。
@@ -55,11 +56,33 @@ import com.example.stockdiary.utils.NumberFormatUtils
  * 再往上找名称与代码、往下取数值，比维护一个「当前看到哪张卡片」的状态机可靠得多。
  *
  * 代价是名称只取单行（见 [readNameAndCode] 的说明）。
+ *
+ * ## 勾稽校验（份额 × 净值 ≈ 资产情况）
+ *
+ * 三个数都在同一行里，所以能互相验算。**只标记、不丢弃**：OCR 把某一列错一位时，
+ * 「10,025.31 1.0000 10,025.31」会变成「10,025.31 1.0000 10,052.31」这种三列不自治的行——
+ * 静默入库会让资产差一个数量级，而用户完全看不出来。标记后由界面提示「核对」，
+ * 但记录仍然保留：用户真的可能有特殊份额（分红在途、赎回未确认）。
+ *
+ * 容差取 1%：净值 4 位小数、份额 2 位、资产 2 位，纯四舍五入的误差不会超过 0.5%
+ * （见 [valuationMatches] 的推导）。再紧就会把正常行误报成可疑。
  */
 object FundSnapshotParser {
 
     /** 表头行的三个列名。三个都出现才认这是卡片表头 */
     private val CARD_HEADER = listOf("持有份额", "参考净值", "资产情况")
+
+    /**
+     * 勾稽容差：`|资产情况 - 份额×净值| / max(份额×净值, 0.01) > 1%` 判为可疑。
+     *
+     * 推导（最坏情况）：净值 4 位小数四舍五入 → 相对误差 ≤ 0.00005/净值；
+     * 资产 2 位小数四舍五入 → ≤ 0.005/资产。以净值 1.0000、份额 1.00（资产 1.00）算，
+     * 前者 0.005%、后者 0.5%，合计 < 0.51%。取 1% 留一倍余量。
+     */
+    private const val VALUATION_TOLERANCE = 0.01
+
+    /** 相对误差的分母下限：份额与净值都极小（如 0.01 × 0.0001）时避免除零放大 */
+    private const val MIN_VALUATION_BASE = 0.01
 
     private val CODE_IN_PARENTHESIS = Regex("""[(（](\d{6})[)）]""")
 
@@ -72,6 +95,7 @@ object FundSnapshotParser {
     fun parse(lines: List<String>): HoldingSnapshotResult {
         val holdings = ArrayList<ParsedHolding>()
         val incomplete = ArrayList<String>()
+        val suspicious = ArrayList<String>()
         var dataDate: String? = null
 
         val normalized = lines.map { normalize(it) }
@@ -114,6 +138,7 @@ object FundSnapshotParser {
 
             val share = numbers[0]
             val nav = numbers[1]
+            val reported = numbers[2]
             // 基金份额必须为正：场外基金不存在「负份额」这种合法状态（负余额只发生在币安加密货币，
             // 由 BinanceImportService 单独保留），负值视为识别错误或脏数据跳过，口径与 FundEStatementParser 一致。
             if (share <= 0.0 || nav <= 0.0) {
@@ -136,13 +161,40 @@ object FundSnapshotParser {
                     navDate = null
                 )
             )
+
+            // 勾稽：份额 × 净值 应等于「资产情况」。对不上就记一笔，但**不丢这条**——
+            // 解析是成功的，可疑的是数字本身，处置方式是「核对」而不是「重截」。
+            // 注意 numbers.size != 3 的行在更早处已被跳过（刻意「宁可放过别硬猜」），
+            // 走到这里一定有第三个数，不要把这个判据放宽。
+            if (!valuationMatches(share, nav, reported)) {
+                suspicious.add(valueLine)
+            }
         }
 
         return HoldingSnapshotResult(
             holdings = holdings,
             dataDate = dataDate,
-            incomplete = incomplete
+            incomplete = incomplete,
+            suspicious = suspicious
         )
+    }
+
+    /**
+     * 勾稽校验：`share × nav` 与截图第三列（资产情况）的相对误差是否在容差内。
+     *
+     * 相对误差的分母用 `max(expected, 0.01)`：份额与净值都极小时 `expected` 接近 0，
+     * 直接除会放大到无穷大，把「0.01 元的分位误差」判成 100% 偏差。
+     */
+    internal fun valuationMatches(
+        share: Double,
+        nav: Double,
+        reported: Double,
+        tolerance: Double = VALUATION_TOLERANCE
+    ): Boolean {
+        if (!share.isFinite() || !nav.isFinite() || !reported.isFinite()) return false
+        val expected = share * nav
+        val base = maxOf(expected, MIN_VALUATION_BASE)
+        return abs(reported - expected) / base <= tolerance
     }
 
     /**

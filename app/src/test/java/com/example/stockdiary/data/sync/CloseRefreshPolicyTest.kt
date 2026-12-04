@@ -1,5 +1,6 @@
 package com.example.stockdiary.data.sync
 
+import com.example.stockdiary.data.contract.SyncStrategy
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import org.junit.Assert.assertEquals
@@ -149,6 +150,166 @@ class CloseRefreshPolicyTest {
         )
         assertEquals(0L, millisUntilCompensation(at("2026-11-30", 21, 30)))
         assertEquals(0L, millisUntilCompensation(at("2026-11-30", 22, 0)))
+    }
+
+    // ---------- 调度器前置条件：intradaySyncActive 不该参与判定（21:30 补偿漏跑） ----------
+
+    /**
+     * 这是本组用例存在的唯一理由：`!intradaySyncActive` 曾是预排的前置条件，
+     * 于是**开着盘中同步**的用户晚上不会把下一轮提前到 21:30。
+     *
+     * 真实后果（用户实测）：19:07 那轮拿的是昨天净值，之后直接跳到 23:07，
+     * 20:00 后公布的基金当日净值整晚进不来；21:33 看到的净资产比 21:47 手动刷新少 ¥382.66。
+     */
+    @Test
+    fun `盘中同步开着_15点30也必须预排到21点30`() {
+        assertTrue(
+            shouldPreScheduleForCompensation(
+                now = at("2026-11-30", 15, 30),
+                lastCloseRefreshMillis = 0L,
+                intradaySyncActive = true,
+                runImmediately = false
+            )
+        )
+    }
+
+    @Test
+    fun `盘中同步关着_15点30同样预排_原有行为不回归`() {
+        assertTrue(
+            shouldPreScheduleForCompensation(
+                now = at("2026-11-30", 15, 30),
+                lastCloseRefreshMillis = 0L,
+                intradaySyncActive = false,
+                runImmediately = false
+            )
+        )
+    }
+
+    @Test
+    fun `开关取值不影响结论_这就是本bug的不变式`() {
+        // 逐时刻对比：开与不开的结论必须完全一致。将来谁把开关接回判定，这里立刻红
+        listOf(
+            at("2026-11-30", 14, 0),
+            at("2026-11-30", 15, 0),
+            at("2026-11-30", 15, 30),
+            at("2026-11-30", 19, 7),
+            at("2026-11-30", 21, 29),
+            at("2026-11-30", 21, 31)
+        ).forEach { now ->
+            assertEquals(
+                "intradaySyncActive 不得影响 ${now.toLocalTime()} 的预排结论",
+                shouldPreScheduleForCompensation(now, 0L, intradaySyncActive = false, runImmediately = false),
+                shouldPreScheduleForCompensation(now, 0L, intradaySyncActive = true, runImmediately = false)
+            )
+        }
+    }
+
+    @Test
+    fun `19点07分开着盘中同步_下一轮应落在21点30而不是23点07`() {
+        // 把「判定」与「初始延迟」一起算出来：这才是用户看到的那个时刻
+        val now = at("2026-11-30", 19, 7)
+        val interval = SyncStrategy.getCurrentSyncIntervalMillis(
+            isInTradingHours = false,
+            intradaySyncActive = true
+        )
+        assertEquals("非交易时段的间隔恒为 4 小时档，与盘中同步开关无关", 4 * 60 * 60 * 1000L, interval)
+
+        assertTrue(
+            shouldPreScheduleForCompensation(now, 0L, intradaySyncActive = true, runImmediately = false)
+        )
+        // 调度器就是这么算的：min(原间隔, 距 21:30 的时长)，下限 1 秒
+        val delay = millisUntilCompensation(now).coerceIn(1_000L, interval)
+        assertEquals(
+            "下一轮必须落在 21:30（2 小时 23 分后），而不是 4 小时后（23:07）",
+            2 * 60 * 60 * 1000L + 23 * 60 * 1000L,
+            delay
+        )
+    }
+
+    @Test
+    fun `15点前不预排_盘中同步开着也一样`() {
+        // 白天轮次必须按原周期跑（分红提醒等依赖这些轮次），去掉开关条件不能让白天误介入
+        listOf(true, false).forEach { active ->
+            assertFalse(
+                shouldPreScheduleForCompensation(
+                    now = at("2026-11-30", 14, 0),
+                    lastCloseRefreshMillis = 0L,
+                    intradaySyncActive = active,
+                    runImmediately = false
+                )
+            )
+        }
+    }
+
+    @Test
+    fun `21点31已过补偿时刻_不再预排`() {
+        listOf(true, false).forEach { active ->
+            assertFalse(
+                shouldPreScheduleForCompensation(
+                    now = at("2026-11-30", 21, 31),
+                    lastCloseRefreshMillis = 0L,
+                    intradaySyncActive = active,
+                    runImmediately = false
+                )
+            )
+        }
+    }
+
+    @Test
+    fun `今天已补偿过_不再预排`() {
+        assertFalse(
+            shouldPreScheduleForCompensation(
+                now = at("2026-11-30", 20, 0),
+                lastCloseRefreshMillis = millisAt("2026-11-30", 21, 40),
+                intradaySyncActive = true,
+                runImmediately = false
+            )
+        )
+        // 昨天补偿成功不影响今晚
+        assertTrue(
+            shouldPreScheduleForCompensation(
+                now = at("2026-11-30", 20, 0),
+                lastCloseRefreshMillis = millisAt("2026-11-29", 21, 40),
+                intradaySyncActive = true,
+                runImmediately = false
+            )
+        )
+    }
+
+    @Test
+    fun `非交易日不预排_含默认日历的周六`() {
+        // 显式传 false：不依赖交易日历实现
+        assertFalse(
+            shouldPreScheduleForCompensation(
+                now = at("2026-11-30", 20, 0),
+                lastCloseRefreshMillis = 0L,
+                intradaySyncActive = true,
+                runImmediately = false,
+                isTradingDay = false
+            )
+        )
+        // 走真实日历：2026-11-28 是周六，周末不该为补偿白醒一轮
+        assertFalse(
+            shouldPreScheduleForCompensation(
+                now = at("2026-11-28", 20, 0),
+                lastCloseRefreshMillis = 0L,
+                intradaySyncActive = true,
+                runImmediately = false
+            )
+        )
+    }
+
+    @Test
+    fun `立即先跑一次的调度不改初始延迟`() {
+        // runImmediately=true 时 initialDelay 固定 0，预排没有意义，也不该覆盖它
+        assertFalse(
+            shouldPreScheduleForCompensation(
+                now = at("2026-11-30", 20, 0),
+                lastCloseRefreshMillis = 0L,
+                intradaySyncActive = false,
+                runImmediately = true
+            )
+        )
     }
 
     // ---------- 价格时间是否在收盘后 ----------

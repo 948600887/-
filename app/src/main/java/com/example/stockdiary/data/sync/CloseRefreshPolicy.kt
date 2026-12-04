@@ -95,6 +95,43 @@ internal fun shouldPreScheduleCloseCompensation(
     return !isSameShanghaiDate(lastSuccessMillis, now.toLocalDate())
 }
 
+/**
+ * 普通轮续期时，**调度器**要不要把下一轮提前到 21:30。
+ *
+ * 只比 [shouldPreScheduleCloseCompensation] 多一件事：这一刻是不是「立即先跑一次」的
+ * 那类调度。两者分开是因为语义不同——那个函数回答「今晚还该不该补」，这个回答
+ * 「这次调度要不要改初始延迟」。
+ *
+ * ## [intradaySyncActive] 为什么**不参与**判定（这是本函数的全部理由）
+ *
+ * 它曾经是前置条件（`!intradaySyncActive && …`），**是错的**：
+ * `SyncStrategy.getCurrentSyncIntervalMillis` 只在「交易时段 **且** 盘中同步开着」时给
+ * 15 分钟档，非交易时段**永远**是 4 小时档，与这个开关无关。所以那个条件排除掉的
+ * 恰恰是「开着盘中同步」的用户——他们 19:07 那轮之后直接跳到 23:07，21:30 的补偿窗口
+ * 被整个跳过，当晚基金净值（20:00 后公布）永远进不来。用户实测：21:33 看到的净资产，
+ * 手动刷新后少了 ¥382.66。
+ *
+ * 15:00 前的白天轮次由 [shouldPreScheduleCloseCompensation] 自己挡住
+ * （`time.isBefore(15:00)` 直接 return false），所以去掉开关条件不会让白天误介入。
+ *
+ * 参数**刻意保留但不使用**：它是本 bug 的回归点，删掉就再也测不到「开不开盘中同步，
+ * 结论都一样」这条不变式（见 `CloseRefreshPolicyTest` 里那组用例）。
+ *
+ * @param lastCloseRefreshMillis 上一次**成功**收盘补偿的时间戳（0 = 从未成功过）
+ */
+@Suppress("UNUSED_PARAMETER")
+internal fun shouldPreScheduleForCompensation(
+    now: LocalDateTime,
+    lastCloseRefreshMillis: Long,
+    intradaySyncActive: Boolean,
+    runImmediately: Boolean,
+    isTradingDay: Boolean = TradingCalendar.isTradingDay(now)
+): Boolean {
+    // 「立即先跑一次」的调度不需要改初始延迟（它本来就用 0 延迟），也不该被预排覆盖
+    if (runImmediately) return false
+    return shouldPreScheduleCloseCompensation(now, lastCloseRefreshMillis, isTradingDay)
+}
+
 /** 距当晚 21:30 补偿时刻还有多少毫秒；已过该时刻返回 0 */
 internal fun millisUntilCompensation(now: LocalDateTime): Long =
     Duration.between(now, now.toLocalDate().atTime(CLOSE_COMPENSATION_TIME))

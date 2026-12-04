@@ -48,8 +48,19 @@ object PriceSyncScheduler {
         val intervalMillis = SyncStrategy.getCurrentSyncIntervalMillis(inTrading, intradaySyncActive)
         // 4 小时档下，20:00 那轮之后的下一轮会落到次日 00:00，把 21:30 补偿整个跳过。
         // 这时把下一轮提前到 21:30；仍取 min(原间隔, 距 21:30 的时长)，白天轮次不受影响。
-        val preScheduled = !runImmediately && !intradaySyncActive &&
-            shouldPreScheduleCloseCompensation(now, prefs.getLastCloseRefreshTimeMillis())
+        //
+        // **这里曾经多一个 `!intradaySyncActive` 前置条件，是错的（已删）**：
+        // 非交易时段的间隔恒为 4 小时（15 分钟档要求「交易时段 且 盘中同步开着」），
+        // 与这个开关无关。于是被排除掉的恰恰是**开着盘中同步**的用户——他们 19:07 那轮
+        // 之后直接跳到 23:07，21:30 的补偿窗口被整段跳过，当晚 20:00 后公布的基金净值
+        // 永远进不来（用户实测：21:33 看到的净资产比手动刷新少 ¥382.66）。
+        // 15:00 前的白天轮次由判定内部挡住，删掉这个条件不会让白天误介入。
+        val preScheduled = shouldPreScheduleForCompensation(
+            now = now,
+            lastCloseRefreshMillis = prefs.getLastCloseRefreshTimeMillis(),
+            intradaySyncActive = intradaySyncActive,
+            runImmediately = runImmediately
+        )
         val initialDelayMillis = if (preScheduled) {
             millisUntilCompensation(now).coerceIn(1_000L, intervalMillis)
         } else {

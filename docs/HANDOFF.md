@@ -11,29 +11,48 @@
 |---|---|---|---|
 | _(空，无在途认领)_ | | | |
 
-## 当前状态（2026-12-04 13:53）
+## 当前状态（2026-12-04 15:45）
 
-- `HEAD` = `42d048f`（**未推送，ahead 11**；远端 main 停在 `99d58fd`）；工作区仅 `docs/文档-换厂商与缓存层.md`、`tools/__pycache__/` 未跟踪（非本任务）。
-- 12-03 白天共 12 笔：小伍 3 笔（`35bf16c`/`029073e`/`99d58fd`，提交时未跑全量门禁，随后会话崩溃）+ 接续 9 笔（`041e5e7`/`ed1b302`/`727ad67`/`ed668f4` 修门禁与死锁、`c2cbba2` 注释订正、`90ffb57` 健康档并发用例、`1fa624e`/`453ab64` 日志降噪、`27951b0`/`434a33d` 交接文档）。详见下方交接。
-- 门禁：`check_gate.sh` 全绿 **2161 例 / 0 失败 / 0 错误 / 0 跳过 / 195 XML**（`GATE_EXIT=0`，16:22:13 属本轮）。
-- **出包基线已更新到 `42d048f`**（2026-12-04 13:52）：`releases/` 只留 `GoldVault-1.0.0-release-arm64-v8a-42d048f.apk`，12-03 那 12 笔改动已全部进包。
+- `HEAD` = `ddaaf55`（**未推送，ahead 13**；远端 main 停在 `99d58fd`）；工作区仅 `docs/方案-收盘后刷新与快照口径.md`、`tools/__pycache__/` 未跟踪（非本任务）。
+- 12-04 新增两笔：`0fc961f`（记录 42d048f 出包与签名环境坑）、`ddaaf55`（**下线交割单截图 OCR，只保留券商 CSV**，19 文件 / 净 −2109 行，167 例针对性测试全绿，未跑全量门禁）。
+- 12-03 共 12 笔：小伍 3 笔（`35bf16c`/`029073e`/`99d58fd`，提交时未跑全量门禁后崩溃）+ 接续 9 笔（`041e5e7`/`ed1b302`/`727ad67`/`ed668f4` 修门禁与死锁、`c2cbba2` 注释订正、`90ffb57` 健康档并发用例、`1fa624e`/`453ab64` 日志降噪、`27951b0`/`434a33d` 交接文档）。
+- 门禁：最后一次全量 `check_gate.sh` 全绿 **2161 例 / 0 失败 / 0 错误 / 0 跳过 / 195 XML**（12-03 16:22）。**`ddaaf55` 之后尚未跑全量**，出包前必须补。
+- **出包基线 = `42d048f`**（2026-12-04 13:52）：`releases/GoldVault-1.0.0-release-arm64-v8a-42d048f.apk`。**`ddaaf55` 尚未进包**，所以手机上仍能截图导入交割单；同时 `029073e` 的 `sz` 前缀修复虽已在包内，但用户那台机上的存量数据要等下一次「启动修复」才生效。
 - 四项设计债已按序提交：`f5edbb1`（重试/熔断收敛）、`4b95d0a`（价格 TTL 统一）、`36ace56`（删 SourceRegistry 空壳）、`d3dc9c6`（巨型类行为等价外提）。
-- `ca37c47`：非交易日快照闸门 + 行情 as-of 日期（HANDOFF 已知边界 ③），详见下方最近交接。
-- 另有会话提交 `87e80ac`（21:30 收盘补偿窗口），本轮未触碰 `PriceSyncWorker` / `PriceSyncScheduler` / 快照链路。
-- 门禁：`check_gate.sh` 全绿 **2144 例 / 0 失败 / 0 错误 / 0 跳过 / 195 个结果文件**（`GATE_EXIT=0`）。
-- 最新出包基线：`releases/GoldVault-1.0.0-release-arm64-v8a-8a7bd94.apk`（26,853,786B，SHA-256 `b0a2925f…e97e65`），包含截至 `8a7bd94` 的全部改动；旧 `950df64` 包已删。
+- `ca37c47`：非交易日快照闸门 + 行情 as-of 日期（已知边界 ③），详见下方最近交接。
 - 协作协议：单主清单、验证分级、审查结论归属见根目录 [`AGENTS.md`](../AGENTS.md)。
 - 本机 = `main` 持有者；另一台机器在自有分支提交，不直接改 `main`（详见下节，待对方执行）。
 
-## 待查疑点（2026-12-03 真机诊断，未定论，别当已解决）
+## 待查疑点（2026-12-04 15:16 诊断已复核，别按旧结论重查）
 
-来源：梦瑶手机 12-03 10:13 导出的诊断（`D:/主人的任务/gv_diag_part0~2.txt`，93581 行日志，覆盖 11-05 20:48 ~ 12-03 10:12）。崩溃 0 份、514=0、同步 259/258 成功/跳 1，整体健康，但下面三条对不上。
+来源：梦瑶手机 12-04 15:16 导出的诊断（`E:/xwechat_files/.../goldvault_diagnostics_20261204_151625_109.txt`，96764 行，覆盖 11-05 ~ 12-04 15:16。12-03 那份是 `D:/主人的任务/gv_diag_part0~2.txt`，93581 行）。
 
-- [ ] **① 分红预取「发起 58 只，源应答仅 9」**（`12-03 10:12:08` 那轮：参与=110 发起=58 源应答=9 未取到=49 TTL豁免=52）。已排除限流：同轮「真实 514/429=0、限流退避短路=0、预算顺延=0」。49 只未取到的可能来源：解析可疑被判失败、双源均失败被 skip 吞、或被 `35bf16c` 新增的 cache-bust 重试路径改变。**查法**：在日志里 grep 这 49 只的 `DividendRepository`/`FundDividendApi` 行，看是「源未应答」还是「解析可疑」；注意 `35bf16c` 之前的日志口径不同，别跨版本对比。
-- [ ] **② 价格缓存「共 13 条 / 有效 0 条」**。该快照取于 10:12 前后、进程刚启动（同份报告「最近一轮同步：本进程尚无同步记录」），大概率是冷启动 TTL 全过期，属正常。**需要二次观察**：在跑过一轮同步后立刻再导一次诊断，若仍为全 0 才是 TTL 判据问题。
-- [ ] **③ 交割单链路 0 行**（`交割单/ImportBrokerage=0 行`）。诊断原文标注「本份日志未见记录，可能未导入或日志已轮转」，93581 行覆盖 8 天，轮转已裁掉早期内容，**不足以判定链路坏了**。**查法**：让她手动走一次交割单导入，立刻导出诊断看是否出现 `ImportBrokerage` 行；或看导入结果页是否报错。
+**12-03 记录的三条，12-04 复核结果：**
 
-三条都只记录、未修。等梦瑶指定优先级；不要在没有新证据时凭 ①②③ 改代码。
+- [x] **① 分红预取「发起 58 / 应答 9」→ 已消失**。12-04 那轮：参与 110、发起 9、**源应答 9、未取到 0**、TTL 豁免 101。即大部分标的在 24h TTL 内不再抓，真正要抓的 9 只全部成功。**不要把 12-03 的数字当现存故障。**
+- [x] **② 价格缓存「13 条 / 有效 0」→ 已消失**。12-04 为 **13 条 / 有效 13**，证实 12-03 那次是冷启动瞬间取样。
+- [ ] **③ 交割单链路 0 行 → 仍未判定**。12-04 报告依旧 0 行，但用户从 12-03 起没走过导入，属「无样本」而非「链路坏」。**查法**：手动导入一次 CSV 后立刻导诊断，看是否出现 `ImportBrokerage` 行。
+- [ ] **④ 资产数 259 → 110（待用户确认）**。12-04 15:07 那轮「后台周期同步」只跑 110 个资产，而全库 258（同份日志 `scopeAssets=258`）。推测是关闭加密货币自动同步后被偏好过滤（148 个未进这轮）。**必须确认是否用户有意为之**；若不是，是「大量资产被静默跳过」的严重问题。
+- 已排除：12-04 15:07 那轮「跳过 93 个」不是故障——**92 个「基金净值未更新」+ 1 个退市**。15:07 场外基金当日净值 20:00 才出，属正常跳过（`SKIP_REASON_FUND_NAV_STALE` 闸门在生效）。
+
+**12-04 新发现：三个永久取价失败标的（日志原文「需处理后才会自愈」）**
+
+- [ ] `sz003537`（8 次）、`sz003316`（2 次）：场外基金被写成 `sz` 前缀，股票源查无此码。**`029073e` 的 `computeSzPrefixedFundRepairs` 已修，且 `git merge-base --is-ancestor` 确认出包基线 `42d048f` 已包含该提交**——所以「还在失败」不是包没带上代码。未定论，待查方向：①该资产 `type` 是否真是 `FUND`（修复只处理 `type == FUND`；若被标成 STOCK 或 `useStockQuote=true` 的场内形态，函数直接 `continue`）；②守卫键是否已被早期尝试占用、或累计确认次数未到导致未落库；③`canonical`（`fund_003537`）是否已存在而被 `skipped`（不覆盖、留用户确认）。**查法**：grep 日志里这两个符号的 `SymbolRepair`/`修复` 行，对照库里该资产的实际 type 与 symbol。
+- [ ] **`fund_127110`（4 次，从 11-28 02:13 持续）**：127110 是广核转债（深市 127 段），符号却是 `fund_` 形态，被派到股票源，永久查无此码。**这不是漏修，是 `OtcSymbolRepair.kt:133` 的 `computeConvertibleBondSymbolRepairs` 故意只放进 `skipped`、不产生 update**——因为 `fund_` + 可转债权段（110/111/113/118/123/127/128）与真基金号段重叠，`fund_110022` 可能是真基金、`fund_110059` 可能是被污染的转债，**离线无法区分**，只累计 3 次后打 WARN 让用户到编辑页确认。
+  **三个待选方案（梦瑶未决策）**：A 手动到编辑页改成 `sz127110`（1 个资产，最省事）；B 加人工确认白名单（同 `BINANCE_TOKENIZED_US_TICKERS` 模式）；C 启动时联网探测同号股票源命中才改（违背「离线纯函数」设计，未采纳建议）。
+  注意：`computeConvertibleBondTypeRepairs`（`:157`）只处理 **type 错**（FUND→STOCK）的已带前缀形态，碰不到 `fund_` 前缀这一批。
+
+上面 ④ 与两个失败标的都只记录、未改代码。等梦瑶指定方向；不要在没有新证据时凭旧结论改代码。
+
+## 识图功能待办（12-04 评估，未开工）
+
+用户 12-04 反馈「把识图的其他问题也解决了」并说「先记住，不动了」，故全部未动。
+
+1. **基金截图静默少数据**：`FundSnapshotParser.kt:33-35` 自述「一张长截图约装 50 张卡片，导出明细有 136 条，天然不完整」，但**用户侧无任何提示**。可做：解析条数与库中已有条数比对，差额超阈值时明确提示「疑似未截全」。
+2. **数字无勾稽校验**：仅**基金截图**可做（有「持有份额 / 参考净值 / 资产情况」三列，`份额 × 净值 ≈ 资产`）；**持仓截图做不了**（一码通只有名称/代码、持有数量、冻结数量，无价格列）。
+3. **版式变化解析 0 条**：纯规则，无语义兜底。根治需多模态模型（要联网传图，与「纯本地」取舍相反）；缓解：0 条时给明确原因并引导用导出文件。
+4. **核心识别零覆盖**：`ImageTextRecognizer` 依赖 ML Kit，JVM 测不了；只有 `mergeBlockLines` 5 例。分块高度 2400、重叠比例、降采样上限等「踩坑参数」无测试守着。可做：抽纯函数 + 坐标夹具。
+5. **行聚合靠启发式**：0.6 垂直重叠阈值，注释自承「三种归并形态都得认」。可做：把阈值逻辑纯函数化并补多形态夹具。
 
 ## 给对方的话（另一台机器）— 待对方执行
 
@@ -42,6 +61,19 @@
 - [ ] **待对方执行**：`git config core.autocrlf false`。仓库已用 `.gitattributes` 统一 LF，这一项不设会重新引入换行噪声。
 
 ## 最近交接
+
+### 2026-12-04 15:45 · 齐活林（本机）— 下线交割单截图 OCR（`ddaaf55`）
+
+- **为什么**：梦瑶确认「银河对账单截图现在不需要了」。该链路只适配中国银河一家格式，其他券商截图解析不出，维护成本与收益不匹配。**交割单导入改为只支持券商 CSV。**
+- **删了什么**：`OcrStatementService`（153 行）、`GalaxyStatementParser`（599 行）两个整文件；对应测试 3 个整文件共 70 例（`GalaxyStatementParserTest` 22 / `GalaxyParserNoiseTest` 30 / `GalaxyStatementParserCleanseTest` 18）；`ImportBrokerageViewModel` 的 `ocrService`/`onImageSelected`/`Source` 枚举/`ocrRawText`/`ocrLines`/`ocrYear`/`recognizing`；`ImportBrokerageDialog` 的 `imageLauncher` 与步骤分支；`ImportBrokeragePreview` 的 `showRawText`/`incompleteCount`/`ImportRawTextDialog` 调用；`AppContainer` 的注入。共 19 文件、**净 −2109 行**。
+- **保留了什么（回归基线）**：`BrokerageImportService`（parseCsvText / 编码探测 GBK·UTF-8·UTF-16 / 列映射 / autoFillSymbols / 查重 / commit）、`ImageTextRecognizer`（解码降采样 + 长截图 2400 分块 + 按列切块还原成行 + `mergeBlockLines`）、`HoldingSnapshotParser`、`HoldingSnapshotService`、`FundSnapshotParser`、`FundEStatementParser`、`SnapshotAlignment`、`XlsxTableReader`、`SymbolResolver`、`SymbolAliasStore`。
+- **坑**：
+  - `OcrBlockMergeTest` **不能跟着删**——它测的是「长截图分块行合并」这个仍在用的能力，只是原先借 `OcrStatementService.mergeBlockLines` 这个静态代理调用。已改为直接调 `ImageTextRecognizer.mergeBlockLines`，断言原样。删了等于把持仓截图的头部/重叠逻辑变成零覆盖。
+  - 任务卡外还有 4 处必须处理：`GalaxyStatementParserCleanseTest`（测 `toHalfWidth/toNumber/cleanName/normalizeLine`，类删了编不过）、`ImportBrokeragePreview` 引用 `GalaxyStatementParser.ERR_DETAIL_MISSING`（该错误是 OCR 场景产物，CSV 永不产生，整块删除）、`ImportBrokerageSnapshotRefreshTest` 与 `ImportWizardCancellationTest` 的构造签名变更、`NumberFormatUtils` 的 KDoc 死链。
+  - `Source` 枚举收敛掉是安全的：三处读者删完后 `UiState.source` 无任何读取方，属纯死代码。
+- **验证**：`compileDebugKotlin` 通过；受影响单测 **167 例 / 0 失败 / 0 跳过**；`grep GalaxyStatementParser|OcrStatementService|Source.OCR|ocrRawText|ocrLines` 全仓 **0 命中**。**未跑全量 `check_gate.sh`**，出包前必须补。
+- **覆盖度缺口（已知）**：`ImportWizardCancellationTest` 原有「交割单识别中取消」一例随 `recognizing` 态一起删了；`commit` 的取消复位仍走 `onCancel` 但无专测。另 `ImportRawTextDialog(rawText=…)`/`ImportErrorDialog(rawText=…)` 的 `rawText` 分支现已无调用者传非空（死分支），按「不顺手重构」留着，`ImportRawTextDialog` 仍被 `HoldingSnapshotDialog` 共享。
+- **行为变化**：手机上装的是 `42d048f` 包，**仍能截图导入交割单**；`ddaaf55` 未出包。
 
 ### 2026-12-04 13:53 · 齐活林（本机）— 出包：`42d048f`（12-03 十二笔修复 + 日志降噪）
 

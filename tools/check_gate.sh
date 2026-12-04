@@ -162,6 +162,12 @@ export GATE_START_EPOCH
 run_step "check_invariants.py" "$PY_CMD" tools/check_invariants.py || FAILED=1
 run_step "check_invariants_selftest.py" "$PY_CMD" tools/check_invariants_selftest.py || FAILED=1
 
+# 多 AI 协作机械化检查（C1 认领冲突 / C2 链路归属 / C4 危险命令痕迹）：同样是纯读文件的
+# 毫秒级静态检查，紧跟在不变量检查之后 fast-fail。挡的是「规则写了没人检查」这类事故
+# ——不要抹掉对方工作区、别在别人认领的链路上无授权改动（详见 tools/check_collab.py 文件头）。
+# C3（提交正文三段）需要提交信息文件，由 .git/hooks/commit-msg 单独把关，不在本步骤内。
+run_step "check_collab.py" "$PY_CMD" tools/check_collab.py --all || FAILED=1
+
 run_step "compileDebugKotlin" "$GRADLEW" compileDebugKotlin --rerun || FAILED=1
 
 run_step "compileDebugAndroidTestKotlin" "$GRADLEW" compileDebugAndroidTestKotlin --rerun || FAILED=1

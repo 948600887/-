@@ -10,11 +10,12 @@
 所有静态文档（`AI_GUIDE.md`、`docs/PROJECT_MEMORY.md`、`CODE_ARCHITECTURE.md`、`docs/system_design.md`）
 都是某一时刻的快照，**可能过时**；有冲突一律以实际代码 + `git log` 为准，不要照着旧文档改代码。
 
-## 开工三步
+## 开工四步
 
 1. `git pull --rebase`，再 `git log --oneline -8` 看对方最近改了什么。
 2. 读 `docs/HANDOFF.md` 的「当前认领」表和最近 3 条交接。
-3. 在「当前认领」里追加一行，写明你要改的文件/模块。**若与对方重叠，先等或换模块**，别两边同时改同一文件。
+3. 看信箱：`ls -t docs/AI-BOX/*.md | head -3`。凡「收件人是自己、状态待处理」的，**先回应再动手**；处理完改状态，别删文件。规则见 [`docs/AI-BOX/README.md`](docs/AI-BOX/README.md)。
+4. 在「当前认领」里追加一行，写明你要改的文件/模块。**若与对方重叠，先等或换模块**，别两边同时改同一文件。
 
 ## 收工三步
 
@@ -54,8 +55,34 @@
 - 实施前必须在 `docs/HANDOFF.md` 写：`依据 docs/reviews/<文件> 第 N 条，用户已授权`。
 - **禁止**把审查结论写进 HANDOFF 流水；HANDOFF 只写为什么 / 坑 / 验证边界。
 
+## 自动化检查（2026-12-04 起：不再靠自觉）
+
+上文所有规则都写在文档里，但 12-04 一天内仍然出了三件事：两边并发改同一文件导致一个测试文件被整文件回退、单主清单被跨链路改动且没留授权记录、有提交只有标题没正文（取舍全丢）。**所以把能机械判定的部分做成 hook。**
+
+`tools/check_collab.py` 四条检查，装在 `pre-commit` / `commit-msg` / 门禁里：
+
+| 编号 | 检查 | 挡住什么 |
+|---|---|---|
+| **C1** 认领冲突 | 别人在 4 小时内的认领，与本次暂存文件路径有交集 → 拒绝 | 两边同时改同一文件 |
+| **C2** 链路归属 | 暂存文件命中对方链路，但 HANDOFF 无「用户已授权」记录 → 拒绝 | 单主清单被静默打破 |
+| **C3** 提交正文 | 正文缺「为什么 / 取舍 / 验证」任一段 → 拒绝（纯 `.md` 提交降为 WARN） | 只有标题的提交 |
+| **C4** 危险命令 | HANDOFF 或近期提交里出现 `checkout -- .` / `reset --hard` / `clean -fd` / `commit -a` 的真实执行痕迹 → WARN | 抹掉对方工作区 |
+
+```bash
+bash tools/install_git_hooks.sh          # 一次性安装（幂等，已有 hook 会备份 .bak）
+python tools/check_collab.py --all       # 手动全量检查
+```
+
+**被拦时不要绕过**：`git commit --no-verify` 视为违规（等于明说"我知道规则但我不遵守"）。按提示处理：
+
+- C1 → 等对方收工 / 换模块 / 只清理已过期的认领行
+- C2 → 在 `docs/HANDOFF.md` 写授权记录（格式见上节「审查结论与授权」）
+- C3 → 补正文，模板见下方硬规则
+- C4 → 先 `git status` + `git diff` 看清有没有对方的未提交改动
+
 ## 硬规则
 
+- **hook 必须安装**：`bash tools/install_git_hooks.sh`（幂等）。**新建 clone / 换工作区后第一件事就是跑它**——不装的话 C1~C4 只在已安装的那个目录生效，护栏形同不存在。
 - **append-only**：`docs/HANDOFF.md` 的「最近交接」只追加、不改写别人条目；「当前认领」只增删自己的行。
   `docs/history/` 是只读归档，不再追加；`docs/reviews/` 的结论写完即冻结。
 - **禁止抹掉对方工作区**：不要 `git checkout -- .` / `git reset --hard` / `git clean -fd` / `git commit -a`。
@@ -97,6 +124,9 @@ git clone https://github.com/948600887/-.git GoldVault-AI-B
 |---|---|
 | 构建 / 目录地图 / 已知坑 | `AI_GUIDE.md`（入口手册） |
 | 谁在改什么、交接留言 | `docs/HANDOFF.md` |
+| **给对方的具体请求（短时消息）** | `docs/AI-BOX/`（规则见其 README） |
+| **协作检查怎么跑 / 被拦怎么办** | 本文「自动化检查」节 + `tools/check_collab.py` |
+| 审查结论（只读冻结） | `docs/reviews/` |
 | 历史交接流水（只读归档） | `docs/history/` |
 | 只读审查结论与授权规则 | `docs/reviews/` |
 | 项目决策快照 | `docs/PROJECT_MEMORY.md`（**快照停在 2026-10-22，别当现状**） |

@@ -1,5 +1,6 @@
 package com.example.stockdiary.data.repository
 
+import android.content.SharedPreferences
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import kotlinx.coroutines.test.runTest
@@ -42,30 +43,57 @@ class AmbiguousSymbolProbeRunTest {
         val dividendDates = mutableMapOf<String, MutableList<String>>()
         val transactions = mutableMapOf<String, MutableList<String>>()
 
-        /** [RoomSymbolRenamePort] 实际下发到 DAO 的调用，按顺序记录。 */
+        /** [RoomSymbolRenamePort] 实际下发到 DAO 的**生效**调用，按顺序记录。 */
         val cascadeCalls = mutableListOf<String>()
+
+        /** 条件更新被调用了几次（含命中 0 行的那次，用于断言「试过但没写」）。 */
+        var assetUpdateAttempts = 0
     }
 
-    private class FakeStore(private val tables: FakeTables) : AmbiguousSymbolStore {
+    /**
+     * 假 store。除读表外还能在「判定阶段」插入副作用，用来模拟判定与落库之间的并发窗口
+     * （复审第 1 条）：[checkSymbolRename] 读 [dividendDatesOf] 时才发生，而真正的写库在
+     * `renameSymbol` 之后 —— 正是在这个空档里用户可能改了资产 / 新增了同 symbol 的资产。
+     */
+    private class FakeStore(
+        private val tables: FakeTables,
+        private val onDividendDates: (String) -> Unit = {}
+    ) : AmbiguousSymbolStore {
         override suspend fun loadAssets(): List<Asset> = tables.assets.values.toList()
 
-        override suspend fun dividendDatesOf(symbol: String): Set<String> =
-            tables.dividendDates[symbol]?.toSet() ?: emptySet()
+        override suspend fun dividendDatesOf(symbol: String): Set<String> {
+            onDividendDates(symbol)
+            return tables.dividendDates[symbol]?.toSet() ?: emptySet()
+        }
     }
 
-    /** 记录型级联 DAO：把生产的三个写操作落到内存三张表上，并逐条记账。 */
+    /**
+     * 记录型级联 DAO：把生产的写操作落到内存三张表上，并逐条记账。
+     *
+     * 条件更新按**真 SQL 的语义**实现（`WHERE id AND symbol = :oldSymbol` 命中 0 行就返回 0），
+     * 目标符号复查按 `SELECT COUNT(*)` 的语义实现。这样「用户改了资产」「用户新增了同符号」
+     * 可以用改内存表来模拟，不必真开两个线程。
+     */
     private class RecordingCascadeDao(private val tables: FakeTables) : SymbolCascadeDao {
 
         override suspend fun updateAssetSymbolAndType(
             assetId: Long,
+            oldSymbol: String,
             symbol: String,
             type: AssetType,
             updateTime: Long
-        ) {
+        ): Int {
+            tables.assetUpdateAttempts++
+            val asset = tables.assets[assetId] ?: return 0
+            // 真 SQL 是 `WHERE id = :id AND symbol = :oldSymbol`：symbol 已被改过就命中 0 行
+            if (asset.symbol != oldSymbol) return 0
             tables.cascadeCalls += "asset:$assetId:$symbol:$type"
-            val asset = tables.assets.getValue(assetId)
             tables.assets[assetId] = asset.copy(symbol = symbol, type = type)
+            return 1
         }
+
+        override suspend fun countAssetsWithSymbol(symbol: String, excludeAssetId: Long): Int =
+            tables.assets.values.count { it.id != excludeAssetId && it.symbol == symbol }
 
         override suspend fun renameDividend(oldSymbol: String, newSymbol: String) {
             tables.cascadeCalls += "dividend:$oldSymbol->$newSymbol"
@@ -111,9 +139,12 @@ class AmbiguousSymbolProbeRunTest {
         guard: AmbiguousProbeGuardStore = AmbiguousProbeGuardStore.inMemory(),
         failedAssetIds: Set<Long> = emptySet(),
         nowMillis: () -> Long = { 0L },
-        roundBudgetMillis: Long = AMBIGUOUS_PROBE_ROUND_BUDGET_MS
+        roundBudgetMillis: Long = AMBIGUOUS_PROBE_ROUND_BUDGET_MS,
+        // 判定阶段（checkSymbolRename 读分红日期时）插入的副作用：
+        // 用来模拟「判定之后、落库之前」用户改了资产 / 新增了同 symbol 的资产
+        onDividendDates: (String) -> Unit = {}
     ) = AmbiguousSymbolProbe(
-        store = FakeStore(tables),
+        store = FakeStore(tables, onDividendDates),
         // 生产实现 + 直通事务执行器：级联逻辑跑的是真代码，只有 DAO 与事务边界是假的
         renamer = RoomSymbolRenamePort(RecordingCascadeDao(tables)) { block -> block() },
         prober = prober,
@@ -278,12 +309,12 @@ class AmbiguousSymbolProbeRunTest {
         // 关键：**不**写 decided，只消耗一次额度 —— 用户把名字改成含「转债」后还能被重判。
         // 名称是全部判据里最不可靠的一条（用户可改的自由文本），把最不确定的一条做得
         // 最不可逆是反的；证据最可靠的「双命中 / 双查无」都已经 settle。
-        assertEquals(1, guard.attempts(1L))
+        assertEquals(1, guard.nameEvidenceAttempts(1L))
         assertFalse("名称证据不能永久定格", guard.isSettled(1L))
 
         val second = probe(tables, prober, guard).run()
         assertEquals("仍在 3 次额度内，必须继续参与探测", 1, second.candidates)
-        assertEquals(2, guard.attempts(1L))
+        assertEquals(2, guard.nameEvidenceAttempts(1L))
         assertFalse(guard.isSettled(1L))
     }
 
@@ -393,6 +424,9 @@ class AmbiguousSymbolProbeRunTest {
         assertEquals("fund_127110", tables.assets.getValue(1L).symbol)
         assertEquals(AssetType.FUND, tables.assets.getValue(1L).type)
         assertEquals("sz003537", tables.assets.getValue(2L).symbol)
+        // 有结论的判定立即定格，与网络类退避互不影响：不留 nextAttemptAt
+        assertEquals(0L, guard.nextAttemptAt(1L))
+        assertEquals(0L, guard.nextAttemptAt(2L))
 
         // 结论已记，第二次启动不再探测这两个资产
         val callsAfterFirst = prober.calls.size
@@ -402,45 +436,86 @@ class AmbiguousSymbolProbeRunTest {
     }
 
     @Test
-    fun 网络失败不改资产且不记结论_下次启动还能重试() = runTest {
+    fun 网络失败不改资产不记结论_只把下一次探测推到2小时后() = runTest {
         val tables = tables(asset(1L, "fund_127110", AssetType.FUND))
         val prober = FakeProber(
             answers = emptyMap(),
             fallback = SourceProbe.Unknown("timeout")
         )
         val guard = AmbiguousProbeGuardStore.inMemory()
-        val first = probe(tables, prober, guard).run()
+        val clock = AtomicLong(0L)
+        val first = probe(tables, prober, guard, nowMillis = { clock.get() }).run()
 
         assertEquals(0, first.rewritten)
         assertEquals(1, first.inconclusive)
         assertEquals("fund_127110", tables.assets.getValue(1L).symbol)
-        assertEquals("网络失败不能记成「已判定」", 1, guard.attempts(1L))
+        assertEquals("网络失败不能记成「已判定」", 1, guard.inconclusiveAttempts(1L))
         assertFalse(guard.isSettled(1L))
+        assertEquals("第一次退避 2 小时", AMBIGUOUS_PROBE_BACKOFF_FIRST_MS, guard.nextAttemptAt(1L))
+        assertEquals("网络失败不动名称证据的额度", 0, guard.nameEvidenceAttempts(1L))
 
-        // 下次启动仍然参与探测
-        val second = probe(tables, prober, guard).run()
-        assertEquals(1, second.candidates)
+        // 退避未到期：不再白打网络
+        val callsBefore = prober.calls.size
+        val whileBackingOff = probe(tables, prober, guard, nowMillis = { clock.get() }).run()
+        assertEquals(0, whileBackingOff.candidates)
+        assertEquals(callsBefore, prober.calls.size)
+
+        // 把时钟拨到 2 小时后：重新进入候选
+        clock.set(AMBIGUOUS_PROBE_BACKOFF_FIRST_MS)
+        val second = probe(tables, prober, guard, nowMillis = { clock.get() }).run()
+        assertEquals("退避到期必须重新探测", 1, second.candidates)
+        assertFalse("网络失败永不判死", guard.isSettled(1L))
     }
 
     @Test
-    fun 连续三次没有结论后停止探测_避免每轮启动白打网络() = runTest {
+    fun 网络失败三次后仍不放弃_退避梯度2小时6小时24小时封顶() = runTest {
+        // 复审第 3 条：三次可能全落在同一段断网 / 启动期无网窗口里，
+        // 「三次转 given_up」等于把一次网络抖动变成永久判死，而用户没有单资产重探入口。
         val tables = tables(asset(1L, "fund_127110", AssetType.FUND))
         val prober = FakeProber(answers = emptyMap(), fallback = SourceProbe.Unknown("timeout"))
         val guard = AmbiguousProbeGuardStore.inMemory()
+        val clock = AtomicLong(0L)
 
-        // 前两次只是累计次数，不算结论：下次启动还要重试
-        repeat(MAX_AMBIGUOUS_PROBE_ATTEMPTS - 1) { probe(tables, prober, guard).run() }
-        assertEquals(MAX_AMBIGUOUS_PROBE_ATTEMPTS - 1, guard.attempts(1L))
+        // 第 1 次：2 小时
+        probe(tables, prober, guard, nowMillis = { clock.get() }).run()
+        assertEquals(1, guard.inconclusiveAttempts(1L))
+        assertEquals(AMBIGUOUS_PROBE_BACKOFF_FIRST_MS, guard.nextAttemptAt(1L))
+
+        // 第 2 次：6 小时
+        clock.set(AMBIGUOUS_PROBE_BACKOFF_FIRST_MS)
+        probe(tables, prober, guard, nowMillis = { clock.get() }).run()
+        assertEquals(2, guard.inconclusiveAttempts(1L))
+        assertEquals(
+            AMBIGUOUS_PROBE_BACKOFF_FIRST_MS + AMBIGUOUS_PROBE_BACKOFF_SECOND_MS,
+            guard.nextAttemptAt(1L)
+        )
+
+        // 第 3 次：**不是 given_up**，而是 24 小时
+        clock.set(AMBIGUOUS_PROBE_BACKOFF_FIRST_MS + AMBIGUOUS_PROBE_BACKOFF_SECOND_MS)
+        val third = probe(tables, prober, guard, nowMillis = { clock.get() }).run()
+        assertEquals("第三次仍要真的探测", 1, third.candidates)
+        assertEquals(3, guard.inconclusiveAttempts(1L))
+        assertFalse("网络失败三次绝不 given_up", guard.isSettled(1L))
+        assertEquals(
+            AMBIGUOUS_PROBE_BACKOFF_FIRST_MS + AMBIGUOUS_PROBE_BACKOFF_SECOND_MS +
+                AMBIGUOUS_PROBE_BACKOFF_MAX_MS,
+            guard.nextAttemptAt(1L)
+        )
+
+        // 第 4 次：仍是 24 小时（有上限，不会涨到「等于永久」）
+        clock.set(
+            AMBIGUOUS_PROBE_BACKOFF_FIRST_MS + AMBIGUOUS_PROBE_BACKOFF_SECOND_MS +
+                AMBIGUOUS_PROBE_BACKOFF_MAX_MS
+        )
+        probe(tables, prober, guard, nowMillis = { clock.get() }).run()
+        assertEquals(4, guard.inconclusiveAttempts(1L))
         assertFalse(guard.isSettled(1L))
-
-        // 第三次达到上限：记结论
-        probe(tables, prober, guard).run()
-        assertTrue("达到上限后记结论", guard.isSettled(1L))
-
-        val callsBefore = prober.calls.size
-        val after = probe(tables, prober, guard).run()
-        assertEquals(0, after.candidates)
-        assertEquals("已放弃的资产不该再探测", callsBefore, prober.calls.size)
+        assertEquals(
+            AMBIGUOUS_PROBE_BACKOFF_FIRST_MS + AMBIGUOUS_PROBE_BACKOFF_SECOND_MS +
+                2 * AMBIGUOUS_PROBE_BACKOFF_MAX_MS,
+            guard.nextAttemptAt(1L)
+        )
+        assertEquals("asset 一次都没被改", "fund_127110", tables.assets.getValue(1L).symbol)
     }
 
     @Test
@@ -538,6 +613,123 @@ class AmbiguousSymbolProbeRunTest {
         assertTrue(tables.cascadeCalls.isEmpty())
     }
 
+    // ---- 复审第 1 条：判定与落库之间的并发窗口 --------------------------------
+
+    @Test
+    fun 判定后资产被改过时放弃落库_不覆盖用户编辑也不整表迁移历史() = runTest {
+        // 判定读的是轮次开始时的快照；用户完全可能在网络返回之后、写库之前到编辑页改掉这条资产。
+        // 早先的写法按 id 无条件 UPDATE，会把用户的编辑按旧快照写回去，紧接着三张表按旧 symbol
+        // 整表迁移 —— 用户编辑静默丢失、历史记录整体错位。
+        val tables = tables(asset(1L, "fund_127110", AssetType.FUND, "广核转债"))
+        tables.dividendDates["fund_127110"] = mutableListOf("2026-01-05")
+        tables.transactions["fund_127110"] = mutableListOf("t1")
+        val prober = FakeProber(
+            mapOf(
+                "sz127110" to SourceProbe.Hit("有行情"),
+                "127110" to SourceProbe.Miss("查无")
+            )
+        )
+        val guard = AmbiguousProbeGuardStore.inMemory()
+        var edited = false
+        val summary = probe(
+            tables = tables,
+            prober = prober,
+            guard = guard,
+            onDividendDates = {
+                // 判定阶段（checkSymbolRename 读分红日期）插入用户编辑：资产被改成别的 symbol
+                if (!edited) {
+                    edited = true
+                    tables.assets[1L] = tables.assets.getValue(1L).copy(symbol = "sh127110")
+                }
+            }
+        ).run()
+
+        assertEquals("DB 没被改成功，不该算改动", 0, summary.rewritten)
+        assertEquals(1, summary.abandoned)
+        // 用户的编辑必须原样保留（不是探测想写的 sz127110）
+        assertEquals("sh127110", tables.assets.getValue(1L).symbol)
+        assertEquals(AssetType.FUND, tables.assets.getValue(1L).type)
+        // 关键：条件更新命中 0 行后，三张表级联一行都不许发
+        assertTrue("资产已被改过时不许发生任何级联写", tables.cascadeCalls.isEmpty())
+        assertTrue("必须真的试过条件更新（靠它拿到 0 行）", tables.assetUpdateAttempts > 0)
+        assertTrue("旧 symbol 下的历史原地不动", tables.dividendDates.containsKey("fund_127110"))
+        assertTrue(tables.transactions.containsKey("fund_127110"))
+        // 记结论避免每次启动重试同一条已被用户改过的记录
+        assertEquals(AmbiguousSymbolProbe.REASON_ASSET_CHANGED, guard.settledReason(1L))
+    }
+
+    @Test
+    fun 判定后目标符号被新增时放弃落库_库里不会出现两行同符号() = runTest {
+        // 判定用的快照里没有目标符号，但用户在判定之后新增了一条同 symbol 的资产；
+        // assets.symbol 不是唯一索引，DB 不会拦 —— 只能靠事务内复查 count 挡下来。
+        val tables = tables(asset(1L, "fund_127110", AssetType.STOCK, "广核转债"))
+        tables.dividendDates["fund_127110"] = mutableListOf("2026-01-05")
+        val prober = FakeProber(
+            mapOf(
+                "sz127110" to SourceProbe.Hit("有行情"),
+                "127110" to SourceProbe.Miss("查无")
+            )
+        )
+        val guard = AmbiguousProbeGuardStore.inMemory()
+        var inserted = false
+        val summary = probe(
+            tables = tables,
+            prober = prober,
+            guard = guard,
+            onDividendDates = {
+                if (!inserted) {
+                    inserted = true
+                    tables.assets[9L] = asset(9L, "sz127110", AssetType.STOCK, "用户刚新增")
+                }
+            }
+        ).run()
+
+        assertEquals(0, summary.rewritten)
+        assertEquals(1, summary.abandoned)
+        // 库里仍然只有一条 sz127110（用户新增的那条），探测没有写出第二条
+        assertEquals("不能出现两行同符号", 1, tables.assets.values.count { it.symbol == "sz127110" })
+        assertEquals("旧资产原地不动", "fund_127110", tables.assets.getValue(1L).symbol)
+        assertTrue("目标被占时不许发生任何级联写", tables.cascadeCalls.isEmpty())
+        assertEquals(AmbiguousSymbolProbe.REASON_COLLISION, guard.settledReason(1L))
+    }
+
+    // ---- 复审第 2 条：同 symbol 多账户不能整表迁移 ----------------------------
+
+    @Test
+    fun 同一符号被两个账户持有时放弃改名_另一账户的分红流水原地不动() = runTest {
+        // 两个账户各持有一条 fund_127110 是合法状态（资产按 symbol + account 查重）。
+        // dividend / transactions 没有 account 列，按 oldSymbol 整表迁移会把另一账户的记录
+        // 一起搬到 sz127110 上 —— 宁可这次修不掉，也不搬错数据。
+        val tables = tables(
+            asset(1L, "fund_127110", AssetType.STOCK, "广核转债").copy(account = "A 账户"),
+            asset(2L, "fund_127110", AssetType.STOCK, "广核转债").copy(account = "B 账户")
+        )
+        tables.dividendDates["fund_127110"] = mutableListOf("2026-01-05")
+        tables.transactions["fund_127110"] = mutableListOf("t1")
+        val prober = FakeProber(
+            mapOf(
+                "sz127110" to SourceProbe.Hit("有行情"),
+                "127110" to SourceProbe.Miss("查无")
+            )
+        )
+        val guard = AmbiguousProbeGuardStore.inMemory()
+        val summary = probe(tables, prober, guard).run()
+
+        assertEquals("两条候选都应放弃", 0, summary.rewritten)
+        assertEquals(2, summary.abandoned)
+        // 资产一个都不许改
+        assertEquals("fund_127110", tables.assets.getValue(1L).symbol)
+        assertEquals("fund_127110", tables.assets.getValue(2L).symbol)
+        // 三个 rename 零调用（连资产行条件更新都不该发生：判定阶段就放弃了）
+        assertTrue("共用符号时必须零写操作", tables.cascadeCalls.isEmpty())
+        assertEquals("判定阶段放弃，不该走到写库", 0, tables.assetUpdateAttempts)
+        // 历史记录原地不动：没有被搬到 sz127110
+        assertEquals(listOf("2026-01-05"), tables.dividendDates["fund_127110"])
+        assertNull("绝不能出现在新符号下", tables.dividendDates["sz127110"])
+        assertEquals(listOf("t1"), tables.transactions["fund_127110"])
+        assertNull(tables.transactions["sz127110"])
+    }
+
     // ---- 汇总日志 ----------------------------------------------------------
 
     @Test
@@ -570,6 +762,88 @@ class AmbiguousSymbolProbeRunTest {
         val rejectedLine = rejected.toLogLine()
         assertTrue(rejectedLine.contains("名称无转债证据 1"))
         assertTrue(rejectedLine.contains("跳过 1 条"))
+    }
+
+    // ---- 守卫落盘 / 恢复备份清理 -------------------------------------------
+
+    /** 内存版 SharedPreferences：只实现守卫用到的 getString / edit 语义。 */
+    private class FakePrefs : SharedPreferences {
+        val values = mutableMapOf<String, String>()
+
+        override fun getString(key: String?, defValue: String?): String? = values[key] ?: defValue
+        override fun edit(): SharedPreferences.Editor = FakeEditor(values)
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            defValues
+
+        override fun getInt(key: String?, defValue: Int): Int = defValue
+        override fun getLong(key: String?, defValue: Long): Long = defValue
+        override fun getFloat(key: String?, defValue: Float): Float = defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = defValue
+        override fun contains(key: String?): Boolean = values.containsKey(key)
+        override fun getAll(): MutableMap<String, Any?> = HashMap<String, Any?>(values)
+        override fun registerOnSharedPreferenceChangeListener(
+            l: SharedPreferences.OnSharedPreferenceChangeListener?
+        ) = Unit
+
+        override fun unregisterOnSharedPreferenceChangeListener(
+            l: SharedPreferences.OnSharedPreferenceChangeListener?
+        ) = Unit
+    }
+
+    private class FakeEditor(private val values: MutableMap<String, String>) : SharedPreferences.Editor {
+        override fun putString(key: String, value: String?): SharedPreferences.Editor {
+            if (value == null) values.remove(key) else values[key] = value
+            return this
+        }
+
+        override fun putStringSet(key: String, value: MutableSet<String>?): SharedPreferences.Editor = this
+        override fun putInt(key: String, value: Int): SharedPreferences.Editor = this
+        override fun putLong(key: String, value: Long): SharedPreferences.Editor = this
+        override fun putFloat(key: String, value: Float): SharedPreferences.Editor = this
+        override fun putBoolean(key: String, value: Boolean): SharedPreferences.Editor = this
+        override fun remove(key: String): SharedPreferences.Editor {
+            values.remove(key)
+            return this
+        }
+
+        override fun clear(): SharedPreferences.Editor {
+            values.clear()
+            return this
+        }
+
+        override fun commit(): Boolean = true
+        override fun apply() = Unit
+    }
+
+    @Test
+    fun 恢复备份按前缀清守卫_退避键与名称证据键也一起清干净() {
+        // resetRepairGuards() 按 AmbiguousProbeGuardStore.KEY_PREFIX 扫前缀清键
+        // （键带资产 id，列不进 RepairGuardKeys.all）。新增的退避 / 计数子键若不落在
+        // 这个前缀下，恢复备份后会残留：新库里的资产 id 恰好命中旧键，就被当成
+        // 「还在退避」或「已用完额度」而漏探。
+        val prefs = FakePrefs()
+        val guard = AmbiguousProbeGuardStore(prefs)
+
+        guard.markSettled(2L, AmbiguousSymbolProbe.REASON_BOTH_HIT)
+        guard.recordNameEvidenceAttempt(1L)
+        guard.recordInconclusiveAttempt(1L)
+        guard.deferUntil(1L, 7_200_000L)
+
+        // 四类键（结论 / 名称证据 / 网络计数 / 退避时刻）都写出来了
+        assertEquals(4, prefs.values.size)
+        assertTrue(
+            "所有守卫键都必须以 KEY_PREFIX 开头，恢复备份才清得掉：${prefs.values.keys}",
+            prefs.values.keys.all { it.startsWith(AmbiguousProbeGuardStore.KEY_PREFIX) }
+        )
+
+        // 复刻 AssetRepository.resetRepairGuards 的前缀清理
+        val editor = prefs.edit()
+        prefs.all.keys
+            .filter { it.startsWith(AmbiguousProbeGuardStore.KEY_PREFIX) }
+            .forEach { editor.remove(it) }
+        editor.apply()
+
+        assertTrue("恢复备份后守卫必须清空，否则新资产会被旧键挡住：${prefs.values}", prefs.values.isEmpty())
     }
 
     // 启动接线（「探测必须等一次性修复跑完」）的守护**不在这里**。

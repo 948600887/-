@@ -265,64 +265,127 @@ private val PROBE_ASSET_TYPES = listOf(AssetType.STOCK, AssetType.FUND)
  *
  * 老的一次性修复是「整轮跑完置一个布尔」。探测不一样：网络失败时不该置位（下次要能重试），
  * 而已经**判定完成**的候选（改成功 / 双命中 / 双查无）不该每轮启动都再打三次网络。
- * 所以键按资产 id 分开，值只有两种：
- * - `decided:<原因>`：已有结论，永不再探测（原因是给诊断用的，`rewrite` / `both_hit` /
- *   `neither_hit` / `collision` / `given_up`）；
- * - `attempt:<n>`：「这一轮没拿到可用结论」的额度，两类共用 —— 网络没查出来
- *   （`Inconclusive`），以及股票源唯一命中但名称无「转债」证据（`StockHitWithoutNameEvidence`）。
- *   达到 [MAX_AMBIGUOUS_PROBE_ATTEMPTS] 次后转成 `decided:given_up`，避免某个常年联不上网
- *   的资产每轮启动都白打 3 次请求。
+ * 所以键按资产 id 分开。
  *
- * 名称证据为什么不直接 settle：它靠的是**用户可改的名称**，是全部判据里最不可靠的一条；
- * 一旦永久定格，用户之后把名字改成含「转债」就再也验不出来。反过来证据最可靠的
- * 「双命中 / 双查无」都已经 settle。把最不确定的一条做得最不可逆是反的，所以给它额度。
+ * ## 四类键（全部以 [KEY_PREFIX] 开头，恢复备份时按前缀整批清）
+ *
+ * - `decided:<原因>`：已有结论，永不再探测（`rewrite` / `unchanged` / `both_hit` /
+ *   `neither_hit` / `collision` / `asset_changed` / `given_up`）；
+ * - `attempt_<n>`：**名称证据否决**（`StockHitWithoutNameEvidence`）累计次数。
+ *   达到 [MAX_AMBIGUOUS_PROBE_ATTEMPTS] 次后转 `decided:given_up`；
+ * - `unknown_<n>`：**网络/超时/仅旧缓存**（`Inconclusive`）累计次数。只用于诊断与选退避档位，
+ *   **永不转 `given_up`**；
+ * - `next_<epoch millis>`：`Inconclusive` 的下一次允许探测时刻（时间退避）。
+ *
+ * ## 两类「没拿到结论」为什么额度不同
+ *
+ * - 名称证据（股票源唯一命中但名称无「转债」）靠的是**用户可改的名称**，是全部判据里
+ *   最不可靠的一条：给 3 次额度后定格，避免每轮启动白打三次请求。
+ * - 网络/超时**不是数据问题，是环境问题**：三次可能全落在同一段断网或启动期无网窗口里。
+ *   早先版本两者共用 3 次额度，第 3 次直接 `decided:given_up` —— 资产被**永久判死**，
+ *   而用户没有单资产的「重新探测」入口，只能靠恢复备份触发 `resetRepairGuards`。
+ *   现在网络类只做**时间退避**（见 [ambiguousProbeBackoffMillis]）：2 小时 → 6 小时 →
+ *   之后固定 24 小时，永不放弃，也不会每轮启动都重试。
+ *
+ * ## 为什么名称证据不直接 settle
+ *
+ * 它靠用户可改的名称：一旦永久定格，用户之后把名字改成含「转债」就再也验不出来。
+ * 反过来证据最可靠的「双命中 / 双查无」都已 settle。把最不确定的一条做得最不可逆是反的，
+ * 所以给它额度而不是立即定格。
  *
  * 构造传 null 即纯内存实现（单测用），生产走 [create]。
  */
 internal class AmbiguousProbeGuardStore internal constructor(
     private val prefs: SharedPreferences?
 ) {
-    private val memory = mutableMapOf<Long, String>()
+    /** 纯内存实现的存储（键是完整 guard key，值是字符串；长整型也按字符串存）。 */
+    private val memory = mutableMapOf<String, String>()
 
     /** 该候选是否已有结论（有结论就不再探测）。 */
     @Synchronized
-    fun isSettled(assetId: Long): Boolean = read(assetId)?.startsWith(SETTLED_PREFIX) == true
+    fun isSettled(assetId: Long): Boolean = settledReason(assetId) != null
+
+    /** 已有结论的原因（`rewrite` / `both_hit` / `asset_changed` …）；没有结论返回 null。 */
+    @Synchronized
+    fun settledReason(assetId: Long): String? {
+        val raw = read(keyOf(assetId)) ?: return null
+        if (!raw.startsWith(SETTLED_PREFIX)) return null
+        return raw.removePrefix(SETTLED_PREFIX)
+    }
+
+    /** 记一条结论：此后不再探测该资产，并把额度 / 退避痕迹一起清掉。 */
+    @Synchronized
+    fun markSettled(assetId: Long, reason: String) {
+        write(keyOf(assetId), SETTLED_PREFIX + reason)
+        // 结论已定：额度与退避时刻不再有意义，留着只会让诊断时误读「还剩几次」
+        write(attemptKeyOf(assetId), null)
+        write(unknownKeyOf(assetId), null)
+        write(nextAttemptKeyOf(assetId), null)
+    }
 
     /**
-     * 该候选「没查出来」累计了多少次。
+     * 名称证据否决累计了多少次。
      *
      * 已有结论（`decided:`）时返回 0：结论定了就不再重试，历史尝试次数没有意义，
      * 也不该被当成「还剩几次机会」再算一遍。
      */
     @Synchronized
-    fun attempts(assetId: Long): Int {
-        val raw = read(assetId) ?: return 0
-        if (!raw.startsWith(ATTEMPT_PREFIX)) return 0
-        return raw.removePrefix(ATTEMPT_PREFIX).toIntOrNull() ?: 0
-    }
+    fun nameEvidenceAttempts(assetId: Long): Int =
+        if (isSettled(assetId)) 0 else intValue(attemptKeyOf(assetId))
 
-    /** 记一条结论：此后不再探测该资产。 */
+    /** 累加一次名称证据否决，返回累加后的次数。 */
     @Synchronized
-    fun markSettled(assetId: Long, reason: String) {
-        write(assetId, SETTLED_PREFIX + reason)
-    }
-
-    /** 累加一次「没查出来」，返回累加后的次数。 */
-    @Synchronized
-    fun recordAttempt(assetId: Long): Int {
-        val next = attempts(assetId) + 1
-        write(assetId, ATTEMPT_PREFIX + next)
+    fun recordNameEvidenceAttempt(assetId: Long): Int {
+        val next = nameEvidenceAttempts(assetId) + 1
+        write(attemptKeyOf(assetId), next.toString())
         return next
     }
 
-    private fun read(assetId: Long): String? =
-        if (prefs == null) memory[assetId] else prefs.getString(keyOf(assetId), null)
+    /** 网络/超时/仅旧缓存「没查出来」累计了多少次（只作诊断与退避档位）。 */
+    @Synchronized
+    fun inconclusiveAttempts(assetId: Long): Int =
+        if (isSettled(assetId)) 0 else intValue(unknownKeyOf(assetId))
 
-    private fun write(assetId: Long, value: String) {
+    /** 累加一次「没查出来」，返回累加后的次数。 */
+    @Synchronized
+    fun recordInconclusiveAttempt(assetId: Long): Int {
+        val next = inconclusiveAttempts(assetId) + 1
+        write(unknownKeyOf(assetId), next.toString())
+        return next
+    }
+
+    /** 该候选下一次允许探测的时刻（epoch millis）；0 表示没有退避、随时可探。 */
+    @Synchronized
+    fun nextAttemptAt(assetId: Long): Long = read(nextAttemptKeyOf(assetId))?.toLongOrNull() ?: 0L
+
+    /** 记下退避：`now < atMillis` 之前不再让该候选进入探测。 */
+    @Synchronized
+    fun deferUntil(assetId: Long, atMillis: Long) {
+        write(nextAttemptKeyOf(assetId), atMillis.toString())
+    }
+
+    /**
+     * 该候选本轮是否该进入探测：没有结论，且退避时刻已到。
+     *
+     * 候选挑选与探测前的唯一入口 —— 用「已结算 or 未到点」一句判完，
+     * 避免调用方各自拼条件时漏掉退避。
+     */
+    @Synchronized
+    fun isReadyForProbe(assetId: Long, nowMillis: Long): Boolean =
+        !isSettled(assetId) && nowMillis >= nextAttemptAt(assetId)
+
+    private fun intValue(key: String): Int = read(key)?.toIntOrNull() ?: 0
+
+    private fun read(key: String): String? =
+        if (prefs == null) memory[key] else prefs.getString(key, null)
+
+    private fun write(key: String, value: String?) {
         if (prefs == null) {
-            memory[assetId] = value
+            if (value == null) memory.remove(key) else memory[key] = value
         } else {
-            prefs.edit().putString(keyOf(assetId), value).apply()
+            val editor = prefs.edit()
+            if (value == null) editor.remove(key) else editor.putString(key, value)
+            editor.apply()
         }
     }
 
@@ -331,9 +394,17 @@ internal class AmbiguousProbeGuardStore internal constructor(
         const val KEY_PREFIX = "ambiguous_symbol_probe_"
 
         private const val SETTLED_PREFIX = "decided:"
-        private const val ATTEMPT_PREFIX = "attempt:"
+
+        /** 各子键的分隔符：拼出来仍以 [KEY_PREFIX] 开头，恢复备份按前缀能一次清干净。 */
+        private const val SUB_KEY_PREFIX = "sub_"
 
         private fun keyOf(assetId: Long): String = KEY_PREFIX + assetId
+
+        private fun attemptKeyOf(assetId: Long): String = KEY_PREFIX + SUB_KEY_PREFIX + "attempt_" + assetId
+
+        private fun unknownKeyOf(assetId: Long): String = KEY_PREFIX + SUB_KEY_PREFIX + "unknown_" + assetId
+
+        private fun nextAttemptKeyOf(assetId: Long): String = KEY_PREFIX + SUB_KEY_PREFIX + "next_" + assetId
 
         /** 生产实现：与其它一次性修复共用 `stock_diary_repair` 偏好文件，恢复备份时一并清。 */
         fun create(context: Context): AmbiguousProbeGuardStore = AmbiguousProbeGuardStore(
@@ -345,8 +416,37 @@ internal class AmbiguousProbeGuardStore internal constructor(
     }
 }
 
-/** 同一资产「这一轮没拿到可用结论」最多几次（网络未定 + 名称证据否决共用），超过就放弃。 */
+/**
+ * 名称证据否决（`StockHitWithoutNameEvidence`）的额度：用满即转 `decided:given_up`。
+ *
+ * **只用于名称证据**。网络/超时类 `Inconclusive` 不再消耗这个额度，改走
+ * [ambiguousProbeBackoffMillis] 的时间退避（理由见 [AmbiguousProbeGuardStore] 的 KDoc）。
+ */
 internal const val MAX_AMBIGUOUS_PROBE_ATTEMPTS = 3
+
+/** 网络类 `Inconclusive` 第一次失败后的退避：2 小时。 */
+internal const val AMBIGUOUS_PROBE_BACKOFF_FIRST_MS = 2 * 60 * 60 * 1000L
+
+/** 网络类 `Inconclusive` 第二次失败后的退避：6 小时。 */
+internal const val AMBIGUOUS_PROBE_BACKOFF_SECOND_MS = 6 * 60 * 60 * 1000L
+
+/** 网络类 `Inconclusive` 第三次及以后的退避：固定 24 小时（有上限，不能无限增长到永久）。 */
+internal const val AMBIGUOUS_PROBE_BACKOFF_MAX_MS = 24 * 60 * 60 * 1000L
+
+/**
+ * 第 [attempt] 次「网络没查出来」之后要等多久再探（纯函数，便于单测逐档断言）。
+ *
+ * 梯度：2 小时 → 6 小时 → 之后固定 24 小时。
+ *
+ * 为什么不是「一直重试」：某个常年联不上网的资产会在每次启动都白打三次请求。
+ * 为什么不是「三次后放弃」：三次可能全落在同一段断网 / 启动期无网窗口里，
+ * 而用户没有单资产的「重新探测」入口 —— 永久判死一个本来能修的资产，比多打几次请求严重。
+ */
+internal fun ambiguousProbeBackoffMillis(attempt: Int): Long = when {
+    attempt <= 1 -> AMBIGUOUS_PROBE_BACKOFF_FIRST_MS
+    attempt == 2 -> AMBIGUOUS_PROBE_BACKOFF_SECOND_MS
+    else -> AMBIGUOUS_PROBE_BACKOFF_MAX_MS
+}
 
 /** 单个候选的总超时：三个源查询共享这一份预算。 */
 internal const val AMBIGUOUS_PROBE_PER_CANDIDATE_TIMEOUT_MS = 3_000L
@@ -363,9 +463,10 @@ internal const val AMBIGUOUS_PROBE_ROUND_BUDGET_MS = 10_000L
  * @param bothHit 股票源与基金源双命中、未改动的条数
  * @param neitherHit 两个源都查无、未改动的条数
  * @param noNameEvidence 股票源唯一命中但名称无「转债」证据、本轮被否决未改动的条数
- *   （`fund_` + 债号段的真基金走这条路，见 [decideAmbiguousProbe]；**不 settle**，
- *   只消耗与「网络未定」同一份额度，见 [AmbiguousProbeGuardStore]）
- * @param inconclusive 「没查出来」导致本轮无结论的条数（下次启动重试）
+ *   （`fund_` + 债号段的真基金走这条路，见 [decideAmbiguousProbe]；**不 settle 立即**，
+ *   用满 [MAX_AMBIGUOUS_PROBE_ATTEMPTS] 次额度才放弃，见 [AmbiguousProbeGuardStore]）
+ * @param inconclusive 「没查出来」（网络/超时/仅旧缓存）导致本轮无结论的条数。
+ *   **永不放弃**：只记 `nextAttemptAt`，按 [ambiguousProbeBackoffMillis] 的时间退避后再试
  * @param abandoned 落库未生效的条数（目标符号被占 / 分红撞唯一索引 / 事务失败回滚）
  * @param truncated 因整轮预算用尽而留到下次的候选数
  * @param elapsedMillis 整轮耗时
@@ -422,12 +523,20 @@ private enum class RewriteOutcome { APPLIED, ALREADY_CORRECT, ABANDONED }
  * `MAX_CONCURRENT_SYNC` 闸门），单候选内的 3 个源查询并发发出（串行三次网络在 3s 预算里
  * 几乎必然全部超时，等于永远修不掉）。被预算截断的候选不记守卫键，下次启动继续。
  *
+ * ## 放弃策略（三条边界，取舍都是「宁可修不掉，也不搬错数据」）
+ *
+ * - 有结论的判定（双命中 / 双查无 / 改写成功 / 判定不通过）→ `decided:` 永不再探；
+ * - 名称证据否决 → [MAX_AMBIGUOUS_PROBE_ATTEMPTS] 次额度，用满才 `decided:given_up`；
+ * - 网络/超时/仅旧缓存 → **不放弃**，只记 `nextAttemptAt`，按 [ambiguousProbeBackoffMillis]
+ *   退避（2h → 6h → 24h 封顶）。早先版本这种情形也在第 3 次 `given_up`，等于把一次
+ *   断网窗口变成永久判死，且用户没有单资产重探入口。
+ *
  * @param store 读取端口（资产与分红除息日）
  * @param renamer 三表一致改写端口
  * @param prober 单源探测端口（生产实现 [UnifiedPriceProber]）
- * @param guard 逐候选守卫
+ * @param guard 逐候选守卫（结论 / 名称证据额度 / 网络退避）
  * @param failedAssetIds 最近一次同步失败的资产 id，仅用于排探测优先级
- * @param nowMillis 时钟（单测注入假时钟以验证预算截断）
+ * @param nowMillis 时钟（单测注入假时钟以验证预算截断与退避到期）
  */
 internal class AmbiguousSymbolProbe(
     private val store: AmbiguousSymbolStore,
@@ -462,11 +571,12 @@ internal class AmbiguousSymbolProbe(
         // 已加载的快照在本轮内就地更新：同一轮里两条候选可能改到同一个目标符号，
         // 不更新快照就会让后一条撞上前面刚改写出来的 symbol 而不自知。
         val working = assets.toMutableList()
-        // 已有结论的资产在**截断之前**排除。反过来先截断再过滤会饥饿：
+        // 已有结论的资产、以及还没到退避时刻的资产，在**截断之前**排除。反过来先截断再过滤会饥饿：
         // 库里 id 小的 10 条脏数据一旦判完，就会永久占满 10 个名额，
         // id 更大的候选每轮都被过滤掉、一次请求也发不出去。
+        val now = startedAt
         val excluded = assets
-            .filter { guard.isSettled(it.id) || guard.attempts(it.id) >= MAX_AMBIGUOUS_PROBE_ATTEMPTS }
+            .filter { !guard.isReadyForProbe(it.id, now) }
             .mapTo(mutableSetOf()) { it.id }
         val candidates = computeAmbiguousSymbolCandidates(
             assets = assets,
@@ -539,13 +649,13 @@ internal class AmbiguousSymbolProbe(
                 is AmbiguousProbeDecision.StockHitWithoutNameEvidence -> {
                     // 股票源说「有」，但 fund_ + 债号段的候选名称里没有「转债」证据：
                     // 很可能是真基金一时查不到净值。真基金被改成转债的代价远大于修不好，
-                    // 所以**这一轮**不改，走「未取得结论」的额度（3 次），不写 decided。
+                    // 所以**这一轮**不改，走「名称证据额度」（3 次），不写 decided 立即放弃。
                     //
-                    // 为什么不 settle：这条路的证据恰恰是**最不可靠**的那一类（靠用户可改的名称），
+                    // 为什么不立即 settle：这条路的证据恰恰是**最不可靠**的那一类（靠用户可改的名称），
                     // 一旦永久定格，用户之后把名字改成含「转债」也永远验不出来；
                     // 而证据最可靠的「双命中/双查无」都已经 settle，把最不确定的一条做得最不可逆是反的。
                     noNameEvidence++
-                    val attempts = guard.recordAttempt(candidate.assetId)
+                    val attempts = guard.recordNameEvidenceAttempt(candidate.assetId)
                     if (attempts >= MAX_AMBIGUOUS_PROBE_ATTEMPTS) {
                         AppLogger.w(
                             "歧义符号探测：股票源唯一命中但名称无转债证据，不改；连续 $attempts 次仍无结论，停止探测" +
@@ -570,25 +680,24 @@ internal class AmbiguousSymbolProbe(
 
                 is AmbiguousProbeDecision.Inconclusive -> {
                     inconclusive++
-                    // 网络/超时：不记结论，下次启动还能重试；但也不能无限重试
-                    val attempts = guard.recordAttempt(candidate.assetId)
-                    if (attempts >= MAX_AMBIGUOUS_PROBE_ATTEMPTS) {
-                        AppLogger.w(
-                            "歧义符号探测：连续 $attempts 次未取得结论，停止探测" +
-                                " assetId=${candidate.assetId} symbol=${candidate.oldSymbol}" +
-                                " ${decision.evidence}",
-                            TAG
-                        )
-                        guard.markSettled(candidate.assetId, REASON_GIVEN_UP)
-                    } else {
-                        // 逐候选一行 INFO：一轮最多 10 行，谈不上打爆日志
-                        AppLogger.i(
-                            "歧义符号探测：第 $attempts/$MAX_AMBIGUOUS_PROBE_ATTEMPTS 次未取得结论，下次启动重试" +
-                                " assetId=${candidate.assetId} symbol=${candidate.oldSymbol}" +
-                                " ${decision.evidence}",
-                            TAG
-                        )
-                    }
+                    // 网络/超时/仅旧缓存：**永不放弃**，只按时间退避。
+                    //
+                    // 早先版本与名称证据共用 3 次额度、第 3 次直接 markSettled(given_up)，
+                    // 后果是「三次网络抖动就把这条资产永久判死」，而用户没有单资产重探入口。
+                    // 网络失败是环境问题不是数据问题，所以这里不写 decided，只写 nextAttemptAt：
+                    // 2 小时 → 6 小时 → 之后固定 24 小时（见 ambiguousProbeBackoffMillis）。
+                    val attempts = guard.recordInconclusiveAttempt(candidate.assetId)
+                    val backoff = ambiguousProbeBackoffMillis(attempts)
+                    val nextAt = nowMillis() + backoff
+                    guard.deferUntil(candidate.assetId, nextAt)
+                    // 逐候选一行 INFO：一轮最多 10 行，谈不上打爆日志
+                    AppLogger.i(
+                        "歧义符号探测：第 $attempts 次未取得结论（网络/超时/仅旧缓存），" +
+                            "退避 ${backoff / 60_000} 分钟后重试（nextAttemptAt=$nextAt）" +
+                            " assetId=${candidate.assetId} symbol=${candidate.oldSymbol}" +
+                            " ${decision.evidence}",
+                        TAG
+                    )
                 }
             }
         }
@@ -682,12 +791,18 @@ internal class AmbiguousSymbolProbe(
             newDividendDates = newDates
         )
         if (verdict != RenameVerdict.Allowed) {
-            // 放弃而不是冒险：合并资产要用户确认，删分红记录更不可以。
-            // 记结论避免每次启动重复尝试（grep「歧义符号探测：落库放弃」）。
+            // 放弃而不是冒险：合并资产要用户确认，删分红记录更不可以，
+            // 而按「被多条资产共用的 symbol」整表迁移会把别的账户的历史一起搬走。
+            // 记结论避免每次启动重复尝试（grep「歧义符号探测：落库放弃」/「放弃改名」）。
+            val head = if (verdict is RenameVerdict.SymbolShared) {
+                "歧义符号探测：放弃改名（${describe(verdict)}）"
+            } else {
+                "歧义符号探测：落库放弃（判定唯一命中但无法安全迁移；${describe(verdict)}）"
+            }
             AppLogger.w(
-                "歧义符号探测：落库放弃（判定唯一命中但无法安全迁移）" +
+                "$head" +
                     " assetId=${candidate.assetId} symbol=${candidate.oldSymbol}" +
-                    " 目标=${decision.newSymbol} 原因=${describe(verdict)} ${decision.evidence}",
+                    " 目标=${decision.newSymbol} ${decision.evidence}",
                 TAG
             )
             guard.markSettled(candidate.assetId, REASON_COLLISION)
@@ -695,27 +810,59 @@ internal class AmbiguousSymbolProbe(
         }
 
         return try {
-            renamer.renameSymbol(
-                assetId = candidate.assetId,
-                oldSymbol = candidate.oldSymbol,
-                newSymbol = decision.newSymbol,
-                newType = decision.newType
-            )
-            // 快照就地更新：本轮的后续候选要靠它判撞键
-            val index = working.indexOfFirst { it.id == candidate.assetId }
-            if (index >= 0) {
-                working[index] = working[index].copy(
-                    symbol = decision.newSymbol,
-                    type = decision.newType
+            when (
+                renamer.renameSymbol(
+                    assetId = candidate.assetId,
+                    oldSymbol = candidate.oldSymbol,
+                    newSymbol = decision.newSymbol,
+                    newType = decision.newType
                 )
+            ) {
+                RenameApplyResult.APPLIED -> {
+                    // 快照就地更新：本轮的后续候选要靠它判撞键
+                    val index = working.indexOfFirst { it.id == candidate.assetId }
+                    if (index >= 0) {
+                        working[index] = working[index].copy(
+                            symbol = decision.newSymbol,
+                            type = decision.newType
+                        )
+                    }
+                    guard.markSettled(candidate.assetId, REASON_REWRITE)
+                    AppLogger.i(
+                        "歧义符号探测：${candidate.oldSymbol}(${kindLabel(candidate.kind)}) → " +
+                            "${decision.newSymbol}(${decision.newType}) ${decision.evidence}",
+                        TAG
+                    )
+                    RewriteOutcome.APPLIED
+                }
+
+                RenameApplyResult.ASSET_CHANGED -> {
+                    // 事务内的条件更新命中 0 行：这条资产在判定之后被改过（用户编辑 / 同步写回）。
+                    // 一行都没覆盖、三张表一行都没迁，保持用户编辑后的样子。
+                    // 记结论避免每次启动重复探测同一条已被用户改过的记录。
+                    AppLogger.w(
+                        "歧义符号探测：落库放弃（资产已被修改）" +
+                            " assetId=${candidate.assetId} 期望旧 symbol=${candidate.oldSymbol} 实际已变" +
+                            " 目标=${decision.newSymbol} ${decision.evidence}",
+                        TAG
+                    )
+                    guard.markSettled(candidate.assetId, REASON_ASSET_CHANGED)
+                    RewriteOutcome.ABANDONED
+                }
+
+                RenameApplyResult.TARGET_TAKEN -> {
+                    // 事务内复查发现目标符号已被另一条资产占用（轮次快照没看见的新增）。
+                    // 写进去就是两行同 symbol，快照聚合会把持仓算错，所以放弃。
+                    AppLogger.w(
+                        "歧义符号探测：落库放弃（目标符号已被占用，快照未看见）" +
+                            " assetId=${candidate.assetId} symbol=${candidate.oldSymbol}" +
+                            " 目标=${decision.newSymbol} ${decision.evidence}",
+                        TAG
+                    )
+                    guard.markSettled(candidate.assetId, REASON_COLLISION)
+                    RewriteOutcome.ABANDONED
+                }
             }
-            guard.markSettled(candidate.assetId, REASON_REWRITE)
-            AppLogger.i(
-                "歧义符号探测：${candidate.oldSymbol}(${kindLabel(candidate.kind)}) → " +
-                    "${decision.newSymbol}(${decision.newType}) ${decision.evidence}",
-                TAG
-            )
-            RewriteOutcome.APPLIED
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -735,6 +882,11 @@ internal class AmbiguousSymbolProbe(
     private fun describe(verdict: RenameVerdict): String = when (verdict) {
         is RenameVerdict.Allowed -> "允许"
         is RenameVerdict.SymbolTaken -> "目标符号已被资产 ${verdict.takenBy} 占用"
+        // 「宁可修不掉，也不搬错数据」：另一条资产也用着同一个源 symbol，而分红/流水
+        // 没有 account 列，按 oldSymbol 整表迁移无法区分归属
+        is RenameVerdict.SymbolShared ->
+            "该 symbol 被 ${verdict.sharedWith.size + 1} 条资产共用" +
+                "（另有 ${verdict.sharedWith}），分红/流水无 account 列无法区分归属"
         is RenameVerdict.DividendConflict -> "分红同日撞唯一索引 ${verdict.dates}"
     }
 
@@ -752,6 +904,11 @@ internal class AmbiguousSymbolProbe(
         const val REASON_BOTH_HIT = "both_hit"
         const val REASON_NEITHER_HIT = "neither_hit"
         const val REASON_COLLISION = "collision"
+
+        /** 事务内条件更新命中 0 行：资产在判定之后被用户/同步改过，放弃且不迁三表。 */
+        const val REASON_ASSET_CHANGED = "asset_changed"
+
+        /** 名称证据额度用尽（网络类 `Inconclusive` **不再**产生这个结论）。 */
         const val REASON_GIVEN_UP = "given_up"
     }
 }

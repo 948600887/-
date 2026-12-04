@@ -16,6 +16,8 @@
 - **2026-12-04** 依据：**用户在对话中明确授权**（原话「按你想的做」，针对「歧义符号双源探测」方案）。用户已授权，由**本机**实施 `data/repository/AmbiguousSymbol{Candidates,Probe,Rename}.kt`、`OtcSymbolRepair.kt`（共享常量）、`AssetRepository.kt`（新增探测入口）、`AssetDao.kt`（新增 `updateSymbolAndTypeById`）。
   **本应属 AI-B 链路**（AGENTS.md「单主清单」：符号归一 / 修复链）。当时无法联系 AI-B，且真机三个标的永久取价失败；已按流程补此记录，并在 `docs/AI-BOX/2026-12-04-01-to-AI-B.md` 请 AI-B 复审、保留回滚权。**这 18 笔均未进包**（出包基线仍 `42d048f`），回滚成本低。
   未动 AI-B 负责的既有修复段（`repairOtcSymbolForms` 等 4 处手写级联原样保留），留给 AI-B 决定是否收口。
+- **2026-12-04 23:15** 依据：**用户授权**（原话「做」，回应「AI-B 那 3 条要排在出包前还是下一轮」）。授权修 AI-B 复审的第 1/2/3 条数据安全问题，涉及 `data/repository/AmbiguousSymbol{Probe,Rename}.kt`、`database/AssetDao.kt`。复审原文见分支 `ai-b/review-2026-12-04` 的 `docs/reviews/2026-12-04-歧义符号双源探测-复审.md`（`2645a46`）。
+  **仍属 AI-B 链路**，用户明确指定由本机实施；改完请 AI-B 复验（在 `docs/AI-BOX/` 回执）。第 4、5 条（LD 改名补级联、3 个启动修复收口到新 Port）**未授权、未做**。
 
 ## 当前状态（2026-12-04 23:05）
 

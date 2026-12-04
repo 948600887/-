@@ -117,6 +117,75 @@ class ImageTextRecognizer private constructor(private val context: Context) {
             }
             return out
         }
+
+        /**
+         * 取最小的 2 的幂，使解码后的像素总量不超过 [MAX_DECODE_PIXELS]（inSampleSize 只认 2 的幂）。
+         *
+         * 语义是「总像素预算」，不是「最长边预算」——长截图的最长边天然很大，
+         * 按最长边卡会把整张压扁到认不出字（见 [MAX_DECODE_PIXELS] 的推导）。
+         *
+         * 搬进 companion 只为让 JVM 单测够得着（构造函数私有、又要 Context，
+         * 测试造不出实例）：函数体与可见性同 [mergeBlockLines]，一行未改。
+         */
+        internal fun calculateInSampleSize(width: Int, height: Int): Int {
+            var sample = 1
+            val pixels = width.toLong() * height.toLong()
+            while (pixels / (sample.toLong() * sample) > MAX_DECODE_PIXELS) sample *= 2
+            return sample
+        }
+
+        /**
+         * 两个垂直区间重叠部分占「较矮者」的比例（0~1）。
+         *
+         * 同一行的片段几乎完全重叠（≈1.0），相邻行几乎不重叠（≈0），
+         * 所以它比「比较中心点距离」稳——后者依赖行高绝对值，OCR 报大一点就把相邻行粘成一行。
+         * 零高度区间返回 0：不除零、不返回 NaN。
+         *
+         * 搬进 companion 的理由同 [calculateInSampleSize]：函数体一行未改。
+         */
+        internal fun verticalOverlapRatio(aTop: Int, aBottom: Int, bTop: Int, bBottom: Int): Float {
+            val overlap = minOf(aBottom, bBottom) - maxOf(aTop, bTop)
+            if (overlap <= 0) return 0f
+            val shorter = minOf(aBottom - aTop, bBottom - bTop).coerceAtLeast(1)
+            return overlap.toFloat() / shorter
+        }
+
+        /**
+         * 把整图高度切成若干 [IntRange]（闭区间，含首含尾），供长截图分块识别用。
+         *
+         * ## 为什么抽出来
+         *
+         * 原先这段边界计算直接长在 `recognizeAll` 的 while 循环里（`y`、`h`、
+         * `maxOf(h - overlap, 1)`、`if (y + h >= height) break`），**没有一个 JVM 测试能碰到它**：
+         * 分块搞错的表现是「部分行重复或整段丢失」，而这种错在真机上看起来像「OCR 认不准」，
+         * 极难定位。抽成纯函数 + `ImageTextGeometryTest` 里的等价对照，才守得住。
+         *
+         * ## 边界语义（与抽取前的循环逐项一致，别顺手"优化"）
+         *
+         * - 起点 0，每块的结束位置是 `min(起点 + 块高, 总高)`，即**最后一块会被裁短**，
+         *   不会越界；
+         * - 步进 `max(块高 - 重叠, 1)`：重叠量刻意留 [BLOCK_OVERLAP]，
+         *   避免块边界正好把一行切成两半；`max(…, 1)` 是防死循环的兜底
+         *   （参数退化成「重叠 ≥ 块高」时仍能收敛）；
+         * - 上一块已经盖到最后一行时就结束——**不会多切一块重复的尾部**。
+         */
+        internal fun computeBlockRanges(
+            totalHeight: Int,
+            blockHeight: Int = MAX_BLOCK_HEIGHT,
+            overlap: Int = BLOCK_OVERLAP
+        ): List<IntRange> {
+            // 参数退化（0 高、负高、块高非正）：一个块都不给，别让调用方拿到 0..-1 这种空区间
+            if (totalHeight <= 0 || blockHeight <= 0) return emptyList()
+            val ranges = mutableListOf<IntRange>()
+            var y = 0
+            while (y < totalHeight) {
+                val h = minOf(blockHeight, totalHeight - y)
+                ranges.add(y until (y + h))
+                if (y + h >= totalHeight) break
+                y += maxOf(h - overlap, 1)
+            }
+            return ranges
+        }
     }
 
     /**
@@ -173,19 +242,12 @@ class ImageTextRecognizer private constructor(private val context: Context) {
         } ?: throw IllegalStateException("无法解码图片（内存不足或格式不支持）")
     }
 
-    /** 取最小的 2 的幂，使解码后的像素总量不超过 [MAX_DECODE_PIXELS]（inSampleSize 只认 2 的幂） */
-    private fun calculateInSampleSize(width: Int, height: Int): Int {
-        var sample = 1
-        val pixels = width.toLong() * height.toLong()
-        while (pixels / (sample.toLong() * sample) > MAX_DECODE_PIXELS) sample *= 2
-        return sample
-    }
-
     /**
      * 识别整张图，必要时分块。
      *
      * 长截图整张丢给 ML Kit 会因为降采样而糊掉（见 [MAX_DECODE_PIXELS] 的说明），
      * 所以超过 [MAX_BLOCK_HEIGHT] 就按高度切块分别识别，再按顺序把行拼回去。
+     * 分块区间由 [computeBlockRanges] 算出（纯函数，已单测），这里只负责逐块跑识别。
      */
     private suspend fun recognizeAll(bitmap: Bitmap): RecognizedText {
         if (bitmap.height <= MAX_BLOCK_HEIGHT) {
@@ -201,24 +263,22 @@ class ImageTextRecognizer private constructor(private val context: Context) {
             "长截图 ${bitmap.width}x${bitmap.height} 按高度分块识别（块高 $MAX_BLOCK_HEIGHT，重叠 $BLOCK_OVERLAP）",
             "ImageTextRecognizer"
         )
+        val ranges = computeBlockRanges(bitmap.height)
         val blockLines = mutableListOf<List<String>>()
         val texts = mutableListOf<String>()
         var lineCount = 0
         var blockCount = 0
-        var y = 0
         try {
-            while (y < bitmap.height) {
-                val h = minOf(MAX_BLOCK_HEIGHT, bitmap.height - y)
+            for (range in ranges) {
+                val h = range.last - range.first + 1
                 // createBitmap 只对整图范围返回原对象，这里的块一定比原图矮
-                val block = Bitmap.createBitmap(bitmap, 0, y, bitmap.width, h)
+                val block = Bitmap.createBitmap(bitmap, 0, range.first, bitmap.width, h)
                 // recognizeText 会在这一块的识别真正结束后回收它
                 val text = recognizeText(block)
                 blockLines.add(extractSortedLines(text))
                 texts.add(text.text)
                 blockCount++
                 lineCount += text.textBlocks.sumOf { it.lines.size }
-                if (y + h >= bitmap.height) break
-                y += maxOf(h - BLOCK_OVERLAP, 1)
             }
         } finally {
             if (!bitmap.isRecycled) bitmap.recycle()
@@ -310,14 +370,6 @@ class ImageTextRecognizer private constructor(private val context: Context) {
         return rows.map { row ->
             row.sortedBy { it.left }.joinToString(" ") { it.content }.trim()
         }
-    }
-
-    /** 两个垂直区间重叠部分占「较矮者」的比例（0~1） */
-    private fun verticalOverlapRatio(aTop: Int, aBottom: Int, bTop: Int, bBottom: Int): Float {
-        val overlap = minOf(aBottom, bBottom) - maxOf(aTop, bTop)
-        if (overlap <= 0) return 0f
-        val shorter = minOf(aBottom - aTop, bBottom - bTop).coerceAtLeast(1)
-        return overlap.toFloat() / shorter
     }
 
     /**

@@ -49,7 +49,9 @@ object PriceSyncCoordinator {
      * - 后台周期同步：分红走「24h TTL + 空结果 7 天」分层，股票仍按自身 TTL 自然刷新，
      *   不应每次强制重抓（见 [AssetSyncManager.syncAllAssets] 的后台调用点注释）；
      * - 币安导入回填：是对已落库持仓的补价，同样无需强制。
-     * 其余场景（手动刷新 / 详情 / 持仓 / 快照保存）一律 `true`，保证用户点刷新拿到的是新价。
+     * 其余场景（手动刷新 / 详情 / 持仓 / 快照保存 / **冷启动补刷**）一律 `true`，保证用户
+     * 点刷新（或打开 App 触发兜底）拿到的是新价；冷启动补刷尤其不能为 `false`——
+     * 非 force 的基金取价会因净值 TTL 还在有效期内直接跳过，那正是它要补救的现象。
      */
     internal fun deriveForceRefresh(scenario: SyncScenario): Boolean = when (scenario) {
         SyncScenario.BACKGROUND_PERIODIC,

@@ -3,13 +3,18 @@ package com.example.stockdiary
 import android.app.Application
 import com.example.stockdiary.data.contract.TradingCalendar
 import com.example.stockdiary.data.sync.DividendPrefetchScheduler
+import com.example.stockdiary.data.sync.PriceSyncCoordinator
+import com.example.stockdiary.data.sync.PriceSyncRequest
 import com.example.stockdiary.data.sync.PriceSyncScheduler
+import com.example.stockdiary.data.sync.STALE_ON_COLD_START_MS
 import com.example.stockdiary.data.sync.SnapshotScheduler
+import com.example.stockdiary.data.sync.SyncScenario
 import com.example.stockdiary.data.sync.TodaySnapshotReplaceReason
 import com.example.stockdiary.data.sync.closeTimeMillis
 import com.example.stockdiary.data.sync.isSnapshotGateOpen
 import com.example.stockdiary.data.sync.nowShanghai
 import com.example.stockdiary.data.sync.shouldCreateColdStartSnapshot
+import com.example.stockdiary.data.sync.shouldRefreshOnColdStart
 import com.example.stockdiary.data.sync.todaySnapshotReplaceReason
 import com.example.stockdiary.data.export.DataExporter
 import com.example.stockdiary.di.AppContainer
@@ -85,7 +90,6 @@ class StockDiaryApplication : Application() {
 
         val repairJob = applicationScope.launch {
             scheduleDailySnapshot()
-            fillMissingSnapshots()
             scheduleAutoPriceSync()
             // 分红补齐改为系统周期任务：不再依赖刷新后那个活不过 onStop 的后台协程。
             // 调度幂等（UPDATE），每次冷启动挂一次即可；空库不排，导入资产后下次启动自然补上。
@@ -129,6 +133,22 @@ class StockDiaryApplication : Application() {
             GlobalExceptionHandler.pruneCrashFiles()
             // 上次导出写到一半被杀的 .tmp 残件：文件名带随机后缀，不主动扫会一直留着
             DataExporter.getInstance(this@StockDiaryApplication).cleanupStaleTempExports()
+        }
+
+        // 冷启动兜底：数据过期就先补刷价格，**再**判断要不要补今日快照。
+        //
+        // 为什么补刷快照被挪到这里而不是跟着上面那次 launch：
+        // ① 顺序硬约束——快照落点取的是「当前价格」。若先用 19:10 那轮的隔夜净值落点，
+        //    补刷拿回当日净值后，`closeSnapshotExistsToday` 已经是 true，第二次判断会跳过，
+        //    当天就永久固化了一个旧净值点（正是这次用户少 ¥382 的那类错）。
+        //    所以补刷**必须在前**，快照判断必须排在它后面，而不是与之并行。
+        // ② 它不能拖慢一次性修复：补刷是网络任务（最坏 70 秒），塞进 repairJob 会把
+        //    符号修复、快照去重、崩溃日志裁剪全部往后推。
+        // 未过期时 shouldRefreshOnColdStart 立即返回 false，下面的快照判断与原先同一时刻执行，
+        // 常见路径的行为没有变化。
+        applicationScope.launch {
+            refreshPricesIfStale()
+            fillMissingSnapshots()
         }
 
         // 歧义符号双源探测（`fund_127110` / `sz003537` / `sz003316` 这类
@@ -376,6 +396,88 @@ class StockDiaryApplication : Application() {
             throw e
         } catch (e: Exception) {
             AppLogger.e("清理同日重复快照失败: ${e.message}", e, "StockDiaryApplication")
+        }
+    }
+
+    /**
+     * 冷启动兜底补刷：手上数据过期就趁前台补一轮（见 [shouldRefreshOnColdStart]）。
+     *
+     * ## 为什么必须有这条
+     *
+     * 主路径是 21:30 的 WorkManager 补偿轮，但部分机型（实测 OPPO）会把它整段压掉；
+     * 用户 21:33 打开 App 时数据还停在 19:10 那轮的隔夜净值上（差 ¥382），
+     * 只有手动刷新才拿得到当日净值。冷启动补刷把「打开 App」当成一次补救机会。
+     *
+     * ## 关键取舍（都有理由，别顺手改）
+     *
+     * - **`startTime = 0L`（走手动刷新那条路）**：这样会拿 `AssetSyncManager` 的进程内互斥
+     *   与 70 秒预算。互斥是必要的——与用户紧接着点的手动刷新串行，避免两轮全量请求同时
+     *   打向天天基金（本仓库为 514 限流返工过多次）；代价是那一轮最坏让用户的刷新排队 70 秒。
+     *   顺带的好处是退后台（`MainActivity.onStop`）会随手动同步一起取消，不在后台白烧流量，
+     *   下次冷启动仍会重试（同步成功才写 lastSyncTime）。
+     * - **`forceRefresh` 由场景推导为 `true`**（[SyncScenario.COLD_START_STALE_REFRESH]）：
+     *   非 force 时基金取价会因净值 TTL 未过期被判「跳过(基金净值未更新)」——这正是
+     *   19:10 那轮没拿到当日净值的原因，用非 force 补刷等于没补。
+     * - **不动 WorkManager 周期**：21:30 预排仍是主路径，这里只是兜底。
+     * - **`onProgress` 留空**：冷启动不能弹「正在刷新」的转圈，用户只是打开 App。
+     * - **节流不另加内存标记**：补成功后写回 `lastSyncTimeMillis`，天然就是节流器；
+     *   加内存标记反而会在进程重启后失效（而冷启动每次都可能是新进程）。
+     *
+     * 失败一律静默 + 日志：兜底任务绝不能把冷启动搞崩。
+     */
+    private suspend fun refreshPricesIfStale() {
+        try {
+            val prefs = container.priceSyncPreferencesManager
+            val lastSyncMillis = prefs.getLastSyncTimeMillis()
+            val nowMillis = System.currentTimeMillis()
+            if (!shouldRefreshOnColdStart(lastSyncMillis, nowMillis)) {
+                AppLogger.i(
+                    "距上次同步 ${(nowMillis - lastSyncMillis) / 60_000} 分钟" +
+                        "（阈值 ${STALE_ON_COLD_START_MS / 60_000} 分钟），跳过冷启动补刷",
+                    "StockDiaryApplication"
+                )
+                return
+            }
+            val repository = container.assetRepository
+            val assets = repository.getAllAssets().first()
+            if (assets.isEmpty()) {
+                AppLogger.i("资产为空，跳过冷启动补刷", "StockDiaryApplication")
+                return
+            }
+            AppLogger.i(
+                "数据已过期（上次同步 ${if (lastSyncMillis <= 0L) "从未" else "${(nowMillis - lastSyncMillis) / 60_000} 分钟前"}），" +
+                    "冷启动补刷 ${assets.size} 个标的",
+                "StockDiaryApplication"
+            )
+            val result = PriceSyncCoordinator.sync(
+                context = this,
+                repository = repository,
+                request = PriceSyncRequest(
+                    scenario = SyncScenario.COLD_START_STALE_REFRESH,
+                    assets = assets,
+                    // 空回调：不弹任何 UI
+                    onProgress = {},
+                    // 0 = UI 手动刷新口径（互斥 + 默认预算），见方法 KDoc
+                    startTime = 0L,
+                    // 冷启动不纠正用户自己改过的名称（那是持仓导入那条路的职责）
+                    correctNames = false
+                )
+            )
+            AppLogger.i(
+                "冷启动补刷完成：成功 ${result.successCount}，失败 ${result.failedCount}" +
+                    if (result.truncatedByTimeLimit) "（已到时间上限，剩下的交给后台轮次）" else "",
+                "StockDiaryApplication"
+            )
+            // 只有真的拿到数据才推进时间戳：全部失败时保持旧值，下次冷启动继续尝试。
+            // 写回的是 Worker 用的同一个持久化字段，因此「上次同步时间」在设置页也会随之更新。
+            if (result.successCount > 0) {
+                prefs.setLastSyncTimeMillis(System.currentTimeMillis())
+            }
+        } catch (e: CancellationException) {
+            // 退后台取消（onStop 会取消手动同步）：照项目铁律原样重抛，不吞
+            throw e
+        } catch (e: Exception) {
+            AppLogger.e("冷启动补刷失败: ${e.message}", e, "StockDiaryApplication")
         }
     }
 

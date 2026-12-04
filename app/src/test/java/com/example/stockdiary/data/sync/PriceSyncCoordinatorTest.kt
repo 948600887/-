@@ -172,6 +172,20 @@ class PriceSyncCoordinatorTest {
         expectedTrigger = "收盘后补偿同步"
     )
 
+    /**
+     * 冷启动兜底补刷必须是 force。
+     *
+     * 非 force 时基金取价会因净值 TTL 还在有效期内被判「跳过(基金净值未更新)」——
+     * 那正是 19:10 那轮没拿到当日净值的原因（用户 21:33 看到的数比手动刷新少 ¥382）。
+     * 用非 force 补刷等于没补，所以这条钉在场景推导这一层。
+     */
+    @Test
+    fun `COLD_START_STALE_REFRESH_forceRefresh必须为true_trigger为冷启动补刷`() = verifyDelegation(
+        scenario = SyncScenario.COLD_START_STALE_REFRESH,
+        expectedForceRefresh = true,
+        expectedTrigger = "冷启动补刷（数据过期）"
+    )
+
     @Test
     fun `deriveForceRefresh_真值表_仅两个场景为false`() {
         assertEquals(false, PriceSyncCoordinator.deriveForceRefresh(SyncScenario.BACKGROUND_PERIODIC))
@@ -182,5 +196,6 @@ class PriceSyncCoordinatorTest {
         assertEquals(true, PriceSyncCoordinator.deriveForceRefresh(SyncScenario.PORTFOLIO_FULL_REFRESH))
         assertEquals(true, PriceSyncCoordinator.deriveForceRefresh(SyncScenario.PORTFOLIO_BATCH_REFRESH))
         assertEquals(true, PriceSyncCoordinator.deriveForceRefresh(SyncScenario.HOLDING_SNAPSHOT_IMPORT))
+        assertEquals(true, PriceSyncCoordinator.deriveForceRefresh(SyncScenario.COLD_START_STALE_REFRESH))
     }
 }

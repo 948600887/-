@@ -37,7 +37,17 @@ enum class SyncScenario(val triggerLabel: String) {
     PORTFOLIO_BATCH_REFRESH("持仓页批量刷新"),
 
     /** 导入持仓快照保存 */
-    HOLDING_SNAPSHOT_IMPORT("持仓快照保存")
+    HOLDING_SNAPSHOT_IMPORT("持仓快照保存"),
+
+    /**
+     * 冷启动兜底补刷：数据已过期（见 [shouldRefreshOnColdStart]）时，趁前台补一轮。
+     *
+     * 存在的理由是被系统压掉的主路径：21:30 的 WorkManager 唤醒在部分机型（实测 OPPO）
+     * 完全不执行，当晚基金净值永远进不来。这条兜底走 `forceRefresh=true`
+     * （见 [PriceSyncCoordinator.deriveForceRefresh]）——非 force 会因净值 TTL 还在有效期内
+     * 被判「跳过(基金净值未更新)」，等于没补，与用户手动刷新同一条路。
+     */
+    COLD_START_STALE_REFRESH("冷启动补刷（数据过期）")
 }
 
 /**

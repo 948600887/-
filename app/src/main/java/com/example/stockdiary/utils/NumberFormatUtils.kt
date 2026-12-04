@@ -22,8 +22,9 @@ object NumberFormatUtils {
      *
      * 失败语义：**解析不出来一律返回 null**（空串、乱码、以及下面的非有限值）。调用方必须
      * 把 null 当成「读不出来」报给用户，不能当成 0——`BrokerageImportService.mapRows` 就是
-     * `quantity == null → errors.add("数量无法解析")`，`GalaxyStatementParser` 走 `?: 0.0`
-     * 之后再 `if (price <= 0) errors.add(...)`，两条路径都接得住 null。
+     * `quantity == null → errors.add("数量无法解析")`，`FundEStatementParser` 也是
+     * `quantity == null → problems.add(...)`，两条路径都接得住 null，也都不会把读不出来的
+     * 数字静默当 0。
      *
      * **非有限值（`Infinity` / `-Infinity` / `NaN` / 超出 Double 范围的 `1e999`）返回 null**。
      * `String.toDoubleOrNull()` 认得这几个字面量，从前它们会被原样放出去：
@@ -32,9 +33,8 @@ object NumberFormatUtils {
      * （数量与参考价的 `isFinite` 校验：`7944ace`，但当时漏了导入这条路径）。
      * 这类输入在任何真实账单里都不是合法金额，拒绝比接受安全。
      *
-     * [com.example.stockdiary.data.importer.GalaxyStatementParser.toNumber]、
-     * [com.example.stockdiary.data.importer.BrokerageImportService.parseNumber]、
-     * [com.example.stockdiary.data.importer.FundEStatementParser.parseNumber]
+     * `com.example.stockdiary.data.importer.BrokerageImportService.parseNumber`、
+     * `com.example.stockdiary.data.importer.FundEStatementParser.parseNumber`
      * 都委托到这里，保证同一数字在不同导入源解析口径一致。
      */
     fun parseNumber(raw: String): Double? {

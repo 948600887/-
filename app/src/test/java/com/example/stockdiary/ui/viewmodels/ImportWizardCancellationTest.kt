@@ -4,10 +4,8 @@ import android.content.Context
 import android.net.Uri
 import com.example.stockdiary.data.importer.BinanceCredentialsManager
 import com.example.stockdiary.data.importer.BinanceImportService
-import com.example.stockdiary.data.importer.BrokerageImportService
 import com.example.stockdiary.data.importer.HoldingSnapshotService
 import com.example.stockdiary.data.importer.ImageTextRecognizer
-import com.example.stockdiary.data.importer.OcrStatementService
 import com.example.stockdiary.data.repository.AssetRepository
 import io.mockk.coEvery
 import io.mockk.mockk
@@ -81,15 +79,6 @@ class ImportWizardCancellationTest {
         recognizer: ImageTextRecognizer,
         source: HoldingSnapshotViewModel.Source
     ) : HoldingSnapshotViewModel(context, repository, service, recognizer, source) {
-        fun cancelJobForTest() {
-            activeJob?.cancel()
-        }
-    }
-
-    private class CancelableBrokerageVm(
-        service: BrokerageImportService,
-        ocrService: OcrStatementService
-    ) : ImportBrokerageViewModel(service, ocrService) {
         fun cancelJobForTest() {
             activeJob?.cancel()
         }
@@ -179,28 +168,5 @@ class ImportWizardCancellationTest {
             !vm.uiState.value.recognizing && vm.uiState.value.step == HoldingSnapshotViewModel.Step.SELECT_IMAGE
         }
         assertTrue("识别中取消后 recognizing/step 未复位，弹窗会卡在选图页转圈", recovered)
-    }
-
-    @Test
-    fun `交割单OCR识别中取消会复位 recognizing`() = runBlocking {
-        val ocr = mockk<OcrStatementService>(relaxed = true)
-        coEvery { ocr.recognizeAndParse(any()) } coAnswers { awaitCancellation() }
-
-        val vm = CancelableBrokerageVm(
-            service = mockk(relaxed = true),
-            ocrService = ocr
-        )
-        vm.onImageSelected(mockk(relaxed = true))
-
-        // 等到 IO 协程把 recognizing 置位（已进入 recognizeAndParse 挂起）
-        val reached = waitUntil { vm.uiState.value.recognizing }
-        assertTrue("onImageSelected 后 recognizing 未置位", reached)
-
-        vm.cancelJobForTest()
-
-        val recovered = waitUntil {
-            !vm.uiState.value.recognizing && vm.uiState.value.step == ImportBrokerageViewModel.Step.SELECT_FILE
-        }
-        assertTrue("OCR 识别中取消后 recognizing/step 未复位，弹窗会卡在来源页转圈", recovered)
     }
 }

@@ -40,7 +40,7 @@ import kotlinx.coroutines.withContext
  * [Source.STOCK_SNAPSHOT] 走 OCR，[Source.FUND_EXPORT] 直接读 xlsx——
  * 但「读进来 → 按代码对齐 → 预览 → 落库」这段完全一致，
  * 所以没有另开一个 ViewModel：另开一个迟早两边跑偏，
- * 这正是当初把 ImageTextRecognizer 从交割单服务里抽出来的同一个理由。
+ * 这正是当初把 ImageTextRecognizer 单独抽成一个类、而不是复制第二份的同一个理由。
  *
  * 状态流与 IO 协程模板已上收至 [ImportWizardViewModel]，这里只留来源特有逻辑。
  */

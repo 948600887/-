@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -61,12 +60,8 @@ internal fun BottomActionBar(
         ) {
             when (state.step) {
                 ImportBrokerageViewModel.Step.SELECT_FILE -> {
-                    // OCR 识别中禁用按钮，避免同一张图被重复提交两次识别
-                    OutlinedButton(onClick = onDismiss, enabled = !state.recognizing) { Text("取消") }
-                    Button(
-                        onClick = { fileLauncher.launch(arrayOf("text/csv", "*/*")) },
-                        enabled = !state.recognizing
-                    ) {
+                    OutlinedButton(onClick = onDismiss) { Text("取消") }
+                    Button(onClick = { fileLauncher.launch(arrayOf("text/csv", "*/*")) }) {
                         Icon(Icons.Default.UploadFile, contentDescription = null)
                         Spacer(Modifier.width(8.dp)); Text("CSV 文件")
                     }
@@ -79,13 +74,7 @@ internal fun BottomActionBar(
                     ) { Text("下一步：预览") }
                 }
                 ImportBrokerageViewModel.Step.PREVIEW -> {
-                    // OCR 来源没有映射步骤，上一步回到选文件
-                    val backAction = if (state.source == ImportBrokerageViewModel.Source.OCR) {
-                        { viewModel.reset() }
-                    } else {
-                        { viewModel.backToMapping() }
-                    }
-                    OutlinedButton(onClick = backAction) { Text("上一步") }
+                    OutlinedButton(onClick = { viewModel.backToMapping() }) { Text("上一步") }
                     Button(
                         onClick = { viewModel.commit() },
                         enabled = !state.committing && state.transactions.any { it.errors.isEmpty() && !it.skip }
@@ -105,27 +94,8 @@ internal fun BottomActionBar(
 
 @Composable
 internal fun SelectFileStep(
-    fileLauncher: androidx.activity.result.ActivityResultLauncher<Array<String>>,
-    imageLauncher: androidx.activity.result.ActivityResultLauncher<String>,
-    recognizing: Boolean = false
+    fileLauncher: androidx.activity.result.ActivityResultLauncher<Array<String>>
 ) {
-    if (recognizing) {
-        // OCR 识别中：给明确进度，不要让用户对着选择页以为没点上。
-        Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                CircularProgressIndicator()
-                Spacer(Modifier.height(16.dp))
-                Text("正在识别截图…", fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "首次识别需加载模型，通常需要 1~3 秒",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-        return
-    }
     Column(
         modifier = Modifier.fillMaxSize().padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -137,10 +107,10 @@ internal fun SelectFileStep(
             tint = MaterialTheme.colorScheme.primary
         )
         Spacer(Modifier.height(16.dp))
-        Text("选择导入方式", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
+        Text("导入券商交割单", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.height(8.dp))
         Text(
-            "支持 CSV 文件（推荐，数据准确）\n或交割单截图 OCR 识别（需手动补填代码）",
+            "从券商 App / 官网导出成交明细 CSV，导入后可调整列映射与文件编码",
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(32.dp))
@@ -151,17 +121,9 @@ internal fun SelectFileStep(
             Icon(Icons.Default.UploadFile, contentDescription = null)
             Spacer(Modifier.width(8.dp)); Text("从 CSV 文件导入")
         }
-        Spacer(Modifier.height(12.dp))
-        OutlinedButton(
-            onClick = { imageLauncher.launch("image/*") },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Icon(Icons.Default.Image, contentDescription = null)
-            Spacer(Modifier.width(8.dp)); Text("从截图 OCR 识别")
-        }
         Spacer(Modifier.height(16.dp))
         Text(
-            "OCR 仅支持中国银河证券对账单格式",
+            "支持 GBK / UTF-8 / UTF-16 编码，导入前请确认为「交割单 / 对账单」明细",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )

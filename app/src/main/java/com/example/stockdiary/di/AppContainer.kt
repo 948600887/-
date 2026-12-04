@@ -17,7 +17,6 @@ import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.data.repository.TransactionRepository
 import com.example.stockdiary.data.importer.HoldingSnapshotService
 import com.example.stockdiary.data.importer.ImageTextRecognizer
-import com.example.stockdiary.data.importer.OcrStatementService
 import com.example.stockdiary.data.sync.AssetSyncFailureStore
 import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
 import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
@@ -94,8 +93,7 @@ class AppContainer(private val context: Context) {
     }
     val dataExporter: DataExporter by lazy { DataExporter.getInstance(context) }
     val brokerageImportService: BrokerageImportService by lazy { BrokerageImportService.getInstance(context) }
-    val ocrStatementService: OcrStatementService by lazy { OcrStatementService.getInstance(context) }
-    /** 「图片→视觉行」的通用能力，持仓快照导入与交割单导入共用同一份实现 */
+    /** 「图片→视觉行」的通用能力，持仓快照与基金E账户截图导入共用同一份实现 */
     val imageTextRecognizer: ImageTextRecognizer by lazy { ImageTextRecognizer.getInstance(context) }
     val holdingSnapshotService: HoldingSnapshotService by lazy { HoldingSnapshotService(assetRepository) }
     /** 币安只读密钥的本地存储 */

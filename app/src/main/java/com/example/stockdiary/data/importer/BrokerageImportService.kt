@@ -445,7 +445,7 @@ class BrokerageImportService internal constructor(private val context: Context) 
      * 券商导出的 CSV 常带千分位（数量 "1,000"、手续费 "1,234.56"）。
      * 从前数量解析不出来会整行跳过（至少还有报错），但手续费走 `?: 0.0`
      * —— **静默按 0 算**，成本悄悄少一块，用户完全看不出来。
-     * 与 GalaxyStatementParser.toNumber / FundEStatementParser.parseNumber 同口径。
+     * 与 FundEStatementParser.parseNumber 同口径。
      */
     internal fun parseNumber(raw: String): Double? = NumberFormatUtils.parseNumber(raw)
 

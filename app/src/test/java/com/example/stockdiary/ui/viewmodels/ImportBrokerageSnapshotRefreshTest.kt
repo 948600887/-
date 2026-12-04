@@ -1,7 +1,6 @@
 package com.example.stockdiary.ui.viewmodels
 
 import com.example.stockdiary.data.importer.BrokerageImportService
-import com.example.stockdiary.data.importer.OcrStatementService
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.sync.refreshTodaySnapshotAfterImport
 import io.mockk.coEvery
@@ -30,7 +29,7 @@ import org.junit.Test
  * 估值，此时刷快照会把未同步价格固化进历史曲线并清掉当日手动调整），因此**不得**调用该函数。
  *
  * 曾有一版在 `commit()` 成功后直接用 `result.successCount` 刷新（把导入行数冒充同步数）。
- * 本测试作为护栏：VM 保持两参构造（不再持有 repository）+ 断言顶层函数 0 调用，防止后人
+ * 本测试作为护栏：VM 只持 service（不再持有 repository）+ 断言顶层函数 0 调用，防止后人
  * 再把调用加回来。
  *
  * ## 调度
@@ -68,8 +67,9 @@ class ImportBrokerageSnapshotRefreshTest {
         coEvery { service.commit(any()) } returns result(success = 2)
         val repository = mockk<AssetRepository>(relaxed = true)
 
-        // 两参构造：VM 不再持有 repository（原第三参是专为那次刷新加的，已回退）。
-        val vm = ImportBrokerageViewModel(service, mockk<OcrStatementService>(relaxed = true))
+        // 单参构造：VM 不再持有 repository（原第二参 OCR 服务已随截图导入下线），
+        // 也不再有任何理由去碰快照
+        val vm = ImportBrokerageViewModel(service)
         vm.commit()
 
         assertTrue("导入提交未完成", waitUntil { vm.uiState.value.commitResult != null })
@@ -85,7 +85,7 @@ class ImportBrokerageSnapshotRefreshTest {
         coEvery { service.commit(any()) } returns result(success = 0)
         val repository = mockk<AssetRepository>(relaxed = true)
 
-        val vm = ImportBrokerageViewModel(service, mockk<OcrStatementService>(relaxed = true))
+        val vm = ImportBrokerageViewModel(service)
         vm.commit()
 
         assertTrue("导入提交未完成", waitUntil { vm.uiState.value.commitResult != null })

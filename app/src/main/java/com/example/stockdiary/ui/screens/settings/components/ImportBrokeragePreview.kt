@@ -19,12 +19,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -33,9 +29,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.example.stockdiary.data.importer.BrokerageImportService
-import com.example.stockdiary.data.importer.GalaxyStatementParser
 import com.example.stockdiary.data.importer.SymbolResolver
-import com.example.stockdiary.ui.components.import.ImportRawTextDialog
 import com.example.stockdiary.ui.theme.AppTheme
 import com.example.stockdiary.ui.viewmodels.ImportBrokerageViewModel
 
@@ -52,29 +46,20 @@ internal fun PreviewStep(
     viewModel: ImportBrokerageViewModel
 ) {
     val txs = state.transactions
-    var showRawText by remember { mutableStateOf(false) }
-
-    if (showRawText) {
-        ImportRawTextDialog(
-            lines = state.ocrLines,
-            rawText = state.ocrRawText,
-            onDismiss = { showRawText = false }
-        )
-    }
 
     LazyColumn(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
         item {
-            PreviewHeaderBlock(state = state, onShowRawText = { showRawText = true })
+            PreviewHeaderBlock(state = state)
         }
         // key 必须带下标：rowNumber 只是「解析时的行序」，同一行可能被拆成多条记录
-        // （一张截图行识别出两笔成交、或一行同时带错误与建议），此时 rowNumber 重复，
+        // （一行同时带错误与建议），此时 rowNumber 重复，
         // LazyColumn 会直接抛 IllegalArgumentException: Key was already used ——
         // 整个预览页崩掉，用户连哪一行有问题都看不到。
         itemsIndexed(txs, key = { index, tx -> "${tx.rowNumber}:$index" }) { _, tx ->
             PreviewTransactionRow(
                 tx = tx,
                 suggestions = state.suggestions[tx.rowNumber].orEmpty(),
-                showSymbolInput = state.source == ImportBrokerageViewModel.Source.OCR || tx.symbol.isBlank(),
+                showSymbolInput = tx.symbol.isBlank(),
                 viewModel = viewModel
             )
             HorizontalDivider()
@@ -83,20 +68,16 @@ internal fun PreviewStep(
 }
 
 /**
- * 预览页顶部：统计行、颜色说明、以及识别不全/自动匹配代码的提示。
+ * 预览页顶部：统计行、颜色说明、以及自动匹配代码的提示。
  */
 @Composable
 internal fun PreviewHeaderBlock(
-    state: ImportBrokerageViewModel.UiState,
-    onShowRawText: () -> Unit
+    state: ImportBrokerageViewModel.UiState
 ) {
     val txs = state.transactions
     val errorCount = txs.count { it.errors.isNotEmpty() }
     val dupCount = txs.count { it.isDuplicate && it.errors.isEmpty() }
     val okCount = txs.count { it.errors.isEmpty() }
-    // 只认出名称/金额、没认到日期与数量的一笔。保留成异常行而不是丢掉，
-    // 否则用户只会看到总数对不上，却不知道少的到底是哪一笔。
-    val incompleteCount = txs.count { it.errors.contains(GalaxyStatementParser.ERR_DETAIL_MISSING) }
 
     Text(
         "共 ${txs.size} 行 · 正常 $okCount · 异常 $errorCount · 重复 $dupCount",
@@ -108,15 +89,6 @@ internal fun PreviewHeaderBlock(
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )
-    if (incompleteCount > 0) {
-        Spacer(Modifier.height(4.dp))
-        Text(
-            "有 $incompleteCount 行只认出了名称和金额、没认到日期与数量，已保留为异常行（不会导入）。" +
-                "通常是这一行在截图里被截断或表格列错位，重新截一张完整对账单即可。",
-            style = MaterialTheme.typography.bodySmall,
-            color = AppTheme.colors.errorText
-        )
-    }
     if (state.autoFilledCount > 0) {
         Spacer(Modifier.height(4.dp))
         Text(
@@ -126,17 +98,12 @@ internal fun PreviewHeaderBlock(
             color = AppTheme.colors.successText
         )
     }
-    if (state.ocrLines.isNotEmpty() || !state.ocrRawText.isNullOrBlank()) {
-        TextButton(onClick = onShowRawText) {
-            Text("查看识别原文（还原 ${state.ocrLines.size} 行）")
-        }
-    }
     Spacer(Modifier.height(8.dp))
 }
 
 /**
  * 预览页的一行流水：勾选框、摘要、代码补填、候选代码、异常/重复原因。
- * [showSymbolInput] 由调用方决定是否展示代码输入框（OCR 来源必然缺代码，需要补）。
+ * [showSymbolInput] 由调用方决定是否展示代码输入框（缺代码的行需要用户补填）。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -153,8 +120,8 @@ internal fun PreviewTransactionRow(
         tx.skip -> MaterialTheme.colorScheme.surfaceVariant
         else -> Color.Transparent
     }
-    // 只有硬错误（价格/数量识别异常、证券代码格式错误）才禁用勾选；
-    // 单纯的"缺代码"（截图必然缺、CSV 可能缺）是待补填提示，不是错误
+    // 只有硬错误（价格/数量解析异常、证券代码格式错误）才禁用勾选；
+    // 单纯的「缺代码」（CSV 没映射代码列、或该列本身为空）是待补填提示，不是错误
     val hasHardError = tx.errors.any {
         it != BrokerageImportService.ERR_SYMBOL_REQUIRED &&
             it != BrokerageImportService.ERR_SYMBOL_EMPTY

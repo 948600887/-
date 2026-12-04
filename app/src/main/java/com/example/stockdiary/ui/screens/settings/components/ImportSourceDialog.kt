@@ -51,7 +51,7 @@ private fun ImportSource.meta(): ImportSourceMeta = when (this) {
     ImportSource.BROKERAGE -> ImportSourceMeta(
         icon = Icons.Default.UploadFile,
         title = "导入交割单",
-        subtitle = "券商 CSV 或对账单截图，批量导入交易"
+        subtitle = "券商导出的成交明细 CSV，批量导入交易流水"
     )
     ImportSource.STOCK_SNAPSHOT -> ImportSourceMeta(
         icon = Icons.Default.AccountBalanceWallet,

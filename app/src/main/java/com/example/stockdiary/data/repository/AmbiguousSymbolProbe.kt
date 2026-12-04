@@ -268,8 +268,14 @@ private val PROBE_ASSET_TYPES = listOf(AssetType.STOCK, AssetType.FUND)
  * 所以键按资产 id 分开，值只有两种：
  * - `decided:<原因>`：已有结论，永不再探测（原因是给诊断用的，`rewrite` / `both_hit` /
  *   `neither_hit` / `collision` / `given_up`）；
- * - `attempt:<n>`：只有「没查出来」才会累加，达到 [MAX_AMBIGUOUS_PROBE_ATTEMPTS] 次后
- *   转成 `decided:given_up`，避免某个常年联不上网的资产每轮启动都白打 3 次请求。
+ * - `attempt:<n>`：「这一轮没拿到可用结论」的额度，两类共用 —— 网络没查出来
+ *   （`Inconclusive`），以及股票源唯一命中但名称无「转债」证据（`StockHitWithoutNameEvidence`）。
+ *   达到 [MAX_AMBIGUOUS_PROBE_ATTEMPTS] 次后转成 `decided:given_up`，避免某个常年联不上网
+ *   的资产每轮启动都白打 3 次请求。
+ *
+ * 名称证据为什么不直接 settle：它靠的是**用户可改的名称**，是全部判据里最不可靠的一条；
+ * 一旦永久定格，用户之后把名字改成含「转债」就再也验不出来。反过来证据最可靠的
+ * 「双命中 / 双查无」都已经 settle。把最不确定的一条做得最不可逆是反的，所以给它额度。
  *
  * 构造传 null 即纯内存实现（单测用），生产走 [create]。
  */
@@ -339,7 +345,7 @@ internal class AmbiguousProbeGuardStore internal constructor(
     }
 }
 
-/** 同一资产「没查出来」最多探测几次，超过就放弃（避免每轮启动白打网络）。 */
+/** 同一资产「这一轮没拿到可用结论」最多几次（网络未定 + 名称证据否决共用），超过就放弃。 */
 internal const val MAX_AMBIGUOUS_PROBE_ATTEMPTS = 3
 
 /** 单个候选的总超时：三个源查询共享这一份预算。 */
@@ -356,8 +362,9 @@ internal const val AMBIGUOUS_PROBE_ROUND_BUDGET_MS = 10_000L
  * @param unchanged 实测结论与现状完全一致、无需改动的条数
  * @param bothHit 股票源与基金源双命中、未改动的条数
  * @param neitherHit 两个源都查无、未改动的条数
- * @param noNameEvidence 股票源唯一命中但名称无「转债」证据、被否决未改动的条数
- *   （`fund_` + 债号段的真基金走这条路，见 [decideAmbiguousProbe]）
+ * @param noNameEvidence 股票源唯一命中但名称无「转债」证据、本轮被否决未改动的条数
+ *   （`fund_` + 债号段的真基金走这条路，见 [decideAmbiguousProbe]；**不 settle**，
+ *   只消耗与「网络未定」同一份额度，见 [AmbiguousProbeGuardStore]）
  * @param inconclusive 「没查出来」导致本轮无结论的条数（下次启动重试）
  * @param abandoned 落库未生效的条数（目标符号被占 / 分红撞唯一索引 / 事务失败回滚）
  * @param truncated 因整轮预算用尽而留到下次的候选数
@@ -532,16 +539,33 @@ internal class AmbiguousSymbolProbe(
                 is AmbiguousProbeDecision.StockHitWithoutNameEvidence -> {
                     // 股票源说「有」，但 fund_ + 债号段的候选名称里没有「转债」证据：
                     // 很可能是真基金一时查不到净值。真基金被改成转债的代价远大于修不好，
-                    // 所以不改，只 WARN + 记结论（grep「歧义符号探测：股票源唯一命中但名称无转债证据，不改」）。
+                    // 所以**这一轮**不改，走「未取得结论」的额度（3 次），不写 decided。
+                    //
+                    // 为什么不 settle：这条路的证据恰恰是**最不可靠**的那一类（靠用户可改的名称），
+                    // 一旦永久定格，用户之后把名字改成含「转债」也永远验不出来；
+                    // 而证据最可靠的「双命中/双查无」都已经 settle，把最不确定的一条做得最不可逆是反的。
                     noNameEvidence++
-                    AppLogger.w(
-                        "歧义符号探测：股票源唯一命中但名称无转债证据，不改" +
-                            "（fund_ 前缀可能是真基金；如确为转债，请把资产名改成含「转债」后到编辑页确认）" +
-                            " assetId=${candidate.assetId} symbol=${candidate.oldSymbol}" +
-                            " code=${candidate.code} name=${candidate.name} ${decision.evidence}",
-                        TAG
-                    )
-                    guard.markSettled(candidate.assetId, REASON_NO_NAME_EVIDENCE)
+                    val attempts = guard.recordAttempt(candidate.assetId)
+                    if (attempts >= MAX_AMBIGUOUS_PROBE_ATTEMPTS) {
+                        AppLogger.w(
+                            "歧义符号探测：股票源唯一命中但名称无转债证据，不改；连续 $attempts 次仍无结论，停止探测" +
+                                "（如确为转债，请到编辑页把类型改为股票并确认，" +
+                                "或到设置里重置一次性修复守卫后重试）" +
+                                " assetId=${candidate.assetId} symbol=${candidate.oldSymbol}" +
+                                " code=${candidate.code} name=${candidate.name} ${decision.evidence}",
+                            TAG
+                        )
+                        guard.markSettled(candidate.assetId, REASON_GIVEN_UP)
+                    } else {
+                        AppLogger.w(
+                            "歧义符号探测：股票源唯一命中但名称无转债证据，不改" +
+                                "（fund_ 前缀可能是真基金；如确为转债，请到编辑页把类型改为股票并确认）" +
+                                " assetId=${candidate.assetId} symbol=${candidate.oldSymbol}" +
+                                " code=${candidate.code} name=${candidate.name} ${decision.evidence}" +
+                                " 第 $attempts/$MAX_AMBIGUOUS_PROBE_ATTEMPTS 次",
+                            TAG
+                        )
+                    }
                 }
 
                 is AmbiguousProbeDecision.Inconclusive -> {
@@ -727,7 +751,6 @@ internal class AmbiguousSymbolProbe(
         const val REASON_UNCHANGED = "unchanged"
         const val REASON_BOTH_HIT = "both_hit"
         const val REASON_NEITHER_HIT = "neither_hit"
-        const val REASON_NO_NAME_EVIDENCE = "no_name_evidence"
         const val REASON_COLLISION = "collision"
         const val REASON_GIVEN_UP = "given_up"
     }

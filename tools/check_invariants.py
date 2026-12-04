@@ -4,7 +4,7 @@
 【源码不变量静态校验 · 毫秒级 · 零依赖】
 
 只用标准库（re / os / pathlib / argparse / sys）从源码正则读取，不依赖 gradle、
-不需要设备、不编译 Kotlin。六组断言把架构评审报告 §9.1 R1 里「全靠人记」的隐性
+不需要设备、不编译 Kotlin。十组断言把架构评审报告 §9.1 R1 里「全靠人记」的隐性
 不变量钉成机器可判的防线：
 
   A1 阈值 > 并发：FAIL_THRESHOLD 严格大于 MAX_CONCURRENT_SYNC；并发度**从源码读**，
@@ -21,6 +21,9 @@
   A7 锁Room版本v18：不得出现 MIGRATION_18_19（本机无 adb，v19 迁移无法真机端到端验证，写错即老用户开库崩溃且不可自愈）。
   A8 同步入口收口：AssetSyncManager.syncAllAssets 的全部调用点必须位于 PriceSyncCoordinator.kt（统一同步入口），禁止其它文件直调绕过。
   A9 血缘零持久化 + 源标识唯一：PriceLineageRecorder 不得接任何持久化；价/源交汇文件（PriceCacheManager / UnifiedPriceService）的 source 字段不得硬编码源ID字面量，必须走 SourceIds。
+  A10 启动探测晚于修复任务：StockDiaryApplication.kt 里调用 probeAmbiguousSymbols() 的
+     applicationScope.launch 块内必须先有可执行的 repairJob.join()（注释里的提及不算）——
+     歧义符号探测读的是修复后的形态，与修复并发会按旧 symbol 判撞键。
 
 ## 为什么行号必须精确、为什么注释要「抹成空格」而不是删掉
 每条规则都要输出 `PASS/FAIL: 规则名 — 文件:行号 — 期望 X，实际 Y`，人排障时直接跳到那一行。
@@ -59,6 +62,9 @@ STOCK_DATABASE = "app/src/main/java/com/example/stockdiary/database/StockDatabas
 SCHEMA_DIR = "app/schemas/com.example.stockdiary.database.StockDatabase"
 MAIN_SRC = "app/src/main"
 BUILD_GRADLE = "app/build.gradle.kts"
+STOCK_DIARY_APPLICATION = (
+    "app/src/main/java/com/example/stockdiary/StockDiaryApplication.kt"
+)
 API_CONFIG = "app/src/main/java/com/example/stockdiary/common/APIConfig.kt"
 DASHBOARD_PREFS = (
     "app/src/main/java/com/example/stockdiary/data/prefs/DashboardPreferencesManager.kt"
@@ -139,6 +145,14 @@ SOURCE_LITERAL_PATTERNS = (
 )
 
 CALL_MS_MIN = 20000
+
+# A10：启动期「歧义符号探测」必须等一次性修复跑完。
+# PROBE_CALL 用**裸调用**（launch 块里写的是 `probeAmbiguousSymbols()`）：
+# 带 `container.assetRepository.` 前缀的那处是私有 helper 体内的转发调用，不是启动接线，
+# 块内判定天然把它排除在外。
+LAUNCH_TOKEN = "applicationScope.launch"
+JOIN_CALL = "repairJob.join()"
+PROBE_CALL = "probeAmbiguousSymbols()"
 
 
 class RuleResult:
@@ -677,6 +691,74 @@ def check_a9(root: str, result: RuleResult) -> None:
         )
 
 
+def check_a10(root: str, result: RuleResult) -> None:
+    """A10 歧义符号探测必须等一次性修复跑完（同一个 launch 块内的真实调用，不看注释）。
+
+    歧义符号探测读的是**修复之后**的 symbol/type，判「分红会不会撞唯一索引」又依赖已经
+    迁移好的分红行，所以它必须排在 `SymbolRepairRunner` 的七个修复 + 快照去重**之后**。
+    实现上靠 `repairJob.join()` 拿到真实时序，而不是「另起一个协程、恰好写在后面」。
+
+    为什么必须做成静态不变量、而不是留在 Kotlin 单测里：
+    `AmbiguousSymbolProbeRunTest` 原先用 `File(...).readText() + indexOf` 比字符偏移，
+    QA 实测三个落点是「真调用点 / 注释里的文字 / 私有函数定义体」——
+    断言退化成「125 < 143 < 354」，删掉真正的 `join()` 只留注释照样全绿（假绿）。
+
+    判据（**块内**判定，行号只在报告里出现，不参与比较）：
+    1. 用 `strip_comments` 把注释抹成等长空格（保留行号），注释里的提及自动失效；
+    2. 逐个定位 `applicationScope.launch` 后面的 `{ ... }` 块（`find_matching` 做括号配对，
+       不受嵌套 lambda 影响）；
+    3. 找到第一个块内出现 `probeAmbiguousSymbols()` 的块 —— 必须同时出现
+       `repairJob.join()`，且 join 的偏移早于探测调用；
+    4. 一处都没有也判 FAIL（既不允许「探测不接线」，也不允许「接线挪到别的块」）。
+    """
+    clean = strip_comments(read_source(root, STOCK_DIARY_APPLICATION))
+
+    blocks: list[tuple[int, int]] = []
+    for match in re.finditer(re.escape(LAUNCH_TOKEN), clean):
+        brace = clean.find("{", match.end())
+        if brace < 0:
+            continue
+        end = find_matching(clean, brace, "{", "}")
+        if end is not None:
+            blocks.append((brace, end))
+
+    for start, end in blocks:
+        body = clean[start:end]
+        probe_at = body.find(PROBE_CALL)
+        if probe_at < 0:
+            continue
+        join_at = body.find(JOIN_CALL)
+        if join_at < 0:
+            result.bad(
+                STOCK_DIARY_APPLICATION, line_no(clean, start + probe_at),
+                f"调用 {PROBE_CALL} 的 launch 块里必须先有 {JOIN_CALL}"
+                "（探测读的是修复后的形态；没有 join 就是与修复并发）",
+                "块内没有 join：探测会在一次性修复还没跑完时就发起",
+            )
+            return
+        if join_at > probe_at:
+            result.bad(
+                STOCK_DIARY_APPLICATION, line_no(clean, start + probe_at),
+                f"{JOIN_CALL} 必须早于 {PROBE_CALL}",
+                f"join 在第 {line_no(clean, start + join_at)} 行，"
+                f"探测调用在第 {line_no(clean, start + probe_at)} 行",
+            )
+            return
+        result.ok(
+            STOCK_DIARY_APPLICATION, line_no(clean, start + join_at),
+            f"同一个 launch 块内 {JOIN_CALL} 早于 {PROBE_CALL}（探测读的是修复后的形态）",
+            f"join 在第 {line_no(clean, start + join_at)} 行，"
+            f"探测调用在第 {line_no(clean, start + probe_at)} 行",
+        )
+        return
+
+    result.bad(
+        STOCK_DIARY_APPLICATION, 1,
+        f"存在一个 `{LAUNCH_TOKEN} {{ … {PROBE_CALL} … }}` 的接线块",
+        "未找到：探测没有接进启动序列",
+    )
+
+
 CHECKS = (
     ("A1 阈值>并发", check_a1),
     ("A2 DB版本链", check_a2),
@@ -687,6 +769,7 @@ CHECKS = (
     ("A7 锁Room版本v18", check_a7),
     ("A8 同步入口收口Coordinator", check_a8),
     ("A9 血缘零持久化+源标识唯一", check_a9),
+    ("A10 启动探测必须晚于修复任务", check_a10),
 )
 
 

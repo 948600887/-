@@ -8,7 +8,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -87,7 +87,16 @@ class AmbiguousSymbolProbeRunTest {
         private val fallback: SourceProbe = SourceProbe.Miss("查无"),
         private val onCall: () -> Unit = {}
     ) : PriceProber {
-        val calls = mutableListOf<String>()
+        /**
+         * 必须是并发安全的容器。
+         *
+         * `probeOne` 用三个 `async` 从 IO 池并发探测 sh / sz / fund，普通 `ArrayList`
+         * 的 `add` 并发下会抛 `ArrayIndexOutOfBoundsException`（或静默丢元素），
+         * 而 `safeProbe` 的 `catch (Exception)` 会把它吞成 `Unknown` —— 判定中途换道，
+         * 于是出现「同一份代码跑 7 次偶发 1 次红、且报的是无关用例」的抖动。
+         * 断言只依赖 `contains` 与 `size`、不依赖顺序，故用 CopyOnWriteArrayList。
+         */
+        val calls = CopyOnWriteArrayList<String>()
 
         override suspend fun probe(code: String, type: AssetType): SourceProbe {
             onCall()
@@ -245,7 +254,7 @@ class AmbiguousSymbolProbeRunTest {
     // ---- 名称证据（防真基金被改成转债） -------------------------------------
 
     @Test
-    fun 名称无转债证据时真基金不会被改成转债() = runTest {
+    fun 名称无转债证据时真基金不会被改成转债_且不永久定格() = runTest {
         // QA 实测的最坏路径：fund_110022 是易方达消费（真基金），若基金源一时查无、
         // 沪市恰好有 110022 的行情，纯双源判定会把真基金改成沪市转债。
         val tables = tables(asset(1L, "fund_110022", AssetType.FUND, "易方达消费行业"))
@@ -265,11 +274,61 @@ class AmbiguousSymbolProbeRunTest {
         assertEquals("fund_110022", tables.assets.getValue(1L).symbol)
         assertEquals(AssetType.FUND, tables.assets.getValue(1L).type)
         assertTrue("不动库就不该有写操作", tables.cascadeCalls.isEmpty())
-        assertTrue("已判定，不再每轮探测", guard.isSettled(1L))
 
-        // 名称证据是「否决」判据：已记结论后不再自动探测，改形态要走编辑页确认
+        // 关键：**不**写 decided，只消耗一次额度 —— 用户把名字改成含「转债」后还能被重判。
+        // 名称是全部判据里最不可靠的一条（用户可改的自由文本），把最不确定的一条做得
+        // 最不可逆是反的；证据最可靠的「双命中 / 双查无」都已经 settle。
+        assertEquals(1, guard.attempts(1L))
+        assertFalse("名称证据不能永久定格", guard.isSettled(1L))
+
         val second = probe(tables, prober, guard).run()
-        assertEquals(0, second.candidates)
+        assertEquals("仍在 3 次额度内，必须继续参与探测", 1, second.candidates)
+        assertEquals(2, guard.attempts(1L))
+        assertFalse(guard.isSettled(1L))
+    }
+
+    @Test
+    fun 名称改成含转债后额度内可以被重新判定并修正() = runTest {
+        val tables = tables(asset(1L, "fund_110022", AssetType.FUND, "易方达消费行业"))
+        val prober = FakeProber(
+            mapOf(
+                "sh110022" to SourceProbe.Hit("有行情"),
+                "sz110022" to SourceProbe.Miss("查无"),
+                "110022" to SourceProbe.Miss("查无")
+            )
+        )
+        val guard = AmbiguousProbeGuardStore.inMemory()
+        probe(tables, prober, guard).run()
+        assertEquals("fund_110022", tables.assets.getValue(1L).symbol)
+
+        // 用户把名字改成含「转债」（例如查到这其实是被污染的转债标的）
+        tables.assets[1L] = tables.assets.getValue(1L).copy(name = "某转债")
+        val summary = probe(tables, prober, guard).run()
+
+        assertEquals("改名后同一份额度内可以被重新判定", 1, summary.rewritten)
+        assertEquals("sh110022", tables.assets.getValue(1L).symbol)
+        assertEquals(AssetType.STOCK, tables.assets.getValue(1L).type)
+    }
+
+    @Test
+    fun 名称无证据连续三次后停止探测() = runTest {
+        val tables = tables(asset(1L, "fund_110022", AssetType.FUND, "易方达消费行业"))
+        val prober = FakeProber(
+            mapOf(
+                "sh110022" to SourceProbe.Hit("有行情"),
+                "sz110022" to SourceProbe.Miss("查无"),
+                "110022" to SourceProbe.Miss("查无")
+            )
+        )
+        val guard = AmbiguousProbeGuardStore.inMemory()
+        repeat(MAX_AMBIGUOUS_PROBE_ATTEMPTS) { probe(tables, prober, guard).run() }
+
+        assertTrue("额度用尽后停止探测，不能每轮启动都白打 3 次网络", guard.isSettled(1L))
+        assertEquals("fund_110022", tables.assets.getValue(1L).symbol)
+        val callsBefore = prober.calls.size
+        val after = probe(tables, prober, guard).run()
+        assertEquals(0, after.candidates)
+        assertEquals(callsBefore, prober.calls.size)
     }
 
     @Test
@@ -513,31 +572,15 @@ class AmbiguousSymbolProbeRunTest {
         assertTrue(rejectedLine.contains("跳过 1 条"))
     }
 
-    // ---- 接线 --------------------------------------------------------------
-
-    @Test
-    fun 探测入口用join串在全部一次性修复与快照去重之后_且不走runAssetRepair脚手架() {
-        val app = File("src/main/java/com/example/stockdiary/StockDiaryApplication.kt").readText()
-        val dedup = app.indexOf("repairDuplicateSnapshots()")
-        val join = app.indexOf("repairJob.join()")
-        val probe = app.indexOf("container.assetRepository.probeAmbiguousSymbols()")
-        assertTrue(
-            "源码里找不到三处调用（dedup=$dedup join=$join probe=$probe）",
-            dedup >= 0 && join >= 0 && probe >= 0
-        )
-        // 探测读的是修复后的形态，判撞键依赖已经迁移好的分红行 → 必须排在最后，
-        // 而且是 join（真实时序），不是「另起一个协程、恰好写在后面」
-        assertTrue("探测必须排在快照去重之后", dedup < join)
-        assertTrue("探测必须在修复任务 join 之后才发起", join < probe)
-
-        val repo = File("src/main/java/com/example/stockdiary/data/repository/AssetRepository.kt").readText()
-        assertTrue(
-            "探测必须自己实现，不能套用同步纯函数脚手架",
-            repo.contains("suspend fun probeAmbiguousSymbols(): AmbiguousProbeSummary = ambiguousSymbolProbe.run()")
-        )
-        assertFalse(
-            "探测不得接入 runAssetRepair（那个契约是同步纯函数 + 幂等 + 可重放）",
-            repo.contains("probeAmbiguousSymbols(): AmbiguousProbeSummary = symbolRepairRunner")
-        )
-    }
+    // 启动接线（「探测必须等一次性修复跑完」）的守护**不在这里**。
+    //
+    // 早先这里有一条 `File(...).readText() + indexOf` 的用例，断言 `dedup < join < probe`。
+    // QA 实测它的落点是：dedup -> line 125（真调用点）、join -> line 143（注释里的文字）、
+    // probe -> line 354（私有函数定义体，不是 onCreate 里的调用点）—— 断言退化成
+    // 「125 < 143 < 354」，与调用点无关：删掉真正的 join() 只留注释，用例照样全绿。
+    //
+    // 现在改由 `tools/check_invariants.py` 的 A10 守：按 launch 块做括号配对、先剔除注释，
+    // 再要求「同一个 `applicationScope.launch` 块内，可执行的 repairJob.join() 早于
+    // probeAmbiguousSymbols() 调用」。它跑在校验闸门的第一步（早于 gradle），
+    // 并且有负向反证：`check_invariants_selftest.py` 里有一条「删掉 join() 行必须 FAIL」的坏样本。
 }

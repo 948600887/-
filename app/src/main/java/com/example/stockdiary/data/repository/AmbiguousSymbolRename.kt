@@ -2,8 +2,11 @@ package com.example.stockdiary.data.repository
 
 import androidx.room.withTransaction
 import com.example.stockdiary.database.Asset
+import com.example.stockdiary.database.AssetDao
 import com.example.stockdiary.database.AssetType
+import com.example.stockdiary.database.DividendDao
 import com.example.stockdiary.database.StockDatabase
+import com.example.stockdiary.database.TransactionDao
 
 /**
  * 一次 symbol 改写能不能安全落库。
@@ -108,8 +111,9 @@ internal interface SymbolRenamePort {
  * 最高风险点成了唯一零覆盖点。
  *
  * 把三个写操作抽成这个窄接口后，单测可以注入记录型假实现，直接断言
- * 「三个方法都被调用、参数正确、顺序正确、都在事务内」；
- * 生产实现 [RoomSymbolCascadeDao] 退化成三行委托，删掉任一行都会让测试红。
+ * 「三个方法都被调用、参数正确、顺序正确、都在事务内」；生产实现 [RoomSymbolCascadeDao]
+ * 自己也被单测覆盖（构造注入三个 DAO、mockk 校验「dividend 走 dividendDao」），
+ * 删掉任一行、或把两个同名 `renameSymbol` 写反，都会让测试红。
  */
 internal interface SymbolCascadeDao {
     /** `UPDATE assets SET symbol, type WHERE id`（不整行写回，见 [RoomSymbolCascadeDao] 的说明）。 */
@@ -128,7 +132,23 @@ internal interface SymbolCascadeDao {
 }
 
 /**
- * [SymbolCascadeDao] 的生产实现：三个方法各自不过是一行 DAO 委托。
+ * [SymbolCascadeDao] 的生产实现：三个方法各是一行 DAO 委托。
+ *
+ * ## 为什么构造注入三个 DAO，而不是直接拿 `StockDatabase`
+ *
+ * 这里是「最后一跳」：`dividend.symbol` 与 `transactions.symbol` 两个方法签名**完全一样**
+ * （都是 `renameSymbol(old, new)`），把两行写反不会报错、不会崩，只会让用户的分红整段静默
+ * 失联。QA 变异实测过这个缺口：把 `renameDividend` 改成去改 transactions 表，全量用例仍全绿。
+ *
+ * 所以三个 DAO 改为构造注入（[AssetDao] / [DividendDao] / [TransactionDao] 是互不相同的
+ * 接口）：
+ * - **测试**可以传 mockk 假 DAO，直接 `coVerify` 「调 renameDividend 时动的确实是
+ *   dividendDao、参数是 old→new」，两个同名方法写反立刻红（见 `AmbiguousSymbolRenameTest`）；
+ * - **生产**的 `db.assetDao() / db.dividendDao() / db.transactionDao()` 三个访问器类型不同，
+ *   想「对调注入」根本**编译不过** —— 比让测试变红更强的一道保护。
+ *
+ * 剩下唯一无法在 JVM 单测里覆盖的，是 [forDatabase] 这一行把哪个 DAO 传给哪个参数；
+ * 它由类型系统兜底（三个参数类型互不相同），无需也不能靠测试。
  *
  * 用 [com.example.stockdiary.database.AssetDao.updateSymbolAndTypeById] 而不是
  * `updateAsset(asset.copy(...))`：后者要先读整行再整行写回，启动期同步协程刚写进去的
@@ -137,7 +157,18 @@ internal interface SymbolCascadeDao {
  * 分红走 [com.example.stockdiary.database.DividendDao.renameSymbol] 而**不是**
  * `renameSymbolMerging`：后者会先 DELETE 同名同日的行来让路，启动期后台任务无权删用户的分红。
  */
-internal class RoomSymbolCascadeDao(private val db: StockDatabase) : SymbolCascadeDao {
+internal class RoomSymbolCascadeDao(
+    private val assetDao: AssetDao,
+    private val dividendDao: DividendDao,
+    private val transactionDao: TransactionDao
+) : SymbolCascadeDao {
+
+    /** 生产入口：真 DAO。三个参数类型互不相同，写反即编译错误。 */
+    constructor(db: StockDatabase) : this(
+        assetDao = db.assetDao(),
+        dividendDao = db.dividendDao(),
+        transactionDao = db.transactionDao()
+    )
 
     override suspend fun updateAssetSymbolAndType(
         assetId: Long,
@@ -145,7 +176,7 @@ internal class RoomSymbolCascadeDao(private val db: StockDatabase) : SymbolCasca
         type: AssetType,
         updateTime: Long
     ) {
-        db.assetDao().updateSymbolAndTypeById(
+        assetDao.updateSymbolAndTypeById(
             id = assetId,
             symbol = symbol,
             type = type,
@@ -154,11 +185,11 @@ internal class RoomSymbolCascadeDao(private val db: StockDatabase) : SymbolCasca
     }
 
     override suspend fun renameDividend(oldSymbol: String, newSymbol: String) {
-        db.dividendDao().renameSymbol(oldSymbol, newSymbol)
+        dividendDao.renameSymbol(oldSymbol, newSymbol)
     }
 
     override suspend fun renameTransaction(oldSymbol: String, newSymbol: String) {
-        db.transactionDao().renameSymbol(oldSymbol, newSymbol)
+        transactionDao.renameSymbol(oldSymbol, newSymbol)
     }
 }
 

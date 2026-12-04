@@ -8,14 +8,14 @@ VALIDATION PASSED —— 一个会假绿的防线比没有防线更危险。本�
 `validate_migration_selftest.py` 的路子做**负向反证**：在 tempfile 临时目录里复制一份
 未改动的源码副本，逐项只改坏一个点，用 subprocess 调用校验器真实入口，断言：
 
-  0. 未改坏的副本：9/9 全绿、退出码 0；
-  1~11. 九组各改坏一处（A1 两处、A2 两处）-> 必须 FAIL 且只点名对应规则；
+  0. 未改坏的副本：10/10 全绿、退出码 0；
+  1~12. 十组各改坏一处（A1 两处、A2 两处）-> 必须 FAIL 且只点名对应规则；
   12. **只在注释里**写一句 addHeader("Accept-Encoding", ...) -> 必须仍全绿
       （证明 A5 靠「剔除注释」而非「恰好没这行」过关，注释里的词不得误报）。
 
-合计 13 条断言：未改坏副本 + 11 个坏样本 + 纯注释注入。
+合计 14 条断言：未改坏副本 + 12 个坏样本 + 纯注释注入。
 
-「只点名对应规则」是刻意的：一次只改一个不变量，其余八组必须仍 PASS。
+「只点名对应规则」是刻意的：一次只改一个不变量，其余九组必须仍 PASS。
 若改了一处阈值就九组全红，说明校验器的解析互相串味，同样是不可接受的假象。
 
 任何一条不成立就 sys.exit(1)，由 tools/check_gate.sh 挡在提交前。
@@ -49,10 +49,13 @@ API_CONFIG = "app/src/main/java/com/example/stockdiary/common/APIConfig.kt"
 BUILD_GRADLE = "app/build.gradle.kts"
 PORTFOLIO_VM = "app/src/main/java/com/example/stockdiary/ui/viewmodels/PortfolioViewModel.kt"
 PRICE_CACHE_MANAGER = "app/src/main/java/com/example/stockdiary/data/price/PriceCacheManager.kt"
+STOCK_DIARY_APPLICATION = (
+    "app/src/main/java/com/example/stockdiary/StockDiaryApplication.kt"
+)
 SCHEMA_18 = "app/schemas/com.example.stockdiary.database.StockDatabase/18.json"
 SCHEMA_19 = "app/schemas/com.example.stockdiary.database.StockDatabase/19.json"
 
-RULES = ("A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9")
+RULES = ("A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10")
 
 
 def make_root(destination: str) -> None:
@@ -140,6 +143,10 @@ BAD_CASES = [
                     "    private val repository = container.assetRepository",
                     "    private val repository = container.assetRepository\n"
                     "    private val _a8Probe = AssetSyncManager.syncAllAssets(")]},
+    {"rule": "A10", "label": "删掉可执行的 repairJob.join() 行（只留注释里的提及）",
+     "mutations": [(STOCK_DIARY_APPLICATION,
+                    "\n            repairJob.join()\n            probeAmbiguousSymbols()",
+                    "\n            probeAmbiguousSymbols()")]},
     {"rule": "A9", "label": "PriceCacheManager 把 source 默认硬编码回 \"sina\"（重演腾讯源价谎称新浪）",
      "mutations": [(PRICE_CACHE_MANAGER,
                     'jsonObject.optString("source", SourceIds.SINA)',
@@ -167,8 +174,8 @@ def main() -> None:
         make_root(baseline)
         code, output = run_checker(baseline)
         expect(
-            "未改坏的源码副本 9/9 全绿、退出码 0",
-            code == 0 and "INVARIANTS PASSED (9/9)" in output,
+            "未改坏的源码副本 10/10 全绿、退出码 0",
+            code == 0 and "INVARIANTS PASSED (10/10)" in output,
             f"rc={code}, 输出尾部={output[-500:]!r}",
         )
 
@@ -183,10 +190,12 @@ def main() -> None:
             for src, dst in case.get("add_files", []):
                 shutil.copy2(os.path.join(case_root, src), os.path.join(case_root, dst))
             code, output = run_checker(case_root)
-            hit = f"FAIL: {rule}" in output
+            # 尾随空格是必需的：规则名形如 "A10 启动探测…"，用 "FAIL: A1" 做子串匹配
+            # 会把 A10 误算成 A1 的误伤（A10 用例自己就是被这条假误伤挡住的）。
+            hit = f"FAIL: {rule} " in output
             others = [
                 other for other in RULES
-                if other != rule and f"FAIL: {other}" in output
+                if other != rule and f"FAIL: {other} " in output
             ]
             expect(
                 f"改坏「{case['label']}」→ 校验器 FAIL 且只点名 {rule}",
@@ -208,7 +217,7 @@ def main() -> None:
         code, output = run_checker(comment_root)
         expect(
             "只在 // 注释里出现 addHeader(\"Accept-Encoding\") 时仍全绿（注释不得误报）",
-            code == 0 and "INVARIANTS PASSED (9/9)" in output,
+            code == 0 and "INVARIANTS PASSED (10/10)" in output,
             f"rc={code}, 输出尾部={output[-500:]!r}",
         )
 
@@ -219,7 +228,7 @@ def main() -> None:
             print("  -", item)
         sys.exit(1)
     print(
-        "SELFTEST PASSED: 13 条断言全部成立（11 处写坏的源码副本各点名对应规则 FAIL，"
+        "SELFTEST PASSED: 14 条断言全部成立（12 处写坏的源码副本各点名对应规则 FAIL，"
         "未改坏副本与纯注释注入均全绿）"
     )
 

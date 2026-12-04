@@ -1,6 +1,11 @@
 package com.example.stockdiary.data.repository
 
+import com.example.stockdiary.database.AssetDao
 import com.example.stockdiary.database.AssetType
+import com.example.stockdiary.database.DividendDao
+import com.example.stockdiary.database.TransactionDao
+import io.mockk.coVerify
+import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -8,7 +13,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * [RoomSymbolRenamePort] 的**生产实现**直测：三张表是否都在同一个事务里被改到。
+ * [RoomSymbolRenamePort] 与 [RoomSymbolCascadeDao] 的**生产实现**直测：
+ * 三张表是否都在同一个事务里被改到、以及「最后一跳」有没有打对表。
  *
  * ## 为什么这个文件必须存在
  *
@@ -16,11 +22,14 @@ import org.junit.Test
  * `transactions.symbol` 是字符串外键，改资产 symbol 而漏改任一张表，历史分红或流水
  * 就在那一刻整段失联 —— 不报错、不崩溃，只表现为「这只标的没有历史记录」。
  *
- * QA 的变异验证曾经打穿过它：删掉 `renameDividend` 那行，2126 个用例全绿。
- * 根因是当时的测试用假 store 自己实现了一份级联。修法是把三个 DAO 写操作抽成窄接口
- * [SymbolCascadeDao]，让生产实现只剩「按顺序调三次」这点逻辑，可以被记录型假实现
- * 逐条断言：**方法、参数、顺序、事务边界**。删掉任一行都会让本文件与
- * `AmbiguousSymbolProbeRunTest` 同时变红。
+ * 两轮 QA 变异各打穿过一层：
+ * 1. 删掉 `RoomSymbolRenamePort` 里的级联调用 → 当时测试用假 store 自己实现级联，全绿。
+ *    修法：把三个写操作抽成窄接口 [SymbolCascadeDao]，Port 只剩「按顺序调三次」，
+ *    本文件断言**方法、参数、顺序、事务边界**。
+ * 2. [RoomSymbolCascadeDao] 里的真实 DAO 委托仍零覆盖：把 `renameDividend` 改成去改
+ *    transactions 表（两个方法签名完全相同，编译不报错），全量用例仍全绿。
+ *    修法：它改为构造注入三个 DAO，本文件用 mockk 假 DAO 断言「dividend 走的确实是
+ *    dividendDao、参数是 old→new」，两个同名方法写反立刻红。
  */
 class AmbiguousSymbolRenameTest {
 
@@ -74,6 +83,56 @@ class AmbiguousSymbolRenameTest {
         val cascade = RecordingCascade()
         val tx = RecordingTransaction(cascade)
         return Triple(cascade, tx, RoomSymbolRenamePort(cascade) { block -> tx.run(block) })
+    }
+
+    // ---- 最后一跳：真实 DAO 委托有没有打对表 ---------------------------------
+
+    @Test
+    fun 级联调用必须打到各自那张表的DAO_两个同名renameSymbol不得写反() = runTest {
+        // dividend 与 transactions 的 renameSymbol 签名完全相同，写反了编译不报错、
+        // 运行时也不报错 —— 用户只会发现分红整段没了。这里逐个钉死「打到哪张表」。
+        val assetDao = mockk<AssetDao>(relaxed = true)
+        val dividendDao = mockk<DividendDao>(relaxed = true)
+        val transactionDao = mockk<TransactionDao>(relaxed = true)
+        val cascade = RoomSymbolCascadeDao(assetDao, dividendDao, transactionDao)
+
+        cascade.renameDividend("fund_127110", "sz127110")
+        coVerify(exactly = 1) { dividendDao.renameSymbol("fund_127110", "sz127110") }
+        coVerify(exactly = 0) { transactionDao.renameSymbol(any(), any()) }
+        coVerify(exactly = 0) { assetDao.updateSymbolAndTypeById(any(), any(), any(), any()) }
+
+        cascade.renameTransaction("fund_127110", "sz127110")
+        coVerify(exactly = 1) { transactionDao.renameSymbol("fund_127110", "sz127110") }
+        // 上一步的分红不动：两次调用的目标表互不串台
+        coVerify(exactly = 1) { dividendDao.renameSymbol("fund_127110", "sz127110") }
+    }
+
+    @Test
+    fun 资产行更新必须打到AssetDao的定向UPDATE_参数含id符号类型() = runTest {
+        val assetDao = mockk<AssetDao>(relaxed = true)
+        val dividendDao = mockk<DividendDao>(relaxed = true)
+        val transactionDao = mockk<TransactionDao>(relaxed = true)
+        val cascade = RoomSymbolCascadeDao(assetDao, dividendDao, transactionDao)
+
+        cascade.updateAssetSymbolAndType(
+            assetId = 7L,
+            symbol = "sz127110",
+            type = AssetType.STOCK,
+            updateTime = 1_700_000_000_000L
+        )
+
+        // 必须是定向 UPDATE（不是 updateAsset 整行写回），否则会覆盖并发写进去的 currentPrice
+        coVerify(exactly = 1) {
+            assetDao.updateSymbolAndTypeById(
+                id = 7L,
+                symbol = "sz127110",
+                type = AssetType.STOCK,
+                updateTime = 1_700_000_000_000L
+            )
+        }
+        coVerify(exactly = 0) { assetDao.updateAsset(any()) }
+        coVerify(exactly = 0) { dividendDao.renameSymbol(any(), any()) }
+        coVerify(exactly = 0) { transactionDao.renameSymbol(any(), any()) }
     }
 
     @Test

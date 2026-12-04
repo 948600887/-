@@ -230,7 +230,7 @@ fun computeSzPrefixedFundRepairs(assets: List<Asset>): SzPrefixedFundRepairPlan 
         if (!pure.all { it.isDigit() }) continue
         if (StockCodeManager.isConvertibleBond(symbol)) continue
         // 场内基金/LOF/REIT 的号段本来就带市场前缀，不能改成场外 fund_ 形态。
-        if (StockCodeManager.isETF(pure) || pure.take(2) in EXCHANGE_FUND_PREFIXES) continue
+        if (StockCodeManager.isETF(pure) || pure.take(2) in EXCHANGE_TRADED_FUND_PREFIXES) continue
 
         val canonical = StockCodeManager.FUND_PREFIX + pure
         if (canonical == symbol) continue
@@ -242,8 +242,6 @@ fun computeSzPrefixedFundRepairs(assets: List<Asset>): SzPrefixedFundRepairPlan 
     }
     return SzPrefixedFundRepairPlan(updates, skipped)
 }
-
-private val EXCHANGE_FUND_PREFIXES = setOf("15", "16", "50", "51", "58")
 
 data class SzPrefixedFundFix(val symbol: String, val type: AssetType)
 

@@ -130,6 +130,19 @@ class StockDiaryApplication : Application() {
             // 上次导出写到一半被杀的 .tmp 残件：文件名带随机后缀，不主动扫会一直留着
             DataExporter.getInstance(this@StockDiaryApplication).cleanupStaleTempExports()
         }
+
+        // 歧义符号双源探测（`fund_127110` / `sz003537` / `sz003316` 这类
+        // 「symbol 形态与 type 自相矛盾、离线无法判定该问哪个源」的存量资产）。
+        // 判据是股票源与基金源的**实测结果**，不是号段表 —— 见 AmbiguousSymbolCandidates 的 KDoc。
+        //
+        // 位置硬约束：必须在上面那次 launch 里的全部一次性修复（含快照去重）**之后**单独起协程。
+        // ① 它读的是修复之后的形态（前七个修复给出的 symbol/type 是它的起点）；
+        // ② 判「分红会不会撞唯一索引」依赖已经迁移好的分红行；
+        // ③ 整轮预算 10s，不能占着启动修复序列那份协程。
+        // IO 派发且不 join：不阻塞首屏，用户看到的是已就绪的资产列表。
+        applicationScope.launch {
+            probeAmbiguousSymbols()
+        }
     }
 
     override fun onTerminate() {
@@ -320,6 +333,23 @@ class StockDiaryApplication : Application() {
             throw e
         } catch (e: Exception) {
             AppLogger.e("修复老三板 symbol 形态失败: ${e.message}", e, "StockDiaryApplication")
+        }
+    }
+
+    /**
+     * 歧义符号双源探测（启动期后台任务，**不**走 `runAssetRepair` 脚手架）。
+     *
+     * 见 [com.example.stockdiary.data.repository.AssetRepository.probeAmbiguousSymbols]：
+     * 内部已有候选上限、单候选超时与整轮预算，异常一律不外抛；这里的 try/catch 只是
+     * 「后台任务失败绝不拖垮启动」的最后一道保险（例如 DB 打不开）。
+     */
+    private suspend fun probeAmbiguousSymbols() {
+        try {
+            container.assetRepository.probeAmbiguousSymbols()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.e("歧义符号探测失败: ${e.message}", e, "StockDiaryApplication")
         }
     }
 

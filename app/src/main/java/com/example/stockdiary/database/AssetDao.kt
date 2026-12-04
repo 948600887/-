@@ -63,6 +63,17 @@ interface AssetDao {
 
     @Query("UPDATE assets SET isEarnLocked = :locked, lastUpdateTime = :updateTime WHERE id = :id")
     suspend fun updateEarnLocked(id: Long, locked: Boolean, updateTime: Long)
+
+    /**
+     * 只改 symbol + type 两列（歧义符号探测改写的唯一写入口）。
+     *
+     * 为什么不走 `updateAsset(asset.copy(...))`：那要先读整行、再整行写回，
+     * 启动期同步协程刚刚写进去的 `currentPrice` / `lastSyncTime` 会被旧快照覆盖
+     * （读-改-写丢失）。这里定向 UPDATE 只碰这两列，`currentPrice` 原样保留 ——
+     * 改符号不该让已经取到的价格回退。
+     */
+    @Query("UPDATE assets SET symbol = :symbol, type = :type, lastUpdateTime = :updateTime WHERE id = :id")
+    suspend fun updateSymbolAndTypeById(id: Long, symbol: String, type: AssetType, updateTime: Long)
     
     @Delete
     suspend fun deleteAsset(asset: Asset)

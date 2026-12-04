@@ -22,6 +22,7 @@ import com.example.stockdiary.data.calculator.SnapshotAmountEditor
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
 import com.example.stockdiary.data.prefs.QuoteAsOfStore
 import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
+import com.example.stockdiary.data.sync.AssetSyncFailureStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CancellationException
@@ -477,6 +478,41 @@ class AssetRepository private constructor(
         StockDatabase.getInstance(context).dividendDao().getAll()
 
     /**
+     * 歧义符号双源探测：用**股票源与基金源的实测结果**判定
+     * 「`fund_` + 可转债权段」「sh/sz 前缀 + FUND 类型」这类离线无法判定的存量资产。
+     *
+     * ## 为什么不进 [SymbolRepairRunner]
+     *
+     * 那个脚手架的契约是「同步纯函数 + 幂等 + 可重放」，一次读全表、跑纯函数、开一个事务
+     * 全部应用完。探测是 suspend 网络 + 逐条三态判定 + 逐条独立事务：混进去会让网络卡住时
+     * 整个事务挂在那儿，也会让 `StartupRepairOrderTest` 钉死的「7 个资产类修复」失真。
+     * 所以它是独立的一步，由 [com.example.stockdiary.StockDiaryApplication] 在全部一次性
+     * 修复（含快照去重）之后单独起一个协程跑。
+     *
+     * ## 判据
+     *
+     * 见 [decideAmbiguousProbe]：唯一命中才改，双命中 / 双查无都不改，网络失败不记结论。
+     * 守卫逐候选记录（[AmbiguousProbeGuardStore]），已判定完成的候选下次启动不再探测。
+     *
+     * @return 本轮汇总（候选数 / 改动数 / 跳过数 / 耗时），调用方只打一行日志
+     */
+    suspend fun probeAmbiguousSymbols(): AmbiguousProbeSummary = ambiguousSymbolProbe.run()
+
+    /** 探测器是重对象（要 DB + 守卫），按需创建一次即可 */
+    private val ambiguousSymbolProbe by lazy {
+        val db = StockDatabase.getInstance(context)
+        AmbiguousSymbolProbe(
+            store = RoomAmbiguousSymbolStore(db),
+            renamer = RoomSymbolRenamePort(db),
+            prober = UnifiedPriceProber,
+            guard = AmbiguousProbeGuardStore.create(context),
+            // 最近一次同步失败的资产排前面：预算只有 10 个，先修用户看得见的问题。
+            // 只影响顺序，不影响「谁有资格入选」（理由见 computeAmbiguousSymbolCandidates）
+            failedAssetIds = AssetSyncFailureStore.getInstance(context).failedAssetIds.value
+        )
+    }
+
+    /**
      * 一次性修复：快照表同日多行去重（保留 timestamp 最大的一条）。
      *
      * 历史成因：2026-10-18 前的 fillMissingSnapshots 逐日回填补快照（date 写被补的
@@ -720,11 +756,18 @@ class AssetRepository private constructor(
      * 与其它 repair 保持同一顺序；清守卫只是打开下一轮的大门，幂等且无副作用。
      */
     fun resetRepairGuards() {
-        val editor = context.getSharedPreferences(RepairGuardKeys.PREFS, Context.MODE_PRIVATE).edit()
+        val prefs = context.getSharedPreferences(RepairGuardKeys.PREFS, Context.MODE_PRIVATE)
+        val editor = prefs.edit()
         RepairGuardKeys.all.forEach { editor.remove(it) }
         // 尝试计数也必须一起清：否则恢复备份后只剩最后一次机会，
         // 3 次语义会变成「累计历史启动次数」，与重置的意图相悖。
         clearRepairAttemptKeys(editor)
+        // 歧义符号探测的守卫键带资产 id（键数量随资产变化），无法列进 RepairGuardKeys.all，
+        // 按前缀扫出来一起清：不同步清掉的话，恢复备份后新库里的资产 id 恰好命中旧键，
+        // 会被当成「已有结论」而永不探测。
+        prefs.all.keys
+            .filter { it.startsWith(AmbiguousProbeGuardStore.KEY_PREFIX) }
+            .forEach { editor.remove(it) }
         editor.apply()
     }
 

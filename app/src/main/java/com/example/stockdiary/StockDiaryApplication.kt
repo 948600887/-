@@ -28,10 +28,12 @@ import com.example.stockdiary.utils.LogDiagnostics
 import com.example.stockdiary.utils.NotificationHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 import kotlinx.coroutines.CancellationException
@@ -146,9 +148,24 @@ class StockDiaryApplication : Application() {
         //    符号修复、快照去重、崩溃日志裁剪全部往后推。
         // 未过期时 shouldRefreshOnColdStart 立即返回 false，下面的快照判断与原先同一时刻执行，
         // 常见路径的行为没有变化。
+        //
+        // **finally + NonCancellable 是必需的，别简化成顺序两句**：
+        // 冷启动补刷走的是 `startTime = 0`（手动刷新口径），`AssetSyncManager` 会把**本协程的
+        // Job** 登记进 `manualSyncJobs`；`MainActivity.onStop` → `cancelActiveManualSync`
+        // 会取消它，`refreshPricesIfStale()` 按铁律原样重抛 CancellationException ——
+        // 于是它后面那一句永远不会执行，当天补快照整段跳过，而受影响最重的正是
+        // 「开一下就走」的用户。包在 finally 里、再套 NonCancellable，取消时也能跑完
+        // 本地 DB 判断与写快照（不联网），同时取消本身照旧向上传播（不吞）。
         applicationScope.launch {
-            refreshPricesIfStale()
-            fillMissingSnapshots()
+            try {
+                refreshPricesIfStale()
+            } finally {
+                // NonCancellable：即便上面的 Job 已被 onStop 取消，这一步也要跑完。
+                // 边界：进程被系统杀掉时当然会断，那时下次冷启动会重新判断，可接受。
+                withContext(NonCancellable) {
+                    fillMissingSnapshots()
+                }
+            }
         }
 
         // 歧义符号双源探测（`fund_127110` / `sz003537` / `sz003316` 这类

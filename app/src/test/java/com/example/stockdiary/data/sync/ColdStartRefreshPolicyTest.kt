@@ -54,10 +54,32 @@ class ColdStartRefreshPolicyTest {
     }
 
     @Test
-    fun `上次同步时间戳在未来_也补一轮自愈`() {
-        // 设备时钟被改过时新鲜度不可判。补一轮会把时间戳重写成当前时钟，
-        // 下一次判定就恢复正常 —— 比「永远不补」安全。
+    fun `上次同步时间戳在未来_也补一轮`() {
+        // 设备时钟被改过时新鲜度不可判。补一轮且至少一个标的成功，才会把时间戳写回当前时钟，
+        // 下一次判定恢复正常；全失败时下次冷启动再来一次（等价于「从未同步过」）。
         assertTrue(shouldRefreshOnColdStart(now + 60_000, now, threshold))
+    }
+
+    /**
+     * 钉住「未来时间戳」这个**非单调折点**。
+     *
+     * `now-1ms → false`、`now+1ms → true`：跨过「当前时刻」这一步，结论从「不补」跳回「补」。
+     * 看着像 bug，其实是时钟回拨的唯一自愈入口——若把它改成单调（未来一律不补），
+     * 用户把系统时间往前调过之后这个判定会永久 false，兜底彻底失效，而且**没有任何报错**。
+     * 不要顺手把它「修」成单调。
+     */
+    @Test
+    fun `未来时间戳是非单调折点_不要顺手改成单调`() {
+        val thresholdLarger = threshold
+        // 刚刚过去 / 刚刚未来：同一毫秒之差，结论相反
+        assertFalse(
+            "now-1ms 落在阈值内，不该补",
+            shouldRefreshOnColdStart(now - 1, now, thresholdLarger)
+        )
+        assertTrue(
+            "now+1ms 落在未来，必须补（时钟回拨自愈入口）",
+            shouldRefreshOnColdStart(now + 1, now, thresholdLarger)
+        )
     }
 
     @Test

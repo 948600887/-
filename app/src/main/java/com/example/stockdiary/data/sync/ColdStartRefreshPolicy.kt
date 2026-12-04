@@ -40,7 +40,21 @@ internal const val STALE_ON_COLD_START_MS = 2 * 60 * 60 * 1000L
  * - **从未同步过 → true**：没有任何可用的新数据，打开就该补；
  * - **恰好等于阈值 → true**（`>=`）：避免「差 1 毫秒就不补」这种在边界上抖动的行为；
  * - **时间戳在未来 → true**：设备时钟被改过（或时区/时间被手动设置）时数据的新鲜度不可判，
- *   宁可补一轮——补完会把时间戳重写成当前时钟，下一次判定就恢复正常，不会反复触发。
+ *   宁可补一轮。
+ *
+ * ## 注意：这个判定在「恰好等于阈值」与「未来时间戳」两处**不是单调的**
+ *
+ * `now-1ms → false` 而 `now+1ms → true`：时间戳一旦落到未来，判定从「不补」跳回「补」。
+ * 这不是笔误，是时钟回拨的自愈入口——若改成单调（未来时间戳一律不补），
+ * 用户把系统时间往前调过之后，这个判定会永久返回 false，兜底彻底失效。
+ *
+ * ## 「补完就自愈」是有条件的，别读成无条件
+ *
+ * 写回 `lastSyncTimeMillis` 的条件是 `successCount > 0`（见
+ * `StockDiaryApplication.refreshPricesIfStale`）。所以：
+ * - **至少一个标的成功** → 时间戳推进到今天，自愈完成；
+ * - **全失败**（离线 / 源 514 / 所有标的失败）→ 时间戳不动，**每次冷启动都会再刷一轮全量**，
+ *   直到某一轮有成功。行为上等价于「从未同步过」，是有意的重试语义，不是 bug。
  */
 internal fun shouldRefreshOnColdStart(
     lastSyncMillis: Long,
@@ -50,7 +64,9 @@ internal fun shouldRefreshOnColdStart(
     if (lastSyncMillis <= 0L) return true
     if (thresholdMs <= 0L) return true
     val elapsed = nowMillis - lastSyncMillis
-    // 负数 = 上次同步时间戳落在未来：时钟被改过，新鲜度不可判，补一轮即自愈
+    // 负数 = 上次同步时间戳落在未来：时钟被改过，新鲜度不可判，补一轮。
+    // 补刷成功（successCount > 0）才会把时间戳写回当前时钟，届时判定恢复正常；
+    // 若那一轮全失败，下次冷启动会再来一次 —— 这是有意的重试语义。
     if (elapsed < 0L) return true
     return elapsed >= thresholdMs
 }

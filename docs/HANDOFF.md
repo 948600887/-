@@ -11,12 +11,12 @@
 |---|---|---|---|
 | _(空，无在途认领)_ | | | |
 
-## 当前状态（2026-12-03 13:35）
+## 当前状态（2026-12-04 13:53）
 
-- `HEAD` = `27951b0`（**未推送，ahead 10**；远端 main 停在 `99d58fd`）；工作区仅 `docs/方案-收盘后刷新与快照口径.md`、`tools/__pycache__/` 未跟踪（非本任务）。
+- `HEAD` = `42d048f`（**未推送，ahead 11**；远端 main 停在 `99d58fd`）；工作区仅 `docs/文档-换厂商与缓存层.md`、`tools/__pycache__/` 未跟踪（非本任务）。
 - 12-03 白天共 12 笔：小伍 3 笔（`35bf16c`/`029073e`/`99d58fd`，提交时未跑全量门禁，随后会话崩溃）+ 接续 9 笔（`041e5e7`/`ed1b302`/`727ad67`/`ed668f4` 修门禁与死锁、`c2cbba2` 注释订正、`90ffb57` 健康档并发用例、`1fa624e`/`453ab64` 日志降噪、`27951b0`/`434a33d` 交接文档）。详见下方交接。
 - 门禁：`check_gate.sh` 全绿 **2161 例 / 0 失败 / 0 错误 / 0 跳过 / 195 XML**（`GATE_EXIT=0`，16:22:13 属本轮）。
-- **当前包基线仍是 `8a7bd94`，12 笔改动尚未出包**——手机上的行为验证不到这些修复，需要新包。
+- **出包基线已更新到 `42d048f`**（2026-12-04 13:52）：`releases/` 只留 `GoldVault-1.0.0-release-arm64-v8a-42d048f.apk`，12-03 那 12 笔改动已全部进包。
 - 四项设计债已按序提交：`f5edbb1`（重试/熔断收敛）、`4b95d0a`（价格 TTL 统一）、`36ace56`（删 SourceRegistry 空壳）、`d3dc9c6`（巨型类行为等价外提）。
 - `ca37c47`：非交易日快照闸门 + 行情 as-of 日期（HANDOFF 已知边界 ③），详见下方最近交接。
 - 另有会话提交 `87e80ac`（21:30 收盘补偿窗口），本轮未触碰 `PriceSyncWorker` / `PriceSyncScheduler` / 快照链路。
@@ -42,6 +42,16 @@
 - [ ] **待对方执行**：`git config core.autocrlf false`。仓库已用 `.gitattributes` 统一 LF，这一项不设会重新引入换行噪声。
 
 ## 最近交接
+
+### 2026-12-04 13:53 · 齐活林（本机）— 出包：`42d048f`（12-03 十二笔修复 + 日志降噪）
+
+- **包内容**：相对上一包 `8a7bd94` 多 12 笔（小伍 3 笔 + 接续 9 笔）：分红多表口径/可疑解析重抓、币安代币化美股批量过滤 + 第 7 项启动修复、收盘补偿交易日判断 + 日历过期提示、分红持锁递归死锁修复、日志降噪（VERBOSE 级别 + scopeKey 截断）。详见上一节 12-03 交接。
+- **门禁**：出包前重跑 `check_gate.sh` 全绿 **2161 例 / 0 失败 / 0 错误 / 0 跳过 / 195 XML**，195 个 XML 均为 12-04 13:38 本轮生成，`GATE_EXIT=0`。后台任务状态第五次误报 failed，以退出码 + XML 为准。
+- **出包校验**：`assembleRelease -PabiFilter=arm64-v8a` BUILD SUCCESSFUL（12m53s）→ dex 压回 DEFLATED → `zipalign -p -f 4`（签名前）→ debug keystore v3 签名 → `apksigner verify`（v3 true、v1/v2 false）、`zipalign -c -P 4 4` EXIT 0、native-code 仅 `arm64-v8a`、`resources.arsc` STORED。
+- **坑（新）**：`apksigner.bat` 在中文用户名下会把 `--ks` 路径编码成 `C:/Users/аж/...`；绕法是 `java -jar <build-tools>/lib/apksigner.jar` + 把 keystore/APK 先复制到 ASCII 路径（如 `C:/Users/Public/`）。另一个坑：本机 debug.keystore 是 **PKCS12**，别名是 `androiddebugkey`（不是 `android`），密码仍是 `android`。
+- **同体积坑第三次**：新包与上一包体积恰好都是 26,853,786B。用 SHA 不同（`2f4e9b2f…` vs `b0a2925f…`）+ dex 字节变化（classes.dex 31,665,960→31,665,916；classes2.dex 11,980,600→11,991,460）+ 新字符串 `VERBOSE`/`fetchFundDividendWithGates`/`scopeAssets` 只在新包命中（旧包全无），确认真新包。
+- **清理**：`releases/` 只留本包，旧 `8a7bd94` 包与 `*.idsig` 已删。
+- **真机验证边界（未做，按偏好不提醒）**：12-03 三项真机疑点（分红 58/9、价格缓存 0 条、交割单 0 行）本包未改代码，仍需观察；日志降噪只对 release 生效，需真机确认诊断体积下降。
 
 ### 2026-12-03 16:25 · 齐活林（本机）— 日志降噪（方案 C）
 

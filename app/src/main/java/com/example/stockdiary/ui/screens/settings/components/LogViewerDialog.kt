@@ -104,7 +104,7 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
      * 比在几千行里 grep 快得多。
      *
      * 它是**状态**而不是 `remember { buildRoundIndex(rawLog) }` 的原因：算出它要先
-     * `joinToString` 最多 12MB 的日志再逐行跑正则，从前这段在**组合期（主线程）**跑，
+     * `joinToString` 最多 9.5MB 的日志再逐行跑正则，从前这段在**组合期（主线程）**跑，
      * 每次重组（切 chip、keyword 逐字输入、loading 变化、父级刷状态）都重扫一遍。
      * 现在跟着 [reload] 一起在 `Dispatchers.IO` 里算，组合期只读这个状态。
      */
@@ -113,7 +113,7 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
      * 过滤后的可见行。由下方 `LaunchedEffect` 在 `Dispatchers.IO` 里算出来。
      *
      * 它是**状态**而不是 `remember(text, levelFilter, keyword, roundFilter) { ... }` 的原因：
-     * 后者会在**组合期（主线程）**跑一遍 `split('\n') + 逐行正则过滤`（几千行 / 12MB 上限），
+     * 后者会在**组合期（主线程）**跑一遍 `split('\n') + 逐行正则过滤`（几千行 / 9.5MB 上限），
      * 切 chip、loading 变化、父级刷状态、关键词每敲一个字都要重跑一次。
      */
     var visibleLines by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -126,7 +126,7 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
                     // 读文件 + 拼装都在 IO：app.log 被截到 5000 行，字符串处理在主线程会掉帧。
                     // 环境信息（版本/机型/系统）也在这里取——界面上看到的和分享出去的都带它
                     val collected = LogDiagnostics.collect(context)
-                    // join + 逐行正则一并留在这里：上限 12MB，绝不能回组合期
+                    // join + 逐行正则一并留在这里：上限 9.5MB，绝不能回组合期
                     val source = LogDiagnostics.buildViewerSource(collected)
                     val composed = LogDiagnostics.composeReport(
                         collected,
@@ -245,7 +245,7 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
                         ) {
                             Icon(Icons.Default.Share, null, modifier = Modifier.height(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("分享给我排查（完整日志，≤12MB）")
+                            Text("分享给我排查（完整日志，≤10MB）")
                         }
                     }
                 }
@@ -472,7 +472,7 @@ private fun isLogLineVisible(line: String, filter: LogLevelFilter): Boolean {
  *
  * 纯函数（不碰 Compose、不碰文件），所以能直接在 JVM 单测里钉住过滤语义；
  * 调用方 [LogViewerDialog] 负责把它放进 `Dispatchers.IO`（整段是 O(行数) 的扫描，
- * 上限 12MB，**绝不能**回组合期跑）。
+ * 上限 9.5MB（整个导出文件 ≤10MB），**绝不能**回组合期跑）。
  *
  * 三级过滤的**顺序与短路条件**必须与改造前逐字一致：
  * 1. 级别：[isLogLineVisible]（无 `[LEVEL/TAG]` 前缀的行始终可见）；

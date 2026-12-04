@@ -47,20 +47,44 @@ object LogDiagnostics {
      * 界面上一次最多显示多少行 app.log。
      *
      * 日志按轮转保留 4 份、单份 8MB，全塞进一个 `Text` 会明显卡顿；默认展示最近 5000 行
-     * （约覆盖近几轮同步），再配合级别/关键词/轮次过滤定位。分享出去的是多份全文（上限 12MB）。
+     * （约覆盖近几轮同步），再配合级别/关键词/轮次过滤定位。分享出去的是多份全文
+     * （合计不超过 [EXPORT_MAX_BYTES]，整个导出文件不超过 [EXPORT_HARD_LIMIT_BYTES]）。
      */
     const val DISPLAY_TAIL_LINES = 5000
 
     /**
-     * 诊断导出的内容上限 12MB。
+     * **整个导出文件的硬上限 10MB**——这是用户提的要求，也是对接收方的承诺。
      *
-     * 轮转后磁盘上最多 32MB 日志，一次性读进内存再拼成字符串会在低端机上触发 OOM
-     * （读 + 拼接是两份）。超出时只导**最新的部分**，并在报告里明确写出省略了多少，
-     * 绝不静默丢历史：静默截断会让「崩溃前那几行」看起来像真的没有。
+     * 一次读进内存再拼成字符串会在低端机上触发 OOM（读 + 拼接是两份），
+     * 所以内容必须截断；但截断的口径要按「用户拿到的那个文件」算，
+     * 不能只按日志算——报告头里还有设备状态、排障摘要、崩溃报告。
      */
-    const val EXPORT_MAX_BYTES = 12L * 1024 * 1024
+    private const val EXPORT_HARD_LIMIT_BYTES = 10L * 1024 * 1024
 
-    /** 一份日志文件的内容，[omittedBytes] 为该文件因 12MB 上限被截掉的字节数 */
+    /**
+     * 留给报告头部（环境信息 / 排障摘要 / 设备状态快照 / 崩溃报告）的余量 512KB。
+     *
+     * 头部不是常量大小：崩溃报告最多带 [MAX_CRASH_REPORTS] 份完整堆栈（每份通常几十 KB），
+     * 排障摘要是对日志的二次解析（几十行）。512KB 是按「5 份 × 上百 KB」留的宽松余量。
+     *
+     * **已知局限**：如果 5 份崩溃报告的合计真的超过 512KB（异常堆栈记录了大量局部变量/
+     * 超长 cause 链），导出文件仍可能略超 10MB。不为这个极端情形去截断堆栈——
+     * 给排查者少一行都可能是少一条线索（见 [composeReport] 的硬性要求 1）。
+     */
+    private const val REPORT_HEADER_RESERVE_BYTES = 512L * 1024
+
+    /**
+     * 日志部分（轮转后的多份 app.log）的字节预算 = 硬上限 − 头部预留，即 **9.5MB**。
+     *
+     * 超预算时只导**最新的部分**，并在报告里明确写出省略了多少，绝不静默丢历史：
+     * 静默截断会让「崩溃前那几行」看起来像真的没有。
+     *
+     * 注意提示文案不要拿本值做整数除法（9.5MB → 显示成「9MB」，与用户认知的 10MB 不符），
+     * 用户看到的应是 [EXPORT_HARD_LIMIT_BYTES]。
+     */
+    const val EXPORT_MAX_BYTES = EXPORT_HARD_LIMIT_BYTES - REPORT_HEADER_RESERVE_BYTES
+
+    /** 一份日志文件的内容，[omittedBytes] 为该文件因日志预算 [EXPORT_MAX_BYTES] 被截掉的字节数 */
     data class LogFile(
         val name: String,
         val content: String,
@@ -99,11 +123,11 @@ object LogDiagnostics {
          */
         val deviceState: String = "",
         /**
-         * 轮转后的全部日志文件，**新的在前**；每份内容已按 12MB 总上限裁剪。
+         * 轮转后的全部日志文件，**新的在前**；每份内容已按 [EXPORT_MAX_BYTES] 总预算裁剪。
          * 空 = 只有旧字段 [appLog]（兼容旧调用方与单测）。
          */
         val logFiles: List<LogFile> = emptyList(),
-        /** 因 12MB 上限被省略的总字节数；0 = 没有截断 */
+        /** 因 [EXPORT_MAX_BYTES] 预算被省略的总字节数；0 = 没有截断 */
         val omittedLogBytes: Long = 0L
     )
 
@@ -167,17 +191,22 @@ object LogDiagnostics {
      *
      * 超限时对边界文件只读尾部，并把被截掉的字节数带回去（报告里必须写明省略量，
      * 静默截断会让人误以为日志真的只有这些）。读文件有 IO，调用方在 IO 线程。
+     *
+     * @param files 轮转后的日志文件（新的在前）。默认取 [AppLogger.getLogFiles]，
+     *        只为让 JVM 单测能拿临时文件验证「总字节不超预算」——那个预算算错
+     *        （或文案把 9.5MB 显示成 9MB）是**用户可见**的错，不能只靠肉眼看常量。
+     *        生产路径不传它，行为与从前一致。
      */
-    private fun collectLogFiles(): Pair<List<LogFile>, Long> {
+    internal fun collectLogFiles(files: List<File>? = AppLogger.getLogFiles()): Pair<List<LogFile>, Long> {
         // 这里只**读出来给用户看/分享**，不参与任何「是否已清空」的判定，所以 null
         // （外部存储不可用 / 列不出）退化成空列表是可接受的降级：报告里什么都读不到时
         // 只能如实呈现为空，同 [collect] 里崩溃报告那侧的处理。判定清空必须在
         // deleteCrashReports / clearLogNow 里显式区分 null 与空集合。
-        val files = AppLogger.getLogFiles() ?: emptyList()
+        val logFiles = files ?: emptyList()
         var budget = EXPORT_MAX_BYTES
         var omitted = 0L
-        val result = ArrayList<LogFile>(files.size)
-        for (file in files) {
+        val result = ArrayList<LogFile>(logFiles.size)
+        for (file in logFiles) {
             val length = runCatching { file.length() }.getOrDefault(0L)
             if (length <= 0L) continue
             if (budget <= 0L) {
@@ -326,8 +355,11 @@ object LogDiagnostics {
             else "${files.size} 份（新的在前），共 ${files.sumOf { it.content.lineCount }} 行"
         )
         if (report.omittedLogBytes > 0) {
+            // 必须引用**硬上限**（10MB）而不是日志预算（9.5MB）：后者做整数除法会显示成
+            // 「9MB」，与用户要求的 10MB 不符，看起来像又少给了 1MB
             appendLine(
-                "注意: 超过 ${EXPORT_MAX_BYTES / 1024 / 1024}MB 导出上限，已省略更旧内容 ${report.omittedLogBytes} 字节"
+                "注意: 超过 ${EXPORT_HARD_LIMIT_BYTES / 1024 / 1024}MB 导出上限，" +
+                    "已省略更旧内容 ${report.omittedLogBytes} 字节"
             )
         }
         report.appLogPath?.let { appendLine("日志路径: $it") }
@@ -412,7 +444,7 @@ object LogDiagnostics {
             if (dropped > 0) {
                 appendLine(
                     "（全文 $total 行，这里只显示最后 $tailLines 行，前面 $dropped 行已省略；" +
-                        "分享出去的是未按行截断的内容，但仍受 12MB 上限）"
+                        "分享出去的是未按行截断的内容，但仍受 ${EXPORT_HARD_LIMIT_BYTES / 1024 / 1024}MB 上限）"
                 )
             }
             append(shown.trimEnd())
@@ -454,7 +486,7 @@ object LogDiagnostics {
      * 诊断界面一次渲染要用到的两份派生数据：拼好的原始日志 + 基于它的轮次索引。
      *
      * 为什么要单独抽这一步（而不是在 Composable 里 `remember { ... }`）：
-     * 两个步骤都是 O(字节数) 的活 —— `joinToString` 要复制最多 [EXPORT_MAX_BYTES]（12MB）
+     * 两个步骤都是 O(字节数) 的活 —— `joinToString` 要复制最多 [EXPORT_MAX_BYTES]（9.5MB）
      * 的文本，[buildRoundIndex] 还要逐行跑正则。放在组合期（主线程）就是每次重组都重扫
      * 一遍，切个级别 chip 都会掉帧。抽成纯函数后，界面在 `Dispatchers.IO` 里调一次、
      * 结果存进 `mutableStateOf`，组合期只读状态。

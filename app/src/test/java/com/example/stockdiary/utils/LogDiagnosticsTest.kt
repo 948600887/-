@@ -24,13 +24,18 @@ class LogDiagnosticsTest {
         crashes: List<Pair<String, String>> = emptyList(),
         appLog: String? = null,
         crashFileCount: Int = crashes.size,
-        logFiles: List<LogDiagnostics.LogFile> = emptyList()
+        logFiles: List<LogDiagnostics.LogFile> = emptyList(),
+        // 新增字段给「导出上限」那组用例用；默认值保持既有用例不变
+        omittedLogBytes: Long = 0L,
+        deviceState: String = ""
     ) = LogDiagnostics.Report(
         crashes = crashes,
         appLog = appLog,
         appLogPath = "/sdcard/Android/data/com.example.stockdiary/files/GoldVault/app.log",
         crashFileCount = crashFileCount,
-        logFiles = logFiles
+        logFiles = logFiles,
+        omittedLogBytes = omittedLogBytes,
+        deviceState = deviceState
     )
 
     /** 造一份足够长的日志，能触发截断 */
@@ -230,7 +235,7 @@ class LogDiagnosticsTest {
         assertTrue("分享路径不该截断标注: $text", !text.contains("分享出去的是完整堆栈"))
     }
 
-    // ---- 多份轮转日志与 12MB 上限（Stage E）----
+    // ---- 多份轮转日志与导出上限（Stage E）----
 
     @Test
     fun 报告含多份轮转日志且新的在前() {
@@ -311,6 +316,137 @@ class LogDiagnosticsTest {
         val lines = LogDiagnostics.filterLog(log, roundId = null, maxLines = 3)
         assertEquals(3, lines.size)
         assertTrue(lines.last().contains("轮次#10"))
+    }
+
+    // ---- 导出上限 10MB：用户看到的那个文件，不是「日志部分的预算」 ----
+
+    /** 1MB 的字节数。测试里所有上限断言都用它换算，免得各写一遍 1024 */
+    private val mb = 1024L * 1024L
+
+    /**
+     * 造一个**刚好 [bytes] 字节**的假日志（纯 ASCII，1 字符 = 1 字节），
+     * 结尾带上 [tailMark]，用来验证「超预算时留的是尾部」。
+     */
+    private fun sizedLogFile(dir: File, name: String, bytes: Int, tailMark: String = ""): File {
+        val file = File(dir, name)
+        val line = "x".repeat(1019) + "\n" // 1020 字节一行
+        val bodyBytes = bytes - tailMark.length
+        file.bufferedWriter().use { w ->
+            var written = 0
+            while (written + line.length <= bodyBytes) {
+                w.write(line)
+                written += line.length
+            }
+            if (written < bodyBytes) w.write("x".repeat(bodyBytes - written))
+            if (tailMark.isNotEmpty()) w.write(tailMark)
+        }
+        return file
+    }
+
+    /**
+     * **核心断言**：把 12MB 的真日志喂进生产路径，最终拼出来的导出文本必须 ≤ 10MB。
+     *
+     * 为什么不能只断言常量：要求是「用户拿到的那个文件 ≤ 10MB」，而那个文件 =
+     * 报告头（设备状态/排障摘要/崩溃报告）+ 日志。只把日志预算设成 10MB 会在头部
+     * 几百 KB 的余量上越界——这条用例连头部一起算。
+     */
+    @Test
+    fun 导出文件总字节不超过10MB硬上限() {
+        val dir = tempRoot()
+        try {
+            // 4 份 × 3MB = 12MB，超过 9.5MB 日志预算，必然触发边界文件截尾
+            val files = (0 until 4).map { i ->
+                sizedLogFile(dir, "app.log.$i", 3 * mb.toInt(), tailMark = "TAIL-$i")
+            }
+
+            val (logFiles, omitted) = LogDiagnostics.collectLogFiles(files)
+            assertTrue("12MB 日志必须被截断，否则这条用例没测到预算", omitted > 0)
+            assertTrue("至少要留下最新的那份", logFiles.isNotEmpty())
+
+            val composed = LogDiagnostics.composeReport(
+                report(
+                    crashes = listOf("crash_001.log" to longCrash()),
+                    appLog = logFiles.firstOrNull()?.content,
+                    logFiles = logFiles,
+                    omittedLogBytes = omitted,
+                    // 头部真实会有的东西都塞进来，别只测「空头部」那种最省字节的情形
+                    deviceState = "数据源: 新浪=正常 · 腾讯=正常\n币安主机: 可用\n" +
+                        "汇率: USD=7.25 · 上次刷新=2026-12-04 09:00:00\n" +
+                        "价格缓存: 共 259 条 / 有效 259 条\n最近一轮同步: 资产 259 / 成功 250"
+                ),
+                // 分享出口的真实参数：全文、不按行截断
+                envInfo = "金库 1.0.0 · Test · Android 14(API 34)",
+                tailLines = Int.MAX_VALUE
+            )
+            val totalBytes = composed.toByteArray(Charsets.UTF_8).size
+            assertTrue(
+                "导出文件 $totalBytes 字节超过了 10MB 硬上限（日志预算 + 报告头）",
+                totalBytes <= 10 * mb
+            )
+            // 截断必须说出来，不能静默少内容
+            assertTrue("头部要标注省略量", composed.contains("已省略更旧内容"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun 超预算时边界文件只留尾部_省略量可解释() {
+        val dir = tempRoot()
+        try {
+            // 6MB + 5MB：第一份放得下，第二份只剩 3.5MB 预算
+            val newer = sizedLogFile(dir, "app.log", 6 * mb.toInt(), tailMark = "TAIL-NEW")
+            val older = sizedLogFile(dir, "app.log.1", 5 * mb.toInt(), tailMark = "TAIL-OLD")
+
+            val (logFiles, omitted) = LogDiagnostics.collectLogFiles(listOf(newer, older))
+
+            assertEquals("新的在前，两份都要出现（第二份是截尾）", 2, logFiles.size)
+            assertTrue("第一份放得下，不该有省略", logFiles[0].omittedBytes == 0L)
+            assertTrue("边界（第二份）必须截尾", logFiles[1].omittedBytes > 0L)
+            // 留的是**尾部**：最新那几行必须在，否则排障最关键的崩溃前日志会被丢掉
+            assertTrue("边界文件要保留尾部", logFiles[1].content.contains("TAIL-OLD"))
+            assertTrue("第一份完整保留", logFiles[0].content.contains("TAIL-NEW"))
+            // 省略量 = 被丢掉的那部分，能在报告里对得上
+            assertEquals(5 * mb - (LogDiagnostics.EXPORT_MAX_BYTES - 6 * mb), logFiles[1].omittedBytes)
+            assertEquals(logFiles[1].omittedBytes, omitted)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun 上限提示写的是10MB而不是9MB() {
+        // 日志预算 9.5MB，整数除法会显示成「9MB」，与用户要求的 10MB 不符。
+        // 文案必须引用硬上限，否则用户以为又少给了 1MB。
+        val text = LogDiagnostics.composeReport(
+            LogDiagnostics.Report(
+                crashes = emptyList(),
+                appLog = "tail",
+                appLogPath = null,
+                crashFileCount = 0,
+                logFiles = listOf(
+                    LogDiagnostics.LogFile("app.log.1", "tail", omittedBytes = 999L)
+                ),
+                omittedLogBytes = 999L
+            )
+        )
+        assertTrue("必须说 10MB: $text", text.contains("超过 10MB 导出上限"))
+        assertFalse("不能出现 9MB（那是日志预算的整数除法结果）: $text", text.contains("9MB"))
+    }
+
+    @Test
+    fun 日志预算给报告头留出了余量() {
+        // 硬上限 10MB；日志预算必须比它小，差额就是留给报告头（设备状态/排障摘要/崩溃报告）的余量。
+        // 断言「至少 512KB」而不是精确值：允许日后调余量，但不允许把余量调没。
+        assertTrue(
+            "日志预算 ${LogDiagnostics.EXPORT_MAX_BYTES} 必须明显小于 10MB 硬上限",
+            10 * mb - LogDiagnostics.EXPORT_MAX_BYTES >= 512 * 1024
+        )
+        // 也不能小得离谱（否则白白少导日志）
+        assertTrue(
+            "日志预算 ${LogDiagnostics.EXPORT_MAX_BYTES} 不该低于 9MB",
+            LogDiagnostics.EXPORT_MAX_BYTES >= 9 * mb
+        )
     }
 
     // ---- clear()：崩溃报告删不掉 / 拿不到目录时必须如实返 false ----

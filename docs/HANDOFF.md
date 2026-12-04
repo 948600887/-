@@ -19,9 +19,10 @@
 - **2026-12-04 23:15** 依据：**用户授权**（原话「做」，回应「AI-B 那 3 条要排在出包前还是下一轮」）。授权修 AI-B 复审的第 1/2/3 条数据安全问题，涉及 `data/repository/AmbiguousSymbol{Probe,Rename}.kt`、`database/AssetDao.kt`。复审原文见分支 `ai-b/review-2026-12-04` 的 `docs/reviews/2026-12-04-歧义符号双源探测-复审.md`（`2645a46`）。
   **仍属 AI-B 链路**，用户明确指定由本机实施；改完请 AI-B 复验（在 `docs/AI-BOX/` 回执）。第 4、5 条（LD 改名补级联、3 个启动修复收口到新 Port）**未授权、未做**。
 
-## 当前状态（2026-12-04 23:05）
+## 当前状态（2026-12-04 23:52）
 
-- `HEAD` = `116e2a3`（**未推送，ahead 6**；远端 main = `bb4f9ca`，已含协作护栏与信箱）；工作区仅 `docs/方案-收盘后刷新与快照口径.md` 未跟踪。
+- `HEAD` = `49f41a9`（**未推送，ahead 8**；远端 main = `bb4f9ca`，已含协作护栏与信箱）；工作区仅 `docs/方案-收盘后刷新与快照口径.md` 未跟踪。
+- **AI-B 复审三条数据安全已修完**（`49f41a9`，6 文件 +937/−161）。全量门禁 **2217 例 / 0 失败 / 0 错误 / 0 跳过 / 200 XML**。详见下方 23:52 交接。
 - 12-04 白天：`0fc961f`（42d048f 出包记录）、`ddaaf55`（**下线交割单截图 OCR**，净 −2109 行）、`998ff48`（交接）、`19ceaad`+`1dd936e`+`80808cd`（**歧义符号双源探测**，三轮返工）、`867e557`+`41df239`+`bb4f9ca`（**多 AI 协作护栏**：C1~C4 检查、AI-BOX 信箱、协作区手册）。
 - 12-04 晚间 6 笔（**本轮，均未进包**）：`9499620`+`6dd597e`（识图五条）、`a2ca5b7`（诊断导出收到 10MB）、`44acfc7`（21:30 补偿不再被盘中开关挡）、`88dc7e0`+`116e2a3`（**冷启动补刷**，兜底 WorkManager 被系统压掉）。
 - 门禁：`check_gate.sh` 全绿 **2200 例 / 0 失败 / 0 错误 / 0 跳过**（见下方 23:05 交接）。`check_invariants.py` 10 条（含 A10）。
@@ -73,6 +74,20 @@
 - [ ] **待对方执行**：`git config core.autocrlf false`。仓库已用 `.gitattributes` 统一 LF，这一项不设会重新引入换行噪声。
 
 ## 最近交接
+
+### 2026-12-04 23:52 · 齐活林（本机）— AI-B 复审三条数据安全（`49f41a9`）
+
+- **依据**：用户在对话中授权（原话「做」），见上方「跨链路授权记录」23:15 那条。复审原文在分支 `ai-b/review-2026-12-04` 的 `docs/reviews/2026-12-04-歧义符号双源探测-复审.md`（`2645a46`）。
+- **三条修复**：
+  1. `AssetDao` 新增 `updateSymbolAndTypeByIdIfUnchanged`（`WHERE id = :id AND symbol = :oldSymbol`，返回受影响行数）；0 行 = 用户已改过 → 跳过三表级联、记 `decided:asset_changed`。堵住「并发覆盖用户编辑 / 写出重复 symbol」。测试里用**读源码文本**钉住 SQL 条件（假 DAO 有条件不等于真 SQL 有条件，这是本仓库的老教训）。
+  2. `checkSymbolRename` 新增 `RenameVerdict.SymbolShared`：源 symbol 还被另一 assetId 使用 → 直接放弃、不迁三表。堵住「多账户同 symbol 改一个把另一个的分红/流水一起搬走」（`dividend`/`transactions` 无 account 列，技术上分不清）。
+  3. 守卫新增 `nextAttemptAt`：网络/超时/旧缓存类 `Inconclusive` **不写 `decided:`**，改为 2h → 6h → 24h 退避；`MAX_AMBIGUOUS_PROBE_ATTEMPTS=3` 的额度**只留给 `StockHitWithoutNameEvidence`**（名称证据）；`both_hit`/`neither_hit` 仍立即 settled。
+- **坑**：
+  - 工程师做到验证阶段被**模型配额 429 中断**（到 12-05 15:07 才重置）。代码已写完但未提交、未验证；主理人补了测试文件漏掉的一行 `import java.io.File`，针对性测试 66 例全绿后合并为一笔提交（原计划三笔，因文件交叉 + 中断改为一笔，正文已说明）。
+  - **原定的三个变异验证没跑完**（工程师中断于此），已在提交正文标注。替代守护：第 1 条有源码文本断言钉 SQL 条件；第 2/3 条有新用例（多账户放弃、退避到期重探）。下次接手若有配额，应补做「去掉 SymbolShared 分支 → 用例红」「Inconclusive 改回 given_up → 用例红」两个变异。
+  - hook 的 **C2 首次在真实跨链路改动上生效**：识别出 4 个文件属 AI-B 链路、找到 HANDOFF 里 23:15 的授权记录后放行。
+- **未做（用户只授权 1/2/3）**：第 4 条 `repairLdDirtySymbols` 改名无级联、第 5 条 3 个启动修复收口到新 Port（AI-B 复审建议 `updateAsset()` 保持现状，不与启动修复一起收口）。留 AI-B 决定。
+- **验证**：`:app:compileDebugKotlin` + `AmbiguousSymbol*` **66 例全绿**（原 54 + 新增 12）；`check_gate.sh` **2217 例 / 0 失败 / 0 错误 / 0 跳过 / 200 XML**，9 步全 PASS。
 
 ### 2026-12-04 23:05 · 齐活林（本机）— 识图五条 + 诊断导出 10MB + 晚间盘后刷新链修复
 

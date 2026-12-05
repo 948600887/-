@@ -17,9 +17,18 @@
   **本应属 AI-B 链路**（AGENTS.md「单主清单」：符号归一 / 修复链）。当时无法联系 AI-B，且真机三个标的永久取价失败；已按流程补此记录，并在 `docs/AI-BOX/2026-12-04-01-to-AI-B.md` 请 AI-B 复审、保留回滚权。**这 18 笔均未进包**（出包基线仍 `42d048f`），回滚成本低。
   未动 AI-B 负责的既有修复段（`repairOtcSymbolForms` 等 4 处手写级联原样保留），留给 AI-B 决定是否收口。
 - **2026-12-04 23:15** 依据：**用户授权**（原话「做」，回应「AI-B 那 3 条要排在出包前还是下一轮」）。授权修 AI-B 复审的第 1/2/3 条数据安全问题，涉及 `data/repository/AmbiguousSymbol{Probe,Rename}.kt`、`database/AssetDao.kt`。复审原文见分支 `ai-b/review-2026-12-04` 的 `docs/reviews/2026-12-04-歧义符号双源探测-复审.md`（`2645a46`）。
-  **仍属 AI-B 链路**，用户明确指定由本机实施；改完请 AI-B 复验（在 `docs/AI-BOX/` 回执）。第 4、5 条（LD 改名补级联、3 个启动修复收口到新 Port）**未授权、未做**。
+  **仍属 AI-B 链路**，用户明确指定由本机实施；改完请 AI-B 复验（在 `docs/AI-BOX/` 回执）。第 4、5 条当时未授权。
+- **2026-12-05 19:25** 依据：**用户授权**（原话「做数据的那个」，回应剩余问题清单里的「AI-B 第 4/5 条数据安全遗留」）。授权修第 4、5 条：①`repairLdDirtySymbols` 改名补分红/流水级联；②3 个启动修复收口到新 Port 口径（`checkSymbolRename` + 撞键放弃 + 定向 UPDATE）。**仍属 AI-B 链路**，用户指定本机实施。
+  **第 5 条的边界按 AI-B 建议**：`updateAsset()`（用户主动编辑路径）**保持现状不改**——「合并同日分红」是它刻意的语义，不能和启动修复一起收口。只改 3 个启动修复。
 
-## 当前状态（2026-12-04 23:52）
+## 当前状态（2026-12-05 20:25）
+
+- `HEAD` = `8eedbea`（**未推送，ahead 11**；远端 main 仍为 `99d58fd`，12-04 期间的 `bb4f9ca` 等快照不代表本分支已同步）。
+- 12-05 两笔：`761d82c`（LD 改名补分红/流水级联，选 A）、`8eedbea`（3 个启动修复收口到撞键放弃口径）。均为 AI-B 复审第 4/5 条，HANDOFF 已有 12-05 19:25 授权记录。
+- 门禁：`check_gate.sh` 全绿 **2225 例 / 0 失败 / 0 错误 / 0 跳过 / 201 XML**（GATE_EXIT=0，20:25:13 本轮）。**第一次跑红在 `DashboardViewModelTest :: refresh 同步抛异常时只写 errorMessage` 的 `UncaughtExceptionsBeforeTest`，单独跑该类 BUILD SUCCESSFUL，重跑全绿——这是已知的偶发协程污染**，12-04 在 `PortfolioViewModelTest` 也出现过同类。遇到重跑即可，别当真失败。
+- 出包基线仍是 `42d048f`，12-04 晚间 6 笔 + 12-05 两笔共 8 笔代码改动**均未进包**。
+
+## 历史状态（2026-12-04 23:52）
 
 - `HEAD` = `49f41a9`（**未推送，ahead 8**；远端 main = `bb4f9ca`，已含协作护栏与信箱）；工作区仅 `docs/方案-收盘后刷新与快照口径.md` 未跟踪。
 - **AI-B 复审三条数据安全已修完**（`49f41a9`，6 文件 +937/−161）。全量门禁 **2217 例 / 0 失败 / 0 错误 / 0 跳过 / 200 XML**。详见下方 23:52 交接。
@@ -74,6 +83,19 @@
 - [ ] **待对方执行**：`git config core.autocrlf false`。仓库已用 `.gitattributes` 统一 LF，这一项不设会重新引入换行噪声。
 
 ## 最近交接
+
+### 2026-12-05 20:25 · 齐活林（本机）— AI-B 复审第 4/5 条（`761d82c` + `8eedbea`）
+
+- **依据**：用户 12-05 19:25 授权（原话「做数据的那个」），见上方跨链路授权记录。复审原文在 `ai-b/review-2026-12-04` 分支的 `docs/reviews/2026-12-04-歧义符号双源探测-复审.md`。
+- **第 4 条 `761d82c`（LD 改名补级联）**：选 A 而非 B。理由：`recordTransaction` 是 public、`transactions` 无类型约束，用源码/路径断言钉死「CRYPTO 不记交易」挡不住新入口；补级联则无行时 no-op、风险低。新增 `applyLdSymbolRename`（`AssetRepository.kt:782`），LD 的 `apply` 改调它，三张表都改名。**LD 仍留在老「合并同日分红」口径**（`renameSymbolMerging` 会删同日旧行），本笔没改这个语义，留 AI-B 复验时决定是否再收口。
+- **第 5 条 `8eedbea`（3 个启动修复收口）**：`repairOtcSymbolForms`（`:375`）、`repairSzPrefixedFundForms`（`:434`）、`repairDelistedSymbolForms`（`:449`）改用 `rename = { ... }` → `renameWithSymbolAndType`，走 `checkSymbolRename` + `SymbolRenamePort` 的撞键放弃口径；目标符号被占用/同 symbol 多账户/条件更新 0 行 → 放弃 + WARN + 记独立守卫键 `RepairGuardKeys.collisionKey()`（进 `RepairGuardKeys.all`，恢复备份时一并清），下轮不再重试。
+  - **`updateAsset()`（用户编辑路径）未动**，7 个启动修复的顺序与 `StartupRepairOrderTest` 断言未动，`SymbolRepairRunner` 仍在 `db.withTransaction` 内。
+  - 新增 `StartupSymbolRename.kt`（收口适配 + 放弃原因文案）、`StartupSymbolRenameRepairTest.kt`（7 例）。
+- **坑 / 取舍**：
+  - 守卫用**独立键**而非复用 `doneKey`：与探测的 `decided:collision` 同义，且保留「修好/放弃」两种结论可诊断；`resetRepairGuards()` 通过 `RepairGuardKeys.all` 一次清掉，不新增清守卫路径。
+  - 撞键放弃是「宁可修不掉也不删用户分红」——老口径 `renameSymbolMerging` 会先 DELETE 同日分红行让路，新口径不动数据。
+  - 变异验证三个：删 LD 的 transaction 级联 → 1 例红；把 DAO 改回 `renameSymbolMerging` → 正常路径红；绕过 verdict 判定 → 4 例红。全部先红后还原。
+- **验证**：`:app:compileDebugKotlin`；针对性测试全绿（原有 `OtcSymbolRepairTest`/`StartupRepairOrderTest`/`AmbiguousSymbol*` 未红）；`check_gate.sh` **2225 例 / 0/0/0 / 201 XML**（20:25 本轮）。首跑在 `DashboardViewModelTest` 遇 `UncaughtExceptionsBeforeTest`，单独跑绿、重跑全绿——已知的偶发协程污染，别误判为回归。
 
 ### 2026-12-04 23:52 · 齐活林（本机）— AI-B 复审三条数据安全（`49f41a9`）
 

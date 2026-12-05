@@ -1,7 +1,16 @@
 package com.example.stockdiary.data.repository
 
 import com.example.stockdiary.database.Asset
+import com.example.stockdiary.database.AssetDao
 import com.example.stockdiary.database.AssetType
+import com.example.stockdiary.database.DividendDao
+import com.example.stockdiary.database.StockDatabase
+import com.example.stockdiary.database.TransactionDao
+import io.mockk.coVerify
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.slot
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -69,5 +78,31 @@ class LdSymbolRepairTest {
         val plan = computeLdRepairs(assets)
         assertTrue(plan.updates.isEmpty())
         assertTrue(plan.skipped.isEmpty())
+    }
+
+    @Test
+    fun LD改名必须同时改资产分红与流水三张表_缺任一级联都算回归() = runTest {
+        // AI-B 复审第 4 条：apply 原先只改 assets.symbol。当前 CRYPTO 主路径不记交易，
+        // 但 recordTransaction 是 public 且 transactions 无类型约束，别的入口一旦记过
+        // CRYPTO 流水，LD 改名就会让它们按旧 symbol 失联。这里用假 DAO 钉死三跳都在。
+        val db = mockk<StockDatabase>(relaxed = true)
+        val assetDao = mockk<AssetDao>(relaxed = true)
+        val dividendDao = mockk<DividendDao>(relaxed = true)
+        val transactionDao = mockk<TransactionDao>(relaxed = true)
+        every { db.assetDao() } returns assetDao
+        every { db.dividendDao() } returns dividendDao
+        every { db.transactionDao() } returns transactionDao
+
+        applyLdSymbolRename(db, asset(1L, "LDBCHUSDT"), "BCHUSDT")
+
+        val written = slot<Asset>()
+        coVerify(exactly = 1) { assetDao.updateAsset(capture(written)) }
+        assertEquals("资产行的 symbol 必须改成底层交易对", "BCHUSDT", written.captured.symbol)
+        assertEquals("只改 symbol，资产 id 保持原样", 1L, written.captured.id)
+        // 分红走老口径（合并同日行），流水走整表改名；两处缺一都会让历史按旧 symbol 失联
+        coVerify(exactly = 1) { dividendDao.renameSymbolMerging("LDBCHUSDT", "BCHUSDT") }
+        coVerify(exactly = 1) { transactionDao.renameSymbol("LDBCHUSDT", "BCHUSDT") }
+        // 分红走的是合并口径，不是裸改名；把两行写反会让同日分红处理语义改变
+        coVerify(exactly = 0) { dividendDao.renameSymbol(any(), any()) }
     }
 }

@@ -344,7 +344,8 @@ class AssetRepository private constructor(
 
     /**
      * 一次性修复已存的 LD 锁仓脏符号（`LDBCHUSDT` → `BCHUSDT`）。
-     * 脚手架（守卫、重试、空分支、事务、日志）见 [SymbolRepairRunner]。
+     * 脚手架（守卫、重试、空分支、事务、日志）见 [SymbolRepairRunner]；
+     * 三表改名（含分红/流水级联）见 [applyLdSymbolRename]。
      */
     suspend fun repairLdDirtySymbols(): LdRepairSummary = symbolRepairRunner.runAssetRepair(
         AssetRepairSpec(
@@ -353,7 +354,7 @@ class AssetRepository private constructor(
             emptyMessage = "无需修复（库中无 LD 脏符号）",
             types = listOf(AssetType.CRYPTO),
             plan = { assets -> computeLdRepairs(assets).let { RepairPlan(it.updates, it.skipped) } },
-            apply = { db, asset, newSymbol -> db.assetDao().updateAsset(asset.copy(symbol = newSymbol)) }
+            apply = { db, asset, newSymbol -> applyLdSymbolRename(db, asset, newSymbol) }
         )
     )
 
@@ -775,6 +776,25 @@ class AssetRepository private constructor(
     private fun clearRepairAttemptKeys(editor: SharedPreferences.Editor) {
         RepairGuardKeys.all.forEach { editor.remove(RepairGuardKeys.attemptsKey(it)) }
     }
+}
+
+/**
+ * LD 脏符号改名的三表级联（在 [SymbolRepairRunner] 的事务内调用）。
+ *
+ * 为什么补级联：历史主路径里 CRYPTO 不记交易（`upsertCryptoAsset` 绕过 `recordTransaction`），
+ * 但 [recordTransaction] 是 public、`transactions` 表也没有资产类型约束。只要别的入口给
+ * CRYPTO 记过一笔流水，只改 `assets.symbol` 就会让那些记录按旧 symbol 失联。分红与流水
+ * 都按字符串 symbol 关联，改名要一起改，口径与另 3 个启动修复当时一致：分红走
+ * [com.example.stockdiary.database.DividendDao.renameSymbolMerging]、流水走
+ * [com.example.stockdiary.database.TransactionDao.renameSymbol]。
+ *
+ * `oldSymbol` 为空时不写任何表：没有可以按旧键迁移的历史。
+ */
+internal suspend fun applyLdSymbolRename(db: StockDatabase, asset: Asset, newSymbol: String) {
+    val oldSymbol = asset.symbol ?: return
+    db.assetDao().updateAsset(asset.copy(symbol = newSymbol))
+    db.dividendDao().renameSymbolMerging(oldSymbol, newSymbol)
+    db.transactionDao().renameSymbol(oldSymbol, newSymbol)
 }
 
 /**

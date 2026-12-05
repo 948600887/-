@@ -146,11 +146,13 @@ class SyncSnapshotPolicyTest {
     }
 
     @Test
-    fun `周末与节假日闸门关闭_节后交易日15点恢复`() {
-        assertFalse(isSnapshotGateOpen(LocalDateTime.of(2026, 12, 5, 21, 30))) // 周六
-        assertFalse(isSnapshotGateOpen(LocalDateTime.of(2026, 12, 6, 15, 10))) // 周日
-        assertFalse(isSnapshotGateOpen(LocalDateTime.of(2026, 10, 1, 21, 30))) // 国庆
-        assertFalse(isSnapshotGateOpen(LocalDateTime.of(2025, 1, 26, 21, 30))) // 调休上班的周日
+    fun `周末与节假日15点后闸门同样打开_15点前仍关闭`() {
+        // 用户 2026-12-04 拍板覆盖旧口径：周末进入/刷新与工作日同一保存规则。
+        assertTrue(isSnapshotGateOpen(LocalDateTime.of(2026, 12, 5, 21, 30))) // 周六
+        assertTrue(isSnapshotGateOpen(LocalDateTime.of(2026, 12, 6, 15, 10))) // 周日
+        assertTrue(isSnapshotGateOpen(LocalDateTime.of(2026, 10, 1, 21, 30))) // 国庆
+        assertTrue(isSnapshotGateOpen(LocalDateTime.of(2025, 1, 26, 21, 30))) // 调休上班的周日
+        assertFalse(isSnapshotGateOpen(LocalDateTime.of(2026, 12, 5, 14, 59))) // 周六15点前仍不落
         assertTrue(isSnapshotGateOpen(LocalDateTime.of(2026, 10, 8, 15, 0))) // 节后首日
     }
 
@@ -164,11 +166,12 @@ class SyncSnapshotPolicyTest {
     }
 
     @Test
-    fun `历史页手动保存提示_只在交易日15点前出现`() {
+    fun `历史页手动保存提示_15点前一律出现_周末也一样`() {
         assertTrue(shouldWarnIntradaySnapshot(LocalDateTime.of(2026, 12, 3, 10, 12))) // 周四盘中
         assertTrue(shouldWarnIntradaySnapshot(LocalDateTime.of(2026, 12, 3, 9, 30)))
         assertFalse(shouldWarnIntradaySnapshot(LocalDateTime.of(2026, 12, 3, 15, 0)))
-        assertFalse(shouldWarnIntradaySnapshot(LocalDateTime.of(2026, 12, 5, 10, 12))) // 周六
-        assertFalse(shouldWarnIntradaySnapshot(LocalDateTime.of(2026, 10, 1, 10, 12))) // 国庆
+        assertTrue(shouldWarnIntradaySnapshot(LocalDateTime.of(2026, 12, 5, 10, 12))) // 周六：上一交易日价
+        assertTrue(shouldWarnIntradaySnapshot(LocalDateTime.of(2026, 10, 1, 10, 12))) // 国庆
+        assertFalse(shouldWarnIntradaySnapshot(LocalDateTime.of(2026, 12, 5, 15, 0))) // 周六15点后
     }
 }

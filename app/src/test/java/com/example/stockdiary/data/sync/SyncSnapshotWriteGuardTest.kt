@@ -1,12 +1,15 @@
 package com.example.stockdiary.data.sync
 
 import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.database.AssetSnapshot
+import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDateTime
 
@@ -15,8 +18,10 @@ import java.time.LocalDateTime
  *
  * 纯函数测试只能证明「闸门怎么判」，证明不了调用方有没有真的先问闸门；
  * 这里用 mock 仓库直接调落盘入口，钉住两条会不可逆丢数据的路径：
- * - 15:00 前（午间价）不得覆盖当日点；
+ * - 15:00 前（午间价）不得覆盖当日点（周末同样适用）；
  * - 用户手动修正过的今日点，任何自动重算都不得覆盖（覆盖会清标记且金额不可恢复）。
+ *
+ * 另钉住用户 2026-12-04 拍板的新口径：周六 15:00 后正常落点，与工作日同一规则。
  *
  * `now` 是入口的显式参数，不依赖测试机当前时间，午夜跑也稳定。
  */
@@ -40,18 +45,64 @@ class SyncSnapshotWriteGuardTest {
     }
 
     @Test
-    fun `非交易日21点40也不落点_且不查手动标记`() = runBlocking {
+    fun `周六15点01同步成功_与工作日同一规则落点`() = runBlocking {
+        // 用户拍板覆盖旧口径：周末 15:00 后刷新也要留快照点（用的是上一个交易日的价）。
         val repository = mockk<AssetRepository>(relaxed = true)
+        every { repository.isSnapshotManuallyAdjusted("2026-12-05") } returns false
+        coEvery { repository.replaceSnapshotForDate("2026-12-05") } returns AssetSnapshot(
+            date = "2026-12-05",
+            totalAssets = 100.0,
+            totalLiabilities = 0.0,
+            netAssets = 100.0
+        )
+
         val saved = saveTodaySnapshotIfEligible(
             repository = repository,
             result = result(),
             tag = "test",
-            now = LocalDateTime.of(2026, 10, 1, 21, 40) // 国庆
+            now = LocalDateTime.of(2026, 12, 5, 15, 1)
+        )
+
+        assertTrue(saved)
+        verify(exactly = 1) { repository.isSnapshotManuallyAdjusted("2026-12-05") }
+        coVerify(exactly = 1) { repository.replaceSnapshotForDate("2026-12-05") }
+    }
+
+    @Test
+    fun `周末手动修正过的今日点_刷新仍不覆盖`() = runBlocking {
+        val repository = mockk<AssetRepository>(relaxed = true)
+        every { repository.isSnapshotManuallyAdjusted("2026-12-05") } returns true
+
+        val saved = saveTodaySnapshotIfEligible(
+            repository = repository,
+            result = result(),
+            tag = "test",
+            now = LocalDateTime.of(2026, 12, 5, 21, 40)
         )
 
         assertFalse(saved)
-        verify(exactly = 0) { repository.isSnapshotManuallyAdjusted(any()) }
         coVerify(exactly = 0) { repository.replaceSnapshotForDate(any()) }
+    }
+
+    @Test
+    fun `周末15点后导入刷新也落点_15点前仍不落`() = runBlocking {
+        val repository = mockk<AssetRepository>(relaxed = true)
+
+        refreshTodaySnapshotAfterImport(
+            repository = repository,
+            syncedCount = 2,
+            tag = "test",
+            now = LocalDateTime.of(2026, 12, 5, 15, 10)
+        )
+        coVerify(exactly = 1) { repository.replaceSnapshotForDate("2026-12-05") }
+
+        refreshTodaySnapshotAfterImport(
+            repository = repository,
+            syncedCount = 2,
+            tag = "test",
+            now = LocalDateTime.of(2026, 12, 5, 14, 59)
+        )
+        coVerify(exactly = 1) { repository.replaceSnapshotForDate(any()) }
     }
 
     @Test

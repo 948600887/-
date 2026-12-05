@@ -43,7 +43,8 @@ fun HistorySaveSnapshotDialog(
                 if (warnIntradayPrice) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        "当前是交易日盘中/隔夜价，保存后会把该价格记为今日快照。",
+                        "当前价格可能不是今日收盘价：交易日盘中/隔夜价，或非交易日复用的上一交易日价。" +
+                            "保存后会被记为今日快照。",
                         color = MaterialTheme.colorScheme.error
                     )
                 }

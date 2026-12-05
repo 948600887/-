@@ -504,13 +504,8 @@ class StockDiaryApplication : Application() {
             // 否则早上打开 App 就会把隔夜价/午间价固化成当日净值，历史页一整天都是假点。
             val now = nowShanghai()
             if (!isSnapshotGateOpen(now)) {
-                val reason = if (!TradingCalendar.isTradingDay(now)) {
-                    "非交易日"
-                } else {
-                    "未到 15:00（北京时间）"
-                }
                 AppLogger.i(
-                    "$reason，跳过冷启动补今日快照，避免午间/隔夜价落点",
+                    "未到 15:00（北京时间），跳过冷启动补今日快照，避免午间/隔夜价落点",
                     "StockDiaryApplication"
                 )
                 return
@@ -531,9 +526,9 @@ class StockDiaryApplication : Application() {
             val closeSnapshotExistsToday = latestSnapshot != null &&
                 latestSnapshot.date == today.toString() &&
                 latestSnapshot.timestamp >= closeTimeMillis(today)
-            // 冷启动补快照也走与 15:10 Worker 相同的收盘点新鲜度口径（见
+            // 冷启动补快照也走与 15:10 Worker 相同的价格新鲜度口径（见
             // shouldCreateColdStartSnapshot）：14:00 的午间价即便在 24h 内也不能在
-            // 15:00 后固化成当日净值——关闭自动同步的用户没有 21:30 补偿链路纠正。
+            // 15:00 后固化成当日净值；周末/节假日只要求刷过价（记录上一个交易日的价）。
             if (!shouldCreateColdStartSnapshot(
                     assets,
                     closeSnapshotExistsToday,
@@ -542,8 +537,8 @@ class StockDiaryApplication : Application() {
                 )
             ) {
                 AppLogger.i(
-                    "非交易日、没有今天的收盘价或今天已有收盘点，跳过冷启动补今日快照" +
-                        "（避免把午间价/隔夜价/上一个交易日的价固化成当日净值）",
+                    "组合里没有已同步的行情价，或今天已有收盘点，跳过冷启动补今日快照" +
+                        "（周末按工作日同一规则落点，记的是上一个交易日的价）",
                     "StockDiaryApplication"
                 )
                 return

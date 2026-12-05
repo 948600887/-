@@ -1,7 +1,6 @@
 package com.example.stockdiary.data.sync
 
 import com.example.stockdiary.common.DateFormats
-import com.example.stockdiary.data.contract.TradingCalendar
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.CancellationException
@@ -21,36 +20,34 @@ import java.time.format.DateTimeFormatter
 private val SNAPSHOT_DATE_FORMATTER: DateTimeFormatter = DateFormats.ISO_DATE_FORMATTER
 
 /**
- * 当日快照闸门：**今天是 A 股交易日**且北京时间已过 15:00 才落点。
+ * 当日快照闸门：**北京时间 15:00 之后**才落点，交易日与非交易日同一口径。
  *
- * 为什么加交易日：
+ * 为什么保留 15:00 这条门槛：
  * - 午休（11:30–13:00）那轮同步拿到的是上午的午间价，若照旧覆盖当日快照，
  *   历史曲线一整天都停在这个假点上；
- * - 周末/节假日根本没有新行情，但后台 Worker 仍会跑，缓存里周五的收盘价会被
- *   当成今天刷新过、再落一个与周五等值的自动点（HANDOFF 已知边界 ③）。
+ * - 15:00 前冷启动/手动保存拿到的还可能是上一交易日的隔夜价。
  *
- * 交易日判定统一走 [TradingCalendar]（内置 2024–2026 休市表），周末与调休上班日
- * 都按「不开市」处理。闸门之后：
- * - 交易日 15:00–21:30：允许落一个临时点（收盘后至少比午间价准）；
- * - 交易日 21:30 补偿轮：用真正的收盘价 + 当日基金净值再覆盖它。
+ * 为什么不再要求「今天是交易日」：用户 2026-12-04 拍板「周末进入也要保存一次、
+ * 点刷新也要保存，保存规则跟工作日一样」。周末/节假日 15:00 后落点用的是最近一次
+ * 同步到的价（A 股通常是上一个交易日的收盘价），曲线会出现等值点——这是已接受的
+ * 取舍，由 HANDOFF 记录。21:30 的基金补偿轮仍只对交易日触发
+ * （[shouldAttemptCloseRefresh]），那是「取价」而非「落点」，两者互不影响。
  *
- * 纯函数，[now] 由调用方注入，JVM 单测可直接钉住 14:59 / 15:00 与节假日边界。
+ * 纯函数，[now] 由调用方注入，JVM 单测可直接钉住 14:59 / 15:00 与周末边界。
  */
 internal fun isSnapshotGateOpen(now: LocalDateTime = nowShanghai()): Boolean =
-    TradingCalendar.isTradingDay(now) &&
-        !now.toLocalTime().isBefore(LocalTime.of(15, 0))
+    !now.toLocalTime().isBefore(LocalTime.of(15, 0))
 
 /**
- * 历史页手动保存快照前是否需要提示「当前是盘中/隔夜价」。
+ * 历史页手动保存快照前是否需要提示「当前价可能不是今日收盘价」。
  *
- * 只判定「交易日 + 15:00 前」：此时行情要么是盘中价、要么是上一交易日的隔夜价，
- * 保存会把它们记成今日快照。提示只在用户点保存时出现一次，不生成常驻标签，
- * 也不计算「几分钟前」这类相对时间。非交易日不提示：本来就没有当日行情，
- * 用户手动保存的是自己确认的持仓口径。
+ * 与落点闸门同一口径：**15:00 前一律提示，不区分交易日/非交易日**。盘中价与周末
+ * 复用的上一个交易日价，保存后同样会被记成今日快照；周末提示文案里写清这一点
+ * （见 `HistorySaveSnapshotDialog`）。提示只在用户点保存时出现一次，不生成常驻标签，
+ * 也不计算「几分钟前」这类相对时间。
  */
 internal fun shouldWarnIntradaySnapshot(now: LocalDateTime = nowShanghai()): Boolean =
-    TradingCalendar.isTradingDay(now) &&
-        now.toLocalTime().isBefore(LocalTime.of(15, 0))
+    now.toLocalTime().isBefore(LocalTime.of(15, 0))
 
 /**
  * 纯判定：这次同步成功后该不该覆盖当日快照。
@@ -122,11 +119,11 @@ suspend fun saveTodaySnapshotIfEligible(
     tag: String,
     now: LocalDateTime = nowShanghai()
 ): Boolean {
-    // 收盘闸门：非交易日或 15:00 前不落点，挡住「周末旧价 / 午休价伪装成当日净值」。
-    // 补偿轮在 21:30 后，天然满足；交易日 15:00–21:30 之间允许落临时点，供历史页/日历当天有数据可看。
+    // 收盘闸门：只挡 15:00 前；15:00 后交易日与周末同一规则落点（周末用最近一次同步的价）。
+    // 补偿轮在 21:30 后，天然满足；15:00–21:30 之间允许落临时点，供历史页/日历当天有数据可看。
     val today = now.toLocalDate().format(SNAPSHOT_DATE_FORMATTER)
     if (!isSnapshotGateOpen(now)) {
-        AppLogger.i("非交易日或未到 15:00（北京时间），本轮不写当日快照（避免旧价/午间价伪装收盘价）", tag)
+        AppLogger.i("未到 15:00（北京时间），本轮不写当日快照（避免午间价/隔夜价伪装收盘价）", tag)
         return false
     }
     // 手动修正优先于任何机器重算：createSnapshot 覆盖成功后必须清标记（旧修正已不成立），
@@ -197,10 +194,10 @@ suspend fun refreshTodaySnapshotAfterImport(
 ) {
     if (syncedCount <= 0) return
     val today = now.toLocalDate().format(SNAPSHOT_DATE_FORMATTER)
-    // 导入不是「收盘后刷新」的例外：非交易日/上午导入同样只能拿到旧价或午间价。
-    // 与手动刷新/后台轮共用同一闸门，避免一个入口把另外三条链路的口径冲掉。
+    // 导入不是「收盘后刷新」的例外：上午导入只能拿到午间价。周末 15:00 后按用户拍板的
+    // 同一规则落点。与手动刷新/后台轮共用同一闸门，避免一个入口把其它链路口径冲掉。
     if (!isSnapshotGateOpen(now)) {
-        AppLogger.i("非交易日或未到 15:00（北京时间），导入后不写当日快照（避免旧价/午间价伪装收盘价）", tag)
+        AppLogger.i("未到 15:00（北京时间），导入后不写当日快照（避免午间价/隔夜价伪装收盘价）", tag)
         return
     }
     if (repository.isSnapshotManuallyAdjusted(today)) {

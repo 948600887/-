@@ -139,37 +139,50 @@ internal fun millisUntilCompensation(now: LocalDateTime): Long =
         .coerceAtLeast(0L)
 
 /**
- * 组合里是否有「今天这一天的收盘价」。
+ * 组合里是否有「可用于今日快照的价」。
  *
- * 判据优先用**行情 as-of 日期**（股票报价日 / 基金 navDate），没有才回落
- * `lastSyncTime`：
+ * **交易日**沿用原有收盘新鲜度口径，判据优先用行情 as-of 日期（股票报价日 /
+ * 基金 navDate），没有才回落 `lastSyncTime`：
  * - as-of 是今天 → 今天确实有收盘价；
- * - as-of 是更早的日期 → 这是周末/节假日复用的旧行情、或源延迟公布，不能给今天造点；
+ * - as-of 是更早的日期 → 源延迟公布或隔夜旧价，不能给今天造点；
  * - as-of 缺失（旧数据、加密、退市兜底）→ 沿用 `lastSyncTime >= 今天 15:00`。
  *
+ * **非交易日**（周末/节假日）放宽：A 股与场外基金本来就没有当日行情，as-of 永远
+ * 停在上一个交易日，照搬交易日的 `asOf == today` 会让周末永远落不了点。用户已拍板
+ * 周末按同一规则留快照，所以这里只要求「确实刷过价」（`lastSyncTime > 0`），
+ * 用最近一次同步到的价落点；从未同步过的资产仍不能造点。
+ *
  * 美股例外：报价日按美东交易日，与「北京时间的今天」不是同一口径，等值比较会把
- * 正常的隔夜报价判成陈旧，因此美股一律回落 `lastSyncTime`。
+ * 正常的隔夜报价判成陈旧，因此交易日里美股一律回落 `lastSyncTime`。
  *
  * 只看有行情的类型（股票 / 基金 / 加密）；存款等静态资产没有价格时间，
  * 不能拿它们的 lastSyncTime（恒 0）把「没刷过价」误判成「已收盘」。
  *
  * @param quoteAsOfDates symbol → yyyy-MM-dd，来自 [com.example.stockdiary.data.prefs.QuoteAsOfStore]
+ * @param isTradingDay 可注入的交易日判定（纯函数测试可钉死周末/交易日两条分支）
  */
 internal fun hasPriceAfterMarketClose(
     assets: List<Asset>,
     now: LocalDateTime,
-    quoteAsOfDates: Map<String, String> = emptyMap()
+    quoteAsOfDates: Map<String, String> = emptyMap(),
+    isTradingDay: Boolean = TradingCalendar.isTradingDay(now)
 ): Boolean {
     val todayKey = now.toLocalDate().toString()
     val closeMillis = closeTimeMillis(now.toLocalDate())
     return assets
         .filter { it.type.isPriceSynced }
         .any { asset ->
-            val asOf = asset.symbol?.let { quoteAsOfDates[it] }
-            if (asOf.isNullOrBlank() || StockCodeManager.isUsSymbol(asset.symbol)) {
-                asset.lastSyncTime >= closeMillis
+            if (!isTradingDay) {
+                // 周末/节假日没有当日 as-of：只要求刷过价，避免「上一个交易日的价」
+                // 把周末永远挡在门外。15:00 门槛由 isSnapshotGateOpen 另行把守。
+                asset.lastSyncTime > 0L
             } else {
-                asOf == todayKey
+                val asOf = asset.symbol?.let { quoteAsOfDates[it] }
+                if (asOf.isNullOrBlank() || StockCodeManager.isUsSymbol(asset.symbol)) {
+                    asset.lastSyncTime >= closeMillis
+                } else {
+                    asOf == todayKey
+                }
             }
         }
 }
@@ -179,8 +192,9 @@ internal fun hasPriceAfterMarketClose(
  *
  * - 今天已有 15:00 后的「收盘点」→ 不重复建；
  * - 没有任何非债务持仓 → 不建（与 createSnapshot 同口径）；
- * - 组合里有行情资产，但没有「as-of 是今天」的收盘价 → 不建
- *   （避免把午间价 / 隔夜旧价 / 周末复用的上一个交易日的价固化成当日净值）；
+ * - 组合里有行情资产但从未同步过价 → 不建（没有可固化的价格）；
+ *   交易日还要求 as-of 是今天（避免午间价 / 隔夜旧价）；非交易日按用户拍板放宽为
+ *   「刷过价即可」，周末落的是上一个交易日的价，等值点属已接受的取舍；
  * - 纯存款等静态资产没有「收盘价」概念，按原有行为允许建点。
  */
 internal fun shouldCreateCloseFallbackSnapshot(
@@ -200,8 +214,9 @@ internal fun shouldCreateCloseFallbackSnapshot(
 /**
  * 冷启动补今日快照的准入，与 15:10 [com.example.stockdiary.data.sync.SnapshotWorker] 完全同一口径。
  *
- * [isSnapshotGateOpen] 先挡非交易日与 15:00 前的午间/隔夜价，再由 [shouldCreateCloseFallbackSnapshot]
- * 要求「今天确实有 as-of 为今天的收盘价」。抽成纯函数是为了让 JVM 单测能直接钉死这条口径：
+ * [isSnapshotGateOpen] 只挡 15:00 前的午间/隔夜价（周末与交易日同一规则），再由
+ * [shouldCreateCloseFallbackSnapshot] 要求「有可用价」：交易日要求 as-of 为今天，
+ * 非交易日只要求确实刷过价。抽成纯函数是为了让 JVM 单测能直接钉死这条口径：
  * 过去冷启动只问 [shouldCreateAutoSnapshot]（24h 内同步过即放行），关了自动同步的用户
  * 14:00 手动刷价、15:00 后冷启动就会把午间价固化成当日净值，且没有 21:30 补偿链路纠正。
  */

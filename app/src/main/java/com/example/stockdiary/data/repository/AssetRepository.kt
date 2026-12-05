@@ -358,7 +358,13 @@ class AssetRepository private constructor(
         )
     )
 
-    /** 场外基金 `004502` → `fund_004502`，同时迁移分红/交易流水（否则整段失联）。 */
+    /**
+     * 场外基金 `004502` → `fund_004502`，同时迁移分红/交易流水。
+     *
+     * 撞键（共用源符号 / 目标被占 / 同日分红冲突）按新 Port 口径放弃并 WARN，
+     * 不删用户的分红行；符号与 type 一起改，避免拿 fund_ 代码去问股票源。
+     * 脚手架与守卫见 [SymbolRepairRunner]。
+     */
     suspend fun repairOtcSymbolForms(): OtcRepairSummary = symbolRepairRunner.runAssetRepair(
         AssetRepairSpec(
             doneKey = RepairGuardKeys.OTC_SYMBOL,
@@ -366,16 +372,7 @@ class AssetRepository private constructor(
             emptyMessage = "无需修复（库中无纯数字场外 symbol）",
             types = listOf(AssetType.FUND, AssetType.STOCK),
             plan = { assets -> computeOtcSymbolRepairs(assets).let { RepairPlan(it.updates, it.skipped) } },
-            apply = { db, asset, fix ->
-                val oldSymbol = asset.symbol
-                if (oldSymbol != null) {
-                    // 只改 symbol 不改 type 会拿 fund_ 代码去问股票源，取价永久失败
-                    db.assetDao().updateAsset(asset.copy(symbol = fix.symbol, type = fix.type))
-                    // 分红与交易流水按 symbol 关联，必须跟着改名，否则整段失联
-                    db.dividendDao().renameSymbolMerging(oldSymbol, fix.symbol)
-                    db.transactionDao().renameSymbol(oldSymbol, fix.symbol)
-                }
-            }
+            rename = { env, asset, fix -> renameWithSymbolAndType(env, asset, fix.symbol, fix.type) }
         )
     )
 
@@ -423,6 +420,7 @@ class AssetRepository private constructor(
     /**
      * 6 位场外基金代码被写成 `sz` 前缀（`sz003537` → `fund_003537`），
      * 同时迁移分红/交易流水。只处理 type=FUND，ETF/LOF/REIT/转债跳过。
+     * 撞键放弃口径与 [repairOtcSymbolForms] 一致（判定看全库资产，不只 FUND 类型）。
      */
     suspend fun repairSzPrefixedFundForms(): OtcRepairSummary = symbolRepairRunner.runAssetRepair(
         AssetRepairSpec(
@@ -433,18 +431,14 @@ class AssetRepository private constructor(
             plan = { assets ->
                 computeSzPrefixedFundRepairs(assets).let { RepairPlan(it.updates, it.skipped) }
             },
-            apply = { db, asset, fix ->
-                val oldSymbol = asset.symbol
-                if (oldSymbol != null) {
-                    db.assetDao().updateAsset(asset.copy(symbol = fix.symbol, type = fix.type))
-                    db.dividendDao().renameSymbolMerging(oldSymbol, fix.symbol)
-                    db.transactionDao().renameSymbol(oldSymbol, fix.symbol)
-                }
-            }
+            rename = { env, asset, fix -> renameWithSymbolAndType(env, asset, fix.symbol, fix.type) }
         )
     )
 
-    /** 老三板 `sh400030` / `400030` → `bj400030`，同时迁移分红/交易流水。 */
+    /**
+     * 老三板 `sh400030` / `400030` → `bj400030`，同时迁移分红/交易流水。
+     * 只改 symbol、type 保持原值；撞键放弃口径与 [repairOtcSymbolForms] 一致。
+     */
     suspend fun repairDelistedSymbolForms(): DelistedRepairSummary = symbolRepairRunner.runAssetRepair(
         AssetRepairSpec(
             doneKey = RepairGuardKeys.DELISTED_SYMBOL,
@@ -452,13 +446,8 @@ class AssetRepository private constructor(
             emptyMessage = "无需修复（库中无形态不规范的老三板 symbol）",
             types = listOf(AssetType.STOCK, AssetType.FUND),
             plan = { assets -> computeDelistedSymbolRepairs(assets).let { RepairPlan(it.updates, it.skipped) } },
-            apply = { db, asset, newSymbol ->
-                val oldSymbol = asset.symbol
-                if (oldSymbol != null) {
-                    db.assetDao().updateAsset(asset.copy(symbol = newSymbol))
-                    db.dividendDao().renameSymbolMerging(oldSymbol, newSymbol)
-                    db.transactionDao().renameSymbol(oldSymbol, newSymbol)
-                }
+            rename = { env, asset, newSymbol ->
+                renameWithSymbolAndType(env, asset, newSymbol, asset.type)
             }
         )
     )

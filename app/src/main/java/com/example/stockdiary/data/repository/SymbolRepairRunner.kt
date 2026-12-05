@@ -42,9 +42,22 @@ internal object RepairGuardKeys {
     const val DELISTED_SYMBOL = "delisted_symbol_repair_done"
     const val DUP_SNAPSHOT = "dup_snapshot_repair_done"
 
+    /**
+     * 撞键放弃的独立守卫键后缀。
+     *
+     * 为什么不直接置 `doneKey`：`doneKey` 表示「已修好」，撞键放弃是另一种结论
+     * （数据保持原样、需要用户确认）。分开存，诊断时才能区分两者；语义与歧义符号
+     * 探测的 `decided:collision` 一致 —— 持久冲突不再每轮启动重试打 WARN。
+     * 两个键都放进 [all]，恢复备份时一起清掉，与既有守卫口径不分裂。
+     */
+    const val COLLISION_SUFFIX = "_collision_abandoned"
+
+    fun collisionKey(doneKey: String): String = doneKey + COLLISION_SUFFIX
+
     val all: List<String> = listOf(
         LD, OTC_SYMBOL, CB_SYMBOL, CB_TYPE, FUND_PREFIX_TYPE,
-        SZ_PREFIX_FUND, DELISTED_SYMBOL, DUP_SNAPSHOT
+        SZ_PREFIX_FUND, DELISTED_SYMBOL, DUP_SNAPSHOT,
+        collisionKey(OTC_SYMBOL), collisionKey(SZ_PREFIX_FUND), collisionKey(DELISTED_SYMBOL)
     )
 
     /** 每个守卫的尝试计数键，避免用布尔值一刀切。 */
@@ -57,15 +70,26 @@ internal data class RepairPlan<T>(
     val skipped: List<Long> = emptyList()
 )
 
-/** 一次资产类修复的描述：守卫键、日志名、查询类型、纯函数计划、事务内应用。 */
+/**
+ * 一次资产类修复的描述：守卫键、日志名、查询类型、纯函数计划、事务内应用。
+ *
+ * [apply] 与 [rename] 二选一：前者是老口径（自己写库 + 自己级联），后者是新口径
+ * （[checkSymbolRename] 判定 + [SymbolRenamePort] 三表一致改写 + 撞键放弃）。只改 3 个
+ * 会改 symbol 的启动修复走 [rename]，其余修复不动，避免把只纠 type 的路径也拖进来。
+ */
 internal class AssetRepairSpec<T>(
     val doneKey: String,
     val label: String,
     val emptyMessage: String,
     val types: List<AssetType>,
     val plan: (List<Asset>) -> RepairPlan<T>,
-    val apply: suspend (db: StockDatabase, asset: Asset, fix: T) -> Unit
-)
+    val apply: (suspend (db: StockDatabase, asset: Asset, fix: T) -> Unit)? = null,
+    val rename: (suspend (env: RenameRepairEnv, asset: Asset, fix: T) -> StartupRenameOutcome)? = null
+) {
+    init {
+        require((apply == null) != (rename == null)) { "apply 与 rename 必须且只能给一个" }
+    }
+}
 
 /**
  * 启动一次性修复的执行器。
@@ -82,17 +106,31 @@ internal class AssetRepairSpec<T>(
 internal class SymbolRepairRunner(
     private val context: Context,
     private val assetDao: AssetDao,
-    private val snapshotDao: SnapshotDao
+    private val snapshotDao: SnapshotDao,
+    /** 测试注入假 DB；生产照旧走单例。 */
+    private val dbProvider: () -> StockDatabase = { StockDatabase.getInstance(context) },
+    /**
+     * 测试注入直通事务执行器；生产用 Room 真事务。
+     *
+     * 注意新口径的 [RoomSymbolRenamePort] 在这里传的是**直通**执行器：3 个启动修复
+     * 本来就在这个事务里（不是本轮要改的点），再开一层嵌套事务没有收益。
+     */
+    private val inTransaction: suspend (suspend () -> Unit) -> Unit = { block ->
+        dbProvider().withTransaction { block() }
+    }
 ) {
     private val prefs: SharedPreferences
         get() = context.getSharedPreferences(RepairGuardKeys.PREFS, Context.MODE_PRIVATE)
 
     private val db: StockDatabase
-        get() = StockDatabase.getInstance(context)
+        get() = dbProvider()
 
     suspend fun <T> runAssetRepair(spec: AssetRepairSpec<T>): RepairSummary {
-        if (prefs.getBoolean(spec.doneKey, false)) {
-            AppLogger.d("${spec.label}：已执行过，跳过", TAG)
+        // 撞键放弃与「已修好」一样是结论：下次启动不再重试打 WARN
+        if (prefs.getBoolean(spec.doneKey, false) ||
+            prefs.getString(RepairGuardKeys.collisionKey(spec.doneKey), null) != null
+        ) {
+            AppLogger.d("${spec.label}：已执行过或已判定撞键放弃，跳过", TAG)
             return RepairSummary(alreadyDone = true)
         }
 
@@ -109,19 +147,38 @@ internal class SymbolRepairRunner(
         }
 
         val byId = assets.associateBy { it.id }
+        val renameFn = spec.rename
+        val applyFn = spec.apply
+        val renameEnv = if (renameFn != null) buildRenameEnv() else null
+        var applied = 0
+        val abandoned = mutableListOf<Pair<Long, String>>()
         try {
-            db.withTransaction {
+            inTransaction {
                 for ((id, fix) in plan.updates) {
                     val asset = byId[id] ?: continue
-                    spec.apply(db, asset, fix)
+                    if (renameEnv != null && renameFn != null) {
+                        when (val outcome = renameFn.invoke(renameEnv, asset, fix)) {
+                            StartupRenameOutcome.APPLIED -> applied++
+                            is StartupRenameOutcome.Abandoned -> abandoned += id to outcome.reason
+                        }
+                    } else {
+                        applyFn!!.invoke(db, asset, fix)
+                        applied++
+                    }
                 }
             }
             // 碰撞跳过的记警告：不覆盖、不丢数据，留给用户手工处理
             plan.skipped.forEach { id ->
                 AppLogger.w("${spec.label}跳过（目标形态已存在，不覆盖）：${byId[id]?.symbol}", TAG)
             }
+            abandoned.forEach { (id, reason) ->
+                AppLogger.w(
+                    "${spec.label}撞键放弃（不迁三表）：资产 id=$id symbol=${byId[id]?.symbol} 原因=$reason",
+                    TAG
+                )
+            }
             AppLogger.i(
-                "${spec.label}完成：改 ${plan.updates.size} 条，跳过 ${plan.skipped.size} 条",
+                "${spec.label}完成：改 $applied 条，跳过 ${plan.skipped.size} 条，放弃 ${abandoned.size} 条",
                 TAG
             )
         } catch (e: CancellationException) {
@@ -132,9 +189,37 @@ internal class SymbolRepairRunner(
             return RepairSummary(skipped = plan.skipped.size)
         }
 
-        if (plan.skipped.isEmpty()) markRepairDone(spec.doneKey)
-        else recordRepairAttempt(spec.doneKey, spec.label, plan.skipped)
-        return RepairSummary(updated = plan.updates.size, skipped = plan.skipped.size)
+        if (abandoned.isNotEmpty()) {
+            markCollisionAbandoned(spec.doneKey, abandoned)
+        } else if (plan.skipped.isEmpty()) {
+            markRepairDone(spec.doneKey)
+        } else {
+            recordRepairAttempt(spec.doneKey, spec.label, plan.skipped)
+        }
+        return RepairSummary(updated = applied, skipped = plan.skipped.size + abandoned.size)
+    }
+
+    /** 新口径判定所需的全量快照与三表端口；只读，可在事务外准备。 */
+    private suspend fun buildRenameEnv(): RenameRepairEnv = RenameRepairEnv(
+        allAssets = assetDao.getAllAssetsSync(),
+        dividendDatesOf = { symbol ->
+            db.dividendDao().getBySymbol(symbol).map { it.date }.toSet()
+        },
+        renamer = RoomSymbolRenamePort(RoomSymbolCascadeDao(db)) { block -> block() }
+    )
+
+    /**
+     * 撞键放弃记独立守卫：结论持久，避免每次启动重试同一条冲突。
+     *
+     * 与 [recordRepairAttempt] 的「3 次未收敛才停」不同：撞键是确定性结论（多账户共用、
+     * 目标被占、同日分红），再试一百次也不会变，重试除了刷 WARN 没有收益。
+     */
+    private fun markCollisionAbandoned(doneKey: String, abandoned: List<Pair<Long, String>>) {
+        val detail = abandoned.joinToString("; ") { (id, reason) -> "id=$id:$reason" }
+        prefs.edit()
+            .putString(RepairGuardKeys.collisionKey(doneKey), detail)
+            .remove(RepairGuardKeys.attemptsKey(doneKey))
+            .apply()
     }
 
     /** 快照同日多行去重：与资产类修复共享守卫 / 重试 / 失败不置守卫的脚手架。 */
@@ -149,7 +234,7 @@ internal class SymbolRepairRunner(
             }
             val byId = all.associateBy { it.id }
             var deleted = 0
-            db.withTransaction {
+            inTransaction {
                 duplicateIds.forEach { id ->
                     byId[id]?.let {
                         snapshotDao.deleteSnapshot(it)

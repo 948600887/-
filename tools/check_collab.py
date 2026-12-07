@@ -466,50 +466,135 @@ def chain_hit(path: str) -> tuple[str | None, str | None]:
     return None, None
 
 
-AUTH_KEYWORD = "用户已授权"
+# 授权关键词：HANDOFF 历史记录两种写法都用过（「用户已授权」/「用户授权」），
+# 只认前者会漏掉 12-04 23:15 与 12-05 19:25 两条真实授权，必须一并识别。
+AUTH_KEYWORDS = ("用户已授权", "用户授权")
 DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})|(\d{1,2}-\d{1,2})")
+# 授权行里反引号包住的文件 / 模块 token。例：`AmbiguousSymbol*.kt`、
+# `data/repository/AmbiguousSymbol{Probe,Rename}.kt`、中文模块名 `符号归一 / 修复链`。
+AUTH_TOKEN_RE = re.compile(r"`([^`]+)`")
 
 
-def find_recent_authorization(text: str, now: datetime) -> tuple[bool, bool, str]:
-    """在 HANDOFF 里找「用户已授权」记录 → (是否找到, 是否够新, 说明)。
+def parse_authorizations(text: str, now: datetime) -> list[dict]:
+    """解析 HANDOFF 里所有授权记录 → 每条 {fresh, undated, evidence, tokens}。
 
-    时效判定取该行**之前最近的一个日期**（交接条目标题形如 `### 2026-12-04 18:55 …`），
-    因为授权记录自身往往不写日期。找不到日期的授权记录按「无法判断时效」放行 + WARN：
-    宁可放过一条可能过期的授权，也不要让「没写日期」变成无法绕过的死锁。
+    一条授权记录 = 一个含授权关键词的行。tokens 是该行里反引号包住的文件/模块范围；
+    没有 token 的授权是**旧格式**，按「无文件范围」处理（check_c2 放行 + WARN）。
+    时效判定取该行之前最近的一个日期（交接条目标题形如 `### 2026-12-04 18:55 …`）；
+    行内自带日期（「用户已授权（2026-12-04）」）以行内为准。找不到日期 → undated。
     """
     lines = text.splitlines()
-    found_any = False
-    fresh = False
-    undated = False
-    evidence = ""
+    auths: list[dict] = []
     last_date: datetime | None = None
     for line in lines:
-        if AUTH_KEYWORD in line:
-            found_any = True
-            # 授权记录自身可能带日期（如「第 3 条，用户已授权（2026-12-04）」），以它为准。
+        if any(keyword in line for keyword in AUTH_KEYWORDS):
             inline = DATE_RE.search(line)
+            effective_date = last_date
             if inline is not None:
                 parsed = _parse_loose_date(inline.group(0), now)
                 if parsed is not None:
-                    last_date = parsed
-            if last_date is None:
-                undated = True
-                evidence = evidence or line.strip()[:100]
-            elif now - last_date <= timedelta(days=AUTH_TTL_DAYS):
-                fresh = True
-                evidence = line.strip()[:100]
+                    effective_date = parsed
+            tokens = [token.strip() for token in AUTH_TOKEN_RE.findall(line) if token.strip()]
+            auths.append(
+                {
+                    "fresh": effective_date is not None
+                    and now - effective_date <= timedelta(days=AUTH_TTL_DAYS),
+                    "undated": effective_date is None,
+                    "evidence": line.strip()[:100],
+                    "tokens": tokens,
+                }
+            )
             continue
-        # 交接条目标题形如 `### 2026-12-04 18:55 …`：记住最近的日期，供后面的授权行判时效。
+        # 交接条目标题形如 `### 2026-12-04 18:55 …`：记住最近日期，供后面的授权行判时效。
         date_match = DATE_RE.search(line)
         if date_match is not None:
             parsed = _parse_loose_date(date_match.group(0), now)
             if parsed is not None:
                 last_date = parsed
-    if fresh:
-        return True, True, evidence
-    if found_any and undated:
-        return True, True, "授权记录未写日期，按「无法判断时效」放行（建议补日期）"
-    return found_any, False, evidence
+    return auths
+
+
+# 中文模块名 → 链路归属（复用 AGENTS.md「单主清单」语义，与 CHAIN_AI_B/CHAIN_LOCAL 对齐）。
+# 授权行写「符号归一 / 修复链」即覆盖 AI-B 链路全部文件；写「快照 / 同步 / 收盘」覆盖本机链路。
+MODULE_OWNERS = (
+    ("符号归一", OWNER_AI_B),
+    ("修复链", OWNER_AI_B),
+    ("数据安全", OWNER_AI_B),
+    ("AI-B", OWNER_AI_B),
+    ("快照", OWNER_LOCAL),
+    ("同步", OWNER_LOCAL),
+    ("收盘", OWNER_LOCAL),
+    ("本机", OWNER_LOCAL),
+)
+
+
+def classify_auth_token(token: str, path: str) -> bool | None:
+    """单个 token 对 path 的判定 → True=覆盖 / False=是范围但不覆盖 / None=不是范围 token。
+
+    三类 token：
+    - 文件 / glob（以 .kt 结尾，或含 `/` 且无中文）→ 有效范围，用 token_matches_path + basename 匹配；
+      花括号展开 `AmbiguousSymbol{Probe,Rename}.kt` 逐个模式试。
+    - 中文模块名（含中文）→ 有效范围，按 MODULE_OWNERS 映射到链路，要求 path 同链路。
+    - 纯 ASCII 碎片（函数名 `repairLdDirtySymbols`、commit hash、分支名）→ **不是范围 token**，
+      返回 None。不能把它们当成"模块名放行一切"——那是本次要修的假绿根因。
+    """
+    normalized = path.replace(os.sep, "/").replace("\\", "/")
+    base = normalized.rsplit("/", 1)[-1]
+
+    brace = re.search(r"\{([^{}]+)\}", token)
+    variants = ([token[: brace.start()] + alt + token[brace.end():]
+                 for alt in brace.group(1).split(",")] if brace else [token])
+
+    has_scope = False
+    for variant in variants:
+        v = variant.strip()
+        if not v:
+            continue
+        if v.endswith(".kt") or ("/" in v and not re.search(r"[\u4e00-\u9fff]", v)):
+            has_scope = True
+            if (token_matches_path(v, normalized)
+                    or fnmatch.fnmatchcase(base, v)
+                    or fnmatch.fnmatchcase(base, v.rsplit("/", 1)[-1])):
+                return True
+            continue
+        if re.search(r"[\u4e00-\u9fff]", v):
+            owner = next((o for kw, o in MODULE_OWNERS if kw in v), None)
+            if owner is not None:
+                has_scope = True
+                if chain_hit(path)[0] == owner:
+                    return True
+            # 中文但不在映射表（如文档标题里的词）→ 说明性文字，不算范围
+            continue
+        # 纯 ASCII 标识符：函数名 / hash / 分支 → 不是范围 token
+        continue
+    return False if has_scope else None
+
+
+def authorization_for_file(auths: list[dict], path: str, now: datetime) -> tuple[str, str]:
+    """判断某文件是否被一条**有效**授权覆盖 → (状态, 说明)。
+
+    状态：'covered'（有范围的 token 命中）/ 'unscoped'（授权完全无文件范围，旧格式）/
+    'none'（有范围但都不覆盖本文件，或没有有效授权）。
+    undated 授权按旧格式放行（'unscoped'）——与既有「无法判断时效就放行」一致。
+    """
+    unscoped_evidence = ""
+    for auth in auths:
+        if not (auth["fresh"] or auth["undated"]):
+            continue
+        tokens = auth["tokens"]
+        if not tokens:
+            unscoped_evidence = unscoped_evidence or auth["evidence"]
+            continue
+        results = [classify_auth_token(token, path) for token in tokens]
+        if True in results:
+            return "covered", auth["evidence"]
+        # 只有"全是范围 token 且都不覆盖"才算这条授权明确不覆盖；
+        # 若存在非范围 token 但没有有效范围 token，说明这条授权没写文件范围（旧格式）。
+        if any(r is None for r in results) and not any(r is False for r in results):
+            unscoped_evidence = unscoped_evidence or auth["evidence"]
+    if unscoped_evidence:
+        return "unscoped", unscoped_evidence
+    return "none", ""
 
 
 def _parse_loose_date(raw: str, now: datetime) -> datetime | None:
@@ -563,27 +648,39 @@ def check_c2(root: str, files: list[str]) -> RuleResult:
         return result
 
     now = datetime.now()
-    found, fresh, evidence = find_recent_authorization(text, now)
+    auths = parse_authorizations(text, now)
 
-    if fresh:
-        for path, hit_owner, pattern in foreign:
-            result.ok(
-                f"`{path}` 属 {hit_owner} 链路（命中 `{pattern}`），已找到授权记录：{evidence}"
-            )
-        return result
-
-    reason = (
-        f"找到「用户已授权」但无法确认在 {AUTH_TTL_DAYS} 天内（{evidence}）"
-        if found
-        else f"{HANDOFF_REL} 里没有「用户已授权」字样"
-    )
+    # 逐文件判定：授权必须写明覆盖到本文件（反引号文件 / 模块 token）才算有效。
+    # 旧格式（无文件范围的「用户已授权」）按「放行 + WARN」兼容，不拦合法改动。
     for path, hit_owner, pattern in foreign:
-        result.bad(
-            f"`{path}` 属 {hit_owner} 链路（命中 `{pattern}`），本次身份是 {owner}，{reason}。"
-            f"请先在 {HANDOFF_REL} 写一行授权依据再提交，格式："
-            "`依据 docs/reviews/<文件> 第 N 条，用户已授权`（写进「当前认领」备注或「最近交接」均可）；"
-            f"若判断错了，把该文件从暂存区撤出（git restore --staged {path}）后重试"
-        )
+        status, evidence = authorization_for_file(auths, path, now)
+        if status == "covered":
+            result.ok(
+                f"`{path}` 属 {hit_owner} 链路（命中 `{pattern}`），已找到覆盖该文件的授权：{evidence}"
+            )
+        elif status == "unscoped":
+            result.ok(
+                f"`{path}` 属 {hit_owner} 链路（命中 `{pattern}`），授权无文件范围（旧格式兼容），"
+                f"对全部 {len(foreign)} 个对方链路文件放行：{evidence}"
+            )
+            result.warn(
+                f"授权 `{evidence[:60]}` 未写明文件范围，已对 {len(foreign)} 个 foreign 文件全部放行。"
+                "建议在授权行用反引号写明覆盖的文件/模块 token（如 `AmbiguousSymbol*.kt`、"
+                "「符号归一 / 修复链」），以便逐文件核对"
+            )
+        else:
+            # 找出所有 fresh 授权的 token，说明「这条授权只覆盖 X，不覆盖本文件」
+            scopes = [t for a in auths if (a["fresh"] or a["undated"]) for t in a["tokens"]]
+            scope_detail = (
+                "现有授权只覆盖：" + "、".join(f"`{t}`" for t in scopes) if scopes
+                else f"{HANDOFF_REL} 里没有覆盖该文件的有效授权"
+            )
+            result.bad(
+                f"`{path}` 属 {hit_owner} 链路（命中 `{pattern}`），本次身份是 {owner}，{scope_detail}。"
+                f"请在 {HANDOFF_REL} 的授权行用反引号写明本文件/其所属模块（例："
+                "`依据 docs/reviews/<文件> 第 N 条，用户已授权：`<文件名或模块名>`）；"
+                f"若判断错了，把该文件从暂存区撤出（git restore --staged {path}）后重试"
+            )
     return result
 
 

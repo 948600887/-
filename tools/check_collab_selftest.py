@@ -13,12 +13,15 @@
 用假数据测这三条等于测了个不存在的实现 —— 上一轮歧义符号的教训就是「假件代替了逻辑、
 删掉生产代码照样全绿」（见 docs/HANDOFF.md 2026-12-04 18:55 第 1 条坑）。
 
-覆盖 11 条断言（对应 C1~C4 与身份映射）：
+覆盖 14 条断言（对应 C1~C4 与身份映射）：
   1. C1 命中（别人认领 data/sync/* + 我改该目录下文件）→ FAIL
   2. C1 不命中（别人认领 A 目录 + 我改 B）→ PASS
   3. C1 过期认领（5 小时前）→ 不拦，WARN 提示清理
   4. C2 命中对方链路（AmbiguousSymbol*.kt）且无授权 → FAIL
   5. C2 命中对方链路且有「用户已授权」→ PASS
+  5b. C2 授权只写 AmbiguousSymbol，改无关的 AddAssetDialog → FAIL（授权粒度反证）
+  5c. C2 授权写明 AmbiguousSymbolProbe，改它 → PASS（逐文件匹配）
+  5d. C2 无文件范围授权 → 放行但 WARN 含「无文件范围」（旧格式兼容）
   6. C3 只有标题 → FAIL
   7. C3 三段齐全 → PASS
   8. C4 文档里写「禁止 git reset --hard」→ 不误报（无 WARN）
@@ -50,6 +53,10 @@ AMBIGUOUS_FILE = (
 )
 SYMBOL_POLICY = (
     "app/src/main/java/com/example/stockdiary/data/repository/SymbolPolicy.kt"
+)
+# 同属 AI-B 链路但与 AmbiguousSymbol 授权毫无关系的文件（用于授权粒度负向反证）
+ADD_ASSET_DIALOG = (
+    "app/src/main/java/com/example/stockdiary/ui/dialogs/AddAssetDialog.kt"
 )
 HANDOFF_REL = "docs/HANDOFF.md"
 
@@ -255,6 +262,49 @@ def main() -> None:
             f"rc={code}, 输出={output[-700:]!r}",
         )
 
+        # ---------------- 5b. C2 授权粒度：授权只写 AmbiguousSymbol，改 AddAssetDialog → FAIL ----------------
+        # 回归 QA 第 2 条假绿：从前一条「用户已授权」放行所有 foreign 文件，
+        # 这里授权明确写了 `AmbiguousSymbolProbe.kt`，改无关文件必须 FAIL。
+        def auth_scoped() -> str:
+            return (
+                f"\n- 用户已授权（{datetime.now():%Y-%m-%d}）：本机实施 `AmbiguousSymbolProbe.kt` 的改动\n"
+            )
+
+        case = os.path.join(tmp, "c2_scope_mismatch")
+        init_repo(case, "小伍")
+        stage_handoff(case, extra=auth_scoped())
+        stage(case, ADD_ASSET_DIALOG)
+        code, output = run_checker(case, "--staged")
+        expect(
+            "C2 授权文件与改动文件不匹配（授权 AmbiguousSymbol，改 AddAssetDialog）→ FAIL",
+            code == 1 and "FAIL: C2 链路归属" in output and "只覆盖" in output,
+            f"rc={code}, 输出={output[-700:]!r}",
+        )
+
+        # ---------------- 5c. C2 授权粒度：授权写明的文件，改它就 PASS ----------------
+        case = os.path.join(tmp, "c2_scope_match")
+        init_repo(case, "小伍")
+        stage_handoff(case, extra=auth_scoped())
+        stage(case, AMBIGUOUS_FILE)
+        code, output = run_checker(case, "--staged")
+        expect(
+            "C2 授权匹配改动文件（授权 AmbiguousSymbolProbe，改它）→ PASS",
+            code == 0 and "PASS: C2 链路归属" in output and "FAIL: C2" not in output,
+            f"rc={code}, 输出={output[-700:]!r}",
+        )
+
+        # ---------------- 5d. C2 无文件范围授权：放行但 WARN ----------------
+        case = os.path.join(tmp, "c2_scope_unscoped")
+        init_repo(case, "小伍")
+        stage_handoff(case, extra=auth_scoped().replace("`AmbiguousSymbolProbe.kt` 的改动", "一批数据安全修复"))
+        stage(case, ADD_ASSET_DIALOG)
+        code, output = run_checker(case, "--staged")
+        expect(
+            "C2 无文件范围授权 → 放行（退出码 0）但 WARN 含「无文件范围」",
+            code == 0 and "WARN: C2 链路归属" in output and "无文件范围" in output,
+            f"rc={code}, 输出={output[-700:]!r}",
+        )
+
         # ---------------- 6. C3 只有标题 → FAIL ----------------
         case = os.path.join(tmp, "c3_title_only")
         init_repo(case, "小伍")
@@ -360,7 +410,7 @@ def main() -> None:
             print("  -", item)
         sys.exit(1)
     print(
-        "SELFTEST PASSED: 11 条断言全部成立（C1 命中/不命中/过期、C2 有授权/无授权、"
+        "SELFTEST PASSED: 14 条断言全部成立（C1 命中/不命中/过期、C2 有授权/无授权/授权粒度三向、"
         "C3 只有标题/三段齐全、C4 不误报/真记录、身份互换两个方向）"
     )
 

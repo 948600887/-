@@ -19,8 +19,14 @@ internal sealed interface StartupRenameOutcome {
      *
      * 原因来自 [checkSymbolRename] 的否决（源符号共用 / 目标被占 / 分红同日撞键），
      * 或事务内复查失败（资产已被改过 / 目标被并发占用）。
+     *
+     * @param permanent 是否是「再试一百次也不会变」的确定性结论。
+     *        只有判定层的撞键（[RenameVerdict.SymbolTaken] / [RenameVerdict.SymbolShared] /
+     *        [RenameVerdict.DividendConflict]）才置永久守卫；
+     *        [RenameApplyResult.ASSET_CHANGED] / [RenameApplyResult.TARGET_TAKEN] 是并发竞态，
+     *        下一次启动重算计划可能就消失了，不能永久放弃。
      */
-    data class Abandoned(val reason: String) : StartupRenameOutcome
+    data class Abandoned(val reason: String, val permanent: Boolean) : StartupRenameOutcome
 }
 
 /** 启动修复改名所需的外部依赖；由 [SymbolRepairRunner] 在每轮开始时构造一次。 */
@@ -57,7 +63,10 @@ internal suspend fun applyCheckedStartupRename(
     newDividendDates: Set<String>
 ): StartupRenameOutcome {
     val oldSymbol = asset.symbol
-        ?: return StartupRenameOutcome.Abandoned("资产 symbol 为空，无法按旧键迁移")
+        ?: return StartupRenameOutcome.Abandoned(
+            "资产 symbol 为空，无法按旧键迁移",
+            permanent = false
+        )
 
     val verdict = checkSymbolRename(
         assets = allAssets,
@@ -68,7 +77,11 @@ internal suspend fun applyCheckedStartupRename(
         newDividendDates = newDividendDates
     )
     if (verdict != RenameVerdict.Allowed) {
-        return StartupRenameOutcome.Abandoned(describeStartupRenameVerdict(verdict))
+        // 判定层看到的都是确定性的撞键结论，重试不会变
+        return StartupRenameOutcome.Abandoned(
+            describeStartupRenameVerdict(verdict),
+            permanent = true
+        )
     }
 
     return when (
@@ -81,9 +94,15 @@ internal suspend fun applyCheckedStartupRename(
     ) {
         RenameApplyResult.APPLIED -> StartupRenameOutcome.APPLIED
         RenameApplyResult.ASSET_CHANGED ->
-            StartupRenameOutcome.Abandoned("资产在判定后被改过（条件更新 0 行），不覆盖用户编辑")
+            StartupRenameOutcome.Abandoned(
+                "资产在判定后被改过（条件更新 0 行），不覆盖用户编辑",
+                permanent = false
+            )
         RenameApplyResult.TARGET_TAKEN ->
-            StartupRenameOutcome.Abandoned("事务内复查目标 symbol 已被占用，不写重复资产")
+            StartupRenameOutcome.Abandoned(
+                "事务内复查目标 symbol 已被占用，不写重复资产",
+                permanent = false
+            )
     }
 }
 
@@ -109,7 +128,10 @@ internal suspend fun renameWithSymbolAndType(
     newType: AssetType
 ): StartupRenameOutcome {
     val oldSymbol = asset.symbol
-        ?: return StartupRenameOutcome.Abandoned("资产 symbol 为空，无法按旧键迁移")
+        ?: return StartupRenameOutcome.Abandoned(
+            "资产 symbol 为空，无法按旧键迁移",
+            permanent = false
+        )
     return applyCheckedStartupRename(
         renamer = env.renamer,
         allAssets = env.allAssets,

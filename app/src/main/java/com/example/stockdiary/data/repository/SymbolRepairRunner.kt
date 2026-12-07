@@ -151,7 +151,8 @@ internal class SymbolRepairRunner(
         val applyFn = spec.apply
         val renameEnv = if (renameFn != null) buildRenameEnv() else null
         var applied = 0
-        val abandoned = mutableListOf<Pair<Long, String>>()
+        // id / 原因 / 是否确定性撞键
+        val abandoned = mutableListOf<Triple<Long, String, Boolean>>()
         try {
             inTransaction {
                 for ((id, fix) in plan.updates) {
@@ -159,7 +160,8 @@ internal class SymbolRepairRunner(
                     if (renameEnv != null && renameFn != null) {
                         when (val outcome = renameFn.invoke(renameEnv, asset, fix)) {
                             StartupRenameOutcome.APPLIED -> applied++
-                            is StartupRenameOutcome.Abandoned -> abandoned += id to outcome.reason
+                            is StartupRenameOutcome.Abandoned ->
+                                abandoned += Triple(id, outcome.reason, outcome.permanent)
                         }
                     } else {
                         applyFn!!.invoke(db, asset, fix)
@@ -171,14 +173,23 @@ internal class SymbolRepairRunner(
             plan.skipped.forEach { id ->
                 AppLogger.w("${spec.label}跳过（目标形态已存在，不覆盖）：${byId[id]?.symbol}", TAG)
             }
-            abandoned.forEach { (id, reason) ->
-                AppLogger.w(
-                    "${spec.label}撞键放弃（不迁三表）：资产 id=$id symbol=${byId[id]?.symbol} 原因=$reason",
-                    TAG
-                )
+            abandoned.forEach { (id, reason, permanent) ->
+                if (permanent) {
+                    AppLogger.w(
+                        "${spec.label}撞键放弃（不迁三表）：资产 id=$id symbol=${byId[id]?.symbol} 原因=$reason",
+                        TAG
+                    )
+                } else {
+                    AppLogger.w(
+                        "${spec.label}本轮放弃但不置永久守卫（并发可恢复，下次启动重试）：" +
+                            "资产 id=$id symbol=${byId[id]?.symbol} 原因=$reason",
+                        TAG
+                    )
+                }
             }
             AppLogger.i(
-                "${spec.label}完成：改 $applied 条，跳过 ${plan.skipped.size} 条，放弃 ${abandoned.size} 条",
+                "${spec.label}完成：改 $applied 条，跳过 ${plan.skipped.size} 条，" +
+                    "放弃 ${abandoned.size} 条（其中确定性撞键 ${abandoned.count { it.third }} 条）",
                 TAG
             )
         } catch (e: CancellationException) {
@@ -189,17 +200,33 @@ internal class SymbolRepairRunner(
             return RepairSummary(skipped = plan.skipped.size)
         }
 
-        if (abandoned.isNotEmpty()) {
-            markCollisionAbandoned(spec.doneKey, abandoned)
-        } else if (plan.skipped.isEmpty()) {
-            markRepairDone(spec.doneKey)
-        } else {
-            recordRepairAttempt(spec.doneKey, spec.label, plan.skipped)
+        val permanentAbandoned = abandoned.filter { it.third }
+        val recoverableAbandoned = abandoned.filterNot { it.third }
+        when {
+            // 只有确定性撞键才值得永久放弃：多账户共用 / 目标被占 / 同日分红，再试也不会变
+            permanentAbandoned.isNotEmpty() ->
+                markCollisionAbandoned(
+                    spec.doneKey,
+                    permanentAbandoned.map { it.first to it.second }
+                )
+            plan.skipped.isNotEmpty() ->
+                recordRepairAttempt(spec.doneKey, spec.label, plan.skipped)
+            recoverableAbandoned.isNotEmpty() ->
+                // ASSET_CHANGED / TARGET_TAKEN 是并发竞态：不置任何守卫，
+                // 下次启动重算计划可能就已消失；也不计 attempt，避免 3 次后永久停掉
+                Unit
+            else -> markRepairDone(spec.doneKey)
         }
         return RepairSummary(updated = applied, skipped = plan.skipped.size + abandoned.size)
     }
 
-    /** 新口径判定所需的全量快照与三表端口；只读，可在事务外准备。 */
+    /**
+     * 新口径判定所需的全量快照与三表端口；只读，可在事务外准备。
+     *
+     * L5 复核：快照在事务外构建没有实际撞车风险——每轮 `runAssetRepair` 都重新取一次；
+     * 同一 spec 内 `updates` 的 id 互不相同；各修复的新 symbol 由旧 symbol 确定映射，
+     * 不会两条更新落到同一个目标（多账户共用会先被 `checkSymbolRename` 的 SymbolShared 整条否决）。
+     */
     private suspend fun buildRenameEnv(): RenameRepairEnv = RenameRepairEnv(
         allAssets = assetDao.getAllAssetsSync(),
         dividendDatesOf = { symbol ->

@@ -25,6 +25,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -194,6 +195,22 @@ class StartupSymbolRenameRepairTest {
         coVerify(exactly = 1) { fixture.assetDao.getAssetsByTypes(any()) }
     }
 
+    /** M4：可恢复的并发结果不置永久守卫，下一轮仍要重算并重试。 */
+    private suspend fun assertNoGuardAndRetries(
+        fixture: Fixture,
+        spec: AssetRepairSpec<*>,
+        doneKey: String
+    ) {
+        assertNull(
+            "ASSET_CHANGED / TARGET_TAKEN 是并发竞态，不能永久放弃",
+            fixture.store[RepairGuardKeys.collisionKey(doneKey)]
+        )
+        assertFalse("也不能当成「已修好」", fixture.store[doneKey] as? Boolean ?: false)
+        val second = fixture.runner.runAssetRepair(spec)
+        assertFalse("下一轮必须重试，不能 alreadyDone", second.alreadyDone)
+        coVerify(exactly = 2) { fixture.assetDao.getAssetsByTypes(any()) }
+    }
+
     // ---- 三个启动修复各自的撞键放弃 -----------------------------------------
 
     @Test
@@ -333,7 +350,30 @@ class StartupSymbolRenameRepairTest {
         assertTrue("条件更新 0 行必须 WARN：$warnings", warnings.any {
             it.contains("资产在判定后被改过")
         })
-        assertGuardAndNoRetry(f, otcSpec(), RepairGuardKeys.OTC_SYMBOL)
+        assertNoGuardAndRetries(f, otcSpec(), RepairGuardKeys.OTC_SYMBOL)
+    }
+
+    @Test
+    fun 事务内复查目标被占用时放弃_可恢复不置永久守卫_下轮重试() = runTest {
+        val f = Fixture()
+        val dirty = asset(7L, "004502")
+        f.stubDefaults(listOf(dirty))
+        coEvery { f.assetDao.getAssetsByTypes(any()) } returns listOf(dirty)
+        // 事务内复查发现目标已被并发新增的资产占用
+        coEvery { f.assetDao.countAssetsBySymbolExcludingId(any(), any()) } returns 1
+        captureWarn()
+
+        val summary = f.runner.runAssetRepair(otcSpec())
+
+        assertEquals(0, summary.updated)
+        assertEquals(1, summary.skipped)
+        val warnings = mutableListOf<String>()
+        verify { AppLogger.w(capture(warnings), any<String>()) }
+        assertTrue("目标被占必须 WARN：$warnings", warnings.any {
+            it.contains("目标 symbol 已被占用")
+        })
+        coVerify(exactly = 0) { f.dividendDao.renameSymbol(any(), any()) }
+        assertNoGuardAndRetries(f, otcSpec(), RepairGuardKeys.OTC_SYMBOL)
     }
 
     /** 假 spec 与生产接线可能悄悄漂移，这里读源码钉死 3 处都用 rename、都不再调合并改名。 */

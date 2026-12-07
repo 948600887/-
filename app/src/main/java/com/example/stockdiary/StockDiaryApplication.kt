@@ -1,7 +1,10 @@
 package com.example.stockdiary
 
+import android.app.Activity
 import android.app.Application
+import android.os.Bundle
 import com.example.stockdiary.data.contract.TradingCalendar
+import com.example.stockdiary.data.sync.ColdStartRefreshOutcome
 import com.example.stockdiary.data.sync.DividendPrefetchScheduler
 import com.example.stockdiary.data.sync.PriceSyncCoordinator
 import com.example.stockdiary.data.sync.PriceSyncRequest
@@ -15,6 +18,8 @@ import com.example.stockdiary.data.sync.isSnapshotGateOpen
 import com.example.stockdiary.data.sync.nowShanghai
 import com.example.stockdiary.data.sync.shouldCreateColdStartSnapshot
 import com.example.stockdiary.data.sync.shouldRefreshOnColdStart
+import com.example.stockdiary.data.sync.shouldWriteSnapshotAfterColdStartRefresh
+import com.example.stockdiary.data.sync.snapshotSkipReason
 import com.example.stockdiary.data.sync.todaySnapshotReplaceReason
 import com.example.stockdiary.data.export.DataExporter
 import com.example.stockdiary.di.AppContainer
@@ -36,6 +41,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.time.temporal.ChronoUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 
 class StockDiaryApplication : Application() {
@@ -46,9 +52,33 @@ class StockDiaryApplication : Application() {
     // 应用级协程作用域：SupervisorJob 保证子协程失败不影响其他任务
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    /**
+     * 冷启动补刷是否已在本进程触发过。
+     *
+     * 触发点是**首个 Activity 的 onStart**，不是 `Application.onCreate`：后者在 WorkManager
+     * 拉起后台进程时同样会执行，会和 Worker 自己的同步并发跑两轮全量（514 风险）。
+     * 每进程只跑一次，避免用户在 App 内前后台切换时反复跑全量。
+     */
+    private val coldStartCatchUpStarted = AtomicBoolean(false)
+
     override fun onCreate() {
         super.onCreate()
         instance = this
+        // 必须早于任何 Activity 创建注册：这里只做「用户真的进入前台」的触发，
+        // 不在 Application.onCreate 里补刷（后台进程启动不会有 Activity）。
+        registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityStarted(activity: Activity) {
+                if (!coldStartCatchUpStarted.compareAndSet(false, true)) return
+                startColdStartCatchUp()
+            }
+
+            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+            override fun onActivityResumed(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+            override fun onActivityDestroyed(activity: Activity) = Unit
+        })
         // 日志尽早初始化：下面 GlobalExceptionHandler.initialize 内部、以及应用启动日志都要用它。
         // 原先 AppLogger.init 放在 MainActivity，导致 Application 阶段的日志早于初始化而被丢弃。
         AppLogger.init(this, debug = BuildConfig.DEBUG)
@@ -137,36 +167,9 @@ class StockDiaryApplication : Application() {
             DataExporter.getInstance(this@StockDiaryApplication).cleanupStaleTempExports()
         }
 
-        // 冷启动兜底：数据过期就先补刷价格，**再**判断要不要补今日快照。
-        //
-        // 为什么补刷快照被挪到这里而不是跟着上面那次 launch：
-        // ① 顺序硬约束——快照落点取的是「当前价格」。若先用 19:10 那轮的隔夜净值落点，
-        //    补刷拿回当日净值后，`closeSnapshotExistsToday` 已经是 true，第二次判断会跳过，
-        //    当天就永久固化了一个旧净值点（正是这次用户少 ¥382 的那类错）。
-        //    所以补刷**必须在前**，快照判断必须排在它后面，而不是与之并行。
-        // ② 它不能拖慢一次性修复：补刷是网络任务（最坏 70 秒），塞进 repairJob 会把
-        //    符号修复、快照去重、崩溃日志裁剪全部往后推。
-        // 未过期时 shouldRefreshOnColdStart 立即返回 false，下面的快照判断与原先同一时刻执行，
-        // 常见路径的行为没有变化。
-        //
-        // **finally + NonCancellable 是必需的，别简化成顺序两句**：
-        // 冷启动补刷走的是 `startTime = 0`（手动刷新口径），`AssetSyncManager` 会把**本协程的
-        // Job** 登记进 `manualSyncJobs`；`MainActivity.onStop` → `cancelActiveManualSync`
-        // 会取消它，`refreshPricesIfStale()` 按铁律原样重抛 CancellationException ——
-        // 于是它后面那一句永远不会执行，当天补快照整段跳过，而受影响最重的正是
-        // 「开一下就走」的用户。包在 finally 里、再套 NonCancellable，取消时也能跑完
-        // 本地 DB 判断与写快照（不联网），同时取消本身照旧向上传播（不吞）。
-        applicationScope.launch {
-            try {
-                refreshPricesIfStale()
-            } finally {
-                // NonCancellable：即便上面的 Job 已被 onStop 取消，这一步也要跑完。
-                // 边界：进程被系统杀掉时当然会断，那时下次冷启动会重新判断，可接受。
-                withContext(NonCancellable) {
-                    fillMissingSnapshots()
-                }
-            }
-        }
+        // 冷启动补刷不在这里启动：Application.onCreate 在 WorkManager 拉起后台进程时
+        // 同样会执行，会和 Worker 自己的同步并发跑两轮全量。触发点见 onActivityStarted
+        // → startColdStartCatchUp()。
 
         // 歧义符号双源探测（`fund_127110` / `sz003537` / `sz003316` 这类
         // 「symbol 形态与 type 自相矛盾、离线无法判定该问哪个源」的存量资产）。
@@ -417,6 +420,46 @@ class StockDiaryApplication : Application() {
     }
 
     /**
+     * 冷启动兜底链：数据过期就先补刷价格，**再**判断要不要补今日快照。
+     *
+     * 由首个 [Activity.onStart] 触发（每进程一次），**不在** `Application.onCreate` 里直接跑：
+     * 后者在 WorkManager 拉起后台进程时同样会执行，会和 Worker 自己的同步并发跑两轮全量。
+     *
+     * 为什么补刷与补快照在同一个 launch 块、且补刷在前：
+     * ① 顺序硬约束——快照落点取的是「当前价格」。若先用 19:10 那轮的隔夜净值落点，
+     *    补刷拿回当日净值后，`closeSnapshotExistsToday` 已经是 true，第二次判断会跳过，
+     *    当天就永久固化了一个旧净值点（正是这次用户少 ¥382 的那类错）。
+     * ② 它不能拖慢一次性修复：补刷是网络任务（最坏 70 秒），塞进 repairJob 会把
+     *    符号修复、快照去重、崩溃日志裁剪全部往后推。
+     *
+     * **补刷结果必须传进快照判定**：价格是逐条增量落库的，补刷被取消 / 截断 / 部分失败时
+     * 库内是「部分新价 + 部分旧价」，此时写快照会把混合价固化成当日净值，而且写入后
+     * timestamp ≥ 15:00 会被当成收盘点、挡住后续修正。所以 fillMissingSnapshots 接收
+     * ColdStartRefreshOutcome，复用 SyncSnapshotPolicy 的 snapshotSkipReason 判据；
+     * 取消 / 异常一律不写。
+     *
+     * **finally + NonCancellable 仍然保留**：非取消路径上，Job 可能在补刷返回后、
+     * 本地落库前被 onStop 取消；本地 DB 收尾要跑完。NonCancellable 只保证「已判定可写」
+     * 的收尾不被取消打断，**不**用来绕过完整性判定（取消时判定结果是不写）。
+     */
+    private fun startColdStartCatchUp() {
+        applicationScope.launch {
+            // 默认值即取消：refreshPricesIfStale 抛 CancellationException 时保持「未完成」，
+            // 取消照旧向上传播（不吞），finally 里据此不写快照。
+            var outcome: ColdStartRefreshOutcome = ColdStartRefreshOutcome.Cancelled
+            try {
+                outcome = refreshPricesIfStale()
+            } finally {
+                // NonCancellable：即便上面的 Job 已被 onStop 取消，这一步也要跑完。
+                // 边界：进程被系统杀掉时当然会断，那时下次冷启动会重新判断，可接受。
+                withContext(NonCancellable) {
+                    fillMissingSnapshots(outcome)
+                }
+            }
+        }
+    }
+
+    /**
      * 冷启动兜底补刷：手上数据过期就趁前台补一轮（见 [shouldRefreshOnColdStart]）。
      *
      * ## 为什么必须有这条
@@ -439,10 +482,16 @@ class StockDiaryApplication : Application() {
      * - **`onProgress` 留空**：冷启动不能弹「正在刷新」的转圈，用户只是打开 App。
      * - **节流不另加内存标记**：补成功后写回 `lastSyncTimeMillis`，天然就是节流器；
      *   加内存标记反而会在进程重启后失效（而冷启动每次都可能是新进程）。
+     * - **只在用户真的进入前台时触发**：调用方是首个 Activity 的 onStart
+     *   （见 [startColdStartCatchUp]），后台进程（Worker 拉起）没有 Activity，不会触发；
+     *   否则 Worker 自己一轮 + 冷启动一轮就是双份全量请求（514 风险）。
      *
      * 失败一律静默 + 日志：兜底任务绝不能把冷启动搞崩。
+     *
+     * @return 本轮结束状态，供 `fillMissingSnapshots` 判定能否补快照（取消时由调用方保持
+     *         [ColdStartRefreshOutcome.Cancelled]，本函数原样重抛异常、不返回）。
      */
-    private suspend fun refreshPricesIfStale() {
+    private suspend fun refreshPricesIfStale(): ColdStartRefreshOutcome {
         try {
             val prefs = container.priceSyncPreferencesManager
             val lastSyncMillis = prefs.getLastSyncTimeMillis()
@@ -453,13 +502,13 @@ class StockDiaryApplication : Application() {
                         "（阈值 ${STALE_ON_COLD_START_MS / 60_000} 分钟），跳过冷启动补刷",
                     "StockDiaryApplication"
                 )
-                return
+                return ColdStartRefreshOutcome.NotAttempted
             }
             val repository = container.assetRepository
             val assets = repository.getAllAssets().first()
             if (assets.isEmpty()) {
                 AppLogger.i("资产为空，跳过冷启动补刷", "StockDiaryApplication")
-                return
+                return ColdStartRefreshOutcome.NotAttempted
             }
             AppLogger.i(
                 "数据已过期（上次同步 ${if (lastSyncMillis <= 0L) "从未" else "${(nowMillis - lastSyncMillis) / 60_000} 分钟前"}），" +
@@ -490,15 +539,24 @@ class StockDiaryApplication : Application() {
             if (result.successCount > 0) {
                 prefs.setLastSyncTimeMillis(System.currentTimeMillis())
             }
+            return ColdStartRefreshOutcome.Completed(result)
         } catch (e: CancellationException) {
-            // 退后台取消（onStop 会取消手动同步）：照项目铁律原样重抛，不吞
+            // 退后台取消（onStop 会取消手动同步）：照项目铁律原样重抛，不吞。
+            // 调用方把未赋值的 outcome 保持为 Cancelled，据此不写快照。
             throw e
         } catch (e: Exception) {
             AppLogger.e("冷启动补刷失败: ${e.message}", e, "StockDiaryApplication")
+            return ColdStartRefreshOutcome.Failed
         }
     }
 
-    private suspend fun fillMissingSnapshots() {
+    /**
+     * 补今日快照。
+     *
+     * @param outcome 本轮冷启动补刷的结束状态：取消 / 异常 / 截断 / 全跳过 / 失败率过半时
+     *        不写，避免把「部分新价 + 部分旧价」固化成当日净值。
+     */
+    private suspend fun fillMissingSnapshots(outcome: ColdStartRefreshOutcome) {
         try {
             // 与同步快照共用同一道收盘闸门：15:00 之前不补今日点。
             // 否则早上打开 App 就会把隔夜价/午间价固化成当日净值，历史页一整天都是假点。
@@ -506,6 +564,17 @@ class StockDiaryApplication : Application() {
             if (!isSnapshotGateOpen(now)) {
                 AppLogger.i(
                     "未到 15:00（北京时间），跳过冷启动补今日快照，避免午间/隔夜价落点",
+                    "StockDiaryApplication"
+                )
+                return
+            }
+            // H1：补刷不完整就不落点。复用 SyncSnapshotPolicy 的同一套判据（截断 / 全跳过 /
+            // 失败率过半），并额外拒绝取消、异常——这些情况下库内可能是混合价，
+            // 且写入后 timestamp ≥ 15:00 会被当成收盘点，挡住后续修正。
+            if (!shouldWriteSnapshotAfterColdStartRefresh(outcome)) {
+                AppLogger.w(
+                    "跳过补今日快照（${describeColdStartOutcome(outcome)}），" +
+                        "避免把不完整的行情固化成当日净值",
                     "StockDiaryApplication"
                 )
                 return
@@ -639,6 +708,19 @@ class StockDiaryApplication : Application() {
             AppLogger.e("补全快照失败: ${e.message}", e, "StockDiaryApplication")
         }
     }
+
+    /** 把补刷结果渲染成一句日志归因（与快照判定的分支保持一一对应） */
+    private fun describeColdStartOutcome(outcome: ColdStartRefreshOutcome): String =
+        when (outcome) {
+            ColdStartRefreshOutcome.NotAttempted -> "未触发补刷"
+            ColdStartRefreshOutcome.Cancelled -> "补刷被取消，本轮未完成"
+            ColdStartRefreshOutcome.Failed -> "补刷异常，本轮未完成"
+            is ColdStartRefreshOutcome.Completed -> {
+                val result = outcome.result
+                "成功 ${result.successCount} / 失败 ${result.failedCount} / " +
+                    "跳过 ${result.skippedCount}，判定 ${snapshotSkipReason(result).name}"
+            }
+        }
 
     companion object {
         lateinit var instance: StockDiaryApplication

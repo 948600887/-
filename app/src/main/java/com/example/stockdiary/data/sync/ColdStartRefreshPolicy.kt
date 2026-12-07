@@ -70,3 +70,48 @@ internal fun shouldRefreshOnColdStart(
     if (elapsed < 0L) return true
     return elapsed >= thresholdMs
 }
+
+/**
+ * 一轮冷启动补刷的结束状态，用来把「本轮到底完不完整」传给快照判定。
+ *
+ * 为什么不能只返回 [SyncResult]：被取消时根本没有结果对象（CancellationException 直接向上抛），
+ * 「未触发」也不是同步结果。快照写入必须能区分这几种情况，否则只能像从前那样
+ * 「无论补刷结果如何都补一条」，把部分新价 + 部分旧价固化成当日净值。
+ */
+internal sealed interface ColdStartRefreshOutcome {
+
+    /** 未触发补刷（未到阈值、空库）：不涉及本轮完整性，快照判定沿用原口径。 */
+    data object NotAttempted : ColdStartRefreshOutcome
+
+    /** 完成了一轮（含截断），能否补快照由 [SyncResult] 判定。 */
+    data class Completed(val result: SyncResult) : ColdStartRefreshOutcome
+
+    /** 补刷被取消（用户退后台）：本轮视为未完成。 */
+    data object Cancelled : ColdStartRefreshOutcome
+
+    /** 补刷抛异常：本轮视为未完成。 */
+    data object Failed : ColdStartRefreshOutcome
+}
+
+/**
+ * 冷启动链路是否允许补写今日快照。
+ *
+ * 复用 [snapshotSkipReason] 的同一套判据（截断 / 全跳过 / 失败率过半），并补上
+ * 「根本没有完整结果」的情况：
+ * - **取消 / 异常 → 不写**：价格是逐条增量落库的，取消时库内是「部分新价 + 部分旧价」，
+ *   写下去会把混合价固化成当日净值；且写入后 timestamp ≥ 15:00，会被当成收盘点挡住后续修正。
+ *
+ * [ColdStartRefreshOutcome.NotAttempted] 保持原语义（未到阈值/空库时仍按旧口径判断），
+ * 因为那两种情况与「本轮同步是否完整」无关。
+ *
+ * 后台进程拉起的场景不由这里处理：补刷链只从首个 Activity 的 onStart 启动
+ * （见 `StockDiaryApplication.startColdStartCatchUp`），后台进程根本不会调用到这里。
+ */
+internal fun shouldWriteSnapshotAfterColdStartRefresh(outcome: ColdStartRefreshOutcome): Boolean =
+    when (outcome) {
+        ColdStartRefreshOutcome.NotAttempted -> true
+        ColdStartRefreshOutcome.Cancelled,
+        ColdStartRefreshOutcome.Failed -> false
+        is ColdStartRefreshOutcome.Completed ->
+            snapshotSkipReason(outcome.result) == SnapshotSkipReason.NONE
+    }

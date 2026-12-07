@@ -99,4 +99,95 @@ class ColdStartRefreshPolicyTest {
         // 0.5 小时会让频繁开关 App 变成反复全量请求。
         org.junit.Assert.assertEquals(2 * 60 * 60 * 1000L, STALE_ON_COLD_START_MS)
     }
+
+    // ---------- H1：补刷结果 → 能否补快照 ----------
+    //
+    // 价格是逐条增量落库的：补刷被取消 / 截断 / 部分失败时，库里是「部分新价 + 部分旧价」。
+    // 此时写快照会把混合价固化成当日净值，且 timestamp ≥ 15:00 会被当成收盘点挡住后续修正。
+    // 下面逐条钉住「什么时候不许写」。
+
+    private fun completed(
+        success: Int,
+        failed: Int = 0,
+        skipped: Int = 0,
+        truncated: Boolean = false
+    ) = ColdStartRefreshOutcome.Completed(
+        SyncResult(
+            successCount = success,
+            failedCount = failed,
+            truncatedByTimeLimit = truncated,
+            skippedByReason = if (skipped > 0) mapOf("退市" to skipped) else emptyMap()
+        )
+    )
+
+    @Test
+    fun `补刷被取消_不补快照`() {
+        assertFalse(shouldWriteSnapshotAfterColdStartRefresh(ColdStartRefreshOutcome.Cancelled))
+    }
+
+    @Test
+    fun `补刷异常_不补快照`() {
+        assertFalse(shouldWriteSnapshotAfterColdStartRefresh(ColdStartRefreshOutcome.Failed))
+    }
+
+    @Test
+    fun `未触发补刷_沿用原口径`() {
+        // 未到阈值 / 空库：与「本轮同步是否完整」无关，不能因为没补刷就吞掉原本的快照判定
+        assertTrue(shouldWriteSnapshotAfterColdStartRefresh(ColdStartRefreshOutcome.NotAttempted))
+    }
+
+    @Test
+    fun `补刷截断_不补快照`() {
+        assertFalse(
+            shouldWriteSnapshotAfterColdStartRefresh(
+                completed(success = 20, truncated = true)
+            )
+        )
+    }
+
+    @Test
+    fun `补刷全跳过_不补快照`() {
+        assertFalse(
+            shouldWriteSnapshotAfterColdStartRefresh(
+                completed(success = 0, skipped = 5)
+            )
+        )
+    }
+
+    @Test
+    fun `失败率过半_不补快照`() {
+        assertFalse(
+            shouldWriteSnapshotAfterColdStartRefresh(
+                completed(success = 1, failed = 3)
+            )
+        )
+    }
+
+    @Test
+    fun `失败率恰好一半_补快照`() {
+        // 与 SyncSnapshotPolicy 同口径：1 成 1 败信息量够用，仍落点
+        assertTrue(
+            shouldWriteSnapshotAfterColdStartRefresh(
+                completed(success = 1, failed = 1)
+            )
+        )
+    }
+
+    @Test
+    fun `有成功_补快照`() {
+        assertTrue(
+            shouldWriteSnapshotAfterColdStartRefresh(
+                completed(success = 5)
+            )
+        )
+    }
+
+    @Test
+    fun `全0且无跳过_按既有口径补快照`() {
+        assertTrue(
+            shouldWriteSnapshotAfterColdStartRefresh(
+                completed(success = 0)
+            )
+        )
+    }
 }

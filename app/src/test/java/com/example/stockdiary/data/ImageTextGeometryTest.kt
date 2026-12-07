@@ -2,8 +2,10 @@ package com.example.stockdiary.data
 
 import com.example.stockdiary.data.importer.ImageTextRecognizer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /**
  * OCR 几何参数的回归：降采样预算、同行判定阈值、长截图分块区间。
@@ -28,11 +30,13 @@ import org.junit.Test
  */
 class ImageTextGeometryTest {
 
-    // 与 ImageTextRecognizer 的常量保持同值。刻意写死在测试里而不是暴露常量：
-    // 常量一变这里就该红，提醒「改参数的人请先看这张表」。
-    private val maxDecodePixels = 12_000_000L
-    private val maxBlockHeight = 2400
-    private val blockOverlap = 120
+    // 直接引用生产常量（已从 private 改为 internal），不再写死测试自己的副本。
+    // 这样改生产常量会让相关用例立刻受影响，逼改参数的人重新审视这张表；
+    // 参数化能力仍由下面显式传参的用例单独测试（计算逻辑与生产取值解耦）。
+    private val maxDecodePixels = ImageTextRecognizer.MAX_DECODE_PIXELS
+    private val maxBlockHeight = ImageTextRecognizer.MAX_BLOCK_HEIGHT
+    private val blockOverlap = ImageTextRecognizer.BLOCK_OVERLAP
+    private val sameRowOverlapRatio = ImageTextRecognizer.SAME_ROW_OVERLAP_RATIO
 
     // ---------------- 降采样：按「总像素预算」而不是最长边 ----------------
 
@@ -104,9 +108,10 @@ class ImageTextGeometryTest {
 
         assertEquals(0.59f, ratio059, 1e-6f)
         assertEquals(0.61f, ratio061, 1e-6f)
-        // 这就是 SAME_ROW_OVERLAP_RATIO = 0.6f 这个判据：跨过去才算同一行
-        assertTrue("0.59 不该被判成同一行", !(ratio059 >= 0.6f))
-        assertTrue("0.61 必须判成同一行", ratio061 >= 0.6f)
+        // 这就是 SAME_ROW_OVERLAP_RATIO 这个判据：跨过去才算同一行。
+        // 阈值引用生产常量——改了它这两条立刻红（从前写死 0.6f 时改生产常量全绿）。
+        assertTrue("0.59 不该被判成同一行", !(ratio059 >= sameRowOverlapRatio))
+        assertTrue("0.61 必须判成同一行", ratio061 >= sameRowOverlapRatio)
     }
 
     @Test
@@ -246,6 +251,76 @@ class ImageTextGeometryTest {
         assertEquals(0, ranges.first().first)
         assertEquals(299, ranges.last().last)
         assertTrue(ranges.size <= 300)
+    }
+
+    // ---------------- 生产接线：常量取值与调用点 ----------------
+
+    @Test
+    fun 生产几何常量与测试夹具同值() {
+        // 这道断言是「改参数的人先看这张表」的机械兑现：四个数任何一个被改，这条立刻红，
+        // 逼改的人重新评估降采样 / 分块 / 同行的取舍。上面的纯函数用例只测算法逻辑，
+        // 测不出「生产实际用的是哪个值」，必须靠这条钉死设计值。
+        assertEquals(12_000_000L, ImageTextRecognizer.MAX_DECODE_PIXELS)
+        assertEquals(2400, ImageTextRecognizer.MAX_BLOCK_HEIGHT)
+        assertEquals(120, ImageTextRecognizer.BLOCK_OVERLAP)
+        assertEquals(0.6f, ImageTextRecognizer.SAME_ROW_OVERLAP_RATIO, 0f)
+    }
+
+    @Test
+    fun 生产调用点用默认块高_测试夹具不得与生产脱钩() {
+        // recognizeAll 必须走 computeBlockRanges(bitmap.height) 的默认参数
+        // （默认参数就是 MAX_BLOCK_HEIGHT / BLOCK_OVERLAP）。若有人显式传了别的数，
+        // 分块行为已经变了但纯函数用例照样全绿——这条源码断言钉住该接线。
+        val source = File("src/main/java/com/example/stockdiary/data/importer/ImageTextRecognizer.kt").readText()
+        val code = stripCommentsAndStrings(source)
+        assertTrue(
+            "recognizeAll 应调用 computeBlockRanges(bitmap.height)（默认块高）",
+            code.contains("computeBlockRanges(bitmap.height)")
+        )
+        assertFalse(
+            "recognizeAll 不得给 computeBlockRanges 显式传块高/重叠，否则测试夹具与生产参数脱钩",
+            Regex("""computeBlockRanges\s*\(\s*bitmap\.height\s*,""").containsMatchIn(code)
+        )
+    }
+
+    /** 抹掉注释与字符串字面量（换成空格，长度与下标不变），避免命中 KDoc 里的同名文字。 */
+    private fun stripCommentsAndStrings(text: String): String {
+        val out = StringBuilder(text.length)
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            when {
+                c == '/' && i + 1 < text.length && text[i + 1] == '/' -> {
+                    while (i < text.length && text[i] != '\n') { out.append(' '); i++ }
+                }
+                c == '/' && i + 1 < text.length && text[i + 1] == '*' -> {
+                    while (i < text.length &&
+                        !(text[i] == '*' && i + 1 < text.length && text[i + 1] == '/')
+                    ) {
+                        out.append(if (text[i] == '\n') '\n' else ' '); i++
+                    }
+                    repeat(2) { if (i < text.length) { out.append(' '); i++ } }
+                }
+                c == '"' && text.startsWith("\"\"\"", i) -> {
+                    out.append("   "); i += 3
+                    while (i < text.length && !text.startsWith("\"\"\"", i)) {
+                        out.append(if (text[i] == '\n') '\n' else ' '); i++
+                    }
+                    repeat(3) { if (i < text.length) { out.append(' '); i++ } }
+                }
+                c == '"' || c == '\'' -> {
+                    val quote = c
+                    out.append(' '); i++
+                    while (i < text.length && text[i] != quote) {
+                        if (text[i] == '\\' && i + 1 < text.length) { out.append(' '); i++ }
+                        out.append(if (text[i] == '\n') '\n' else ' '); i++
+                    }
+                    if (i < text.length) { out.append(' '); i++ }
+                }
+                else -> { out.append(c); i++ }
+            }
+        }
+        return out.toString()
     }
 
     /**

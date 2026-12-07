@@ -56,7 +56,7 @@ class ImageTextRecognizer private constructor(private val context: Context) {
          * 1080×5888 的长截图按最长边 2400 卡会降到 270×1472，每个字只剩几像素。
          * 长截图改用下面 [MAX_BLOCK_HEIGHT] 分块识别来保证精度，不靠降采样。
          */
-        private const val MAX_DECODE_PIXELS = 12_000_000L
+        internal const val MAX_DECODE_PIXELS = 12_000_000L
 
         /**
          * 单次交给 ML Kit 的图像高度上限。超过就按高度分块，每块在原始分辨率下识别。
@@ -64,20 +64,20 @@ class ImageTextRecognizer private constructor(private val context: Context) {
          * 取 2400：普通手机截图（最长边普遍在 2400 以内）走单块整图识别这条最稳的路径，
          * 不给它引入块边界；只有真正的长截图才会被切开。
          */
-        private const val MAX_BLOCK_HEIGHT = 2400
+        internal const val MAX_BLOCK_HEIGHT = 2400
 
         /**
          * 相邻分块的重叠高度。避免块边界正好把一行切成两半，
          * 拼接时再按最长的重复前缀把重叠部分去掉。
          */
-        private const val BLOCK_OVERLAP = 120
+        internal const val BLOCK_OVERLAP = 120
 
         /**
          * 判定两个文本片段属于同一视觉行的垂直区间重叠比例下限。
          * 同一行的片段几乎完全重叠（≈1.0），相邻行几乎不重叠（≈0）；
          * 取 0.6 给字号差异、上下标留出余量。
          */
-        private const val SAME_ROW_OVERLAP_RATIO = 0.6f
+        internal const val SAME_ROW_OVERLAP_RATIO = 0.6f
 
         /**
          * 判断同一行内两个元素之间要不要插空格：间距超过「上一个元素平均字宽」的这个比例才插。

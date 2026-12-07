@@ -76,6 +76,9 @@ internal data class RepairPlan<T>(
  * [apply] 与 [rename] 二选一：前者是老口径（自己写库 + 自己级联），后者是新口径
  * （[checkSymbolRename] 判定 + [SymbolRenamePort] 三表一致改写 + 撞键放弃）。只改 3 个
  * 会改 symbol 的启动修复走 [rename]，其余修复不动，避免把只纠 type 的路径也拖进来。
+ *
+ * [apply] 返回**实际改动的行数**：条件 UPDATE 命中 0 行（资产已被并发改过）时不能算
+ * `applied`，否则会误导日志并可能提前置「已修好」守卫，把仍处于错误形态的资产永久跳过。
  */
 internal class AssetRepairSpec<T>(
     val doneKey: String,
@@ -83,7 +86,7 @@ internal class AssetRepairSpec<T>(
     val emptyMessage: String,
     val types: List<AssetType>,
     val plan: (List<Asset>) -> RepairPlan<T>,
-    val apply: (suspend (db: StockDatabase, asset: Asset, fix: T) -> Unit)? = null,
+    val apply: (suspend (db: StockDatabase, asset: Asset, fix: T) -> Int)? = null,
     val rename: (suspend (env: RenameRepairEnv, asset: Asset, fix: T) -> StartupRenameOutcome)? = null
 ) {
     init {
@@ -164,8 +167,14 @@ internal class SymbolRepairRunner(
                                 abandoned += Triple(id, outcome.reason, outcome.permanent)
                         }
                     } else {
-                        applyFn!!.invoke(db, asset, fix)
-                        applied++
+                        // 条件 UPDATE 命中 0 行 = 资产已被并发改过，不能计入 applied，
+                        // 也不能置「已修好」守卫；按可恢复放弃处理，下次启动重算计划再试。
+                        val changed = applyFn!!.invoke(db, asset, fix)
+                        if (changed > 0) {
+                            applied++
+                        } else {
+                            abandoned += Triple(id, "条件更新命中 0 行（资产已被并发修改）", false)
+                        }
                     }
                 }
             }

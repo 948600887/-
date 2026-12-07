@@ -355,7 +355,7 @@ class AssetRepository private constructor(
             emptyMessage = "无需修复（库中无 LD 脏符号）",
             types = listOf(AssetType.CRYPTO),
             plan = { assets -> computeLdRepairs(assets).let { RepairPlan(it.updates, it.skipped) } },
-            apply = { db, asset, newSymbol -> applyLdSymbolRename(db, asset, newSymbol) }
+            apply = { db, asset, newSymbol -> applyLdSymbolRename(db, asset, newSymbol) } // 返回实际改动行数
         )
     )
 
@@ -390,7 +390,8 @@ class AssetRepository private constructor(
             plan = { assets ->
                 computeConvertibleBondSymbolRepairs(assets).let { RepairPlan(it.updates, it.skipped) }
             },
-            apply = { _, _, _ -> }
+            // 该 spec 只登记 skipped（updates 为空），这里不会真正执行；返回 0 更保守。
+            apply = { _, _, _ -> 0 }
         )
     )
 
@@ -411,7 +412,7 @@ class AssetRepository private constructor(
                         type = newType,
                         updateTime = System.currentTimeMillis()
                     )
-                }
+                } ?: 0
             }
         )
     )
@@ -432,7 +433,7 @@ class AssetRepository private constructor(
                         type = newType,
                         updateTime = System.currentTimeMillis()
                     )
-                }
+                } ?: 0
             }
         )
     )
@@ -799,8 +800,8 @@ class AssetRepository private constructor(
  *
  * `oldSymbol` 为空时不写任何表：没有可以按旧键迁移的历史。
  */
-internal suspend fun applyLdSymbolRename(db: StockDatabase, asset: Asset, newSymbol: String) {
-    val oldSymbol = asset.symbol ?: return
+internal suspend fun applyLdSymbolRename(db: StockDatabase, asset: Asset, newSymbol: String): Int {
+    val oldSymbol = asset.symbol ?: return 0
     // 定向条件更新：整行 updateAsset(copy) 会覆盖补刷并发写入的 currentPrice/lastSyncTime；
     // 0 行说明资产已被用户改过，不再按旧 symbol 迁走分红/流水。
     val updated = db.assetDao().updateSymbolAndTypeByIdIfUnchanged(
@@ -815,10 +816,11 @@ internal suspend fun applyLdSymbolRename(db: StockDatabase, asset: Asset, newSym
             "LD 符号改名跳过级联：资产已被并发修改（id=${asset.id}）",
             "AssetRepository"
         )
-        return
+        return 0
     }
     db.dividendDao().renameSymbolMerging(oldSymbol, newSymbol)
     db.transactionDao().renameSymbol(oldSymbol, newSymbol)
+    return 1
 }
 
 /**

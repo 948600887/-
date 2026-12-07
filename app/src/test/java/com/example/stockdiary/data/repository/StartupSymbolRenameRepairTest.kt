@@ -172,6 +172,25 @@ class StartupSymbolRenameRepairTest {
         rename = { env, asset, newSymbol -> renameWithSymbolAndType(env, asset, newSymbol, asset.type) }
     )
 
+    /** 与生产 [AssetRepository.repairConvertibleBondTypeForms] 一致的 apply 口径。 */
+    private fun cbTypeSpec() = AssetRepairSpec(
+        doneKey = RepairGuardKeys.CB_TYPE,
+        label = "可转债类型错配修复",
+        emptyMessage = "无需修复",
+        types = listOf(AssetType.FUND, AssetType.STOCK),
+        plan = { assets -> computeConvertibleBondTypeRepairs(assets).let { RepairPlan(it.updates) } },
+        apply = { db, asset, newType ->
+            asset.symbol?.let { oldSymbol ->
+                db.assetDao().updateTypeByIdIfUnchanged(
+                    id = asset.id,
+                    oldSymbol = oldSymbol,
+                    type = newType,
+                    updateTime = System.currentTimeMillis()
+                )
+            } ?: 0
+        }
+    )
+
     private fun captureWarn() {
         mockkObject(AppLogger)
         every { AppLogger.w(any<String>(), any<String>()) } just Runs
@@ -270,6 +289,37 @@ class StartupSymbolRenameRepairTest {
         f.assertNoWrites()
         assertCollisionWarn("老三板 symbol 形态修复")
         assertGuardAndNoRetry(f, delistedSpec(), RepairGuardKeys.DELISTED_SYMBOL)
+    }
+
+    // ---- P2-5：apply 型条件 UPDATE 命中 0 行不能算 applied / 置完成守卫 ----
+
+    @Test
+    fun 条件UPDATE命中0行_不计applied_不置守卫_下轮重试() = runTest {
+        val f = Fixture()
+        // sz127110 + FUND：computeConvertibleBondTypeRepairs 会产出「只改 type」的更新
+        val dirty = asset(10L, "sz127110", type = AssetType.FUND)
+        f.stubDefaults(listOf(dirty))
+        coEvery { f.assetDao.getAssetsByTypes(any()) } returns listOf(dirty)
+        // 资产在事务内已被并发改过：条件 UPDATE 命中 0 行
+        coEvery {
+            f.assetDao.updateTypeByIdIfUnchanged(any(), any(), any(), any())
+        } returns 0
+
+        val summary = f.runner.runAssetRepair(cbTypeSpec())
+
+        assertEquals("0 行更新不能计入 applied", 0, summary.updated)
+        assertEquals(1, summary.skipped)
+        assertNull(
+            "可恢复的并发结果不能置永久撞键守卫",
+            f.store[RepairGuardKeys.collisionKey(RepairGuardKeys.CB_TYPE)]
+        )
+        assertFalse(
+            "更不能置「已修好」守卫，否则仍处于错误 type 的资产被永久跳过",
+            f.store[RepairGuardKeys.CB_TYPE] as? Boolean ?: false
+        )
+        val second = f.runner.runAssetRepair(cbTypeSpec())
+        assertFalse("下一轮必须重试，不能 alreadyDone", second.alreadyDone)
+        coVerify(exactly = 2) { f.assetDao.getAssetsByTypes(any()) }
     }
 
     // ---- 正常路径 / 多账户共用 / 并发条件失败 ---------------------------------

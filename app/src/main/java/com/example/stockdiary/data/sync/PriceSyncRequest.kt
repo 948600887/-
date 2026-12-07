@@ -47,7 +47,16 @@ enum class SyncScenario(val triggerLabel: String) {
      * （见 [PriceSyncCoordinator.deriveForceRefresh]）——非 force 会因净值 TTL 还在有效期内
      * 被判「跳过(基金净值未更新)」，等于没补，与用户手动刷新同一条路。
      */
-    COLD_START_STALE_REFRESH("冷启动补刷（数据过期）")
+    COLD_START_STALE_REFRESH("冷启动补刷（数据过期）"),
+
+    /**
+     * 每日兜底快照（21:40）在「关闭自动价格同步」时自己发起的一轮补刷。
+     *
+     * 15:10 时基金只能拿到 T-1 净值，落点注定混合；挪到 21:40（20:00 公布之后）
+     * 并由 Worker 自己补一次股票/基金，才能保证这类用户每天仍有一个
+     * 「收盘价 + 当日净值」的准确点。强制刷新理由同 [CLOSE_REFRESH_COMPENSATION]。
+     */
+    SNAPSHOT_NIGHT_REFRESH("夜间快照补刷")
 }
 
 /**

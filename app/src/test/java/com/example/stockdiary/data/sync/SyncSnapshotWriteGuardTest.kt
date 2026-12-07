@@ -90,7 +90,7 @@ class SyncSnapshotWriteGuardTest {
 
         refreshTodaySnapshotAfterImport(
             repository = repository,
-            syncedCount = 2,
+            result = result(),
             tag = "test",
             now = LocalDateTime.of(2026, 12, 5, 15, 10)
         )
@@ -98,7 +98,7 @@ class SyncSnapshotWriteGuardTest {
 
         refreshTodaySnapshotAfterImport(
             repository = repository,
-            syncedCount = 2,
+            result = result(),
             tag = "test",
             now = LocalDateTime.of(2026, 12, 5, 14, 59)
         )
@@ -142,11 +142,47 @@ class SyncSnapshotWriteGuardTest {
 
         refreshTodaySnapshotAfterImport(
             repository = repository,
-            syncedCount = 2,
+            result = result(),
             tag = "test",
             now = LocalDateTime.of(2026, 11, 30, 10, 0)
         )
 
+        coVerify(exactly = 0) { repository.replaceSnapshotForDate(any()) }
+    }
+
+    @Test
+    fun `导入后同步被截断_不落点`() = runBlocking {
+        // P1-3：导入后刷新复用同一套 snapshotSkipReason，截断轮同样不许写。
+        val repository = mockk<AssetRepository>(relaxed = true)
+
+        refreshTodaySnapshotAfterImport(
+            repository = repository,
+            result = SyncResult(successCount = 2, failedCount = 0, truncatedByTimeLimit = true),
+            tag = "test",
+            now = LocalDateTime.of(2026, 11, 30, 20, 0)
+        )
+
+        coVerify(exactly = 0) { repository.replaceSnapshotForDate(any()) }
+    }
+
+    @Test
+    fun `20点后补偿仍有基金T1_不写混合快照`() = runBlocking {
+        // P2-2：股票成功但基金仍是 T-1，21:30 补偿不许落「混合日期点」。
+        val repository = mockk<AssetRepository>(relaxed = true)
+        every { repository.isSnapshotManuallyAdjusted(any()) } returns false
+
+        val saved = saveTodaySnapshotIfEligible(
+            repository = repository,
+            result = SyncResult(
+                successCount = 10,
+                failedCount = 0,
+                skippedByReason = mapOf(SKIP_REASON_FUND_NAV_STALE to 2)
+            ),
+            tag = "test",
+            now = LocalDateTime.of(2026, 11, 30, 21, 30)
+        )
+
+        assertFalse(saved)
         coVerify(exactly = 0) { repository.replaceSnapshotForDate(any()) }
     }
 
@@ -157,7 +193,7 @@ class SyncSnapshotWriteGuardTest {
 
         refreshTodaySnapshotAfterImport(
             repository = repository,
-            syncedCount = 2,
+            result = result(),
             tag = "test",
             now = LocalDateTime.of(2026, 11, 30, 21, 0)
         )

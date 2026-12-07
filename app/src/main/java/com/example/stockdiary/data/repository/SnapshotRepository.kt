@@ -6,6 +6,10 @@ import com.example.stockdiary.data.calculator.SnapshotAmountEditor
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
 import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
 import com.example.stockdiary.data.sync.MarketClock
+import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
+import com.example.stockdiary.data.sync.isSnapshotGateOpen
+import com.example.stockdiary.data.sync.isSyncResultCompleteForSnapshot
+import com.example.stockdiary.data.sync.nowShanghai
 import com.example.stockdiary.database.AssetSnapshot
 import com.example.stockdiary.database.StockDatabase
 import com.example.stockdiary.utils.AppLogger
@@ -34,15 +38,18 @@ class SnapshotRepository private constructor(
     /**
      * 手动新增/编辑/删除资产成功后，刷新「今天」这一条快照。
      *
-     * 判据用**时间戳**，不用「手动修正」标记（L3 口径）：
+     * 与所有其它落点路径共用 **15:00 收盘闸门**（P1-1）：盘中/隔夜价不能冒充收盘点。
+     * 15:00 之后再按**时间戳**决定是否重写（L3 口径）：
      * - 没有当日快照，或快照 timestamp 早于 [modifiedAtMillis] → 保存一次，
      *   因为旧点没有反映这次持仓变更；
      * - 快照 timestamp 不早于本次修改 → 已经是最新，不重复保存。
      *
-     * 取舍：这条路径不再看 [SnapshotManualAdjustmentStore] 的标记。若用户在改持仓**之前**
-     * 手动修正过今日金额，那个更早的点会被这次变更覆盖（被覆盖的是时间更早的旧点）；
-     * 若手动修正在改持仓之后，其 timestamp 更新，会保留。同步/导入/冷启动/21:30 补偿等
-     * 其它路径的手动修正保护保持不变。
+     * 用户口径（2026-12-07 拍板）：**允许覆盖手动修正，以最新最准确的数据为准**。
+     * 这条路径不再看 [SnapshotManualAdjustmentStore] 的标记；覆盖成功由 [createSnapshot]
+     * 负责清掉「手动修正」标记，避免状态撒谎。但覆盖前必须确认最近一轮**全量同步是完整的**
+     * （P1-2c）：截断 / 全跳过 / 失败率过半 / 20:00 后基金仍 T-1 时一律不动，
+     * 不能用半旧数据把用户手改的金额顶掉。同步/导入/冷启动/21:30 补偿等其它路径仍保留
+     * 「手动修正优先」的保护。
      *
      * createSnapshot 对空组合返回 null 且不删旧行，因此清空最后一笔资产不会抹掉已有快照。
      * 快照是附属动作：刷新失败只记日志，不能把资产保存/删除本身打成失败。
@@ -55,6 +62,27 @@ class SnapshotRepository private constructor(
         try {
             // 快照 date 是键型日期，统一按北京时间（出国/跨零点也归北京这一日）
             val today = MarketClock.todayKey()
+            val now = nowShanghai()
+            if (!isSnapshotGateOpen(now)) {
+                AppLogger.i(
+                    "未到 15:00（北京时间），资产变更后不写当日快照（盘中/隔夜价不能当收盘点）: $today",
+                    "AssetRepository"
+                )
+                return
+            }
+            // 最近一轮全组合同步不完整时，资产变更也不重写：宁可保留旧点，
+            // 也不拿「部分新价 + 部分旧价」覆盖（尤其是用户手动修正过的金额）。
+            val lastFullSync = runCatching {
+                PriceSyncPreferencesManager.getInstance(context).getLastFullSyncResult()
+            }.getOrNull()
+            if (lastFullSync != null && !isSyncResultCompleteForSnapshot(lastFullSync, now)) {
+                AppLogger.i(
+                    "最近一轮全量同步不完整（截断/失败率过半/20:00 后基金仍 T-1），" +
+                        "资产变更后不重写当日快照: $today",
+                    "AssetRepository"
+                )
+                return
+            }
             val existing = snapshotDao.getSnapshotByDate(today)
             if (existing != null && existing.timestamp >= modifiedAtMillis) {
                 AppLogger.i(
@@ -63,6 +91,15 @@ class SnapshotRepository private constructor(
                     "AssetRepository"
                 )
                 return
+            }
+            val manuallyAdjusted = runCatching {
+                SnapshotManualAdjustmentStore.getInstance(context).dates.value.contains(today)
+            }.getOrDefault(false)
+            if (manuallyAdjusted) {
+                AppLogger.i(
+                    "按用户口径用最新持仓/价格覆盖手动修正点，并清除「手动修正」标记: $today",
+                    "AssetRepository"
+                )
             }
             createSnapshot(today)
         } catch (e: CancellationException) {

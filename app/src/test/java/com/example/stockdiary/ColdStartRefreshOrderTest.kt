@@ -241,7 +241,8 @@ class ColdStartRefreshOrderTest {
         assertTrue("找不到 describeColdStartOutcome（函数顺序变了？）", end > start)
         val body = code.substring(start, end)
 
-        val guardAt = body.indexOf("shouldWriteSnapshotAfterColdStartRefresh(outcome)")
+        // P1-3：NotAttempted 也要复用上一轮全量结果，调用多了两个参数；只钉「必须先判完整性」。
+        val guardAt = body.indexOf("shouldWriteSnapshotAfterColdStartRefresh(")
         val createAt = body.indexOf("repository.createSnapshot(")
         assertTrue("缺少完整性判定：补刷未完成时会把混合价固化", guardAt >= 0)
         assertTrue("完整性判定必须在任何 createSnapshot 之前", guardAt < createAt)

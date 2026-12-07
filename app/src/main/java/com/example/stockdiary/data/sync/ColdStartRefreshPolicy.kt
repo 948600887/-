@@ -1,6 +1,8 @@
 package com.example.stockdiary.data.sync
 
+import com.example.stockdiary.data.contract.TradingCalendar
 import com.example.stockdiary.database.Asset
+import java.time.Instant
 import java.time.LocalDateTime
 
 /**
@@ -32,18 +34,32 @@ import java.time.LocalDateTime
 internal const val STALE_ON_COLD_START_MS = 2 * 60 * 60 * 1000L
 
 /**
+ * 20:00 后基金仍为 T-1 时的补刷最小间隔。
+ *
+ * 2 小时节流器保护的是「频繁开关 App 不反复全量」；但 20:00 净值公布后，
+ * 上一轮 19:xx 的结果天然是 T-1，若仍死守 2 小时，用户 20:30/21:00 打开 App
+ * 依旧看到隔夜净值（原 bug 的残余窗口）。这里在「已知上一轮基金 stale」
+ * 的前提下允许提前补刷，但保留 10 分钟下限，避免快速前后台切换变成请求风暴。
+ */
+internal const val STALE_FUND_NAV_RETRY_MS = 10 * 60 * 1000L
+
+/**
  * 冷启动这一刻要不要补一轮价格同步。纯函数，JVM 单测可直接钉死边界。
  *
  * @param lastSyncMillis 上次**成功**同步的持久化时间戳（`PriceSyncPreferencesManager`），
  *        0 表示从未同步过
  * @param nowMillis 当前时间戳，默认取系统时钟；显式传入是为了单测
  * @param thresholdMs 过期阈值，默认 [STALE_ON_COLD_START_MS]
+ * @param lastSyncFundNavStale 上一轮全量同步结束时是否仍有基金停在 T-1
+ *        （读 `PriceSyncPreferencesManager.getLastFullSyncResult()`）
  *
  * 口径：
  * - **从未同步过 → true**：没有任何可用的新数据，打开就该补；
  * - **恰好等于阈值 → true**（`>=`）：避免「差 1 毫秒就不补」这种在边界上抖动的行为；
  * - **时间戳在未来 → true**：设备时钟被改过（或时区/时间被手动设置）时数据的新鲜度不可判，
- *   宁可补一轮。
+ *   宁可补一轮；
+ * - **20:00 后且上一轮基金仍是 T-1 → 距上次满 [STALE_FUND_NAV_RETRY_MS] 即可补**
+ *   （P2-3）：这是 2 小时阈值与「净值 20:00 才公布」之间留下的残余窗口。
  *
  * ## 注意：这个判定在「恰好等于阈值」与「未来时间戳」两处**不是单调的**
  *
@@ -62,7 +78,8 @@ internal const val STALE_ON_COLD_START_MS = 2 * 60 * 60 * 1000L
 internal fun shouldRefreshOnColdStart(
     lastSyncMillis: Long,
     nowMillis: Long = System.currentTimeMillis(),
-    thresholdMs: Long = STALE_ON_COLD_START_MS
+    thresholdMs: Long = STALE_ON_COLD_START_MS,
+    lastSyncFundNavStale: Boolean = false
 ): Boolean {
     if (lastSyncMillis <= 0L) return true
     if (thresholdMs <= 0L) return true
@@ -71,7 +88,20 @@ internal fun shouldRefreshOnColdStart(
     // 补刷成功（successCount > 0）才会把时间戳写回当前时钟，届时判定恢复正常；
     // 若那一轮全失败，下次冷启动会再来一次 —— 这是有意的重试语义。
     if (elapsed < 0L) return true
-    return elapsed >= thresholdMs
+    if (elapsed >= thresholdMs) return true
+    // 20:00 后上一轮仍是 T-1：允许用更短的 10 分钟下限提前补刷，
+    // 否则 19:59 推进的时间戳会把 20:00–21:59 的再次打开全部压掉。
+    if (lastSyncFundNavStale && elapsed >= STALE_FUND_NAV_RETRY_MS) {
+        val nowAtShanghai = Instant.ofEpochMilli(nowMillis).atZone(SHANGHAI_ZONE).toLocalDateTime()
+        // 只在交易日放宽：周末/长假没有「今天的净值」可等，stale 是正常状态，
+        // 放开放宽会把「每 10 分钟一次全量」带到整晚。
+        if (nowAtShanghai.hour >= FUND_NAV_PUBLISH_HOUR &&
+            TradingCalendar.isTradingDay(nowAtShanghai)
+        ) {
+            return true
+        }
+    }
+    return false
 }
 
 /**
@@ -104,19 +134,26 @@ internal sealed interface ColdStartRefreshOutcome {
  * - **取消 / 异常 → 不写**：价格是逐条增量落库的，取消时库内是「部分新价 + 部分旧价」，
  *   写下去会把混合价固化成当日净值；且写入后 timestamp ≥ 15:00，会被当成收盘点挡住后续修正。
  *
- * [ColdStartRefreshOutcome.NotAttempted] 保持原语义（未到阈值/空库时仍按旧口径判断），
- * 因为那两种情况与「本轮同步是否完整」无关。
+ * [ColdStartRefreshOutcome.NotAttempted] 时若传入了**最近一轮全量同步结果**
+ * （[lastFullSyncResult]），同样复用 [isSyncResultCompleteForSnapshot]：
+ * 「数据新鲜」不等于「上一轮完整」——截断轮也会推进时间戳，冷启动会误判为新鲜。
+ * 没传/从未同步过时保持旧口径（按 as-of 判定）。
  *
  * 后台进程拉起的场景不由这里处理：补刷链只从首个 Activity 的 onStart 启动
  * （见 `StockDiaryApplication.startColdStartCatchUp`），后台进程根本不会调用到这里。
  */
-internal fun shouldWriteSnapshotAfterColdStartRefresh(outcome: ColdStartRefreshOutcome): Boolean =
+internal fun shouldWriteSnapshotAfterColdStartRefresh(
+    outcome: ColdStartRefreshOutcome,
+    lastFullSyncResult: SyncResult? = null,
+    now: LocalDateTime = nowShanghai()
+): Boolean =
     when (outcome) {
-        ColdStartRefreshOutcome.NotAttempted -> true
+        ColdStartRefreshOutcome.NotAttempted ->
+            lastFullSyncResult == null || isSyncResultCompleteForSnapshot(lastFullSyncResult, now)
         ColdStartRefreshOutcome.Cancelled,
         ColdStartRefreshOutcome.Failed -> false
         is ColdStartRefreshOutcome.Completed ->
-            snapshotSkipReason(outcome.result) == SnapshotSkipReason.NONE
+            isSyncResultCompleteForSnapshot(outcome.result, now)
     }
 
 /** 场外基金当日净值最早公布的小时（北京时间）：20:00 前拿到 T-1 净值属正常。 */
@@ -179,11 +216,14 @@ internal fun coldStartSnapshotRoute(
     assets: List<Asset>,
     closeSnapshotExistsToday: Boolean,
     now: LocalDateTime,
-    quoteAsOfDates: Map<String, String> = emptyMap()
+    quoteAsOfDates: Map<String, String> = emptyMap(),
+    lastFullSyncResult: SyncResult? = null
 ): ColdStartSnapshotRoute {
     // 15:00 前一律不落点：即便补刷成功，午间价/隔夜价也不能冒充当日净值。
     if (!isSnapshotGateOpen(now)) return ColdStartSnapshotRoute.SKIP
-    if (!shouldWriteSnapshotAfterColdStartRefresh(outcome)) return ColdStartSnapshotRoute.SKIP
+    if (!shouldWriteSnapshotAfterColdStartRefresh(outcome, lastFullSyncResult, now)) {
+        return ColdStartSnapshotRoute.SKIP
+    }
     return when (outcome) {
         is ColdStartRefreshOutcome.Completed ->
             if (shouldCreateCloseFallbackSnapshot(

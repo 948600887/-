@@ -95,6 +95,80 @@ class ColdStartRefreshPolicyTest {
         assertTrue(shouldRefreshOnColdStart(now - 1000, now, -1L))
     }
 
+    // ---------- P2-3：20:00 后基金仍 T-1 时放宽 2 小时阈值 ----------
+
+    private fun shanghaiMillis(date: String, hour: Int, minute: Int): Long =
+        LocalDate.parse(date).atTime(hour, minute)
+            .atZone(SHANGHAI_ZONE).toInstant().toEpochMilli()
+
+    @Test
+    fun `20点后上一轮基金仍T1_超过10分钟允许提前补刷`() {
+        val nowAtNight = shanghaiMillis("2026-12-04", 20, 30)
+        assertTrue(
+            shouldRefreshOnColdStart(
+                lastSyncMillis = nowAtNight - 11 * 60_000L,
+                nowMillis = nowAtNight,
+                thresholdMs = threshold,
+                lastSyncFundNavStale = true
+            )
+        )
+    }
+
+    @Test
+    fun `20点后上一轮基金仍T1_不足10分钟仍不补`() {
+        // 保留 10 分钟下限：快速前后台切换不能变成请求风暴
+        val nowAtNight = shanghaiMillis("2026-12-04", 20, 30)
+        assertFalse(
+            shouldRefreshOnColdStart(
+                lastSyncMillis = nowAtNight - 9 * 60_000L,
+                nowMillis = nowAtNight,
+                thresholdMs = threshold,
+                lastSyncFundNavStale = true
+            )
+        )
+    }
+
+    @Test
+    fun `20点前基金T1_仍按2小时阈值`() {
+        val nowBeforePublish = shanghaiMillis("2026-12-04", 19, 30)
+        assertFalse(
+            shouldRefreshOnColdStart(
+                lastSyncMillis = nowBeforePublish - 60 * 60_000L,
+                nowMillis = nowBeforePublish,
+                thresholdMs = threshold,
+                lastSyncFundNavStale = true
+            )
+        )
+    }
+
+    @Test
+    fun `20点后基金已更新_仍按2小时阈值`() {
+        val nowAtNight = shanghaiMillis("2026-12-04", 20, 30)
+        assertFalse(
+            shouldRefreshOnColdStart(
+                lastSyncMillis = nowAtNight - 60 * 60_000L,
+                nowMillis = nowAtNight,
+                thresholdMs = threshold,
+                lastSyncFundNavStale = false
+            )
+        )
+    }
+
+    @Test
+    fun `周末20点后基金T1_不触发提前补刷`() {
+        // 2026-11-28 是周六：没有「今天的净值」可等，stale 是正常状态。
+        // 若也放开 10 分钟下限，周末晚间每次进程重启都会全量，纯浪费请求。
+        val saturdayNight = shanghaiMillis("2026-11-28", 20, 30)
+        assertFalse(
+            shouldRefreshOnColdStart(
+                lastSyncMillis = saturdayNight - 11 * 60_000L,
+                nowMillis = saturdayNight,
+                thresholdMs = threshold,
+                lastSyncFundNavStale = true
+            )
+        )
+    }
+
     // ---------- 阈值常量本身 ----------
 
     @Test
@@ -192,6 +266,96 @@ class ColdStartRefreshPolicyTest {
         assertTrue(
             shouldWriteSnapshotAfterColdStartRefresh(
                 completed(success = 0)
+            )
+        )
+    }
+
+    // ---------- P1-3：NotAttempted（数据新鲜）也要复用上一轮全量结果 ----------
+
+    @Test
+    fun `未触发补刷但上一轮全量被截断_不补快照`() {
+        // 截断轮仍会推进 lastSyncTime，冷启动因此误判「数据新鲜」走 LEGACY；
+        // 若不看上一轮结果，就会把混合价写成当日收盘点。
+        assertFalse(
+            shouldWriteSnapshotAfterColdStartRefresh(
+                ColdStartRefreshOutcome.NotAttempted,
+                lastFullSyncResult = syncResult(success = 10, truncated = true),
+                now = at("2026-12-04", 21, 0)
+            )
+        )
+    }
+
+    @Test
+    fun `未触发补刷但上一轮失败率过半_不补快照`() {
+        assertFalse(
+            shouldWriteSnapshotAfterColdStartRefresh(
+                ColdStartRefreshOutcome.NotAttempted,
+                lastFullSyncResult = syncResult(success = 1, failed = 3),
+                now = at("2026-12-04", 21, 0)
+            )
+        )
+    }
+
+    @Test
+    fun `未触发补刷且上一轮完整_照旧补快照`() {
+        assertTrue(
+            shouldWriteSnapshotAfterColdStartRefresh(
+                ColdStartRefreshOutcome.NotAttempted,
+                lastFullSyncResult = syncResult(success = 10),
+                now = at("2026-12-04", 21, 0)
+            )
+        )
+    }
+
+    @Test
+    fun `补刷成功但20点后基金仍T1_不补快照`() {
+        assertFalse(
+            shouldWriteSnapshotAfterColdStartRefresh(
+                ColdStartRefreshOutcome.Completed(
+                    syncResult(success = 10, staleFunds = 2)
+                ),
+                now = at("2026-12-04", 21, 0)
+            )
+        )
+    }
+
+    @Test
+    fun `补刷成功且20点前基金T1_仍补快照`() {
+        // 20:00 前基金 T-1 属正常：白天临时点仍允许落，否则用户白天看不到当日点。
+        assertTrue(
+            shouldWriteSnapshotAfterColdStartRefresh(
+                ColdStartRefreshOutcome.Completed(
+                    syncResult(success = 10, staleFunds = 2)
+                ),
+                now = at("2026-12-04", 16, 0)
+            )
+        )
+    }
+
+    @Test
+    fun `周末20点后基金T1_是正常状态_仍补快照`() {
+        // 周末手里就是最近交易日的净值：不能因为 stale 把周末点判成「不完整」。
+        assertTrue(
+            shouldWriteSnapshotAfterColdStartRefresh(
+                ColdStartRefreshOutcome.Completed(
+                    syncResult(success = 10, staleFunds = 2)
+                ),
+                now = at("2026-11-28", 21, 0)
+            )
+        )
+    }
+
+    @Test
+    fun `未触发补刷且上一轮截断_即便as-of今天也不落点`() {
+        assertEquals(
+            ColdStartSnapshotRoute.SKIP,
+            coldStartSnapshotRoute(
+                outcome = ColdStartRefreshOutcome.NotAttempted,
+                assets = listOf(asset(lastSyncTime = 1L)),
+                closeSnapshotExistsToday = false,
+                now = evening,
+                quoteAsOfDates = todayAsOf,
+                lastFullSyncResult = syncResult(success = 10, truncated = true)
             )
         )
     }

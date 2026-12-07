@@ -24,6 +24,8 @@ import com.example.stockdiary.di.AppContainer
 import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -166,8 +168,36 @@ open class HoldingSnapshotViewModel(
         }
     }
 
+    /** 账户变更后的截断比对重算任务；连续输入时只保留最后一次，避免每敲一个字就查库。 */
+    private var accountRecomputeJob: Job? = null
+
     fun onAccountChange(value: String) {
+        val changed = _uiState.value.account != value
         updateState { state -> state.copy(account = value) }
+        if (changed) scheduleTruncationRecompute(value)
+    }
+
+    /**
+     * P2-6：预览页改账户后重算「疑似未截全」。
+     *
+     * 条数比对的参照物是该账户下的基金；账户从 A 改成 B 后旧提示可能误报/漏报。
+     * 300ms 防抖只保留最后一次输入；只替换 preview.truncation，不动已对齐的 items。
+     */
+    private fun scheduleTruncationRecompute(account: String) {
+        val preview = _uiState.value.preview
+        if (preview == null || !preview.checkTruncation) return
+        accountRecomputeJob?.cancel()
+        accountRecomputeJob = viewModelScope.launch {
+            delay(300)
+            val current = _uiState.value.preview ?: return@launch
+            if (!current.checkTruncation) return@launch
+            val updated = withContext(Dispatchers.IO) {
+                service.recomputeTruncation(current, account)
+            }
+            updateState { state ->
+                if (state.preview === current) state.copy(preview = updated) else state
+            }
+        }
     }
 
     /**
@@ -355,7 +385,7 @@ open class HoldingSnapshotViewModel(
                 }
                 updateState { state -> state.copy(syncing = false, syncMessage = message) }
                 // 导入改了资产集合：历史页只读快照，这里补一次当日快照，避免「今天」停在导入前
-                refreshTodaySnapshotAfterImport(repository, result.successCount, "HoldingSnapshotVM")
+                refreshTodaySnapshotAfterImport(repository, result, "HoldingSnapshotVM")
             } catch (e: CancellationException) {
                 // 取消（退后台 onStop / VM 销毁）时 rethrow 会跳出本 try，而本方法没有 finally，
                 // syncing 会卡在 true、导入页同步态永久转圈——补一次复位（铁律：取消照旧重抛，不做吞）
@@ -382,6 +412,8 @@ open class HoldingSnapshotViewModel(
      */
     fun reset() {
         cancelActiveJob()
+        accountRecomputeJob?.cancel()
+        accountRecomputeJob = null
         updateState { state -> UiState(
             account = state.account,
             knownAccounts = state.knownAccounts

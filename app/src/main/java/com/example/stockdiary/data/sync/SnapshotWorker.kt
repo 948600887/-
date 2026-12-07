@@ -5,20 +5,24 @@ import com.example.stockdiary.data.repository.AssetRepository
 import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 
 /**
- * 每日 15:10 兜底快照。
+ * 每日 21:40 兜底快照。
  *
- * 只服务「关闭自动价格同步」的用户：他们当天在收盘后手动刷过价，但没有其他链路落点。
- * 准入与冷启动共用 [shouldCreateColdStartSnapshot]，先过共享的 [isSnapshotGateOpen]
- * （已过 15:00；周末与交易日同一规则），再看：
- * - 今天已有 15:00 后的收盘点 → 跳过（不重复覆盖）；
- * - 组合里有行情资产但从未同步过价 → 跳过；交易日还要求 as-of 是今天（午间/隔夜旧价
- *   不落点），非交易日按用户拍板放宽为「刷过价即可」，周末记的是上一个交易日的价；
- * - 纯存款等静态资产没有「收盘价」概念，仍按原行为落点。
+ * 角色（P2-1）：
+ * - **关闭自动价格同步**的用户：Worker 自己补一轮股票/基金（21:40 已过 20:00 净值公布点），
+ *   拿到「收盘价 + 当日净值」后再落点；这类用户不再依赖 15:10（那时基金只能是 T-1），
+ *   也不会因为没有后台轮次而整日没有快照。
+ * - **开启自动同步**的用户：不在这里补刷（21:30 补偿是主路径），只复用最近一轮全量同步的
+ *   完整性结果；若那一轮截断/失败率过半/20:00 后基金仍 T-1，就不写混合点。
+ *
+ * 准入与冷启动共用 [shouldCreateColdStartSnapshot]，先过共享的 [isSnapshotGateOpen]，
+ * 再看：今天已有 15:00 后的收盘点 → 跳过；组合里有行情资产但从未同步过价 → 跳过；
+ * 交易日要求 as-of 是今天，非交易日按用户拍板放宽；纯存款等仍按原行为落点。
  *
  * 另外空组合直接跳过：createSnapshot 对空组合同样返回 null，但在这里先拦一道，
  * 免得把「没什么可存」当成失败去 retry（retry 会退避重试，纯属浪费）。
@@ -35,14 +39,7 @@ class SnapshotWorker(
             val today = todayDate.format(DateFormats.ISO_DATE_FORMATTER)
 
             val repository = AssetRepository.getInstance(applicationContext)
-            val latestSnapshot = repository.getLatestSnapshot()
-
-            // 「今天已有收盘点」而不是「今天已有任意快照」：旧版午休价落下的点
-            // （timestamp 早于 15:00）必须允许被今天收盘后的值覆盖。
-            val closeSnapshotExistsToday = latestSnapshot != null &&
-                latestSnapshot.date == today &&
-                latestSnapshot.timestamp >= closeTimeMillis(todayDate)
-
+            val prefs = PriceSyncPreferencesManager.getInstance(applicationContext)
             val assets = repository.getAllAssets().first()
             // 与 createSnapshot 的判空口径完全一致：Asset.isDebt = 负债类型 或 负余额借币。
             // 只看 type.isLiability 会把「只有负余额加密」误判成有持仓，随后 createSnapshot
@@ -51,6 +48,69 @@ class SnapshotWorker(
                 AppLogger.i("没有任何非债务持仓，跳过自动快照（不建 0 值快照）", "SnapshotWorker")
                 return Result.success()
             }
+
+            if (!prefs.isAutoSyncEnabled()) {
+                // 关闭自动同步：21:40 自己补一次股票/基金。基金当日净值 20:00 后才公布，
+                // 15:10 的兜底注定是 T-1；用户要的是「每天一个准确收盘点」。
+                val priceAssets = assets.filter {
+                    !it.isDebt && (it.type == AssetType.STOCK || it.type == AssetType.FUND)
+                }
+                if (priceAssets.isNotEmpty()) {
+                    val result = try {
+                        PriceSyncCoordinator.sync(
+                            context = applicationContext,
+                            repository = repository,
+                            request = PriceSyncRequest(
+                                scenario = SyncScenario.SNAPSHOT_NIGHT_REFRESH,
+                                assets = priceAssets,
+                                startTime = System.currentTimeMillis(),
+                                timeLimitMs = NIGHT_SNAPSHOT_SYNC_TIME_LIMIT_MS
+                            )
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        AppLogger.e("夜间快照补刷失败: ${e.message}", e, "SnapshotWorker")
+                        return retryOrGiveUp("夜间快照补刷失败")
+                    }
+                    if (!isSyncResultCompleteForSnapshot(result, now)) {
+                        AppLogger.w(
+                            "夜间快照补刷不完整（success=${result.successCount}, failed=${result.failedCount}, " +
+                                "skipped=${result.skippedCount}, staleFundNav=${result.staleFundNavCount}），" +
+                                "本轮不落点",
+                            "SnapshotWorker"
+                        )
+                        return retryOrGiveUp("夜间快照补刷不完整")
+                    }
+                    // 完整同步：推进节流器，避免用户紧接着打开 App 又触发一轮冷启动全量。
+                    prefs.setLastSyncTimeMillis(System.currentTimeMillis())
+                    AppLogger.i(
+                        "夜间快照已补刷股票/基金：成功 ${result.successCount}，失败 ${result.failedCount}",
+                        "SnapshotWorker"
+                    )
+                }
+            } else {
+                // 开启自动同步：不在这里补刷（21:30 补偿是主路径），只复用最近一轮全量结果。
+                // 截断 / 失败率过半 / 20:00 后基金仍 T-1 时，绝不写混合点。
+                val lastFullSync = prefs.getLastFullSyncResult()
+                if (lastFullSync != null && !isSyncResultCompleteForSnapshot(lastFullSync, now)) {
+                    AppLogger.i(
+                        "最近一轮全量同步不完整（success=${lastFullSync.successCount}, " +
+                            "failed=${lastFullSync.failedCount}, skipped=${lastFullSync.skippedCount}, " +
+                            "staleFundNav=${lastFullSync.staleFundNavCount}），跳过夜间兜底快照",
+                        "SnapshotWorker"
+                    )
+                    return Result.success()
+                }
+            }
+
+            val latestSnapshot = repository.getLatestSnapshot()
+            // 「今天已有收盘点」而不是「今天已有任意快照」：旧版午休价落下的点
+            // （timestamp 早于 15:00）必须允许被今天收盘后的值覆盖。
+            val closeSnapshotExistsToday = latestSnapshot != null &&
+                latestSnapshot.date == today &&
+                latestSnapshot.timestamp >= closeTimeMillis(todayDate)
+
             // 与冷启动完全同一道准入：15:00 前、今天已有收盘点、或组合里没有可用价才跳过。
             // 周末也按用户拍板的同一规则落点（用的是最近一次同步到的价）。
             if (!shouldCreateColdStartSnapshot(
@@ -61,16 +121,16 @@ class SnapshotWorker(
                 )
             ) {
                 AppLogger.i(
-                    "未到 15:00、组合里没有已同步的行情价，或今天已有收盘点，跳过 15:10 兜底快照" +
+                    "未到 15:00、组合里没有已同步的行情价，或今天已有收盘点，跳过 21:40 兜底快照" +
                         "（避免把午间价/隔夜价固化成当日净值）",
                     "SnapshotWorker"
                 )
                 return Result.success()
             }
-            // 用户手动修正优先：15:10 兜底与后台补偿一样是机器重算，覆盖会清掉修正标记，
+            // 用户手动修正优先：兜底与后台补偿一样是机器重算，覆盖会清掉修正标记，
             // 金额不可恢复。要重存请走历史页的显式「保存快照」。
             if (repository.isSnapshotManuallyAdjusted(today)) {
-                AppLogger.i("今日快照已被手动修正，跳过 15:10 兜底覆盖: $today", "SnapshotWorker")
+                AppLogger.i("今日快照已被手动修正，跳过 21:40 兜底覆盖: $today", "SnapshotWorker")
                 return Result.success()
             }
 
@@ -90,7 +150,23 @@ class SnapshotWorker(
         }
     }
 
+    /** 夜间补刷失败/不完整：最多重试 [MAX_NIGHT_SNAPSHOT_RETRIES] 次，之后放行到下一天。 */
+    private fun retryOrGiveUp(reason: String): Result =
+        if (runAttemptCount < MAX_NIGHT_SNAPSHOT_RETRIES) {
+            AppLogger.i("$reason，稍后重试（第 ${runAttemptCount + 1} 次）", "SnapshotWorker")
+            Result.retry()
+        } else {
+            AppLogger.w("$reason，已达到夜间重试上限，今日不落点", "SnapshotWorker")
+            Result.success()
+        }
+
     companion object {
         const val WORK_NAME = "com.example.stockdiary.SnapshotWorker"
+
+        /** 夜间补刷的时间预算：与 21:30 补偿同量级，避免长组合被看门狗砍断。 */
+        private const val NIGHT_SNAPSHOT_SYNC_TIME_LIMIT_MS = 6 * 60 * 1000L
+
+        /** 夜间补刷最多重试 2 次（WorkManager 退避），之后放行到下一天。 */
+        private const val MAX_NIGHT_SNAPSHOT_RETRIES = 2
     }
 }

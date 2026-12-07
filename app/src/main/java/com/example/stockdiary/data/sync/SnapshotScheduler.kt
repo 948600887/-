@@ -49,11 +49,15 @@ object SnapshotScheduler {
     }
 
     private fun calculateInitialDelay(): Long {
-        // 统一北京时间：设备时区变化（出国）不能让 15:10 兜底快照错拍。
+        // 统一北京时间：设备时区变化（出国）不能让兜底快照错拍。
+        // 21:40 而非 15:10（P2-1）：20:00 后基金才公布当日净值；15:10 落点注定是
+        // 「股票收盘价 + T-1 净值」的混合点。挪到 21:40 并让 Worker 自己补一次
+        // 股票/基金同步，才能保证关闭自动同步的用户每天仍有一个准确收盘点。
+        // 与 21:30 补偿错开 10 分钟，避免同一时刻两轮网络请求叠加。
         val now = MarketClock.now()
         val nowMillis = now.atZone(SHANGHAI_ZONE).toInstant().toEpochMilli()
-        val targetHour = 15
-        val targetMinute = 10
+        val targetHour = 21
+        val targetMinute = 40
 
         val todayTarget = now
             .withHour(targetHour)

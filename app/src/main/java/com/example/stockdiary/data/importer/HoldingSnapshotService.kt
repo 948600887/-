@@ -140,7 +140,11 @@ class HoldingSnapshotService(
          * 疑似截图未截全。null 表示没有这个结论：首次导入（库里没有同类资产）、
          * 差额没到阈值、或本次来源不是截图（导出文件天然完整）。
          */
-        val truncation: TruncationHint? = null
+        val truncation: TruncationHint? = null,
+        /** 本次识别/解析出的原始条数，供账户变更后重算截断比对（含合并前的重复账户行）。 */
+        val recognizedCount: Int = 0,
+        /** 本预览是否启用了条数比对；导出文件/证券截图不启用，账户变更时也不应重算。 */
+        val checkTruncation: Boolean = false
     ) {
         val newItems: List<SnapshotItem> get() = items.filter { it.status == ItemStatus.NEW }
         val updatedItems: List<SnapshotItem> get() = items.filter { it.status == ItemStatus.UPDATE }
@@ -245,8 +249,25 @@ class HoldingSnapshotService(
             dataDate = parsed.dataDate,
             incomplete = parsed.incomplete,
             suspicious = parsed.suspicious,
-            truncation = truncation
+            truncation = truncation,
+            recognizedCount = parsed.holdings.size,
+            checkTruncation = checkTruncation
         )
+    }
+
+    /**
+     * 账户在预览页被修改后重算「疑似未截全」结论（P2-6）。
+     *
+     * 条数比对的参照物是**当前账户**下的场外基金；用户在预览页把账户从 A 改成 B 后，
+     * 原来的提示既可能误报也可能漏报。这里用 [Preview.recognizedCount] 重新查库，
+     * 只替换 [Preview.truncation]，不动 items/勾稽结果。
+     *
+     * 未启用条数比对（导出文件、证券截图）的预览原样返回，不查库。
+     * 账户为空时 [detectTruncation] 自然返回 null（静默，不猜）。
+     */
+    suspend fun recomputeTruncation(preview: Preview, account: String): Preview {
+        if (!preview.checkTruncation) return preview
+        return preview.copy(truncation = detectTruncation(preview.recognizedCount, account))
     }
 
     /**

@@ -44,6 +44,45 @@ class PriceSyncPreferencesManager(context: Context) {
         prefs.edit().putLong(KEY_LAST_SYNC_TIME, timeMillis).apply()
     }
 
+    /**
+     * 最近一轮「全组合」同步的结果快照（截断 / 全跳过 / 失败率 / 基金净值是否仍 T-1）。
+     *
+     * 供三条**没有本轮 SyncResult** 的兜底落点复用 [snapshotSkipReason]：
+     * 每日兜底快照 Worker、冷启动 LEGACY 落点、以及 21:30 补偿后的补位。
+     * 只记录全组合场景（见 [PriceSyncCoordinator]），详情页/批量/导入这类局部同步
+     * 不写这里，避免用 3 个标的失败率去否决整张快照。
+     *
+     * 返回 null 表示从未有过全量同步记录（老用户升级 / 纯手工导入），此时落点沿用旧口径。
+     */
+    fun getLastFullSyncResult(): SyncResult? {
+        if (!prefs.contains(KEY_LAST_FULL_SYNC_SUCCESS)) return null
+        val success = prefs.getInt(KEY_LAST_FULL_SYNC_SUCCESS, 0)
+        val failed = prefs.getInt(KEY_LAST_FULL_SYNC_FAILED, 0)
+        val skipped = prefs.getInt(KEY_LAST_FULL_SYNC_SKIPPED, 0)
+        val staleFunds = prefs.getInt(KEY_LAST_FULL_SYNC_STALE_FUNDS, 0)
+        val truncated = prefs.getBoolean(KEY_LAST_FULL_SYNC_TRUNCATED, false)
+        val skippedByReason = mutableMapOf<String, Int>()
+        if (staleFunds > 0) skippedByReason[SKIP_REASON_FUND_NAV_STALE] = staleFunds
+        val otherSkipped = skipped - staleFunds
+        if (otherSkipped > 0) skippedByReason["历史跳过"] = otherSkipped
+        return SyncResult(
+            successCount = success,
+            failedCount = failed,
+            truncatedByTimeLimit = truncated,
+            skippedByReason = skippedByReason
+        )
+    }
+
+    fun setLastFullSyncResult(result: SyncResult) {
+        prefs.edit()
+            .putInt(KEY_LAST_FULL_SYNC_SUCCESS, result.successCount)
+            .putInt(KEY_LAST_FULL_SYNC_FAILED, result.failedCount)
+            .putInt(KEY_LAST_FULL_SYNC_SKIPPED, result.skippedCount)
+            .putInt(KEY_LAST_FULL_SYNC_STALE_FUNDS, result.staleFundNavCount)
+            .putBoolean(KEY_LAST_FULL_SYNC_TRUNCATED, result.truncatedByTimeLimit)
+            .apply()
+    }
+
     fun getConsecutiveFailureCount(): Int = prefs.getInt(KEY_CONSECUTIVE_FAILURES, 0)
 
     fun setConsecutiveFailureCount(count: Int) {
@@ -116,6 +155,11 @@ class PriceSyncPreferencesManager(context: Context) {
         private const val KEY_STOCK_INTRADAY_SYNC = "stock_intraday_sync_enabled"
         private const val KEY_CRYPTO_AUTO_SYNC = "crypto_auto_sync_enabled"
         private const val KEY_LAST_SYNC_TIME = "last_price_sync_time"
+        private const val KEY_LAST_FULL_SYNC_SUCCESS = "last_full_sync_success"
+        private const val KEY_LAST_FULL_SYNC_FAILED = "last_full_sync_failed"
+        private const val KEY_LAST_FULL_SYNC_SKIPPED = "last_full_sync_skipped"
+        private const val KEY_LAST_FULL_SYNC_STALE_FUNDS = "last_full_sync_stale_funds"
+        private const val KEY_LAST_FULL_SYNC_TRUNCATED = "last_full_sync_truncated"
         private const val KEY_CONSECUTIVE_FAILURES = "consecutive_sync_failures"
         private const val KEY_LAST_ERROR_TYPE = "last_sync_error_type"
         private const val KEY_LAST_ERROR_TIME = "last_sync_error_time"

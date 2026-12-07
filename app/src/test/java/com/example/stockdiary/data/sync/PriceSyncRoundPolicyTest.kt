@@ -155,7 +155,7 @@ class PriceSyncRoundPolicyTest {
     }
 
     @Test
-    fun `截断轮_部分更新_收尾计划4个标志关_时间戳仍刷新_仍续期`() {
+    fun `截断轮_部分更新_收尾计划5个标志关_时间戳不刷新_仍续期`() {
         // 时间预算跑满：本轮只更新了 3 个标的，其余还没轮到就被截断。
         val result = SyncResult(successCount = 3, failedCount = 0, truncatedByTimeLimit = true)
         val plan = planPriceSyncRound(result, elapsedSinceLastSuccessNotifyMillis = interval, interval)
@@ -167,8 +167,9 @@ class PriceSyncRoundPolicyTest {
         assertFalse("截断轮不得清掉上次错误类型", plan.clearLastErrorType)
         assertFalse("截断轮不得写当日快照", plan.saveTodaySnapshot)
         assertFalse("截断轮不占『成功通知』降频窗口", plan.updateSuccessNotifyTimestamp)
-        // 仍要发生的：本轮确实抓到了新价，时间戳标记「最近一次有同步」；照常通知/查分红/续期
-        assertTrue("截断轮仍刷新 last_price_sync_time", plan.refreshLastSyncTime)
+        // P1-3：截断轮不得推进 last_price_sync_time，否则冷启动 2 小时节流器会把
+        // 「本可继续补完的截断轮」压掉，库里永久停在混合价。照常通知/查分红/续期。
+        assertFalse("截断轮不得刷新 last_price_sync_time", plan.refreshLastSyncTime)
         assertTrue("截断轮照常通知", plan.notifyResult)
         assertTrue("分红是独立提醒，照常判", plan.notifyTodayDividends)
         assertTrue("周期任务仍要续期", plan.reschedule)

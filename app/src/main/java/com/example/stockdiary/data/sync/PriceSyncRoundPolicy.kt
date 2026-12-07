@@ -93,8 +93,9 @@ fun planPriceSyncRound(
             // 截断（时间预算跑满）：本轮只更新了部分标的。已写库的部分不该被当成
             // 「本轮全部成功」——清零连续失败 / 清错误类型 / 写全量当日快照都会把
             // 「部分新价 + 部分旧价」固化成当日净值、掩盖真实失败，故截断时一律关掉。
-            // 但仍刷新全局 last_sync_time：本轮确实抓到了新价，时间戳只标记「最近一次有同步发生」，
-            // 不等于「全部成功」；照常通知、照常检查分红到账、照常续期（Worker 仍 Result.success()）。
+            // last_sync_time 也不再推进：它同时是冷启动 2 小时节流器的起点，推进后
+            // 「本可继续补完的截断轮」会被压掉，库里就永久停在混合价上。
+            // 照常通知、照常检查分红到账、照常续期（Worker 仍 Result.success()）。
             val truncated = result.truncatedByTimeLimit
             PriceSyncRoundPlan(
                 outcome = outcome,
@@ -102,7 +103,7 @@ fun planPriceSyncRound(
                 notifyResult = notifyResult,
                 // 纯成功通知才推进降频窗口；截断（部分更新）不占「成功通知」降频窗口
                 updateSuccessNotifyTimestamp = notifyResult && !truncated,
-                refreshLastSyncTime = true,
+                refreshLastSyncTime = !truncated,
                 clearConsecutiveFailures = !truncated,
                 clearLastErrorType = !truncated,
                 saveTodaySnapshot = !truncated,

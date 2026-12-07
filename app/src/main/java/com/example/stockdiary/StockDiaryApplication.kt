@@ -60,7 +60,9 @@ class StockDiaryApplication : Application() {
      *
      * 触发点是**首个 Activity 的 onStart**，不是 `Application.onCreate`：后者在 WorkManager
      * 拉起后台进程时同样会执行，会和 Worker 自己的同步并发跑两轮全量（514 风险）。
-     * 每进程只跑一次，避免用户在 App 内前后台切换时反复跑全量。
+     * 正常完成时每进程只跑一次，避免用户在 App 内前后台切换时反复跑全量；
+     * **被 onStop 取消时回滚守卫**（P2-4），允许下次进入前台重试——否则「打开就切走」
+     * 会让本进程此后再也不补刷。
      */
     private val coldStartCatchUpStarted = AtomicBoolean(false)
 
@@ -446,7 +448,7 @@ class StockDiaryApplication : Application() {
      * 的收尾不被取消打断，**不**用来绕过完整性判定（取消时判定结果是不写）。
      */
     private fun startColdStartCatchUp() {
-        applicationScope.launch {
+        val job = applicationScope.launch {
             // 默认值即取消：refreshPricesIfStale 抛 CancellationException 时保持「未完成」，
             // 取消照旧向上传播（不吞），finally 里据此不写快照。
             var outcome: ColdStartRefreshOutcome = ColdStartRefreshOutcome.Cancelled
@@ -458,6 +460,17 @@ class StockDiaryApplication : Application() {
                 withContext(NonCancellable) {
                     fillMissingSnapshots(outcome)
                 }
+            }
+        }
+        // P2-4：被 onStop 取消（用户打开就切走）时回滚一次性守卫，否则本进程此后再也不补刷。
+        // 正常完成 / 普通异常保持 true——同进程内仍只跑一次，避免前后台切换反复全量。
+        job.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                coldStartCatchUpStarted.set(false)
+                AppLogger.i(
+                    "冷启动补刷被取消，已回滚一次性守卫；下次进入前台可重试",
+                    "StockDiaryApplication"
+                )
             }
         }
     }
@@ -498,11 +511,19 @@ class StockDiaryApplication : Application() {
         try {
             val prefs = container.priceSyncPreferencesManager
             val lastSyncMillis = prefs.getLastSyncTimeMillis()
+            val lastFundNavStale = (prefs.getLastFullSyncResult()?.staleFundNavCount ?: 0) > 0
             val nowMillis = System.currentTimeMillis()
-            if (!shouldRefreshOnColdStart(lastSyncMillis, nowMillis)) {
+            if (!shouldRefreshOnColdStart(
+                    lastSyncMillis,
+                    nowMillis,
+                    lastSyncFundNavStale = lastFundNavStale
+                )
+            ) {
                 AppLogger.i(
                     "距上次同步 ${(nowMillis - lastSyncMillis) / 60_000} 分钟" +
-                        "（阈值 ${STALE_ON_COLD_START_MS / 60_000} 分钟），跳过冷启动补刷",
+                        "（阈值 ${STALE_ON_COLD_START_MS / 60_000} 分钟" +
+                        (if (lastFundNavStale) "；上一轮基金仍为 T-1，20:00 后 10 分钟即可重试" else "") +
+                        "），跳过冷启动补刷",
                     "StockDiaryApplication"
                 )
                 return ColdStartRefreshOutcome.NotAttempted
@@ -578,11 +599,19 @@ class StockDiaryApplication : Application() {
                 return
             }
             // H1：补刷不完整就不落点。复用 SyncSnapshotPolicy 的同一套判据（截断 / 全跳过 /
-            // 失败率过半），并额外拒绝取消、异常——这些情况下库内可能是混合价，
-            // 且写入后 timestamp ≥ 15:00 会被当成收盘点，挡住后续修正。
-            if (!shouldWriteSnapshotAfterColdStartRefresh(outcome)) {
+            // 失败率过半 / 20:00 后基金仍 T-1），并额外拒绝取消、异常——这些情况下库内可能是
+            // 混合价，且写入后 timestamp ≥ 15:00 会被当成收盘点，挡住后续修正。
+            // NotAttempted（数据新鲜）也要复用上一轮全量结果：截断轮同样会推进 lastSyncTime，
+            // 「新鲜」不等于「完整」——这是 P1-3 的收敛点。
+            val lastFullSyncResult = runCatching {
+                container.priceSyncPreferencesManager.getLastFullSyncResult()
+            }.getOrNull()
+            if (!shouldWriteSnapshotAfterColdStartRefresh(outcome, lastFullSyncResult, now)) {
                 AppLogger.w(
-                    "跳过补今日快照（${describeColdStartOutcome(outcome)}），" +
+                    "跳过补今日快照（${describeColdStartOutcome(outcome)}；" +
+                        "上一轮${lastFullSyncResult?.let { " success=${it.successCount}, " +
+                            "failed=${it.failedCount}, skipped=${it.skippedCount}, " +
+                            "truncated=${it.truncatedByTimeLimit}, staleFundNav=${it.staleFundNavCount}" } ?: "无全量记录"}），" +
                         "避免把不完整的行情固化成当日净值",
                     "StockDiaryApplication"
                 )
@@ -612,7 +641,8 @@ class StockDiaryApplication : Application() {
                 assets = assets,
                 closeSnapshotExistsToday = closeSnapshotExistsToday,
                 now = now,
-                quoteAsOfDates = repository.getQuoteAsOfDates()
+                quoteAsOfDates = repository.getQuoteAsOfDates(),
+                lastFullSyncResult = lastFullSyncResult
             )
             if (route == ColdStartSnapshotRoute.SKIP) {
                 AppLogger.i(

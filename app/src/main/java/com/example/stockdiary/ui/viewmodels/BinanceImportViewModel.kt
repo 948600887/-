@@ -293,7 +293,7 @@ open class BinanceImportViewModel(
                 "BinanceImportVM"
             )
             // 导入改了资产集合：历史页只读快照，不刷新的话「今天」还停在导入前
-            refreshTodaySnapshotAfterImport(repository, result.successCount, "BinanceImportVM")
+            refreshTodaySnapshotAfterImport(repository, result, "BinanceImportVM")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

@@ -237,7 +237,7 @@ class PriceSyncWorker(
                     if (result.staleFundNavCount > 0) {
                         AppLogger.w(
                             "收盘后补偿仍有 ${result.staleFundNavCount} 只基金净值未更新到今日，" +
-                                "当日快照可能是混合日期，不记今晚完成并安排重试",
+                                "本轮不写混合快照，不记今晚完成并安排重试",
                             "PriceSyncWorker"
                         )
                     }

@@ -2,6 +2,7 @@ package com.example.stockdiary.ui.viewmodels
 
 import com.example.stockdiary.data.importer.BrokerageImportService
 import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.data.sync.SyncResult
 import com.example.stockdiary.data.sync.refreshTodaySnapshotAfterImport
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -24,7 +25,7 @@ import org.junit.Test
  * 交割单导入「未同步前禁止刷当日快照」的护栏测试。
  *
  * [refreshTodaySnapshotAfterImport] 的契约（见 `SyncSnapshotPolicy` KDoc 硬约束）：调用方必须
- * 先完成 `PriceSyncCoordinator.sync` 并把其 `successCount` 作为 `syncedCount` 传入。持仓截图 /
+ * 先完成 `PriceSyncCoordinator.sync` 并把其 [SyncResult] 原样传入。持仓截图 /
  * 币安导入都照此接线；交割单入口刻意不补前置行情同步（新建 Asset 无 `currentPrice`、按成交价
  * 估值，此时刷快照会把未同步价格固化进历史曲线并清掉当日手动调整），因此**不得**调用该函数。
  *
@@ -100,7 +101,7 @@ class ImportBrokerageSnapshotRefreshTest {
         // 主动调一次（已被静态 mock 拦截，不会真的落快照），用来证明下面两个用例里的
         // coVerify(exactly = 0) 不是「永远 0」的空断言：mock 生效时这次调用会被记录下来；
         // 若哪天静态 mock 失效，本例会先失败，避免护栏悄悄失灵。
-        refreshTodaySnapshotAfterImport(repository, 2, "guard-selfcheck")
+        refreshTodaySnapshotAfterImport(repository, SyncResult(successCount = 2, failedCount = 0), "guard-selfcheck")
         coVerify(exactly = 1) { refreshTodaySnapshotAfterImport(any(), any(), any(), any()) }
     }
 

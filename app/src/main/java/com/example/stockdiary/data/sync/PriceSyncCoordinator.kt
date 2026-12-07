@@ -6,10 +6,14 @@ import com.example.stockdiary.data.repository.AssetRepository
 /**
  * 统一同步入口的薄协调器（G4）。
  *
- * 只做两件事：**场景归一化** + **委托给 [AssetSyncManager.syncAllAssets]**。
+ * 做三件事：**场景归一化** + **委托给 [AssetSyncManager.syncAllAssets]** +
+ * **记录最近一轮全组合同步的完整性快照**。
  * - `forceRefresh` 完全由 [PriceSyncRequest.scenario] 推导（见 [deriveForceRefresh]）；
  * - `syncTrigger` 取 [SyncScenario.triggerLabel]，与 7 个调用方原先散落的文案对齐；
- * - 不持 Context 字段、不接管任何收尾逻辑（分红 / 重排 / 快照 / 通知都在调用方里）。
+ * - 只有**全组合**场景才把 [SyncResult] 摘要写进 [PriceSyncPreferencesManager]，
+ *   供没有本轮结果的兜底落点（每日快照 Worker / 冷启动 LEGACY）复用
+ *   [snapshotSkipReason]；详情页、批量、导入这类局部同步不写，避免用局部失败率
+ *   否决整张快照。分红 / 重排 / 快照 / 通知仍在调用方里，这里不接管。
  *
  * 本对象是「把散落的 `syncAllAssets` 调用点收敛到一个入口」的开关层；运行时行为与原先
  * 直接调用 `syncAllAssets` 完全一致（9 参逐一对齐），可整批 revert 回滚。
@@ -28,7 +32,7 @@ object PriceSyncCoordinator {
     ): SyncResult {
         val forceRefresh = deriveForceRefresh(request.scenario)
         val syncTrigger = request.scenario.triggerLabel
-        return AssetSyncManager.syncAllAssets(
+        val result = AssetSyncManager.syncAllAssets(
             context = context,
             repository = repository,
             assets = request.assets,
@@ -39,7 +43,36 @@ object PriceSyncCoordinator {
             correctNames = request.correctNames,
             syncTrigger = syncTrigger
         )
+        if (request.scenario.recordsAsLastFullSync) {
+            // 记录失败绝不能影响同步结果本身：兜底落点最坏退回旧口径。
+            runCatching {
+                PriceSyncPreferencesManager.getInstance(context).setLastFullSyncResult(result)
+            }.onFailure {
+                com.example.stockdiary.utils.AppLogger.w(
+                    "记录最近全量同步结果失败（兜底落点退回旧口径）: ${it.message}",
+                    "PriceSyncCoordinator"
+                )
+            }
+        }
+        return result
     }
+
+    /**
+     * 哪些场景代表「整组合」同步、其完整性可以否决兜底快照落点。
+     *
+     * 排除 ASSET_DETAIL_REFRESH / PORTFOLIO_BATCH_REFRESH / HOLDING_SNAPSHOT_IMPORT /
+     * BINANCE_IMPORT_BACKFILL：它们只同步局部标的，失败率不代表整张快照的可信度。
+     */
+    private val SyncScenario.recordsAsLastFullSync: Boolean
+        get() = when (this) {
+            SyncScenario.BACKGROUND_PERIODIC,
+            SyncScenario.CLOSE_REFRESH_COMPENSATION,
+            SyncScenario.COLD_START_STALE_REFRESH,
+            SyncScenario.DASHBOARD_FULL_REFRESH,
+            SyncScenario.PORTFOLIO_FULL_REFRESH,
+            SyncScenario.SNAPSHOT_NIGHT_REFRESH -> true
+            else -> false
+        }
 
     /**
      * 由场景推导 `forceRefresh`。

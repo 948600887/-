@@ -1,6 +1,7 @@
 package com.example.stockdiary.data.sync
 
 import com.example.stockdiary.common.DateFormats
+import com.example.stockdiary.data.contract.TradingCalendar
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.CancellationException
@@ -97,6 +98,33 @@ internal fun snapshotSkipReason(result: SyncResult): SnapshotSkipReason {
 }
 
 /**
+ * 一轮同步结果是否足以支撑一张「准确」的当日快照。
+ *
+ * 在 [snapshotSkipReason]（截断 / 全跳过 / 失败率过半）之外补一条**基金净值时效**：
+ * 20:00 公布当日净值之后，只要还有基金停在 T-1，这一轮就不是完整的收盘口径。
+ * 该判定供三条没有本轮结果、或需要额外收紧的落点复用：
+ * - 每日兜底 [SnapshotWorker]；
+ * - 冷启动 LEGACY 分支（数据新鲜、未补刷，但上一轮可能是截断/半旧）；
+ * - 21:30 补偿与普通轮共用的 [saveTodaySnapshotIfEligible]。
+ *
+ * 20:00 前 stale 属正常（当日净值本来就没出），不能据此否决白天临时点；
+ * 非交易日（周末/长假）stale 也是正常——手里就是最近交易日的净值，此时照常落点。
+ */
+internal fun isSyncResultCompleteForSnapshot(
+    result: SyncResult,
+    now: LocalDateTime = nowShanghai()
+): Boolean {
+    if (snapshotSkipReason(result) != SnapshotSkipReason.NONE) return false
+    if (TradingCalendar.isTradingDay(now) &&
+        now.hour >= FUND_NAV_PUBLISH_HOUR &&
+        result.staleFundNavCount > 0
+    ) {
+        return false
+    }
+    return true
+}
+
+/**
  * 同步成功后按 [shouldSaveSnapshotAfterSync] 判定，合格则覆盖当日快照。
  *
  * 「同日覆盖、以最后一次为准」由 [AssetRepository.replaceSnapshotForDate] 内部事务保证
@@ -148,6 +176,19 @@ suspend fun saveTodaySnapshotIfEligible(
         }
         return false
     }
+    // 20:00 后基金仍是 T-1：写下去就是「股票收盘价 + 旧净值」的混合点。
+    // 无论补偿轮还是普通轮，都宁可留缺口等下一轮，也不固化一张假收盘点。
+    if (TradingCalendar.isTradingDay(now) &&
+        now.hour >= FUND_NAV_PUBLISH_HOUR &&
+        result.staleFundNavCount > 0
+    ) {
+        AppLogger.w(
+            "[轮次#${result.roundId}] 20:00 后仍有 ${result.staleFundNavCount} 只基金净值未更新到当日，" +
+                "跳过当日快照（不写混合日期点）",
+            tag
+        )
+        return false
+    }
     return try {
         val snapshot = repository.replaceSnapshotForDate(today)
         if (snapshot != null) {
@@ -169,18 +210,18 @@ suspend fun saveTodaySnapshotIfEligible(
  * 导入落库（+ 导入后行情同步）之后刷新当日快照。
  *
  * 为什么需要它：导入改变了资产集合，首页/持仓/日历都会随 Room 自动更新，但历史页只读快照，
- * 不写的话「今天」这个点还停在导入前。导入后的同步（[syncedCount] > 0）已经给新资产补了价，
+ * 不写的话「今天」这个点还停在导入前。导入后的同步（[SyncResult.successCount] > 0）已经给新资产补了价，
  * 此刻库里的资产/价格与页面显示完全一致，是写快照最合适的时机。
  *
- * 与 [saveTodaySnapshotIfEligible] 的区别：那不是一轮完整同步（只同步了导入的标的），
- * 不能用 [SyncResult] 的截断口径判定；这里只以「同步确实有成功项」为门槛，
- * 同步失败则不动快照，避免把 0 价固化。
+ * 与 [saveTodaySnapshotIfEligible] 共用同一套完整性判据（[isSyncResultCompleteForSnapshot]）：
+ * 截断、全跳过、失败率过半、20:00 后基金仍是 T-1 一律不落点。导入后的同步虽然只覆盖
+ * 导入的标的，但此时库里的价格就是整张快照要用的价格；用同一口径否决，比拿「有成功就写」
+ * 把混合价固化更安全。
  *
  * ## 硬约束（调用方必须遵守）
  *
- * **调用方必须先完成 `PriceSyncCoordinator.sync`，并把该轮同步的 `successCount` 作为
- * [syncedCount] 传入；未完成行情同步的导入入口不得调用本函数。** [syncedCount] 是「已同步
- * 取价成功的标的数」，不是「导入落库的行数」。少一次前置同步就调本函数，会用未取价的
+ * **调用方必须先完成 `PriceSyncCoordinator.sync`，并把该轮的 [SyncResult] 原样传入；
+ * 未完成行情同步的导入入口不得调用本函数。** 少一次前置同步就调本函数，会用未取价的
  * 成交价（新建 Asset 无 `currentPrice` 时按 `purchasePrice` 估值）覆盖当日快照，且
  * `replaceSnapshotForDate` 会删当日全部旧快照并不可逆清掉当日手动调整记录。
  * 合规调用见 `HoldingSnapshotViewModel` / `BinanceImportViewModel`（都先 `sync` 再刷）；
@@ -188,11 +229,11 @@ suspend fun saveTodaySnapshotIfEligible(
  */
 suspend fun refreshTodaySnapshotAfterImport(
     repository: AssetRepository,
-    syncedCount: Int,
+    result: SyncResult,
     tag: String,
     now: LocalDateTime = nowShanghai()
 ) {
-    if (syncedCount <= 0) return
+    if (result.successCount <= 0) return
     val today = now.toLocalDate().format(SNAPSHOT_DATE_FORMATTER)
     // 导入不是「收盘后刷新」的例外：上午导入只能拿到午间价。周末 15:00 后按用户拍板的
     // 同一规则落点。与手动刷新/后台轮共用同一闸门，避免一个入口把其它链路口径冲掉。
@@ -202,6 +243,15 @@ suspend fun refreshTodaySnapshotAfterImport(
     }
     if (repository.isSnapshotManuallyAdjusted(today)) {
         AppLogger.i("今日快照已被手动修正，导入后不覆盖（保留用户金额）: $today", tag)
+        return
+    }
+    if (!isSyncResultCompleteForSnapshot(result, now)) {
+        AppLogger.w(
+            "导入后同步不完整（截断/全跳过/失败率过半/基金仍 T-1），跳过当日快照：" +
+                "success=${result.successCount}, failed=${result.failedCount}, " +
+                "skipped=${result.skippedCount}, staleFundNav=${result.staleFundNavCount}",
+            tag
+        )
         return
     }
     try {

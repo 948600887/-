@@ -13,7 +13,9 @@ import io.mockk.mockk
 import io.mockk.slot
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -498,6 +500,44 @@ class HoldingSnapshotServiceTest {
 
         service.buildPreview(parsed(holding("601988", "中国银行", 900.0)))
 
+        coVerify(exactly = 0) { repo.getAssetsByTypes(any()) }
+    }
+
+    // ---------- P2-6：预览页改账户后重算 ----------
+
+    @Test
+    fun 预览页账户变更后重算截断比对() = runBlocking {
+        coEvery { repo.getAssetsBySymbols(any()) } returns emptyList()
+        // 老账户 136 条，新账户只有 1 条：账户从老改新后必须撤销「少截 135 条」的提示
+        val oldAccount = (0 until 136).map { otcFundAssetOf(it.toLong() + 1, "0%05d".format(it)) }
+        val newAccount = otcFundAssetOf(999L, "004502").copy(account = "新账户")
+        coEvery { repo.getAssetsByTypes(any()) } returns oldAccount + newAccount
+
+        val preview = service.buildPreview(
+            parsed(holding("004502", "中银如意宝货币A", 100.0)),
+            checkTruncation = true,
+            account = "老账户"
+        )
+        assertNotNull("老账户下应先给出未截全提示", preview.truncation)
+
+        val movedToNew = service.recomputeTruncation(preview, "新账户")
+        assertNull("改到只有 1 条基金的新账户后不能继续报老账户的 136 条", movedToNew.truncation)
+
+        val backToOld = service.recomputeTruncation(movedToNew, "老账户")
+        assertNotNull("改回老账户要重新提示", backToOld.truncation)
+        assertEquals(136, backToOld.truncation?.libraryCount)
+        assertEquals(preview.recognizedCount, backToOld.recognizedCount)
+    }
+
+    @Test
+    fun 不启用比对的预览_账户变更不查库也不改结论() = runBlocking {
+        coEvery { repo.getAssetsBySymbols(any()) } returns emptyList()
+        val preview = service.buildPreview(parsed(holding("601988", "中国银行", 900.0)))
+        assertTrue(!preview.checkTruncation)
+
+        val same = service.recomputeTruncation(preview, "老账户")
+
+        assertSame("没启用条数比对的预览应原样返回", preview, same)
         coVerify(exactly = 0) { repo.getAssetsByTypes(any()) }
     }
 

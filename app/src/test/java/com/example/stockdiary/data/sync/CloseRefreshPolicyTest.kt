@@ -32,11 +32,12 @@ class CloseRefreshPolicyTest {
     private fun asset(
         type: AssetType = AssetType.STOCK,
         lastSyncTime: Long = 0L,
-        balance: Double = 100.0
+        balance: Double = 100.0,
+        symbol: String = "sh600519"
     ) = Asset(
         name = "标的-${type.name}",
         type = type,
-        symbol = "sh600519",
+        symbol = symbol,
         account = "默认",
         balance = balance,
         lastSyncTime = lastSyncTime
@@ -565,5 +566,82 @@ class CloseRefreshPolicyTest {
         assertTrue(shouldAttemptCloseRefresh(monday2130, lastNight, 0))
         assertFalse(shouldPreScheduleCloseCompensation(saturday1800, lastNight))
         assertTrue(shouldPreScheduleCloseCompensation(monday1800, lastNight))
+    }
+
+    // ---------- M2：非交易日要求 as-of 不早于最近一个交易日 ----------
+
+    @Test
+    fun `周末as-of是最近交易日_允许落点`() {
+        val saturday = at("2026-12-05", 18, 0)
+        assertTrue(
+            hasPriceAfterMarketClose(
+                listOf(asset()),
+                saturday,
+                mapOf("sh600519" to "2026-12-04")
+            )
+        )
+    }
+
+    @Test
+    fun `周末as-of早于最近交易日_不落点`() {
+        // 关自动同步/长期不打开：库里可能是两周前的价，不能再按「刷过价」放行
+        val saturday = at("2026-12-05", 18, 0)
+        assertFalse(
+            hasPriceAfterMarketClose(
+                listOf(asset()),
+                saturday,
+                mapOf("sh600519" to "2026-11-20")
+            )
+        )
+    }
+
+    @Test
+    fun `长假最后一天_只认节前最后一个交易日`() {
+        // 2026-10-01 ~ 10-07 国庆休市；10-05 能看到的最新行情只能是 09-30
+        val holiday = at("2026-10-05", 18, 0)
+        assertTrue(
+            hasPriceAfterMarketClose(
+                listOf(asset()),
+                holiday,
+                mapOf("sh600519" to "2026-09-30")
+            )
+        )
+        assertFalse(
+            hasPriceAfterMarketClose(
+                listOf(asset()),
+                holiday,
+                mapOf("sh600519" to "2026-09-29")
+            )
+        )
+    }
+
+    @Test
+    fun `周末as-of缺失_回落最近交易日15点`() {
+        val saturday = at("2026-12-05", 18, 0)
+        assertTrue(
+            hasPriceAfterMarketClose(
+                listOf(asset(lastSyncTime = millisAt("2026-12-04", 16, 0))),
+                saturday
+            )
+        )
+        assertFalse(
+            hasPriceAfterMarketClose(
+                listOf(asset(lastSyncTime = millisAt("2026-12-03", 16, 0))),
+                saturday
+            )
+        )
+    }
+
+    @Test
+    fun `周末美股仍按lastSyncTime口径_不按北京日期字典序`() {
+        val saturday = at("2026-12-05", 18, 0)
+        assertTrue(
+            hasPriceAfterMarketClose(
+                listOf(asset(symbol = "usSPY", lastSyncTime = millisAt("2026-12-05", 6, 0))),
+                saturday,
+                // 美东报价日与北京日期不是同一口径，不能被字典序判死
+                mapOf("usSPY" to "2026-12-03")
+            )
+        )
     }
 }

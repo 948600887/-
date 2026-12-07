@@ -1,5 +1,10 @@
 package com.example.stockdiary.data.sync
 
+import com.example.stockdiary.database.Asset
+import com.example.stockdiary.database.AssetType
+import java.time.LocalDate
+import java.time.LocalDateTime
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -187,6 +192,205 @@ class ColdStartRefreshPolicyTest {
         assertTrue(
             shouldWriteSnapshotAfterColdStartRefresh(
                 completed(success = 0)
+            )
+        )
+    }
+
+    // ---------- M3：lastSyncTime 推进判据 ----------
+
+    private fun syncResult(
+        success: Int = 0,
+        failed: Int = 0,
+        truncated: Boolean = false,
+        staleFunds: Int = 0
+    ) = SyncResult(
+        successCount = success,
+        failedCount = failed,
+        truncatedByTimeLimit = truncated,
+        skippedByReason = if (staleFunds > 0) mapOf(SKIP_REASON_FUND_NAV_STALE to staleFunds) else emptyMap()
+    )
+
+    private fun at(date: String, hour: Int, minute: Int): LocalDateTime =
+        LocalDate.parse(date).atTime(hour, minute)
+
+    @Test
+    fun `20点后基金仍为T1且股票有成功_不推进时间戳`() {
+        // 真机场景：21:33 打开，股票全成功、基金净值还是隔夜；推进时间戳会把 2 小时内的重试压掉
+        assertFalse(
+            shouldAdvanceLastSyncTimeAfterColdStart(
+                syncResult(success = 10, staleFunds = 2),
+                at("2026-12-04", 21, 33)
+            )
+        )
+    }
+
+    @Test
+    fun `20点前基金为T1属正常_正常推进`() {
+        // 白天基金本来就是 T-1；若据此拒绝推进，用户每次打开都会重复全量
+        assertTrue(
+            shouldAdvanceLastSyncTimeAfterColdStart(
+                syncResult(success = 10, staleFunds = 2),
+                at("2026-12-04", 19, 59)
+            )
+        )
+    }
+
+    @Test
+    fun `20点后基金全部拿到当日净值_推进`() {
+        assertTrue(
+            shouldAdvanceLastSyncTimeAfterColdStart(
+                syncResult(success = 10, staleFunds = 0),
+                at("2026-12-04", 21, 33)
+            )
+        )
+    }
+
+    @Test
+    fun `本轮被截断_不推进`() {
+        assertFalse(
+            shouldAdvanceLastSyncTimeAfterColdStart(
+                syncResult(success = 10, truncated = true),
+                at("2026-12-04", 21, 33)
+            )
+        )
+    }
+
+    @Test
+    fun `全失败_不推进`() {
+        assertFalse(
+            shouldAdvanceLastSyncTimeAfterColdStart(
+                syncResult(success = 0, failed = 10),
+                at("2026-12-04", 21, 33)
+            )
+        )
+    }
+
+    // ---------- M1：补刷成功时覆盖 15:10 兜底点 ----------
+
+    private fun asset(
+        type: AssetType = AssetType.STOCK,
+        symbol: String = "sh600519",
+        lastSyncTime: Long = 0L
+    ) = Asset(
+        name = "标的-${type.name}",
+        type = type,
+        symbol = symbol,
+        account = "默认",
+        balance = 100.0,
+        lastSyncTime = lastSyncTime
+    )
+
+    private val evening = at("2026-12-04", 21, 0)
+    private val todayAsOf = mapOf("sh600519" to "2026-12-04")
+
+    @Test
+    fun `补刷成功且今天已有15点后的点_仍走同步结果落点以覆盖它`() {
+        // M1 的核心回归：15:10 兜底点可能混着前一日净值，晚间补刷成功必须能覆盖
+        assertEquals(
+            ColdStartSnapshotRoute.SYNC_RESULT,
+            coldStartSnapshotRoute(
+                outcome = completed(success = 5),
+                assets = listOf(asset(lastSyncTime = 1L)),
+                closeSnapshotExistsToday = true,
+                now = evening,
+                quoteAsOfDates = todayAsOf
+            )
+        )
+    }
+
+    @Test
+    fun `补刷成功但as-of仍是昨天_不落点`() {
+        assertEquals(
+            ColdStartSnapshotRoute.SKIP,
+            coldStartSnapshotRoute(
+                outcome = completed(success = 5),
+                assets = listOf(asset(lastSyncTime = 1L)),
+                closeSnapshotExistsToday = false,
+                now = evening,
+                quoteAsOfDates = mapOf("sh600519" to "2026-12-03")
+            )
+        )
+    }
+
+    @Test
+    fun `补刷被截断_即便已有收盘点也不落点`() {
+        assertEquals(
+            ColdStartSnapshotRoute.SKIP,
+            coldStartSnapshotRoute(
+                outcome = completed(success = 10, truncated = true),
+                assets = listOf(asset(lastSyncTime = 1L)),
+                closeSnapshotExistsToday = true,
+                now = evening,
+                quoteAsOfDates = todayAsOf
+            )
+        )
+    }
+
+    @Test
+    fun `未触发补刷且今天已有收盘点_沿用旧口径跳过`() {
+        assertEquals(
+            ColdStartSnapshotRoute.SKIP,
+            coldStartSnapshotRoute(
+                outcome = ColdStartRefreshOutcome.NotAttempted,
+                assets = listOf(asset(lastSyncTime = 1L)),
+                closeSnapshotExistsToday = true,
+                now = evening,
+                quoteAsOfDates = todayAsOf
+            )
+        )
+    }
+
+    @Test
+    fun `未触发补刷且无收盘点_走旧落点路径`() {
+        assertEquals(
+            ColdStartSnapshotRoute.LEGACY,
+            coldStartSnapshotRoute(
+                outcome = ColdStartRefreshOutcome.NotAttempted,
+                assets = listOf(asset(lastSyncTime = 1L)),
+                closeSnapshotExistsToday = false,
+                now = evening,
+                quoteAsOfDates = todayAsOf
+            )
+        )
+    }
+
+    @Test
+    fun `补刷取消_不落点`() {
+        assertEquals(
+            ColdStartSnapshotRoute.SKIP,
+            coldStartSnapshotRoute(
+                outcome = ColdStartRefreshOutcome.Cancelled,
+                assets = listOf(asset(lastSyncTime = 1L)),
+                closeSnapshotExistsToday = false,
+                now = evening,
+                quoteAsOfDates = todayAsOf
+            )
+        )
+    }
+
+    @Test
+    fun `15点前补刷成功也不落点`() {
+        assertEquals(
+            ColdStartSnapshotRoute.SKIP,
+            coldStartSnapshotRoute(
+                outcome = completed(success = 5),
+                assets = listOf(asset(lastSyncTime = 1L)),
+                closeSnapshotExistsToday = false,
+                now = at("2026-12-04", 14, 0),
+                quoteAsOfDates = todayAsOf
+            )
+        )
+    }
+
+    @Test
+    fun `纯存款组合补刷成功_仍按同步结果落点`() {
+        assertEquals(
+            ColdStartSnapshotRoute.SYNC_RESULT,
+            coldStartSnapshotRoute(
+                outcome = completed(success = 0),
+                assets = listOf(asset(type = AssetType.BANK_DEPOSIT)),
+                closeSnapshotExistsToday = false,
+                now = evening
             )
         )
     }

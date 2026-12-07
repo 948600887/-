@@ -5,6 +5,7 @@ import android.app.Application
 import android.os.Bundle
 import com.example.stockdiary.data.contract.TradingCalendar
 import com.example.stockdiary.data.sync.ColdStartRefreshOutcome
+import com.example.stockdiary.data.sync.ColdStartSnapshotRoute
 import com.example.stockdiary.data.sync.DividendPrefetchScheduler
 import com.example.stockdiary.data.sync.PriceSyncCoordinator
 import com.example.stockdiary.data.sync.PriceSyncRequest
@@ -14,9 +15,11 @@ import com.example.stockdiary.data.sync.SnapshotScheduler
 import com.example.stockdiary.data.sync.SyncScenario
 import com.example.stockdiary.data.sync.TodaySnapshotReplaceReason
 import com.example.stockdiary.data.sync.closeTimeMillis
+import com.example.stockdiary.data.sync.coldStartSnapshotRoute
 import com.example.stockdiary.data.sync.isSnapshotGateOpen
 import com.example.stockdiary.data.sync.nowShanghai
-import com.example.stockdiary.data.sync.shouldCreateColdStartSnapshot
+import com.example.stockdiary.data.sync.saveTodaySnapshotIfEligible
+import com.example.stockdiary.data.sync.shouldAdvanceLastSyncTimeAfterColdStart
 import com.example.stockdiary.data.sync.shouldRefreshOnColdStart
 import com.example.stockdiary.data.sync.shouldWriteSnapshotAfterColdStartRefresh
 import com.example.stockdiary.data.sync.snapshotSkipReason
@@ -534,10 +537,16 @@ class StockDiaryApplication : Application() {
                     if (result.truncatedByTimeLimit) "（已到时间上限，剩下的交给后台轮次）" else "",
                 "StockDiaryApplication"
             )
-            // 只有真的拿到数据才推进时间戳：全部失败时保持旧值，下次冷启动继续尝试。
-            // 写回的是 Worker 用的同一个持久化字段，因此「上次同步时间」在设置页也会随之更新。
-            if (result.successCount > 0) {
+            // M3：不是「有成功就推进」。股票成功、20:00 后基金仍停在 T-1 净值时，
+            // 这一轮并没有解决用户最关心的当日净值；推进时间戳会把 2 小时内的再次补刷
+            // 直接压掉。判据见 shouldAdvanceLastSyncTimeAfterColdStart（含重复请求边界）。
+            if (shouldAdvanceLastSyncTimeAfterColdStart(result, nowShanghai())) {
                 prefs.setLastSyncTimeMillis(System.currentTimeMillis())
+            } else {
+                AppLogger.i(
+                    "本轮补刷未完整（基金仍为 T-1 / 被截断），不推进 lastSyncTime，下次冷启动再补",
+                    "StockDiaryApplication"
+                )
             }
             return ColdStartRefreshOutcome.Completed(result)
         } catch (e: CancellationException) {
@@ -595,21 +604,38 @@ class StockDiaryApplication : Application() {
             val closeSnapshotExistsToday = latestSnapshot != null &&
                 latestSnapshot.date == today.toString() &&
                 latestSnapshot.timestamp >= closeTimeMillis(today)
-            // 冷启动补快照也走与 15:10 Worker 相同的价格新鲜度口径（见
-            // shouldCreateColdStartSnapshot）：14:00 的午间价即便在 24h 内也不能在
-            // 15:00 后固化成当日净值；周末/节假日只要求刷过价（记录上一个交易日的价）。
-            if (!shouldCreateColdStartSnapshot(
-                    assets,
-                    closeSnapshotExistsToday,
-                    now,
-                    repository.getQuoteAsOfDates()
-                )
-            ) {
+            // 落点路由（M1）：本轮补刷完成时交给 saveTodaySnapshotIfEligible，
+            // 它没有 close-exists 拦截，能用今晚的新净值覆盖 15:10 兜底点；
+            // 未补刷时仍走原「收盘点/未来日期/手动修正」判定。
+            val route = coldStartSnapshotRoute(
+                outcome = outcome,
+                assets = assets,
+                closeSnapshotExistsToday = closeSnapshotExistsToday,
+                now = now,
+                quoteAsOfDates = repository.getQuoteAsOfDates()
+            )
+            if (route == ColdStartSnapshotRoute.SKIP) {
                 AppLogger.i(
-                    "组合里没有已同步的行情价，或今天已有收盘点，跳过冷启动补今日快照" +
-                        "（周末按工作日同一规则落点，记的是上一个交易日的价）",
+                    "组合里没有达到收盘口径的行情价，跳过冷启动补今日快照" +
+                        "（${describeColdStartOutcome(outcome)}）",
                     "StockDiaryApplication"
                 )
+                return
+            }
+            if (route == ColdStartSnapshotRoute.SYNC_RESULT) {
+                val completed = outcome as? ColdStartRefreshOutcome.Completed ?: return
+                if (saveTodaySnapshotIfEligible(
+                        repository = repository,
+                        result = completed.result,
+                        tag = "StockDiaryApplication",
+                        now = now
+                    )
+                ) {
+                    AppLogger.i(
+                        "冷启动补刷成功，已用本轮价格刷新今日快照（可覆盖 15:10 兜底点）",
+                        "StockDiaryApplication"
+                    )
+                }
                 return
             }
 

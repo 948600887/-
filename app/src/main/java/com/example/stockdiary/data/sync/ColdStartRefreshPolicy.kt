@@ -1,5 +1,8 @@
 package com.example.stockdiary.data.sync
 
+import com.example.stockdiary.database.Asset
+import java.time.LocalDateTime
+
 /**
  * 冷启动「数据过期就补一轮」的判定。
  *
@@ -50,11 +53,11 @@ internal const val STALE_ON_COLD_START_MS = 2 * 60 * 60 * 1000L
  *
  * ## 「补完就自愈」是有条件的，别读成无条件
  *
- * 写回 `lastSyncTimeMillis` 的条件是 `successCount > 0`（见
- * `StockDiaryApplication.refreshPricesIfStale`）。所以：
- * - **至少一个标的成功** → 时间戳推进到今天，自愈完成；
- * - **全失败**（离线 / 源 514 / 所有标的失败）→ 时间戳不动，**每次冷启动都会再刷一轮全量**，
- *   直到某一轮有成功。行为上等价于「从未同步过」，是有意的重试语义，不是 bug。
+ * 写回 `lastSyncTimeMillis` 的条件见 [shouldAdvanceLastSyncTimeAfterColdStart]：
+ * - **至少一个标的成功且本轮完整** → 时间戳推进，自愈完成；
+ * - **全失败 / 被截断 / 20:00 后基金仍停在 T-1** → 时间戳不动，下一次冷启动（新进程）
+ *   会再补一轮，避免「股票成功、基金全失败」把当晚的净值补刷压掉 2 小时。
+ *   行为上等价于「从未同步过」，是有意的重试语义，不是 bug。
  */
 internal fun shouldRefreshOnColdStart(
     lastSyncMillis: Long,
@@ -115,3 +118,83 @@ internal fun shouldWriteSnapshotAfterColdStartRefresh(outcome: ColdStartRefreshO
         is ColdStartRefreshOutcome.Completed ->
             snapshotSkipReason(outcome.result) == SnapshotSkipReason.NONE
     }
+
+/** 场外基金当日净值最早公布的小时（北京时间）：20:00 前拿到 T-1 净值属正常。 */
+internal const val FUND_NAV_PUBLISH_HOUR = 20
+
+/**
+ * 冷启动补刷结束后要不要推进全局 `lastSyncTimeMillis`（2 小时节流器）。
+ *
+ * 旧口径只看 `successCount > 0`，会把「股票全部成功、基金全部还是 T-1 / 被跳过」
+ * 也当成完成：当晚 21:30 补偿被 OEM 压掉时，用户 21:33 打开 App 补到的仍是隔夜净值，
+ * 而时间戳已推进，2 小时内再打开也不会重试。
+ *
+ * 新口径：
+ * - `successCount <= 0` → 不推进（全失败语义不变）；
+ * - 本轮被截断 → 不推进（后半段标的根本没轮到）；
+ * - **20:00 之后**仍有基金停在 T-1（[SyncResult.staleFundNavCount] > 0）→ 不推进。
+ *   20:00 之前基金本来就没出当日净值，此时 stale 是正常现象，不能据此拒绝推进，
+ *   否则白天每次打开都会重复全量。
+ *
+ * 重复请求的边界：冷启动每进程只触发一次（见 `startColdStartCatchUp`），
+ * 所以「不推进」的代价最多是**下一次进程启动**再跑一轮，而不是同一进程内循环；
+ * 且只发生在 20:00~24:00 的晚间窗口。跨过午夜后基金进入新一天的 T-1，
+ * 时间条件不再命中，会正常推进，避免整夜反复请求。
+ */
+internal fun shouldAdvanceLastSyncTimeAfterColdStart(
+    result: SyncResult,
+    now: LocalDateTime = nowShanghai()
+): Boolean {
+    if (result.successCount <= 0) return false
+    if (result.truncatedByTimeLimit) return false
+    if (now.hour >= FUND_NAV_PUBLISH_HOUR && result.staleFundNavCount > 0) return false
+    return true
+}
+
+/** 冷启动链路补今日快照的落点方式 */
+internal enum class ColdStartSnapshotRoute {
+    /** 本轮补刷完成：交给 [saveTodaySnapshotIfEligible]，允许覆盖 15:10 兜底点 */
+    SYNC_RESULT,
+
+    /** 本轮未补刷（数据仍新鲜）：沿用原有的「收盘点/未来日期/手动修正」判定 */
+    LEGACY,
+
+    /** 不该补（完整性不足，或价格还没达到收盘口径） */
+    SKIP
+}
+
+/**
+ * 冷启动链路补今日快照的落点决策（M1）。
+ *
+ * 为什么补刷成功时不能继续走 [todaySnapshotReplaceReason]：那里把「今天已有 15:00
+ * 后的点」当成收盘点并拒绝覆盖，但 15:10 兜底点可能混着前一日净值；晚间补刷成功
+ * 后正是要用新净值覆盖它。[saveTodaySnapshotIfEligible] 没有 close-exists 拦截，
+ * 但仍保留手动修正、截断、失败率过半的保护，是这里唯一正确的落点。
+ *
+ * 补刷成功仍要求价格达到收盘口径（[shouldCreateCloseFallbackSnapshot]，并把
+ * close-exists 固定为 false），避免「本轮 0 个有效更新」时拿旧价重写历史。
+ */
+internal fun coldStartSnapshotRoute(
+    outcome: ColdStartRefreshOutcome,
+    assets: List<Asset>,
+    closeSnapshotExistsToday: Boolean,
+    now: LocalDateTime,
+    quoteAsOfDates: Map<String, String> = emptyMap()
+): ColdStartSnapshotRoute {
+    // 15:00 前一律不落点：即便补刷成功，午间价/隔夜价也不能冒充当日净值。
+    if (!isSnapshotGateOpen(now)) return ColdStartSnapshotRoute.SKIP
+    if (!shouldWriteSnapshotAfterColdStartRefresh(outcome)) return ColdStartSnapshotRoute.SKIP
+    return when (outcome) {
+        is ColdStartRefreshOutcome.Completed ->
+            if (shouldCreateCloseFallbackSnapshot(
+                    assets,
+                    closeSnapshotExistsToday = false,
+                    now = now,
+                    quoteAsOfDates = quoteAsOfDates
+                )
+            ) ColdStartSnapshotRoute.SYNC_RESULT else ColdStartSnapshotRoute.SKIP
+        else ->
+            if (shouldCreateColdStartSnapshot(assets, closeSnapshotExistsToday, now, quoteAsOfDates))
+                ColdStartSnapshotRoute.LEGACY else ColdStartSnapshotRoute.SKIP
+    }
+}

@@ -48,6 +48,22 @@ internal fun isSameShanghaiDate(timestampMillis: Long, date: LocalDate): Boolean
 internal fun closeTimeMillis(date: LocalDate): Long = MarketClock.closeTimeMillis(date)
 
 /**
+ * 非交易日的「最近一个交易日」：从 [date] 前一天往回找，最多 [maxLookbackDays] 天。
+ *
+ * 用于把非交易日的「刷过价」收紧成「至少是最近交易日的价」：长假/长期不打开 App 时，
+ * 只要求 `lastSyncTime > 0` 会让几个月前的旧价每天造一个等值快照点。
+ * 找不到（日历异常）返回 null，调用方回落到旧的宽松口径。
+ */
+internal fun previousTradingDay(date: LocalDate, maxLookbackDays: Int = 30): LocalDate? {
+    var candidate = date.minusDays(1)
+    repeat(maxLookbackDays) {
+        if (TradingCalendar.isTradingDay(candidate)) return candidate
+        candidate = candidate.minusDays(1)
+    }
+    return null
+}
+
+/**
  * 这一轮该不该做收盘后补偿。
  *
  * - 21:30 之前一律不补偿（股票未收盘、基金净值未公布）；
@@ -149,8 +165,10 @@ internal fun millisUntilCompensation(now: LocalDateTime): Long =
  *
  * **非交易日**（周末/节假日）放宽：A 股与场外基金本来就没有当日行情，as-of 永远
  * 停在上一个交易日，照搬交易日的 `asOf == today` 会让周末永远落不了点。用户已拍板
- * 周末按同一规则留快照，所以这里只要求「确实刷过价」（`lastSyncTime > 0`），
- * 用最近一次同步到的价落点；从未同步过的资产仍不能造点。
+ * 周末按同一规则留快照，但要求 as-of **不早于最近一个交易日**（[previousTradingDay]），
+ * 避免长假/长期不打开 App 时把几个月前的旧价当成当日行情每天造等值点。
+ * as-of 缺失或美股（报价日按美东交易日）回落 `lastSyncTime >= 最近交易日 15:00`。
+ * 从未同步过的资产仍不能造点。
  *
  * 美股例外：报价日按美东交易日，与「北京时间的今天」不是同一口径，等值比较会把
  * 正常的隔夜报价判成陈旧，因此交易日里美股一律回落 `lastSyncTime`。
@@ -173,9 +191,21 @@ internal fun hasPriceAfterMarketClose(
         .filter { it.type.isPriceSynced }
         .any { asset ->
             if (!isTradingDay) {
-                // 周末/节假日没有当日 as-of：只要求刷过价，避免「上一个交易日的价」
-                // 把周末永远挡在门外。15:00 门槛由 isSnapshotGateOpen 另行把守。
-                asset.lastSyncTime > 0L
+                // 周末/节假日没有当日 as-of，但至少要拿到「最近一个交易日」的价：
+                // 长假/长期不同步时，几个月前的旧价不能继续造点。15:00 门槛由
+                // isSnapshotGateOpen 另行把守。
+                val lastTradingDay = previousTradingDay(now.toLocalDate())
+                if (lastTradingDay == null) {
+                    asset.lastSyncTime > 0L
+                } else {
+                    val asOf = asset.symbol?.let { quoteAsOfDates[it] }
+                    if (!asOf.isNullOrBlank() && !StockCodeManager.isUsSymbol(asset.symbol)) {
+                        // yyyy-MM-dd 可直接按字典序比较
+                        asOf >= lastTradingDay.toString()
+                    } else {
+                        asset.lastSyncTime >= closeTimeMillis(lastTradingDay)
+                    }
+                }
             } else {
                 val asOf = asset.symbol?.let { quoteAsOfDates[it] }
                 if (asOf.isNullOrBlank() || StockCodeManager.isUsSymbol(asset.symbol)) {

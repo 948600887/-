@@ -251,13 +251,13 @@ def main() -> None:
             case,
             extra=(
                 f"\n- 授权：依据 docs/reviews/2026-12-04-歧义符号.md 第 3 条，用户已授权"
-                f"（{datetime.now():%Y-%m-%d}）\n"
+                f"（{datetime.now():%Y-%m-%d}）：本机实施 `AmbiguousSymbolProbe.kt` 的改动\n"
             ),
         )
         stage(case, AMBIGUOUS_FILE)
         code, output = run_checker(case, "--staged")
         expect(
-            "C2 命中对方链路 + HANDOFF 有近期「用户已授权」→ PASS（退出码 0）",
+            "C2 命中对方链路 + HANDOFF 有近期「用户已授权」且写明文件范围 → PASS（退出码 0）",
             code == 0 and "PASS: C2 链路归属" in output and "FAIL: C2" not in output,
             f"rc={code}, 输出={output[-700:]!r}",
         )
@@ -293,15 +293,48 @@ def main() -> None:
             f"rc={code}, 输出={output[-700:]!r}",
         )
 
-        # ---------------- 5d. C2 无文件范围授权：放行但 WARN ----------------
+        # ---------------- 5d. C2 无文件范围授权：FAIL（旧格式不再整体放行） ----------------
         case = os.path.join(tmp, "c2_scope_unscoped")
         init_repo(case, "小伍")
         stage_handoff(case, extra=auth_scoped().replace("`AmbiguousSymbolProbe.kt` 的改动", "一批数据安全修复"))
         stage(case, ADD_ASSET_DIALOG)
         code, output = run_checker(case, "--staged")
         expect(
-            "C2 无文件范围授权 → 放行（退出码 0）但 WARN 含「无文件范围」",
-            code == 0 and "WARN: C2 链路归属" in output and "无文件范围" in output,
+            "C2 无文件范围授权（token 为空）→ FAIL，提示无法证明覆盖本文件",
+            code == 1 and "FAIL: C2 链路归属" in output and "没有写明文件/模块范围" in output,
+            f"rc={code}, 输出={output[-700:]!r}",
+        )
+
+        # ---------------- 5e. C2 只写函数名/非范围 token：同样 FAIL ----------------
+        case = os.path.join(tmp, "c2_scope_function")
+        init_repo(case, "小伍")
+        stage_handoff(
+            case,
+            extra=f"\n- 用户已授权（{datetime.now():%Y-%m-%d}）：`checkSymbolRename` 已确认\n",
+        )
+        stage(case, ADD_ASSET_DIALOG)
+        code, output = run_checker(case, "--staged")
+        expect(
+            "C2 授权 token 只是函数名（无文件范围）→ FAIL，不能退化为整体放行",
+            code == 1 and "FAIL: C2 链路归属" in output and "没有写明文件/模块范围" in output,
+            f"rc={code}, 输出={output[-700:]!r}",
+        )
+
+        # ---------------- 5f. C2 「未经用户授权」不是授权 ----------------
+        case = os.path.join(tmp, "c2_negated_auth")
+        init_repo(case, "小伍")
+        stage_handoff(
+            case,
+            extra=(
+                f"\n- 依据 docs/reviews/2026-12-04-歧义符号.md 第 3 条，未经用户授权，"
+                f"不得修改 `AmbiguousSymbolProbe.kt`\n"
+            ),
+        )
+        stage(case, AMBIGUOUS_FILE)
+        code, output = run_checker(case, "--staged")
+        expect(
+            "C2 否定句「未经用户授权」→ 不算授权，FAIL",
+            code == 1 and "FAIL: C2 链路归属" in output,
             f"rc={code}, 输出={output[-700:]!r}",
         )
 

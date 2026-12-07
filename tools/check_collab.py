@@ -469,6 +469,28 @@ def chain_hit(path: str) -> tuple[str | None, str | None]:
 # 授权关键词：HANDOFF 历史记录两种写法都用过（「用户已授权」/「用户授权」），
 # 只认前者会漏掉 12-04 23:15 与 12-05 19:25 两条真实授权，必须一并识别。
 AUTH_KEYWORDS = ("用户已授权", "用户授权")
+
+# 否定/未完成前缀：这些词紧挨在关键词前时不是授权，例如
+# 「未经用户授权」「待用户授权」「需要用户授权」。
+# 只做子串匹配会把「未经用户授权」误判成授权，等于把禁止项当放行项。
+_AUTH_NEGATION_PREFIXES = (
+    "未", "未经", "待", "需", "需要", "申请", "请求", "等待", "无", "无需", "不是", "并非",
+)
+
+
+def _is_authorization_line(line: str) -> bool:
+    """该行是否在陈述「已获得授权」，排除否定/未完成写法。"""
+    for keyword in AUTH_KEYWORDS:
+        start = 0
+        while True:
+            index = line.find(keyword, start)
+            if index < 0:
+                break
+            prefix = line[max(0, index - 4):index]
+            if not any(prefix.endswith(negative) for negative in _AUTH_NEGATION_PREFIXES):
+                return True
+            start = index + len(keyword)
+    return False
 DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})|(\d{1,2}-\d{1,2})")
 # 授权行里反引号包住的文件 / 模块 token。例：`AmbiguousSymbol*.kt`、
 # `data/repository/AmbiguousSymbol{Probe,Rename}.kt`、中文模块名 `符号归一 / 修复链`。
@@ -478,8 +500,9 @@ AUTH_TOKEN_RE = re.compile(r"`([^`]+)`")
 def parse_authorizations(text: str, now: datetime) -> list[dict]:
     """解析 HANDOFF 里所有授权记录 → 每条 {fresh, undated, evidence, tokens}。
 
-    一条授权记录 = 一个含授权关键词的行。tokens 是该行里反引号包住的文件/模块范围；
-    没有 token 的授权是**旧格式**，按「无文件范围」处理（check_c2 放行 + WARN）。
+    一条授权记录 = 一个含授权关键词、且不是「未经/待/需要…授权」的行。
+    tokens 是该行里反引号包住的文件/模块范围；没有范围 token 的授权按「无文件范围」
+    处理，check_c2 会**拒绝**（无法证明覆盖本文件），不再整体放行。
     时效判定取该行之前最近的一个日期（交接条目标题形如 `### 2026-12-04 18:55 …`）；
     行内自带日期（「用户已授权（2026-12-04）」）以行内为准。找不到日期 → undated。
     """
@@ -487,7 +510,7 @@ def parse_authorizations(text: str, now: datetime) -> list[dict]:
     auths: list[dict] = []
     last_date: datetime | None = None
     for line in lines:
-        if any(keyword in line for keyword in AUTH_KEYWORDS):
+        if _is_authorization_line(line):
             inline = DATE_RE.search(line)
             effective_date = last_date
             if inline is not None:
@@ -573,9 +596,11 @@ def classify_auth_token(token: str, path: str) -> bool | None:
 def authorization_for_file(auths: list[dict], path: str, now: datetime) -> tuple[str, str]:
     """判断某文件是否被一条**有效**授权覆盖 → (状态, 说明)。
 
-    状态：'covered'（有范围的 token 命中）/ 'unscoped'（授权完全无文件范围，旧格式）/
+    状态：'covered'（有范围的 token 命中）/ 'unscoped'（授权无文件范围，无法证明覆盖）/
     'none'（有范围但都不覆盖本文件，或没有有效授权）。
-    undated 授权按旧格式放行（'unscoped'）——与既有「无法判断时效就放行」一致。
+
+    注意：'unscoped' 不再等于放行。旧格式授权（无 token，或 token 只是函数名/hash）
+    不能证明覆盖当前文件，check_c2 会按 FAIL 处理。
     """
     unscoped_evidence = ""
     for auth in auths:
@@ -651,7 +676,8 @@ def check_c2(root: str, files: list[str]) -> RuleResult:
     auths = parse_authorizations(text, now)
 
     # 逐文件判定：授权必须写明覆盖到本文件（反引号文件 / 模块 token）才算有效。
-    # 旧格式（无文件范围的「用户已授权」）按「放行 + WARN」兼容，不拦合法改动。
+    # 无文件范围的旧格式授权（含只写函数名/hash 的）一律 FAIL：它只是「某处授权过」，
+    # 不能证明覆盖当前文件；从前整体放行会把「未经用户授权」也当成授权。
     for path, hit_owner, pattern in foreign:
         status, evidence = authorization_for_file(auths, path, now)
         if status == "covered":
@@ -659,14 +685,10 @@ def check_c2(root: str, files: list[str]) -> RuleResult:
                 f"`{path}` 属 {hit_owner} 链路（命中 `{pattern}`），已找到覆盖该文件的授权：{evidence}"
             )
         elif status == "unscoped":
-            result.ok(
-                f"`{path}` 属 {hit_owner} 链路（命中 `{pattern}`），授权无文件范围（旧格式兼容），"
-                f"对全部 {len(foreign)} 个对方链路文件放行：{evidence}"
-            )
-            result.warn(
-                f"授权 `{evidence[:60]}` 未写明文件范围，已对 {len(foreign)} 个 foreign 文件全部放行。"
-                "建议在授权行用反引号写明覆盖的文件/模块 token（如 `AmbiguousSymbol*.kt`、"
-                "「符号归一 / 修复链」），以便逐文件核对"
+            result.bad(
+                f"`{path}` 属 {hit_owner} 链路（命中 `{pattern}`），但授权 `{evidence[:80]}` "
+                "没有写明文件/模块范围，无法证明覆盖本文件。请在授权行用反引号写明覆盖范围"
+                "（如 `AmbiguousSymbol*.kt`、「符号归一 / 修复链」）"
             )
         else:
             # 找出所有 fresh 授权的 token，说明「这条授权只覆盖 X，不覆盖本文件」

@@ -6,10 +6,10 @@ import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.database.DividendDao
 import com.example.stockdiary.database.StockDatabase
 import com.example.stockdiary.database.TransactionDao
+import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
-import io.mockk.slot
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -92,17 +92,47 @@ class LdSymbolRepairTest {
         every { db.assetDao() } returns assetDao
         every { db.dividendDao() } returns dividendDao
         every { db.transactionDao() } returns transactionDao
+        coEvery {
+            assetDao.updateSymbolAndTypeByIdIfUnchanged(any(), any(), any(), any(), any())
+        } returns 1
 
         applyLdSymbolRename(db, asset(1L, "LDBCHUSDT"), "BCHUSDT")
 
-        val written = slot<Asset>()
-        coVerify(exactly = 1) { assetDao.updateAsset(capture(written)) }
-        assertEquals("资产行的 symbol 必须改成底层交易对", "BCHUSDT", written.captured.symbol)
-        assertEquals("只改 symbol，资产 id 保持原样", 1L, written.captured.id)
+        // L1：必须定向条件更新，不能整行 updateAsset(copy) 覆盖补刷并发写入的价格
+        coVerify(exactly = 1) {
+            assetDao.updateSymbolAndTypeByIdIfUnchanged(
+                id = 1L,
+                oldSymbol = "LDBCHUSDT",
+                symbol = "BCHUSDT",
+                type = any(),
+                updateTime = any()
+            )
+        }
+        coVerify(exactly = 0) { assetDao.updateAsset(any()) }
         // 分红走老口径（合并同日行），流水走整表改名；两处缺一都会让历史按旧 symbol 失联
         coVerify(exactly = 1) { dividendDao.renameSymbolMerging("LDBCHUSDT", "BCHUSDT") }
         coVerify(exactly = 1) { transactionDao.renameSymbol("LDBCHUSDT", "BCHUSDT") }
         // 分红走的是合并口径，不是裸改名；把两行写反会让同日分红处理语义改变
         coVerify(exactly = 0) { dividendDao.renameSymbol(any(), any()) }
+    }
+
+    @Test
+    fun LD资产已被并发修改时_不迁分红与流水() = runTest {
+        val db = mockk<StockDatabase>(relaxed = true)
+        val assetDao = mockk<AssetDao>(relaxed = true)
+        val dividendDao = mockk<DividendDao>(relaxed = true)
+        val transactionDao = mockk<TransactionDao>(relaxed = true)
+        every { db.assetDao() } returns assetDao
+        every { db.dividendDao() } returns dividendDao
+        every { db.transactionDao() } returns transactionDao
+        coEvery {
+            assetDao.updateSymbolAndTypeByIdIfUnchanged(any(), any(), any(), any(), any())
+        } returns 0
+
+        applyLdSymbolRename(db, asset(1L, "LDBCHUSDT"), "BCHUSDT")
+
+        // 条件更新 0 行 = 用户已改过这条资产，按旧 symbol 迁三表会让历史错位
+        coVerify(exactly = 0) { dividendDao.renameSymbolMerging(any(), any()) }
+        coVerify(exactly = 0) { transactionDao.renameSymbol(any(), any()) }
     }
 }

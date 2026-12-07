@@ -145,8 +145,10 @@ open class HoldingSnapshotViewModel(
             val preview = service.buildPreview(
                 parsed,
                 // 条数比对只对「基金E账户截图」有意义：导出文件是完整明细，
-                // 一码通那批是证券，跟库里的场外基金不是同一类资产，比了就是乱报
-                checkTruncation = source == Source.FUND_EXPORT
+                // 一码通那批是证券，跟库里的场外基金不是同一类资产，比了就是乱报。
+                // 账户范围取界面当前值：只和该账户下的基金比，避免跨账户误报。
+                checkTruncation = source == Source.FUND_EXPORT,
+                account = _uiState.value.account
             )
             AppLogger.i(
                 "持仓截图解析（$source）：${parsed.holdings.size} 条 → 合并后 ${preview.items.size} 条",

@@ -171,10 +171,13 @@ class HoldingSnapshotService(
      * @param checkTruncation 是否比对「本次识别条数」与「库里已有场外基金条数」，
      *        用来提示「疑似截图未截全」。**只对基金E账户截图这条路过**——
      *        导出文件是完整明细，一码通那批是证券、跟场外基金不是同一类资产。
+     * @param account 本次导入的目标账户。条数比对只在这个账户范围内进行；
+     *        为空（首次导入、账户未知）时不做比对，避免拿其它账户的基金数误报。
      */
     suspend fun buildPreview(
         parsed: HoldingSnapshotResult,
-        checkTruncation: Boolean = false
+        checkTruncation: Boolean = false,
+        account: String = ""
     ): Preview {
         // 一次批量查完，避免每个代码查一次库（截图几十条会变成几十次查询）。
         // 分片是因为 SQLite 的 IN 子句有变量个数上限；长截图上百条，不能赌「用户不会截那么长」
@@ -227,7 +230,8 @@ class HoldingSnapshotService(
             "HoldingSnapshot"
         )
 
-        val truncation = if (checkTruncation) detectTruncation(parsed.holdings.size) else null
+        val truncation =
+            if (checkTruncation) detectTruncation(parsed.holdings.size, account) else null
         if (truncation != null) {
             AppLogger.w(
                 "疑似截图未截全：本次识别 ${truncation.recognized} 条，" +
@@ -260,16 +264,20 @@ class HoldingSnapshotService(
      * 会让这个提示天天出现，最后被无视。差额取 `max(3, 库中条数 × 10%)`：
      * 136 条要差 14 条才提示，30 条要差 3 条。
      *
-     * ## 为什么依赖「库中已有条数」
+     * ## 为什么依赖「库中已有条数」且只数当前账户
      *
      * 首次导入（库里 0 条场外基金）没有任何参照物，不能猜——静默返回 null。
+     * 多账户时，其它账户的基金与这张截图没有可比性：拿全库条数当参照会把
+     * 「本账户只有 20 支」误报成「少截了 100 支」。所以只数 [account] 下的场外基金；
+     * 账户未知时不比（宁可没有提示，也不误报）。
      */
-    private suspend fun detectTruncation(recognized: Int): TruncationHint? {
+    private suspend fun detectTruncation(recognized: Int, account: String): TruncationHint? {
+        if (account.isBlank()) return null
         // 走既有 Repository 查询（getAssetsByTypes），不新开 SQL 层：
         // 「场外基金」的判定必须用 StockCodeManager.isOTCFund（含 fund_ 前缀这条），
         // 号段那套规则判不出 400030/420102 这类真基金
         val libraryCount = assetRepository.getAssetsByTypes(listOf(AssetType.FUND))
-            .count { StockCodeManager.isOTCFund(it.symbol) }
+            .count { StockCodeManager.isOTCFund(it.symbol) && it.account == account }
         return if (shouldWarnTruncation(recognized, libraryCount)) {
             TruncationHint(recognized = recognized, libraryCount = libraryCount)
         } else {

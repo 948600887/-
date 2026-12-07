@@ -87,9 +87,10 @@ class AssetRepository private constructor(
      *
      * 历史页只读快照，资产变更不会自动改动「今天」那个点：用户改完持仓回历史页，
      * 今日点仍是旧值，与首页数字对不上（本次审计的缺陷 #1）。
-     * 只在「今天已有快照」时覆盖刷新；没保存过快照的日子不擅自新建（自动快照另有
-     * 新鲜度门槛，见 SnapshotWorker）。createSnapshot 对空组合返回 null 且不删旧行，
-     * 因此清空最后一笔资产不会抹掉已有快照。
+     * 判据用快照时间戳与本次修改时间：没有当日快照、或快照更早 → 保存一次；
+     * 快照更晚（已经反映最新持仓）→ 不重复保存。这条路径不再看「手动修正」标记，
+     * 旧口径下更早的手动点会被覆盖；其它同步/补偿链路的手动保护不变。
+     * createSnapshot 对空组合返回 null 且不删旧行，因此清空最后一笔资产不会抹掉已有快照。
      *
      * 快照是附属动作：刷新失败只记日志，不能把资产保存/删除本身打成失败。
      */
@@ -401,7 +402,17 @@ class AssetRepository private constructor(
             emptyMessage = "无需修复",
             types = listOf(AssetType.FUND, AssetType.STOCK),
             plan = { assets -> computeConvertibleBondTypeRepairs(assets).let { RepairPlan(it.updates) } },
-            apply = { db, asset, newType -> db.assetDao().updateAsset(asset.copy(type = newType)) }
+            // 只改 type 列：整行 copy 写回会覆盖补刷并发写入的 currentPrice/lastSyncTime
+            apply = { db, asset, newType ->
+                asset.symbol?.let { oldSymbol ->
+                    db.assetDao().updateTypeByIdIfUnchanged(
+                        id = asset.id,
+                        oldSymbol = oldSymbol,
+                        type = newType,
+                        updateTime = System.currentTimeMillis()
+                    )
+                }
+            }
         )
     )
 
@@ -413,7 +424,16 @@ class AssetRepository private constructor(
             emptyMessage = "无需修复",
             types = listOf(AssetType.FUND, AssetType.STOCK),
             plan = { assets -> computeFundPrefixTypeRepairs(assets).let { RepairPlan(it.updates, it.skipped) } },
-            apply = { db, asset, newType -> db.assetDao().updateAsset(asset.copy(type = newType)) }
+            apply = { db, asset, newType ->
+                asset.symbol?.let { oldSymbol ->
+                    db.assetDao().updateTypeByIdIfUnchanged(
+                        id = asset.id,
+                        oldSymbol = oldSymbol,
+                        type = newType,
+                        updateTime = System.currentTimeMillis()
+                    )
+                }
+            }
         )
     )
 
@@ -781,7 +801,22 @@ class AssetRepository private constructor(
  */
 internal suspend fun applyLdSymbolRename(db: StockDatabase, asset: Asset, newSymbol: String) {
     val oldSymbol = asset.symbol ?: return
-    db.assetDao().updateAsset(asset.copy(symbol = newSymbol))
+    // 定向条件更新：整行 updateAsset(copy) 会覆盖补刷并发写入的 currentPrice/lastSyncTime；
+    // 0 行说明资产已被用户改过，不再按旧 symbol 迁走分红/流水。
+    val updated = db.assetDao().updateSymbolAndTypeByIdIfUnchanged(
+        id = asset.id,
+        oldSymbol = oldSymbol,
+        symbol = newSymbol,
+        type = asset.type,
+        updateTime = System.currentTimeMillis()
+    )
+    if (updated != 1) {
+        AppLogger.w(
+            "LD 符号改名跳过级联：资产已被并发修改（id=${asset.id}）",
+            "AssetRepository"
+        )
+        return
+    }
     db.dividendDao().renameSymbolMerging(oldSymbol, newSymbol)
     db.transactionDao().renameSymbol(oldSymbol, newSymbol)
 }

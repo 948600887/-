@@ -106,6 +106,27 @@ interface AssetDao {
     ): Int
 
     /**
+     * 只改 `type` 一列，且要求 `symbol` 仍是判定时的旧值。
+     *
+     * 可转债 / `fund_` 前缀两个启动修复只需要改类型，不能用
+     * `updateAsset(asset.copy(type = ...))` 整行写回：那会把启动期补刷并发写入的
+     * `currentPrice` / `lastSyncTime` 用旧快照覆盖（读-改-写丢失）。带旧 symbol 条件
+     * 同时保证用户刚改过符号时不再按旧快照改类型。
+     *
+     * @return 受影响行数：0 = 已被并发修改，调用方跳过即可
+     */
+    @Query(
+        "UPDATE assets SET type = :type, lastUpdateTime = :updateTime " +
+            "WHERE id = :id AND symbol = :oldSymbol"
+    )
+    suspend fun updateTypeByIdIfUnchanged(
+        id: Long,
+        oldSymbol: String,
+        type: AssetType,
+        updateTime: Long
+    ): Int
+
+    /**
      * 除 [excludeId] 外，还有几条资产用着 [symbol]。
      *
      * 事务内复查目标符号是否已被占用：判定用的是轮次开始时的快照，

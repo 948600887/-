@@ -34,22 +34,34 @@ class SnapshotRepository private constructor(
     /**
      * 手动新增/编辑/删除资产成功后，刷新「今天」这一条快照。
      *
-     * 只在「今天已有快照」时覆盖刷新；没保存过快照的日子不擅自新建（自动快照另有
-     * 新鲜度门槛，见 SnapshotWorker）。createSnapshot 对空组合返回 null 且不删旧行，
-     * 因此清空最后一笔资产不会抹掉已有快照。
+     * 判据用**时间戳**，不用「手动修正」标记（L3 口径）：
+     * - 没有当日快照，或快照 timestamp 早于 [modifiedAtMillis] → 保存一次，
+     *   因为旧点没有反映这次持仓变更；
+     * - 快照 timestamp 不早于本次修改 → 已经是最新，不重复保存。
      *
-     * 今日点若已被用户手动修正，这里也不覆盖：与同步/导入/冷启动链路同口径，
-     * 资产增删改不代表用户放弃自己确认的金额。
+     * 取舍：这条路径不再看 [SnapshotManualAdjustmentStore] 的标记。若用户在改持仓**之前**
+     * 手动修正过今日金额，那个更早的点会被这次变更覆盖（被覆盖的是时间更早的旧点）；
+     * 若手动修正在改持仓之后，其 timestamp 更新，会保留。同步/导入/冷启动/21:30 补偿等
+     * 其它路径的手动修正保护保持不变。
      *
+     * createSnapshot 对空组合返回 null 且不删旧行，因此清空最后一笔资产不会抹掉已有快照。
      * 快照是附属动作：刷新失败只记日志，不能把资产保存/删除本身打成失败。
+     *
+     * @param modifiedAtMillis 本次资产变更的时间（默认取调用时刻）
      */
-    suspend fun refreshTodayAfterAssetChange() {
+    suspend fun refreshTodayAfterAssetChange(
+        modifiedAtMillis: Long = System.currentTimeMillis()
+    ) {
         try {
             // 快照 date 是键型日期，统一按北京时间（出国/跨零点也归北京这一日）
             val today = MarketClock.todayKey()
-            if (snapshotDao.getSnapshotByDate(today) == null) return
-            if (isManualAdjustment(today)) {
-                AppLogger.i("今日快照已被手动修正，资产变更后不覆盖（保留用户金额）: $today", "AssetRepository")
+            val existing = snapshotDao.getSnapshotByDate(today)
+            if (existing != null && existing.timestamp >= modifiedAtMillis) {
+                AppLogger.i(
+                    "今日快照已反映最新持仓（快照 ${existing.timestamp} >= 变更 $modifiedAtMillis），" +
+                        "不重复保存: $today",
+                    "AssetRepository"
+                )
                 return
             }
             createSnapshot(today)

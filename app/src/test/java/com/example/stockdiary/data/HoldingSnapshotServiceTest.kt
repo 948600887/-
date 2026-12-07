@@ -399,7 +399,8 @@ class HoldingSnapshotServiceTest {
 
         val preview = service.buildPreview(
             parsed(holding("004502", "中银如意宝货币A", 100.0)),
-            checkTruncation = true
+            checkTruncation = true,
+            account = "老账户"
         )
         assertNull("首次导入没有参照物，不能猜", preview.truncation)
     }
@@ -414,7 +415,8 @@ class HoldingSnapshotServiceTest {
 
         val preview = service.buildPreview(
             parsed(holding("004502", "中银如意宝货币A", 100.0)),
-            checkTruncation = true
+            checkTruncation = true,
+            account = "老账户"
         )
         val hint = preview.truncation
         assertEquals(1, hint?.recognized)
@@ -431,7 +433,11 @@ class HoldingSnapshotServiceTest {
 
         // 识别到 29 条（卖掉一只），条数差 1
         val recognized = library.take(29).map { holding(it.symbol.orEmpty(), it.name, 1.0) }
-        val preview = service.buildPreview(parsed(*recognized.toTypedArray()), checkTruncation = true)
+        val preview = service.buildPreview(
+            parsed(*recognized.toTypedArray()),
+            checkTruncation = true,
+            account = "老账户"
+        )
 
         assertNull(preview.truncation)
     }
@@ -447,9 +453,43 @@ class HoldingSnapshotServiceTest {
 
         val preview = service.buildPreview(
             parsed(holding("004502", "中银如意宝货币A", 100.0)),
-            checkTruncation = true
+            checkTruncation = true,
+            account = "老账户"
         )
         assertNull(preview.truncation)
+    }
+
+    @Test
+    fun 只和当前账户比_别的账户的基金数不算参照物() = runBlocking {
+        coEvery { repo.getAssetsBySymbols(any()) } returns emptyList()
+        // 别的账户 136 条、当前账户只有 1 条：拿全库比会误报「少截 135 条」
+        val otherAccount = (0 until 136).map {
+            otcFundAssetOf(it.toLong() + 1, "0%05d".format(it)).copy(account = "别的账户")
+        }
+        coEvery { repo.getAssetsByTypes(any()) } returns
+            otherAccount + otcFundAssetOf(999L, "004502")
+
+        val preview = service.buildPreview(
+            parsed(holding("004502", "中银如意宝货币A", 100.0)),
+            checkTruncation = true,
+            account = "老账户"
+        )
+        assertNull("跨账户没有可比性，不能报未截全", preview.truncation)
+    }
+
+    @Test
+    fun 账户未知时不做条数比对() = runBlocking {
+        coEvery { repo.getAssetsBySymbols(any()) } returns emptyList()
+        coEvery { repo.getAssetsByTypes(any()) } returns (0 until 136).map {
+            otcFundAssetOf(it.toLong() + 1, "0%05d".format(it))
+        }
+
+        val preview = service.buildPreview(
+            parsed(holding("004502", "中银如意宝货币A", 100.0)),
+            checkTruncation = true
+        )
+        assertNull("不知道截图属于哪个账户时静默，不猜", preview.truncation)
+        coVerify(exactly = 0) { repo.getAssetsByTypes(any()) }
     }
 
     @Test

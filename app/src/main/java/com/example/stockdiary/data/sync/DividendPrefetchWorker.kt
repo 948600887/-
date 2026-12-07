@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.example.stockdiary.database.AssetType
+import com.example.stockdiary.data.dividend.DividendCleanupRunner
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.utils.AppLogger
@@ -41,6 +42,11 @@ class DividendPrefetchWorker(
 ) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
+        // 一次性脏数据清理：本地操作，不受「自动刷新」总开关影响。
+        // 必须在任何分红抓取之前执行，避免先抓再清；Runner 内部有备份/守卫/异常兜底，
+        // 失败不会让 Worker 失败，只会保持守卫未置位、下个周期重试。
+        DividendCleanupRunner.getInstance(applicationContext).runIfNeeded()
+
         // 总开关（与 PriceSyncWorker:57-60 对齐）：「自动刷新价格与分红」关掉后，
         // 这个 Worker 仍每 30 分钟联网跑天天基金，用户完全无从制止——
         // 设置页的开关话术是「价格**与分红**」，分红补齐必须受同一个总开关约束。

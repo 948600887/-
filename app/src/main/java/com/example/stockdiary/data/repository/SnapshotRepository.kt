@@ -38,6 +38,9 @@ class SnapshotRepository private constructor(
      * 新鲜度门槛，见 SnapshotWorker）。createSnapshot 对空组合返回 null 且不删旧行，
      * 因此清空最后一笔资产不会抹掉已有快照。
      *
+     * 今日点若已被用户手动修正，这里也不覆盖：与同步/导入/冷启动链路同口径，
+     * 资产增删改不代表用户放弃自己确认的金额。
+     *
      * 快照是附属动作：刷新失败只记日志，不能把资产保存/删除本身打成失败。
      */
     suspend fun refreshTodayAfterAssetChange() {
@@ -45,6 +48,10 @@ class SnapshotRepository private constructor(
             // 快照 date 是键型日期，统一按北京时间（出国/跨零点也归北京这一日）
             val today = MarketClock.todayKey()
             if (snapshotDao.getSnapshotByDate(today) == null) return
+            if (isManualAdjustment(today)) {
+                AppLogger.i("今日快照已被手动修正，资产变更后不覆盖（保留用户金额）: $today", "AssetRepository")
+                return
+            }
             createSnapshot(today)
         } catch (e: CancellationException) {
             throw e

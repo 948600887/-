@@ -56,5 +56,9 @@ object DividendPrefetchScheduler {
         // 冷启动时记录一次系统限制与排期，用于区分「系统压住」和「排期算错」
         WorkDiagnostics.logSystemState(context, "启动调度")
         WorkDiagnostics.logWorkInfo(context, DividendPrefetchWorker.WORK_NAME, "启动调度")
+
+        // 分红对账（每日 22:30，只告警不删数据）。挂在这里而不是 Application：
+        // 本方法已是分红周期任务的统一启动点，避免再改 Application 的启动挂点。
+        DividendAuditScheduler.schedule(context)
     }
 }

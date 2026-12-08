@@ -274,6 +274,11 @@ object FundAPI {
         val changePercent: Double?,
         val date: String?,
         val millionCopiesIncome: Double? = null,
+        /**
+         * 累计净值（`LJJZ`）。只用于分红对账（`LJJZ - DWJZ` 应约等于累计每份分红），
+         * **不参与展示与资产计价**；缺字段或旧缓存里没有时为 null。
+         */
+        val cumulativeNav: Double? = null,
         val isFromCache: Boolean = false,
         /**
          * true = 本次刷新失败/被节流，返回的是**旧净值**而不是刚抓到的值。

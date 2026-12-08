@@ -368,6 +368,33 @@ class FundNavParserTest {
         assertNull(FundNavParser.parseBasicInfo(wrongFundJson, "160719"))
     }
 
+    @Test
+    fun `解析累计净值LJJZ_供分红对账且不影响单位净值`() {
+        val json = """
+            {"Datas":{"FCODE":"110022","SHORTNAME":"易方达消费行业股票","FTYPE":"股票型",
+            "FUNDTYPE":"001","FSRQ":"2026-10-16","RZDF":"0.51","DWJZ":"3.5000","LJJZ":"4.2000"}}
+        """.trimIndent()
+
+        val info = FundNavParser.parseBasicInfo(json, "110022")
+
+        assertNotNull(info)
+        assertEquals("单位净值仍取 DWJZ", 3.5, info!!.netWorth!!, 1e-9)
+        assertEquals("累计净值取 LJJZ", 4.2, info.cumulativeNav!!, 1e-9)
+    }
+
+    @Test
+    fun `缺LJJZ时累计净值为null_对账侧会跳过`() {
+        val json = """
+            {"Datas":{"FCODE":"110022","SHORTNAME":"易方达消费行业股票","FTYPE":"股票型",
+            "FUNDTYPE":"001","FSRQ":"2026-10-16","RZDF":"0.51","DWJZ":"3.5000"}}
+        """.trimIndent()
+
+        val info = FundNavParser.parseBasicInfo(json, "110022")
+
+        assertNotNull(info)
+        assertNull(info!!.cumulativeNav)
+    }
+
     // ==================== 辅助 ====================
 
     /** 只替换 DWJZ 的报文，用来测各种「净值字段不正常」的情况。 */

@@ -115,6 +115,11 @@ object FundNavParser {
             return null
         }
 
+        // 累计净值只给分红对账用：LJJZ - DWJZ 应约等于历史每份分红之和。
+        // 缺字段 / 非有限值时留 null（对账侧跳过），不影响净值的既有口径。
+        val cumulativeNav = datas.optString("LJJZ", "").trim().toDoubleOrNull()
+            ?.takeIf { it.isFinite() }
+
         // 货币基金：DWJZ 是每万份收益，单位净值恒为 1.0（见类注释）
         if (isMoneyFund(datas)) {
             return FundAPI.FundInfo(
@@ -124,7 +129,8 @@ object FundNavParser {
                 netWorth = MONEY_FUND_UNIT_NAV,
                 changePercent = null,
                 date = navDate,
-                millionCopiesIncome = nav
+                millionCopiesIncome = nav,
+                cumulativeNav = cumulativeNav
             )
         }
 
@@ -137,7 +143,8 @@ object FundNavParser {
             netWorth = nav,
             changePercent = datas.optString("RZDF", "").trim().toDoubleOrNull(),
             date = navDate,
-            millionCopiesIncome = null
+            millionCopiesIncome = null,
+            cumulativeNav = cumulativeNav
         )
     }
 

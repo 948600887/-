@@ -52,10 +52,13 @@ class FundDividendApiServiceTest {
         countDividendDataRows(org.jsoup.Jsoup.parse(html).select("table").first()!!)
 
     private val fundHtml = """
+        <html><head><title>测试基金(110011)基金分红送配</title></head>
+        <body>
         <table>
           <tr><th>年份</th><th>权益登记日</th><th>除息日</th><th>每10份分红</th><th>分红发放日</th></tr>
           <tr><td>2023</td><td>2023-06-05</td><td>2023-06-06</td><td>1.20</td><td>2023-06-09</td></tr>
         </table>
+        </body></html>
     """.trimIndent()
 
     // ---------- 解析 ----------

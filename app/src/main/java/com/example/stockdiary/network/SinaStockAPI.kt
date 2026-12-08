@@ -446,7 +446,7 @@ object SinaStockAPI : StockAPI {
         // 而调用方（缓存键、批量回填、库内 symbol）用的是内部规范形态 `usSPY`。
         // 这里按「请求码 → 响应变量名」建别名表，把结果键换回调用方的码，
         // 否则 `map[stockCode]` 永远查不到，逐只路径会被判成取价失败。
-        val wireToCode = codes.associateBy { StockCodeManager.formatToSinaCode(it) }
+        val wireToCode = if (codes.isEmpty()) emptyMap() else codes.associateBy { StockCodeManager.formatToSinaCode(it) }
         
         try {
             val lines = text.split("\n").filter { it.isNotBlank() }
@@ -455,7 +455,14 @@ object SinaStockAPI : StockAPI {
                 val dataMatch = Regex("""var hq_str_(\w+)="([^"]+)"""").find(line)
                 if (dataMatch != null) {
                     val wireCode = dataMatch.groupValues[1]
-                    val code = wireToCode[wireCode] ?: wireCode
+                    // codes 为空表示“解析全部响应”（测试/兼容路径）；调用方传了 codes 时
+                    // 只接受请求集合内的代码，避免批量响应里多出来的代码污染缓存。
+                    val code = if (codes.isEmpty()) wireCode else wireToCode[wireCode]
+                    if (code == null) {
+                        // 批量响应里混入未请求的代码：不落到任何 symbol，也不污染缓存。
+                        SourceIdentityGuard.recordUnrequested("sina", wireCode)
+                        continue
+                    }
                     val dataStr = dataMatch.groupValues[2]
                     val fields = dataStr.split(",")
 

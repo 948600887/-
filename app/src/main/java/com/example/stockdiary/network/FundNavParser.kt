@@ -94,7 +94,26 @@ object FundNavParser {
         // 否则货币基金偶发 0 收益会被整条剔除、退化到 legacy 路径。
         if (!isMoneyFund(datas) && nav <= 0.0) return null
 
-        val code = datas.optString("FCODE", "").trim().ifEmpty { fundCode }
+        val observedCode = datas.optString("FCODE", "").trim()
+        val code = observedCode.ifEmpty { fundCode }
+        if (observedCode.isEmpty()) {
+            SourceIdentityGuard.record(
+                source = "fund_nav",
+                requestedCode = fundCode,
+                observedCode = null,
+                status = SourceIdentity.UNVERIFIABLE,
+                detail = "响应缺少 FCODE，沿用请求代码"
+            )
+        } else if (SourceIdentityGuard.checkCode(fundCode, observedCode) == SourceIdentity.MISMATCH) {
+            SourceIdentityGuard.record(
+                source = "fund_nav",
+                requestedCode = fundCode,
+                observedCode = observedCode,
+                status = SourceIdentity.MISMATCH,
+                detail = "净值响应属于其他基金"
+            )
+            return null
+        }
 
         // 货币基金：DWJZ 是每万份收益，单位净值恒为 1.0（见类注释）
         if (isMoneyFund(datas)) {

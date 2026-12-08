@@ -862,6 +862,17 @@ object FundAPI {
                     val name = FundDataParser.extractJsVar(body, "fS_name") ?: ""
                     val code = FundDataParser.extractJsVar(body, "fS_code") ?: fundCode
 
+                    if (SourceIdentityGuard.checkCode(fundCode, code) == SourceIdentity.MISMATCH) {
+                        SourceIdentityGuard.record(
+                            source = "fund_nav_legacy",
+                            requestedCode = fundCode,
+                            observedCode = code,
+                            status = SourceIdentity.MISMATCH,
+                            detail = "legacy 净值响应属于其他基金"
+                        )
+                        return@withContext null
+                    }
+
                     if (name.isEmpty()) {
                         // 文件正常但没这个代码：符号级缺口，属「跳过」而非降级
                         legacyStats.recordSymbolFailure(roundId = roundId)

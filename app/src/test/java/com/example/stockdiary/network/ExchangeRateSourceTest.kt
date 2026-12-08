@@ -189,9 +189,22 @@ class ExchangeRateSourceTest {
             )
         )
     }
-}
 
-/** 记录调用次数的假源；result/error 二选一，全程离线 */
+    @Test
+    fun `新浪汇率_只接受白名单币种且价格区间合法`() {
+        val text = """
+            var hq_str_fx_susdcny="2026-12-08 10:00:00,7.1234,7.2000";
+            var hq_str_fx_sxxxcny="2026-12-08 10:00:00,1.0000,1.0000";
+            var hq_str_fx_sjpycny="2026-12-08 10:00:00,0.0000,-1.0000";
+        """.trimIndent()
+
+        val rates = SinaExchangeRateSource().parse(text)
+
+        assertEquals(7.1234, rates["USD"]!!, 1e-9)
+        assertFalse("未知币种不应进入结果", rates.containsKey("XXX"))
+        assertFalse("0/负值汇率不应进入结果", rates.containsKey("JPY"))
+    }
+}
 private class CountingRateSource(
     private val result: Map<String, Double>? = null,
     private val error: Throwable? = null

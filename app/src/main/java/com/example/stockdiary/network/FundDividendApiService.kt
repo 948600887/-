@@ -474,6 +474,11 @@ class FundDividendApiService {
                     val records = parsed.records
                     AppLogger.d("OkHttp 解析到 ${records.size} 条基金分红记录", TAG)
 
+                    // 身份明确不符：直接失败，绝不进入 parse 可疑重抓（同一个错页再抓一次没有意义）。
+                    if (parsed.identity == SourceIdentity.MISMATCH) {
+                        return rejectUnusableIdentity(parsed, fundCode)!!
+                    }
+
                     // **请求成功就是拿到答案了** —— 但「0 条」不再一律等于「确实没有分红」。
                     //
                     // 以前这里写成「解析到非空才返回」，于是「这只基金确实没有分红」
@@ -490,6 +495,9 @@ class FundDividendApiService {
                     when (classifyFundDividendPage(html, records.size, parsed.expectedRowCount)) {
                         FundDividendPageVerdict.HAS_RECORDS,
                         FundDividendPageVerdict.NO_DIVIDEND_DECLARED -> {
+                            // 有记录或明确空结论，都必须先确认页面属于请求基金；
+                            // UNVERIFIABLE（如 title 缺失）同样不写新数据，保留旧值。
+                            rejectUnusableIdentity(parsed, fundCode)?.let { return it }
                             fhspOnSuccess()
                             return Result.success(records)
                         }
@@ -556,12 +564,16 @@ class FundDividendApiService {
             val parsed = parseDividendHtmlDetailed(html, fundCode)
             val records = parsed.records
             AppLogger.d("Jsoup 解析到 ${records.size} 条基金分红记录", TAG)
+            if (parsed.identity == SourceIdentity.MISMATCH) {
+                return rejectUnusableIdentity(parsed, fundCode)!!
+            }
             // 与 OkHttp 路径完全同一套三态判定：只有「有记录」或「页面明确声明暂无分红」
             // 才算成功答案。降级到 Jsoup 后仍解析出 0 条且没有空态提示，同样按解析可疑
             // 返回失败（保留旧记录），绝不能把空列表固化成「确实无分红」。
             when (classifyFundDividendPage(html, records.size, parsed.expectedRowCount)) {
                 FundDividendPageVerdict.HAS_RECORDS,
                 FundDividendPageVerdict.NO_DIVIDEND_DECLARED -> {
+                    rejectUnusableIdentity(parsed, fundCode)?.let { return it }
                     fhspOnSuccess()
                     return Result.success(records)
                 }
@@ -610,6 +622,32 @@ class FundDividendApiService {
         parseDividendHtmlDetailed(html, fundCode).records
 
     /**
+     * 身份不可用（MISMATCH / UNVERIFIABLE）时统一失败：保留旧分红记录，不写新数据。
+     * MISMATCH 已在解析入口计数；这里只补记 UNVERIFIABLE，避免重复告警。
+     */
+    private fun rejectUnusableIdentity(
+        parsed: FundDividendParseResult,
+        fundCode: String
+    ): Result<List<DividendRecord>>? {
+        if (parsed.identity == SourceIdentity.MATCH) return null
+        if (parsed.identity == SourceIdentity.UNVERIFIABLE) {
+            SourceIdentityGuard.record(
+                source = "eastmoney_fhsp",
+                requestedCode = fundCode,
+                observedCode = parsed.observedCode,
+                status = parsed.identity,
+                detail = "页面标题=${parsed.pageTitle?.take(80) ?: "-"}"
+            )
+        }
+        val reason = if (parsed.identity == SourceIdentity.MISMATCH) {
+            "页面属于其他基金（observed=${parsed.observedCode ?: "-"}）"
+        } else {
+            "页面身份无法确认"
+        }
+        return Result.failure(FundDividendIdentityException("分红页身份校验失败: $fundCode $reason"))
+    }
+
+    /**
      * 解析天天基金分红配股HTML页面
      * 表头示例：年份 | 权益登记日 | 除息日 | 每10份分红 | 分红发放日
      *
@@ -621,8 +659,35 @@ class FundDividendApiService {
      */
     internal fun parseDividendHtmlDetailed(
         html: String,
-        @Suppress("UNUSED_PARAMETER") fundCode: String
+        fundCode: String
     ): FundDividendParseResult {
+        val identityCheck = SourceIdentityGuard.checkFundPage(html, fundCode)
+        if (identityCheck.status == SourceIdentity.MISMATCH) {
+            SourceIdentityGuard.record(
+                source = "eastmoney_fhsp",
+                requestedCode = fundCode,
+                observedCode = identityCheck.observedCode,
+                status = identityCheck.status,
+                detail = identityCheck.detail
+            )
+            return FundDividendParseResult(
+                records = emptyList(),
+                expectedRowCount = 0,
+                identity = identityCheck.status,
+                observedCode = identityCheck.observedCode,
+                pageTitle = identityCheck.pageTitle,
+                pageFingerprint = SourceIdentityGuard.fingerprint(
+                    source = "eastmoney_fhsp",
+                    requestedCode = fundCode,
+                    observedCode = identityCheck.observedCode,
+                    title = identityCheck.pageTitle,
+                    rowCount = 0,
+                    firstDate = null,
+                    lastDate = null
+                )
+            )
+        }
+
         val records = mutableListOf<DividendRecord>()
         // 所有真正产出记录的分红表的数据行数之和；多表拆分页也能给出正确分母。
         var expectedRowCount = 0
@@ -752,7 +817,24 @@ class FundDividendApiService {
         // 避免把兜底解析成功的结果误判成残缺
         if (expectedRowCount == 0 && records.isNotEmpty()) expectedRowCount = records.size
 
-        return FundDividendParseResult(records, expectedRowCount)
+        val sorted = records.sortedByDescending { it.exDividendDate }
+        val fingerprint = SourceIdentityGuard.fingerprint(
+            source = "eastmoney_fhsp",
+            requestedCode = fundCode,
+            observedCode = identityCheck.observedCode,
+            title = identityCheck.pageTitle,
+            rowCount = sorted.size,
+            firstDate = sorted.firstOrNull()?.exDividendDate,
+            lastDate = sorted.lastOrNull()?.exDividendDate
+        )
+        return FundDividendParseResult(
+            records = records,
+            expectedRowCount = expectedRowCount,
+            identity = identityCheck.status,
+            observedCode = identityCheck.observedCode,
+            pageTitle = identityCheck.pageTitle,
+            pageFingerprint = fingerprint
+        )
     }
 
     private data class FundDividendHeaderIndices(
@@ -835,8 +917,15 @@ class FundDividendApiService {
  */
 internal data class FundDividendParseResult(
     val records: List<DividendRecord>,
-    val expectedRowCount: Int
+    val expectedRowCount: Int,
+    val identity: SourceIdentity = SourceIdentity.UNVERIFIABLE,
+    val observedCode: String? = null,
+    val pageTitle: String? = null,
+    val pageFingerprint: String? = null
 )
+
+/** 页面明确属于另一只基金（或无法确认身份），不能把记录写进当前 symbol。 */
+internal class FundDividendIdentityException(message: String) : java.io.IOException(message)
 
 /** 分红页解析可疑（截断/空解析），用于触发一次 cache-bust 重抓，而不是直接当成源故障。 */
 internal class SuspiciousFundDividendParseException(message: String) : java.io.IOException(message)

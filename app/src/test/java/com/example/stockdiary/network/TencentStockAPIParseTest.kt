@@ -274,4 +274,10 @@ class TencentStockAPIParseTest {
         assertEquals("20240105093000", d.date)
         assertEquals("20240105093000", d.time)
     }
+
+    @Test
+    fun `响应代码与请求代码不一致_返回 null`() {
+        val text = quote("sz000001", fieldsOf(overrides = mapOf(1 to "平安银行", 3 to "10.00")))
+        assertNull(TencentStockAPI.parseTencentData(text, "sh600000"))
+    }
 }

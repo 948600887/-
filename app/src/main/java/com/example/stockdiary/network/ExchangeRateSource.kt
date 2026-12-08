@@ -82,16 +82,21 @@ class SinaExchangeRateSource : RateSource {
      * 取每个代码的**第一个数值字段**作为行情价：无效代码返回 `""`，
      * split 后取不到下标 1，自然跳过；某个币种解析失败不影响其余币种。
      */
-    private fun parse(text: String): Map<String, Double> {
+    internal fun parse(text: String): Map<String, Double> {
         val result = HashMap<String, Double>()
         for (match in QUOTE_REGEX.findAll(text)) {
             val code = match.groupValues[1].uppercase()
+            if (code !in FOREIGN_CURRENCIES) {
+                SourceIdentityGuard.recordUnrequested("sina_fx", code)
+                continue
+            }
             // 取时间字段（index 0）之后的第一个数值字段作为行情价，避免依赖固定下标：
             // 新浪若改字段顺序，固定 index 1 会把名称/时间当价格，导致 USD 等币种被静默跳过。
             val price = match.groupValues[2].split(',')
                 .drop(1)
                 .firstNotNullOfOrNull { it.trim().toDoubleOrNull() }
-            if (price != null) {
+            // 汇率区间护栏：只放行合理正数，防止把 0、负值或异常大数写进折算。
+            if (price != null && price.isFinite() && price > 0.0 && price < 1000.0) {
                 result[code] = price
             }
         }

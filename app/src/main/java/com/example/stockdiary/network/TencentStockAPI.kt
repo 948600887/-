@@ -160,7 +160,7 @@ object TencentStockAPI : StockAPI {
      */
     internal fun parseTencentData(
         responseText: String,
-        @Suppress("UNUSED_PARAMETER") stockCode: String,
+        stockCode: String,
         suspended: BooleanArray = booleanArrayOf(false)
     ): SinaStockData? {
         try {
@@ -170,6 +170,16 @@ object TencentStockAPI : StockAPI {
             
             if (matchResult != null) {
                 val code = matchResult.groupValues[1]
+                if (SourceIdentityGuard.checkCode(stockCode, code) == SourceIdentity.MISMATCH) {
+                    SourceIdentityGuard.record(
+                        source = "tencent",
+                        requestedCode = stockCode,
+                        observedCode = code,
+                        status = SourceIdentity.MISMATCH,
+                        detail = "行情响应属于其他代码"
+                    )
+                    return null
+                }
                 val dataString = matchResult.groupValues[2]
                 val fields = dataString.split("~")
                 

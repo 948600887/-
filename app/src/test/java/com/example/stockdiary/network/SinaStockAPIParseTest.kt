@@ -190,4 +190,20 @@ class SinaStockAPIParseTest {
     fun `空响应串返回空 Map 不崩`() {
         assertTrue("空响应应返回空 Map 而非崩溃", SinaStockAPI.parseRealtimeData("", emptyList()).isEmpty())
     }
+
+    @Test
+    fun `批量响应混入未请求代码_必须忽略该代码`() {
+        val fields = MutableList(34) { "0" }
+        fields[0] = "贵州茅台"
+        fields[2] = "1680.00"
+        fields[3] = "1690.00"
+        fields[30] = "2024-01-05"
+        fields[31] = "09:30:00"
+        val text = line("sh600519", fields) + "\n" + line("sz000001", fields)
+
+        val result = SinaStockAPI.parseRealtimeData(text, listOf("sh600519"))
+
+        assertTrue(result.containsKey("sh600519"))
+        assertFalse("未请求的 sz000001 不应进入结果", result.containsKey("sz000001"))
+    }
 }

@@ -356,6 +356,18 @@ class FundNavParserTest {
         assertTrue(second.isFromCache)
     }
 
+    @Test
+    fun `FCODE与请求代码不一致_直接返回null`() {
+        // 真实串页风险：请求 160719，响应却是 007161 的净值。不能把别人的净值
+        // 当成本基金净值写进缓存/持仓。
+        val wrongFundJson = """
+            {"Datas":{"FCODE":"007161","SHORTNAME":"南方恒庆一年定开债","FTYPE":"债券型",
+            "FUNDTYPE":"003","ISEXCHG":"0","FSRQ":"2026-10-16","RZDF":"0.01",
+            "DWJZ":"1.0019","LJJZ":"1.0019","JJGS":"南方基金"}}
+        """.trimIndent()
+        assertNull(FundNavParser.parseBasicInfo(wrongFundJson, "160719"))
+    }
+
     // ==================== 辅助 ====================
 
     /** 只替换 DWJZ 的报文，用来测各种「净值字段不正常」的情况。 */

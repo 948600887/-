@@ -364,21 +364,21 @@ class DividendRepository private constructor(
                 // 只有「页面明确声明暂无分红 **且** 页面确属本基金」的空结论才清空旧自动记录，
                 // 其余空结果（反爬页 / 404 / title 缺失 / 非基金源）一律保留旧值。
                 // 手动记录始终保留。
-                val existingAutoCount = dividendDao.getBySymbol(normalizedSymbol).count { !it.isManual }
+                val currentAutoCount = dividendDao.getBySymbol(normalizedSymbol).count { !it.isManual }
                 val trustworthyEmpty = fundOutcome.get()?.isTrustworthyEmpty == true
                 if (trustworthyEmpty) {
                     AppLogger.w(
-                        "页面明确无分红且确属本基金，清理 $existingAutoCount 条旧自动记录: $normalizedSymbol",
+                        "页面明确无分红且确属本基金，清理 $currentAutoCount 条旧自动记录: $normalizedSymbol",
                         "DividendRepository"
                     )
                     dividendDao.deleteNonManualBySymbol(normalizedSymbol)
-                } else if (existingAutoCount > 0) {
+                } else if (currentAutoCount > 0) {
                     // 展示簿记：这次确实没取到新数据，旧记录继续沿用 ——
                     // 详情页据此提示「最近一次未取到、来自 N 天前」
                     fetchStateStore.markEmptyResult(normalizedSymbol)
                     AppLogger.w(
                         "空结果无可信页面结论（结论=${fundOutcome.get()?.verdict}），" +
-                            "库里 $existingAutoCount 条自动分红记录保留不清库: $normalizedSymbol",
+                            "库里 $currentAutoCount 条自动分红记录保留不清库: $normalizedSymbol",
                         "DividendRepository"
                     )
                 } else {

@@ -37,12 +37,14 @@ class FundDividendApiServiceFhspBreakerTest {
 
     private val service = FundDividendApiService()
 
-    /** 真分红页 fixture（含「权益登记日」表头，isRealDividendPage=true） */
+    /** 真分红页 fixture（含「权益登记日」表头，isRealDividendPage=true；title 用于身份校验） */
     private val fundHtml = """
+        <html><head><title>测试基金(110011)基金分红送配</title></head><body>
         <table>
           <tr><th>年份</th><th>权益登记日</th><th>除息日</th><th>每10份分红</th><th>分红发放日</th></tr>
           <tr><td>2023</td><td>2023-06-05</td><td>2023-06-06</td><td>1.20</td><td>2023-06-09</td></tr>
         </table>
+        </body></html>
     """.trimIndent()
 
     @Before

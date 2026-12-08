@@ -8,10 +8,12 @@ import com.example.stockdiary.database.Dividend
 import com.example.stockdiary.database.StockDatabase
 import com.example.stockdiary.network.EastmoneyDividendApiService
 import com.example.stockdiary.network.FundDividendApiService
+import com.example.stockdiary.network.FundDividendFetchOutcome
 import com.example.stockdiary.network.OtcBackoffStore
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.StockCodeManager
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 
@@ -291,7 +293,10 @@ class DividendRepository private constructor(
         val isIncremental = !forceRefresh && existingEntry != null && !existingEntry.needsFullFetch()
 
         return try {
-            var data = fetchDividendData(normalizedSymbol, batchResults)
+            // 场外基金本轮返回的空结论（若页面真的被问到）。只有带「明确无分红 + 属于本基金」
+            // 标记的结论才允许清空旧自动记录，其余空结果一律保留旧值。
+            val fundOutcome = AtomicReference<FundDividendFetchOutcome?>(null)
+            var data = fetchDividendData(normalizedSymbol, batchResults, fundOutcome)
 
             // 诊断暴露的「有效记录(5) 远少于库里(38)」「空结果但库里有 10 条」：
             // 页面可能只返回了前几行，或 CDN 把残缺页缓存住了。此处按库里自动记录数
@@ -316,14 +321,15 @@ class DividendRepository private constructor(
                     throw e
                 } catch (e: Exception) {
                     AppLogger.w("cache-bust 重抓失败，保留本次结果: ${e.message}", "DividendRepository")
-                    emptyList()
+                    null
                 }
-                if (retried.size > data.size) {
+                if (retried != null && retried.records.size > data.size) {
                     AppLogger.i(
-                        "cache-bust 重抓补回 ${retried.size - data.size} 条分红: $normalizedSymbol",
+                        "cache-bust 重抓补回 ${retried.records.size - data.size} 条分红: $normalizedSymbol",
                         "DividendRepository"
                     )
-                    data = retried
+                    data = retried.records
+                    fundOutcome.set(retried)
                 }
             }
 
@@ -332,23 +338,30 @@ class DividendRepository private constructor(
                 // 展示簿记：这批记录确实是「今天抓回来的」，陈旧提示据此折算天数
                 fetchStateStore.markDataFetched(normalizedSymbol)
             } else if (!isIncremental) {
-                // 全量刷新拿到空结果：清库前先看库里有没有旧自动记录。
+                // 全量刷新拿到空结果：清库前先看这次空结论是否可信。
                 //
                 // 真机诊断：刷新时 forceRefresh=true 走全量路径，一批基金页面「有表头但解析 0 条」
                 // 曾被当成「确实无分红」，这里 deleteNonManualBySymbol 把旧记录删光并写 7 天负缓存，
                 // 年化收入当场缩水；另一批标的撞 514 限流又保留旧值，于是每轮分红集合都在洗牌。
-                // 上游已把「解析可疑的 0 条」改成失败（不走到这里），此处再兜一道：
-                // 库里只要还有自动记录，就不因一次空结论清空，mergedData 会读回旧记录。
-                //
-                // 取舍（R1）：真正停止分红的标的会多留一段旧值，等 7 天负缓存过期或手动
-                // 修复；本轮不实现「连续 N 次可信空结论」计数，避免过度设计。手动记录始终保留。
+                // 上游已把「解析可疑的 0 条」改成失败（不走到这里）；此处再按页面结论分级：
+                // 只有「页面明确声明暂无分红 **且** 页面确属本基金」的空结论才清空旧自动记录，
+                // 其余空结果（反爬页 / 404 / title 缺失 / 非基金源）一律保留旧值。
+                // 手动记录始终保留。
                 val existingAutoCount = dividendDao.getBySymbol(normalizedSymbol).count { !it.isManual }
-                if (existingAutoCount > 0) {
+                val trustworthyEmpty = fundOutcome.get()?.isTrustworthyEmpty == true
+                if (trustworthyEmpty) {
+                    AppLogger.w(
+                        "页面明确无分红且确属本基金，清理 $existingAutoCount 条旧自动记录: $normalizedSymbol",
+                        "DividendRepository"
+                    )
+                    dividendDao.deleteNonManualBySymbol(normalizedSymbol)
+                } else if (existingAutoCount > 0) {
                     // 展示簿记：这次确实没取到新数据，旧记录继续沿用 ——
                     // 详情页据此提示「最近一次未取到、来自 N 天前」
                     fetchStateStore.markEmptyResult(normalizedSymbol)
                     AppLogger.w(
-                        "空结果但库里仍有 $existingAutoCount 条自动分红记录，保留旧值不清库: $normalizedSymbol",
+                        "空结果无可信页面结论（结论=${fundOutcome.get()?.verdict}），" +
+                            "库里 $existingAutoCount 条自动分红记录保留不清库: $normalizedSymbol",
                         "DividendRepository"
                     )
                 } else {
@@ -471,12 +484,17 @@ class DividendRepository private constructor(
         emptyList()
     }
 
-    internal suspend fun fetchFromFundApiFresh(fundCode: String): List<DividendRecord> =
+    internal suspend fun fetchFromFundApiFresh(fundCode: String): FundDividendFetchOutcome =
         sourceFetcher.fetchFromFundApiFresh(fundCode)
 
+    /**
+     * @param fundOutcomeOut 场外基金源若真的应答过，把它的完整结论写到这里，
+     *        供 [getDividendsBySymbol] 判断空结果能否清空旧自动记录。
+     */
     internal suspend fun fetchDividendData(
         normalizedSymbol: String,
-        batchResults: Map<String, List<DividendRecord>>?
+        batchResults: Map<String, List<DividendRecord>>?,
+        fundOutcomeOut: AtomicReference<FundDividendFetchOutcome?>? = null
     ): List<DividendRecord> {
         // 批量预取优先。[prefetchDividendsBatch] 已经用少量请求把这批标的问完了，
         // 命中就直接用，省掉逐条的级联（ETF 空手还要顺序试三种代码格式，再 3 个请求）
@@ -519,7 +537,9 @@ class DividendRepository private constructor(
         val answered = AtomicBoolean(eastmoneyAnswered && !isExchangeFund)
 
         var data: List<DividendRecord> = when {
-            isOTCFund -> fetchSource("天天基金", stockCode, answered) { fetchFromFundApi(stockCode) }
+            isOTCFund -> fetchSource("天天基金", stockCode, answered) {
+                fetchFromFundApi(stockCode).also { fundOutcomeOut?.set(it) }.records
+            }
             eastmoneyAnswered -> emptyList()  // 批量已经问过东财了，答案是空，别再逐条重问
             else -> fetchSource("东方财富", stockCode, answered) { fetchFromEastmoney(stockCode) }
         }
@@ -531,9 +551,11 @@ class DividendRepository private constructor(
             // 非 ETF 的场内基金（REITs、封基）此前被 isEtf 这道门槛挡在基金源之外，
             // 改走天天基金后才能拿到收益分配记录——东财股票分红表与 Sina 都不覆盖它们。
             data = if (eastmoneyAnswered || !isEtf) {
-                fetchSource("天天基金(场内)", stockCode, answered) { fetchFromFundApiForETF(stockCode) }
+                fetchSource("天天基金(场内)", stockCode, answered) {
+                    fetchFromFundApiForETF(stockCode).also { fundOutcomeOut?.set(it) }.records
+                }
             } else {
-                fetchSource("ETF", stockCode, answered) { fetchETFDividends(stockCode) }
+                fetchSource("ETF", stockCode, answered) { fetchETFDividends(stockCode, fundOutcomeOut) }
             }
         }
 
@@ -551,7 +573,10 @@ class DividendRepository private constructor(
         return data
     }
 
-    private suspend fun fetchETFDividends(stockCode: String): List<DividendRecord> {
+    private suspend fun fetchETFDividends(
+        stockCode: String,
+        fundOutcomeOut: AtomicReference<FundDividendFetchOutcome?>? = null
+    ): List<DividendRecord> {
         val marketPre = if (stockCode.startsWith("5")) "SH" else "SZ"
         val formats = listOf(
             "${marketPre}.${stockCode}",
@@ -575,7 +600,7 @@ class DividendRepository private constructor(
         }
 
         return try {
-            fetchFromFundApiForETF(stockCode)
+            fetchFromFundApiForETF(stockCode).also { fundOutcomeOut?.set(it) }.records
         } catch (e: CancellationException) {
             throw e
         } catch (e: DividendSourceUnavailableException) {
@@ -594,7 +619,7 @@ class DividendRepository private constructor(
     private suspend fun fetchFromEastmoneyWithFormat(securityCode: String): List<DividendRecord> =
         sourceFetcher.fetchFromEastmoneyWithFormat(securityCode)
 
-    internal suspend fun fetchFromFundApiForETF(fundCode: String): List<DividendRecord> =
+    internal suspend fun fetchFromFundApiForETF(fundCode: String): FundDividendFetchOutcome =
         sourceFetcher.fetchFromFundApiForETF(fundCode)
 
     internal suspend fun fetchFromSina(stockCode: String, market: String): List<DividendRecord> =
@@ -602,7 +627,7 @@ class DividendRepository private constructor(
 
     // internal（仅测试可见）：可转债路由回归要断言「真场外基金仍走天天基金」，
     // 用 spyk 桩住本成员即可，不必构建 DividendSourceFetcher 的网络依赖。
-    internal suspend fun fetchFromFundApi(fundCode: String): List<DividendRecord> =
+    internal suspend fun fetchFromFundApi(fundCode: String): FundDividendFetchOutcome =
         sourceFetcher.fetchFromFundApi(fundCode)
 
 // ==========================================================================

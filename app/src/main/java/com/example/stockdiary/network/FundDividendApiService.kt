@@ -334,7 +334,19 @@ class FundDividendApiService {
     suspend fun getFundDividendHistory(
         fundCode: String,
         cacheBust: Boolean = false
-    ): Result<List<DividendRecord>> = withContext(Dispatchers.IO) {
+    ): Result<List<DividendRecord>> =
+        getFundDividendHistoryOutcome(fundCode, cacheBust).map { it.records }
+
+    /**
+     * 与 [getFundDividendHistory] 同一条抓取链路，但把页面结论与身份校验结果一并返回。
+     *
+     * 仓库层据此只在「页面明确声明暂无分红 **且** 页面确属本基金」时才清空旧自动记录；
+     * 其余空结果（解析可疑 / 反爬页 / 身份不符 / 无法确认）一律保留旧值。
+     */
+    internal suspend fun getFundDividendHistoryOutcome(
+        fundCode: String,
+        cacheBust: Boolean = false
+    ): Result<FundDividendFetchOutcome> = withContext(Dispatchers.IO) {
         val first = fetchFundDividendWithGates(fundCode, cacheBust)
         // 页面级截断/空解析：用缓存破坏参数重抓一次。天天基金/CDN 偶尔会把
         // 只有前几行的残缺页当 200 返回；同 URL 再抓多半还是同一份缓存，
@@ -373,7 +385,7 @@ class FundDividendApiService {
     private suspend fun fetchFundDividendWithGates(
         fundCode: String,
         cacheBust: Boolean
-    ): Result<List<DividendRecord>> {
+    ): Result<FundDividendFetchOutcome> {
         val now = System.currentTimeMillis()
         // 进程级限流退避：一旦被天天基金 514/429 限流，整段时间内所有基金统一跳过，
         // 不再对同一个被限流的主机用 OkHttp 或 Jsoup 反复猛打（只会拉长封禁窗口）。
@@ -441,7 +453,7 @@ class FundDividendApiService {
     private suspend fun fetchFundDividendInner(
         fundCode: String,
         cacheBust: Boolean = false
-    ): Result<List<DividendRecord>> {
+    ): Result<FundDividendFetchOutcome> {
         val baseUrl = FHSP_URL.replace("{code}", fundCode)
         val url = if (cacheBust) {
             "$baseUrl?t=${System.currentTimeMillis()}"
@@ -492,14 +504,15 @@ class FundDividendApiService {
                     // Repository 随即写 7 天负缓存并删掉库里旧分红记录 ——
                     // 用户点一次刷新，年化收入当场缩水，下次抓全了又涨回来。
                     // 现在由 [classifyFundDividendPage] 三态区分，判据见其 KDoc。
-                    when (classifyFundDividendPage(html, records.size, parsed.expectedRowCount)) {
+                    val verdict = classifyFundDividendPage(html, records.size, parsed.expectedRowCount)
+                    when (verdict) {
                         FundDividendPageVerdict.HAS_RECORDS,
                         FundDividendPageVerdict.NO_DIVIDEND_DECLARED -> {
                             // 有记录或明确空结论，都必须先确认页面属于请求基金；
                             // UNVERIFIABLE（如 title 缺失）同样不写新数据，保留旧值。
                             rejectUnusableIdentity(parsed, fundCode)?.let { return it }
                             fhspOnSuccess()
-                            return Result.success(records)
+                            return Result.success(parsed.toFetchOutcome(verdict))
                         }
                         FundDividendPageVerdict.SUSPICIOUS_EMPTY_PARSE -> {
                             val message = fundDividendSuspiciousMessage(
@@ -524,7 +537,9 @@ class FundDividendApiService {
                     // 不重试 Jsoup（同 URL 必再 404），也不计入整源熔断，直接按无分红返回。
                     if (response.code == 404) {
                         AppLogger.w("天天基金 fhsp 页不存在(404)，按无分红处理: $url", TAG)
-                        return Result.success(emptyList())
+                        // 没有页面就无从确认归属，identity 记为 UNVERIFIABLE：
+                        // 这类空结论不能用来清空旧自动记录。
+                        return Result.success(pageMissingOutcome())
                     }
                     // 限流（514/429）：设置退避窗口并直接失败，绝不再用 Jsoup 对同一个被限流
                     // 主机补刀——那只会让限流窗口更久。其它非 2xx 仍保留降级到 Jsoup 的机会。
@@ -570,12 +585,13 @@ class FundDividendApiService {
             // 与 OkHttp 路径完全同一套三态判定：只有「有记录」或「页面明确声明暂无分红」
             // 才算成功答案。降级到 Jsoup 后仍解析出 0 条且没有空态提示，同样按解析可疑
             // 返回失败（保留旧记录），绝不能把空列表固化成「确实无分红」。
-            when (classifyFundDividendPage(html, records.size, parsed.expectedRowCount)) {
+            val verdict = classifyFundDividendPage(html, records.size, parsed.expectedRowCount)
+            when (verdict) {
                 FundDividendPageVerdict.HAS_RECORDS,
                 FundDividendPageVerdict.NO_DIVIDEND_DECLARED -> {
                     rejectUnusableIdentity(parsed, fundCode)?.let { return it }
                     fhspOnSuccess()
-                    return Result.success(records)
+                    return Result.success(parsed.toFetchOutcome(verdict))
                 }
                 FundDividendPageVerdict.SUSPICIOUS_EMPTY_PARSE -> {
                     val message = fundDividendSuspiciousMessage(
@@ -595,7 +611,7 @@ class FundDividendApiService {
             // 404：页不存在，确定性无数据，不重试、不计入熔断。
             if (e.statusCode == 404) {
                 AppLogger.w("天天基金 fhsp 页不存在(404, Jsoup)，按无分红处理: $url", TAG)
-                return Result.success(emptyList())
+                return Result.success(pageMissingOutcome())
             }
             // 限流（514/429）：同样设置退避窗口并直接失败，不再继续走最终的兜底失败逻辑
             // 或重复对限流主机发请求。其它 HttpStatusException（如 503）仍按普通异常处理。
@@ -628,7 +644,7 @@ class FundDividendApiService {
     private fun rejectUnusableIdentity(
         parsed: FundDividendParseResult,
         fundCode: String
-    ): Result<List<DividendRecord>>? {
+    ): Result<FundDividendFetchOutcome>? {
         if (parsed.identity == SourceIdentity.MATCH) return null
         if (parsed.identity == SourceIdentity.UNVERIFIABLE) {
             SourceIdentityGuard.record(
@@ -922,6 +938,51 @@ internal data class FundDividendParseResult(
     val observedCode: String? = null,
     val pageTitle: String? = null,
     val pageFingerprint: String? = null
+)
+
+/**
+ * 一次场外基金分红抓取的完整结论：记录 + 页面结论 + 页面归属。
+ *
+ * 仓库层只在 [isTrustworthyEmpty] 为真时清空旧自动记录；其余空结果一律保留旧值，
+ * 避免反爬页 / 解析残缺 / 串页把已有分红洗掉。
+ */
+internal data class FundDividendFetchOutcome(
+    val records: List<DividendRecord>,
+    val verdict: FundDividendPageVerdict,
+    val identity: SourceIdentity,
+    val observedCode: String? = null,
+    val pageTitle: String? = null,
+    val pageFingerprint: String? = null
+) {
+    /**
+     * 可信空结论：页面明确声明「暂无分红信息」**且**页面确属请求的基金。
+     *
+     * 只有这种情况允许清空旧自动记录；身份无法确认（404 无页面、title 缺失）也不行，
+     * 因为「拿不到页面」与「页面说没有」是两回事。
+     */
+    val isTrustworthyEmpty: Boolean
+        get() = records.isEmpty() &&
+            verdict == FundDividendPageVerdict.NO_DIVIDEND_DECLARED &&
+            identity == SourceIdentity.MATCH
+}
+
+/** 把解析结果带上本次页面结论，转成可传播到仓库层的抓取结论。 */
+internal fun FundDividendParseResult.toFetchOutcome(
+    verdict: FundDividendPageVerdict
+): FundDividendFetchOutcome = FundDividendFetchOutcome(
+    records = records,
+    verdict = verdict,
+    identity = identity,
+    observedCode = observedCode,
+    pageTitle = pageTitle,
+    pageFingerprint = pageFingerprint
+)
+
+/** 404（该基金在天天基金没有 fhsp 页）：能确定「没有数据」，但无从确认页面归属。 */
+internal fun pageMissingOutcome(): FundDividendFetchOutcome = FundDividendFetchOutcome(
+    records = emptyList(),
+    verdict = FundDividendPageVerdict.NO_DIVIDEND_DECLARED,
+    identity = SourceIdentity.UNVERIFIABLE
 )
 
 /** 页面明确属于另一只基金（或无法确认身份），不能把记录写进当前 symbol。 */

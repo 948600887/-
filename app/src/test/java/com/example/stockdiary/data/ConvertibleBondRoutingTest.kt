@@ -3,6 +3,9 @@ package com.example.stockdiary.data
 import android.content.Context
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.repository.DividendRepository
+import com.example.stockdiary.network.FundDividendFetchOutcome
+import com.example.stockdiary.network.FundDividendPageVerdict
+import com.example.stockdiary.network.SourceIdentity
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
@@ -37,6 +40,17 @@ class ConvertibleBondRoutingTest {
         announceDate = "2026-05-15",
         fiscalYear = "2026",
         paymentDate = "2026-05-22"
+    )
+
+    /** 天天基金源的完整结论：本用例只关心记录，页面归属按「匹配」的常规路径给出。 */
+    private fun outcome(records: List<DividendRecord>) = FundDividendFetchOutcome(
+        records = records,
+        verdict = if (records.isEmpty()) {
+            FundDividendPageVerdict.NO_DIVIDEND_DECLARED
+        } else {
+            FundDividendPageVerdict.HAS_RECORDS
+        },
+        identity = SourceIdentity.MATCH
     )
 
     @Test
@@ -77,7 +91,7 @@ class ConvertibleBondRoutingTest {
     fun `真场外基金分红仍走天天基金`() = runBlocking {
         // 39564cbd 钉死的三只真基金：fund_ 前缀与纯数字两态都不被转债放行影响
         listOf("110022", "100038", "121003").forEach { code ->
-            coEvery { repository.fetchFromFundApi(code) } returns listOf(record())
+            coEvery { repository.fetchFromFundApi(code) } returns outcome(listOf(record()))
 
             listOf("fund_$code", code).forEach { symbol ->
                 assertEquals(symbol, listOf(record()), repository.fetchDividendData(symbol, null))
@@ -91,7 +105,7 @@ class ConvertibleBondRoutingTest {
     fun `天天基金无数据不回退股票源_不做运行时猜源`() = runBlocking {
         // 存量被污染成 fund_127110 的条目：修数据（OtcSymbolRepair）而不是运行时换源。
         // 这里钉住「FundAPI no-data 不触发股票兜底」，避免真场外基金被另一源的脏价覆盖。
-        coEvery { repository.fetchFromFundApi("127110") } returns emptyList()
+        coEvery { repository.fetchFromFundApi("127110") } returns outcome(emptyList())
 
         val result = repository.fetchDividendData("fund_127110", null)
 

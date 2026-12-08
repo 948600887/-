@@ -3,6 +3,9 @@ package com.example.stockdiary.data
 import android.content.Context
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.repository.DividendRepository
+import com.example.stockdiary.network.FundDividendFetchOutcome
+import com.example.stockdiary.network.FundDividendPageVerdict
+import com.example.stockdiary.network.SourceIdentity
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
@@ -43,12 +46,23 @@ class ReitDividendRoutingTest {
         paymentDate = "2026-08-26"
     )
 
+    /** 天天基金源的完整结论：本用例只关心记录，页面归属按「匹配」的常规路径给出。 */
+    private fun outcome(records: List<DividendRecord>) = FundDividendFetchOutcome(
+        records = records,
+        verdict = if (records.isEmpty()) {
+            FundDividendPageVerdict.NO_DIVIDEND_DECLARED
+        } else {
+            FundDividendPageVerdict.HAS_RECORDS
+        },
+        identity = SourceIdentity.MATCH
+    )
+
     @Test
     fun `REIT 经批量空结果后路由到天天基金并拿到收益分配`() = runBlocking {
         // 注：REIT 走批量空结果路径时 eastmoneyAnswered=true，when 直接短路返回空，
         // fetchFromEastmoney 不会被调用——这正是修复前的死路，这里无需（也不能）桩它。
         coEvery { repository.fetchFromSina(any(), any()) } returns emptyList()
-        coEvery { repository.fetchFromFundApiForETF("508085") } returns listOf(reitRecord())
+        coEvery { repository.fetchFromFundApiForETF("508085") } returns outcome(listOf(reitRecord()))
 
         // 走真实批量入口：批量对东财返回空（REIT 不在股票分红表里），answered 但无数据
         val result = repository.fetchDividendData(
@@ -65,7 +79,7 @@ class ReitDividendRoutingTest {
     @Test
     fun `普通股票不受改动影响_仍走新浪兜底`() = runBlocking {
         coEvery { repository.fetchFromSina("600519", "sh") } returns emptyList()
-        coEvery { repository.fetchFromFundApiForETF(any()) } returns emptyList()
+        coEvery { repository.fetchFromFundApiForETF(any()) } returns outcome(emptyList())
 
         val result = repository.fetchDividendData(
             "sh600519",

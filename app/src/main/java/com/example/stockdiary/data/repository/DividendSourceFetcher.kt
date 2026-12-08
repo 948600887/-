@@ -4,6 +4,7 @@ import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.dividend.DividendService
 import com.example.stockdiary.network.EastmoneyDividendApiService
 import com.example.stockdiary.network.FundDividendApiService
+import com.example.stockdiary.network.FundDividendFetchOutcome
 import com.example.stockdiary.utils.AppLogger
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
@@ -86,11 +87,13 @@ internal class DividendSourceFetcher(
         }
     }
 
-    suspend fun fetchFromFundApiForETF(fundCode: String): List<DividendRecord> {
+    suspend fun fetchFromFundApiForETF(fundCode: String): FundDividendFetchOutcome {
         return try {
-            val result = fundDividendApi.getFundDividendHistory(fundCode)
+            val result = fundDividendApi.getFundDividendHistoryOutcome(fundCode)
             if (result.isSuccess) {
-                result.getOrNull() ?: emptyList()
+                result.getOrNull() ?: throw DividendSourceUnavailableException(
+                    "天天基金分红接口无结论(ETF)[$fundCode]"
+                )
             } else {
                 throw DividendSourceUnavailableException("天天基金分红接口未应答(ETF)[$fundCode]")
             }
@@ -123,12 +126,14 @@ internal class DividendSourceFetcher(
     }
 
     /** 带缓存破坏参数重抓一次，专用于「解析条数明显少于库里」的场外基金。 */
-    suspend fun fetchFromFundApiFresh(fundCode: String): List<DividendRecord> {
+    suspend fun fetchFromFundApiFresh(fundCode: String): FundDividendFetchOutcome {
         return try {
             AppLogger.d("天天基金分红数据 cache-bust 重抓: $fundCode", "DividendRepository")
-            val result = fundDividendApi.getFundDividendHistory(fundCode, cacheBust = true)
+            val result = fundDividendApi.getFundDividendHistoryOutcome(fundCode, cacheBust = true)
             if (result.isSuccess) {
-                result.getOrNull() ?: emptyList()
+                result.getOrNull() ?: throw DividendSourceUnavailableException(
+                    "天天基金分红接口无结论(cache-bust)[$fundCode]"
+                )
             } else {
                 throw DividendSourceUnavailableException("天天基金分红接口未应答(cache-bust)[$fundCode]")
             }
@@ -142,12 +147,14 @@ internal class DividendSourceFetcher(
         }
     }
 
-    suspend fun fetchFromFundApi(fundCode: String): List<DividendRecord> {
+    suspend fun fetchFromFundApi(fundCode: String): FundDividendFetchOutcome {
         return try {
             AppLogger.d("天天基金分红数据获取: $fundCode", "DividendRepository")
-            val result = fundDividendApi.getFundDividendHistory(fundCode)
+            val result = fundDividendApi.getFundDividendHistoryOutcome(fundCode)
             if (result.isSuccess) {
-                result.getOrNull() ?: emptyList()
+                result.getOrNull() ?: throw DividendSourceUnavailableException(
+                    "天天基金分红接口无结论[$fundCode]"
+                )
             } else {
                 throw DividendSourceUnavailableException("天天基金分红接口未应答[$fundCode]")
             }

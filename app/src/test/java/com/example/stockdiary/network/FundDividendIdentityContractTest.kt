@@ -1,6 +1,7 @@
 package com.example.stockdiary.network
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -86,5 +87,32 @@ class FundDividendIdentityContractTest {
         assertEquals(SourceIdentity.MATCH, SourceIdentityGuard.checkCode("sz160719", "160719"))
         assertEquals(SourceIdentity.MATCH, SourceIdentityGuard.checkCode("fund_160719", "160719"))
         assertEquals(SourceIdentity.MISMATCH, SourceIdentityGuard.checkCode("sz160719", "007161"))
+    }
+
+    @Test
+    fun `161226 真实空页面属于明确无分红且身份匹配_可判为可信空结论`() {
+        val html = fixture("fhsp_161226.html")
+        val parsed = service.parseDividendHtmlDetailed(html, "161226")
+        val verdict = classifyFundDividendPage(html, parsed.records.size, parsed.expectedRowCount)
+
+        assertEquals(FundDividendPageVerdict.NO_DIVIDEND_DECLARED, verdict)
+        assertTrue(parsed.toFetchOutcome(verdict).isTrustworthyEmpty)
+    }
+
+    @Test
+    fun `可信空结论判定_仅明确无分红且身份匹配`() {
+        fun outcome(verdict: FundDividendPageVerdict, identity: SourceIdentity) =
+            FundDividendFetchOutcome(emptyList(), verdict, identity)
+
+        assertTrue(outcome(FundDividendPageVerdict.NO_DIVIDEND_DECLARED, SourceIdentity.MATCH).isTrustworthyEmpty)
+        // 身份无法确认（404 无页面 / title 缺失）时，空结果不能用来清空旧记录
+        assertFalse(outcome(FundDividendPageVerdict.NO_DIVIDEND_DECLARED, SourceIdentity.UNVERIFIABLE).isTrustworthyEmpty)
+        assertFalse(outcome(FundDividendPageVerdict.NO_DIVIDEND_DECLARED, SourceIdentity.MISMATCH).isTrustworthyEmpty)
+        // 解析可疑 / 反爬页 / 有记录，都不是可信空结论
+        assertFalse(outcome(FundDividendPageVerdict.SUSPICIOUS_EMPTY_PARSE, SourceIdentity.MATCH).isTrustworthyEmpty)
+        assertFalse(outcome(FundDividendPageVerdict.NOT_A_DIVIDEND_PAGE, SourceIdentity.MATCH).isTrustworthyEmpty)
+        assertFalse(outcome(FundDividendPageVerdict.HAS_RECORDS, SourceIdentity.MATCH).isTrustworthyEmpty)
+        // 404 兜底结论
+        assertFalse(pageMissingOutcome().isTrustworthyEmpty)
     }
 }

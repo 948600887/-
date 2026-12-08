@@ -952,7 +952,8 @@ internal data class FundDividendFetchOutcome(
     val identity: SourceIdentity,
     val observedCode: String? = null,
     val pageTitle: String? = null,
-    val pageFingerprint: String? = null
+    val pageFingerprint: String? = null,
+    val source: String = "eastmoney_fhsp"
 ) {
     /**
      * 可信空结论：页面明确声明「暂无分红信息」**且**页面确属请求的基金。

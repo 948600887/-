@@ -2,8 +2,11 @@ package com.example.stockdiary.data.repository
 
 import android.content.Context
 import android.os.Looper
+import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.StockCodeManager
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * 分红抓取状态簿记（SharedPreferences，跨进程存活）。
@@ -289,6 +292,101 @@ internal class DividendFetchStateStore(
         }
     }
 
+// ==========================================================================
+// 侧车溯源（不改 DB）：记录每条分红数据来自哪个页面的哪次抓取
+// ==========================================================================
+
+    /**
+     * 记录一次分红抓取的溯源信息（source / 时间 / 页面指纹 / 观测代码 / 当次记录）。
+     *
+     * 只做**旁路诊断**，不参与缓存 / 退避 / 清库判定；写入失败只留日志，绝不影响抓取主流程。
+     * 同一 symbol 后写覆盖先写：它描述的是「当前库里这批自动记录最近来自哪一页」。
+     */
+    fun recordProvenance(provenance: DividendProvenance) {
+        val key = PROVENANCE_KEY_PREFIX + StockCodeManager.normalizeSymbol(provenance.symbol)
+        runCatching {
+            prefs.edit().putString(key, encodeProvenance(provenance)).apply()
+        }.onFailure {
+            AppLogger.w("分红溯源写入失败[${provenance.symbol}]: ${it.message}", TAG)
+        }
+    }
+
+    /** 读取某标的最近的抓取溯源；没有记录返回 null。 */
+    fun provenance(symbol: String): DividendProvenance? {
+        val normalized = StockCodeManager.normalizeSymbol(symbol)
+        val raw = runCatching { prefs.getString(PROVENANCE_KEY_PREFIX + normalized, null) }
+            .getOrNull() ?: return null
+        return decodeProvenance(normalized, raw)
+    }
+
+    /** 读出全部抓取溯源（批量诊断 / 纠错用）。 */
+    fun allProvenance(): List<DividendProvenance> {
+        val all = runCatching { prefs.all }.getOrDefault(emptyMap())
+        return all.keys
+            .asSequence()
+            .filter { it.startsWith(PROVENANCE_KEY_PREFIX) }
+            .mapNotNull { key ->
+                val raw = all[key] as? String ?: return@mapNotNull null
+                decodeProvenance(key.removePrefix(PROVENANCE_KEY_PREFIX), raw)
+            }
+            .toList()
+    }
+
+    /**
+     * 按页面指纹批量查溯源：同一个指纹意味着这些 symbol 的自动记录来自**同一张页面**。
+     *
+     * 这是串页纠错的核心入口——一旦确认某张页面属于别的基金，就能一次找出所有被它污染的
+     * symbol，而不必逐个翻库。空指纹返回空列表（不能把「没有指纹」当成「同一页」）。
+     */
+    fun findByFingerprint(fingerprint: String): List<DividendProvenance> {
+        if (fingerprint.isBlank()) return emptyList()
+        return allProvenance().filter { it.pageFingerprint == fingerprint }
+    }
+
+    private fun encodeProvenance(provenance: DividendProvenance): String {
+        val records = JSONArray()
+        provenance.records.forEach { record ->
+            records.put(JSONObject().apply {
+                put("ex", record.exDividendDate)
+                put("amount", record.dividendPerShare)
+                put("reg", record.announceDate)
+                put("year", record.fiscalYear)
+                record.paymentDate?.let { put("pay", it) }
+            })
+        }
+        return JSONObject().apply {
+            put("source", provenance.source)
+            put("fetchedAt", provenance.fetchedAt)
+            provenance.pageFingerprint?.let { put("fingerprint", it) }
+            provenance.observedCode?.let { put("observedCode", it) }
+            put("records", records)
+        }.toString()
+    }
+
+    private fun decodeProvenance(symbol: String, raw: String): DividendProvenance? = runCatching {
+        val obj = JSONObject(raw)
+        val array = obj.optJSONArray("records") ?: JSONArray()
+        val records = (0 until array.length()).mapNotNull { index ->
+            array.optJSONObject(index)?.let { record ->
+                DividendRecord(
+                    exDividendDate = record.optString("ex"),
+                    dividendPerShare = record.optString("amount"),
+                    announceDate = record.optString("reg"),
+                    fiscalYear = record.optString("year"),
+                    paymentDate = record.optString("pay").takeIf { it.isNotEmpty() }
+                )
+            }
+        }
+        DividendProvenance(
+            symbol = symbol,
+            source = obj.optString("source"),
+            fetchedAt = obj.optLong("fetchedAt", 0L),
+            pageFingerprint = obj.optString("fingerprint").takeIf { it.isNotEmpty() },
+            observedCode = obj.optString("observedCode").takeIf { it.isNotEmpty() },
+            records = records
+        )
+    }.getOrNull()
+
     /**
      * 一次读出所有 Long 值（批量缓存判定用），取代逐标的 N 次同步 SP 读。
      *
@@ -416,5 +514,27 @@ internal class DividendFetchStateStore(
 
         /** 「最近一次源返回空结果、沿用库内旧记录」的时间（UI 陈旧提示用） */
         const val MISS_AT_PREFIX = "missAt_"
+
+        /** 侧车溯源键前缀：symbol → 抓取来源 / 页面指纹 / 当次记录（JSON） */
+        const val PROVENANCE_KEY_PREFIX = "prov_"
     }
 }
+
+/**
+ * 一条分红数据的抓取溯源（侧车，不落 Room）。
+ *
+ * @param symbol 规范化后的标的代码
+ * @param source 数据源标识（如 `eastmoney_fhsp`）
+ * @param fetchedAt 抓取时间（毫秒）
+ * @param pageFingerprint 页面指纹（同一张页面共享同一个值，用于批量纠错）
+ * @param observedCode 页面实际归属的基金代码（身份校验用）
+ * @param records 当次抓取解析出的记录
+ */
+internal data class DividendProvenance(
+    val symbol: String,
+    val source: String,
+    val fetchedAt: Long,
+    val pageFingerprint: String?,
+    val observedCode: String?,
+    val records: List<DividendRecord>
+)

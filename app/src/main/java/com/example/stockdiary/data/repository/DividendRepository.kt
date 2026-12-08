@@ -101,6 +101,23 @@ class DividendRepository private constructor(
      */
     fun dividendFreshness(symbol: String): DividendDataFreshness = fetchStateStore.freshness(symbol)
 
+    /**
+     * 某标的最近一次自动分红的抓取溯源（来源页面 / 指纹 / 观测代码 / 当次记录）。
+     *
+     * 侧车存储，不改 Room；用于排查「这批分红到底是从哪张页面抓来的」。
+     */
+    internal fun dividendProvenance(symbol: String): DividendProvenance? =
+        fetchStateStore.provenance(symbol)
+
+    /**
+     * 按页面指纹批量找出共享同一来源页的标的（串页批量纠错入口）。
+     *
+     * 同一个指纹 = 同一张页面。确认某张页面属于别的基金后，用它可以一次定位所有被污染的
+     * symbol，而不必逐个翻库。空指纹返回空列表。
+     */
+    internal fun findDividendProvenanceByFingerprint(fingerprint: String): List<DividendProvenance> =
+        fetchStateStore.findByFingerprint(fingerprint)
+
 // ==========================================================================
 // §2 批量预取（委托 DividendBatchPrefetcher）
 // ==========================================================================
@@ -382,6 +399,23 @@ class DividendRepository private constructor(
                     dividendRecordsFromDb(dbRecords)
                 } else {
                     data
+                }
+            }
+
+            // 侧车溯源：只在场外基金页面真的被问到（带页面指纹）时记录，
+            // 记的是「当前这批自动记录最近来自哪一页」，供同指纹批量纠错使用。
+            fundOutcome.get()?.let { outcome ->
+                outcome.pageFingerprint?.let { fingerprint ->
+                    fetchStateStore.recordProvenance(
+                        DividendProvenance(
+                            symbol = normalizedSymbol,
+                            source = outcome.source,
+                            fetchedAt = System.currentTimeMillis(),
+                            pageFingerprint = fingerprint,
+                            observedCode = outcome.observedCode,
+                            records = outcome.records
+                        )
+                    )
                 }
             }
 

@@ -109,6 +109,12 @@
 
 ## 最近交接
 
+### 2026-12-09 21:47 · 小伍（本机）— 日历当日分红明细长名称挤压金额
+
+- **为什么**：明细行 `Row` 用 `SpaceBetween`，左侧 `Column` 没有 `weight`，长基金名换行后独占整行，右侧金额被量成 0 宽；「国泰中证申万证券行业指数证券投资基金(LOF) C类」一行里 ¥0.18 正常、¥78.66 完全不渲染，短名称正常。
+- **改了什么 / 坑**：只改 `ui/screens/calendar/components/DividendDayDetail.kt` 明细行——左侧 `Column` 加 `weight(1f)`，名称 `maxLines = 2` + `TextOverflow.Ellipsis`，金额加 `padding(start = 12.dp)` + `softWrap = false`。金额计算、汇总与其它页面样式未动；若以后给左侧加第二个长文本，也要一并限行，否则金额仍会被推走。
+- **验证边界**：`:app:compileDebugKotlin` 通过；定向 `:app:testDebugUnitTest --tests "com.example.stockdiary.ui.screens.calendar.components.*"` 3 例全绿。未跑全量门禁、未出包；布局修复属纯 UI，无 Robolectric/设备用例覆盖，真机效果需目视确认。
+
 ### 2026-12-05 23:40 · 齐活林（本机）— 周末按工作日规则落快照（`5084109`）
 
 - **为什么**：用户明确否决 12-03 的「非交易日不生成快照」决定，原话「**不行，周末进入也要保存一次，点刷新也要保存，就是保存的规则跟工作日的一样就行**」。真机证据：12-05（周六）22:56 冷启动补刷成功 163 个标的，日志仍写「非交易日，跳过冷启动补今日快照」——符合旧设计但不符合用户要求。

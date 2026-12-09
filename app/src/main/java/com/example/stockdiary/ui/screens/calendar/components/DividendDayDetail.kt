@@ -13,6 +13,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.stockdiary.data.dividend.DividendRecord
@@ -104,12 +105,14 @@ fun DividendDayDetail(
             horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f, fill = true)) {
                 Text(
                     text = asset?.name ?: symbol,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = AppTheme.colors.onSurface
+                    color = AppTheme.colors.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = "每十${asset?.shareUnitWord ?: "份"}派息: ¥${ExchangeRateManager.toCny(record.dividendPerShare.toDoubleOrNull() ?: 0.0, asset?.currency ?: "CNY").format(2)}",
@@ -119,8 +122,10 @@ fun DividendDayDetail(
             }
             Text(
                 text = amount?.let { "+¥${it.format(2)}" } ?: "—",
+                modifier = Modifier.padding(start = 12.dp),
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
+                softWrap = false,
                 color = if (amount == null) AppTheme.colors.onSurfaceVariant else AppTheme.colors.lossRed
             )
         }

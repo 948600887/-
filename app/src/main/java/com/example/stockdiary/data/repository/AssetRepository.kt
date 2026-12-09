@@ -167,13 +167,13 @@ class AssetRepository private constructor(
         StockDatabase.getInstance(context).withTransaction(block)
     
     /**
-     * 更新资产。编辑页改了代码时，按「是不是同一只标的」决定分红是否跟着改 symbol。
+     * 更新资产。编辑页改了代码时，按「是不是同一只标的」决定历史记录是否跟着改 symbol。
      *
-     * 分红/交易按 symbol 关联：只改 assets 会让人工编辑过的代码与历史记录脱钩——
+     * 分红/交易流水都按 symbol 关联：只改 assets 会让人工编辑过的代码与历史记录脱钩——
      * 详情页分红消失、日历漏掉已持有的标的、导出留下当前持仓已不存在的孤儿记录。
-     * 但「改成另一只标的」不是同一个问题：把旧标的分红搬过去就是污染。
-     * 因此分红迁移受 [AssetSymbolMigrationPolicy] 约束（6 位代码相同且大类相同才迁移）；
-     * 交易流水仍按原语义迁移（[TransactionDao.renameSymbol]）。合并语义与启动修复一致：
+     * 但「改成另一只标的」不是同一个问题：把旧标的的历史记录搬过去就是污染。
+     * 因此分红与交易流水都受 [AssetSymbolMigrationPolicy] 约束（6 位代码相同且大类相同才迁移），
+     * 换标的时两者都留在原 symbol 下。合并语义与启动修复一致：
      * [DividendDao.renameSymbolMerging] 把同日重复分红合并到目标代码。
      */
     suspend fun updateAsset(asset: Asset) {
@@ -182,20 +182,21 @@ class AssetRepository private constructor(
         val oldSymbol = assetDao.getAssetById(asset.id)?.symbol
         val newSymbol = sanitized.symbol
         if (oldSymbol != null && newSymbol != null && oldSymbol != newSymbol) {
-            // 只有「6 位代码相同 + 大类相同」的形态纠正才迁移分红；
-            // 换成另一只标的（代码不同/跨大类）绝不把旧分红搬过去，见 AssetSymbolMigrationPolicy。
-            val migrateDividends = AssetSymbolMigrationPolicy.shouldMigrateDividends(oldSymbol, newSymbol)
+            // 只有「6 位代码相同 + 大类相同」的形态纠正才迁移历史记录；
+            // 换成另一只标的（代码不同/跨大类）绝不把旧分红/流水搬过去，见 AssetSymbolMigrationPolicy。
+            val migrateHistory = AssetSymbolMigrationPolicy.shouldMigrateHistory(oldSymbol, newSymbol)
             val db = StockDatabase.getInstance(context)
             db.withTransaction {
                 assetDao.updateAsset(sanitized)
-                if (migrateDividends) {
+                if (migrateHistory) {
                     db.dividendDao().renameSymbolMerging(oldSymbol, newSymbol)
+                    db.transactionDao().renameSymbol(oldSymbol, newSymbol)
                 }
-                db.transactionDao().renameSymbol(oldSymbol, newSymbol)
             }
-            if (!migrateDividends) {
+            if (!migrateHistory) {
                 AppLogger.w(
-                    "改名未迁移分红：$oldSymbol → $newSymbol（6 位代码或大类不一致，历史记录保留在原 symbol 下）",
+                    "改名未迁移历史记录（分红/流水均保留在原 symbol 下）：$oldSymbol → $newSymbol" +
+                        "（6 位代码或大类不一致）",
                     "AssetRepository"
                 )
             }

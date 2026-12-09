@@ -3,13 +3,14 @@ package com.example.stockdiary.data.repository
 import com.example.stockdiary.utils.StockCodeManager
 
 /**
- * 手动改资产代码时，历史分红要不要跟着迁移的判定。
+ * 手动改资产代码时，历史记录（分红 + 交易流水）要不要跟着迁移的判定。
  *
  * ## 背景
  *
- * 分红按 symbol 关联。用户把 A 的代码改成 B 时，旧实现无条件 `renameSymbolMerging`，
- * 于是「把写错的代码改成另一只基金」会**把 A 的历史分红整批搬到 B 头上**，
- * 这正是 161226/160719 被别的基金分红污染的来源之一。
+ * 分红与交易流水都按 symbol 关联。用户把 A 的代码改成 B 时，旧实现无条件
+ * `renameSymbolMerging` / `renameSymbol`，于是「把写错的代码改成另一只基金」会
+ * **把 A 的历史分红与流水整批搬到 B 头上**，这正是 161226/160719 被别的基金
+ * 分红污染的来源之一。
  *
  * ## 规则
  *
@@ -21,9 +22,9 @@ import com.example.stockdiary.utils.StockCodeManager
 internal object AssetSymbolMigrationPolicy {
 
     /**
-     * @return true 表示可以把旧 symbol 下的分红迁到新 symbol
+     * @return true 表示可以把旧 symbol 下的分红与交易流水迁到新 symbol
      */
-    fun shouldMigrateDividends(oldSymbol: String?, newSymbol: String?): Boolean {
+    fun shouldMigrateHistory(oldSymbol: String?, newSymbol: String?): Boolean {
         if (oldSymbol.isNullOrBlank() || newSymbol.isNullOrBlank()) return false
         if (oldSymbol == newSymbol) return false
 

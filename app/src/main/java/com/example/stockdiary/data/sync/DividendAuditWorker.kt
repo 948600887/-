@@ -30,6 +30,13 @@ import kotlinx.coroutines.delay
  *
  * 只查「库里确实有分红记录」的基金，且用轻量净值接口（约 2.5KB/只）；
  * 单轮预算 [RUN_BUDGET_MS]，请求之间留 [POLITE_INTERVAL_MS] 间隔。
+ *
+ * ## 孤儿记录（2026-12-10 起排除）
+ *
+ * 换标的不迁移历史（用户 2026-12-09 拍板），所以旧 symbol 下的分红会留在库里成为孤儿。
+ * 对账只覆盖**当前资产 symbol 集合**下的记录：孤儿的差额对不上也没人需要处理，
+ * 为它发净值请求、报不一致 WARN 纯属噪声（且在 5 分钟预算里白占名额）。
+ * 只过滤读侧，不删数据。
  */
 class DividendAuditWorker(
     context: Context,
@@ -43,15 +50,37 @@ class DividendAuditWorker(
         }
 
         return try {
-            val all = StockDatabase.getInstance(applicationContext)
-                .dividendDao()
-                .getAllSync()
+            val db = StockDatabase.getInstance(applicationContext)
+            val all = db.dividendDao().getAllSync()
             if (all.isEmpty()) {
                 AppLogger.i("库里没有分红记录，跳过分红对账", TAG)
                 return Result.success()
             }
 
-            val bySymbol = all.groupBy { it.symbol }
+            // 只对账**当前资产**的分红（2026-12-10 口径对齐）。
+            //
+            // 换标的时用户已拍板「历史不迁移」，旧 symbol 下的分红原样留在库里，成为孤儿。
+            // 孤儿不需要对账：它不进「我的」页笔数、也没有卡片会取它的价，
+            // 每天为它白打一次净值请求、换季还可能每日报一条与用户无关的「不一致」WARN。
+            // 这里只在**读侧**过滤，一行都不删、迁移策略不动（孤儿仍可被备份带出）。
+            val currentSymbols = db.assetDao()
+                .getAllAssetsSync()
+                .mapNotNull { it.symbol }
+                .toSet()
+            val orphanCount = all.count { it.symbol !in currentSymbols }
+            if (orphanCount > 0) {
+                AppLogger.i(
+                    "分红对账：忽略 $orphanCount 条孤儿分红（当前资产已无该 symbol，只跳过不删除）",
+                    TAG
+                )
+            }
+            val scoped = if (orphanCount == 0) all else all.filter { it.symbol in currentSymbols }
+            if (scoped.isEmpty()) {
+                AppLogger.i("当前资产下没有分红记录，跳过分红对账", TAG)
+                return Result.success()
+            }
+
+            val bySymbol = scoped.groupBy { it.symbol }
             val fundSymbols = bySymbol.keys.filter(::isFundLike)
             if (fundSymbols.isEmpty()) {
                 AppLogger.i("库里没有基金类分红记录，跳过分红对账", TAG)

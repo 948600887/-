@@ -36,6 +36,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -138,8 +139,18 @@ class SettingsViewModel(
         }
         viewModelScope.launch {
             try {
-                transactionRepository.getAllFlow()
-                    .map { it.size }
+                // 「我的」页的**笔数只算当前资产**（2026-12-10 口径对齐）：
+                // 用户 2026-12-09 已拍板「换标的不迁移历史」，旧 symbol 下的流水/分红
+                // 原样留在库里。从前这里直接数整张表，于是笔数里混进了用户在主页面
+                // 永远找不到来源的孤儿记录（「流水多 3 笔、持仓页一笔都没有」）。
+                // 这里只在**读侧**过滤，不删任何数据、不动迁移策略。
+                combine(
+                    assetRepository.getAllAssets(),
+                    transactionRepository.getAllFlow()
+                ) { assets, flows ->
+                    val currentSymbols = assets.mapNotNull { it.symbol }.toSet()
+                    flows.count { it.symbol in currentSymbols }
+                }
                     .distinctUntilChanged()
                     .collect { count -> _uiState.update { state -> state.copy(transactionCount = count) } }
             } catch (e: CancellationException) {
@@ -150,8 +161,14 @@ class SettingsViewModel(
         }
         viewModelScope.launch {
             try {
-                dividendRepository.getAllDividendsFlow()
-                    .map { it.size }
+                // 同交易笔数：分红笔数只统计当前资产 symbol 下的记录，孤儿不计。
+                combine(
+                    assetRepository.getAllAssets(),
+                    dividendRepository.getAllDividendsFlow()
+                ) { assets, dividends ->
+                    val currentSymbols = assets.mapNotNull { it.symbol }.toSet()
+                    dividends.count { it.symbol in currentSymbols }
+                }
                     .distinctUntilChanged()
                     .collect { count -> _uiState.update { state -> state.copy(dividendCount = count) } }
             } catch (e: CancellationException) {

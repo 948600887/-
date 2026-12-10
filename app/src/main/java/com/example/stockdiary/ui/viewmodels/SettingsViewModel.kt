@@ -58,6 +58,34 @@ import java.io.File
 data class PendingRestore(val uri: Uri, val summary: BackupSummary)
 
 /**
+ * 一组「笔数」的两种口径，**必须同时算、不能混用**：
+ *
+ * - [scoped]：「我的」页展示口径 —— 只数当前资产 symbol 下的记录（孤儿不计，
+ *   见 2026-12-09「换标的不迁移历史」的拍板）。用户看着这个数字去找记录，孤儿永远找不到。
+ * - [total]：**导出口径** —— 整张表的行数。导出是全量的（`SettingsViewModel.exportData`
+ *   用 `getAllFlow().first()` / `getAllDividendsSync()`，`DataExporter` 直接按 size 写 CSV），
+ *   所以对话框的「交易 N 笔」若用 [scoped]，就会出现「显示 N 笔、CSV 却是 N+孤儿 行」；
+ *   记录只剩孤儿时 [scoped]==0 还会让对应选项从对话框里**消失**，而数据仍在库里导得出来。
+ *
+ * 从同一次 Room 发射里算出两个值（不是两次订阅），保证两个数字永远来自同一份快照。
+ */
+internal data class SymbolScopedCounts(val scoped: Int, val total: Int)
+
+/**
+ * 按「当前资产 symbol 集合」过滤后的笔数与全表笔数。
+ *
+ * 纯函数、单独抽出来只为能在 JVM 单测里钉死「只剩孤儿时 scoped=0 但 total>0」这条边界
+ * —— 那正是导出选项会被误隐藏的成因。
+ */
+internal fun symbolScopedCounts(
+    symbols: List<String>,
+    currentSymbols: Set<String>
+): SymbolScopedCounts = SymbolScopedCounts(
+    scoped = symbols.count { it in currentSymbols },
+    total = symbols.size
+)
+
+/**
  * 备份文件读取上限（字节）。
  *
  * 恢复链路的峰值大约是文件大小的 3.3 倍（ByteArray + String + `JSONObject` 树 + 实体列表），
@@ -144,15 +172,27 @@ class SettingsViewModel(
                 // 原样留在库里。从前这里直接数整张表，于是笔数里混进了用户在主页面
                 // 永远找不到来源的孤儿记录（「流水多 3 笔、持仓页一笔都没有」）。
                 // 这里只在**读侧**过滤，不删任何数据、不动迁移策略。
+                // 同一次收集里同时算出**全表**笔数（totalTransactionCount）：导出对话框必须
+                // 用全量数字，否则「显示 N 笔、CSV 却是 N+孤儿 行」；极端情况下（记录只剩孤儿）
+                // 过滤后为 0 会让「交易对账单」选项直接消失，而数据还在库里、也导得出来。
                 combine(
                     assetRepository.getAllAssets(),
                     transactionRepository.getAllFlow()
                 ) { assets, flows ->
-                    val currentSymbols = assets.mapNotNull { it.symbol }.toSet()
-                    flows.count { it.symbol in currentSymbols }
+                    symbolScopedCounts(
+                        symbols = flows.map { it.symbol },
+                        currentSymbols = assets.mapNotNull { it.symbol }.toSet()
+                    )
                 }
                     .distinctUntilChanged()
-                    .collect { count -> _uiState.update { state -> state.copy(transactionCount = count) } }
+                    .collect { counts ->
+                        _uiState.update {
+                            it.copy(
+                                transactionCount = counts.scoped,
+                                totalTransactionCount = counts.total
+                            )
+                        }
+                    }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -162,15 +202,26 @@ class SettingsViewModel(
         viewModelScope.launch {
             try {
                 // 同交易笔数：分红笔数只统计当前资产 symbol 下的记录，孤儿不计。
+                // 同交易笔数：分红笔数只统计当前资产 symbol 下的记录，孤儿不计；
+                // totalDividendCount 是全表口径，专供导出对话框（理由见上）。
                 combine(
                     assetRepository.getAllAssets(),
                     dividendRepository.getAllDividendsFlow()
                 ) { assets, dividends ->
-                    val currentSymbols = assets.mapNotNull { it.symbol }.toSet()
-                    dividends.count { it.symbol in currentSymbols }
+                    symbolScopedCounts(
+                        symbols = dividends.map { it.symbol },
+                        currentSymbols = assets.mapNotNull { it.symbol }.toSet()
+                    )
                 }
                     .distinctUntilChanged()
-                    .collect { count -> _uiState.update { state -> state.copy(dividendCount = count) } }
+                    .collect { counts ->
+                        _uiState.update {
+                            it.copy(
+                                dividendCount = counts.scoped,
+                                totalDividendCount = counts.total
+                            )
+                        }
+                    }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

@@ -506,8 +506,10 @@ fun SettingsScreen(
         ExportDataDialog(
             assetCount = assetCount,
             snapshotCount = snapshotCount,
-            transactionCount = transactionCount,
-            dividendCount = uiState.dividendCount,
+            // 导出用**全表**口径：导出写的是整张表，不能拿「我的」页过滤后的展示数字
+            // （否则「显示 N 笔、CSV 是 N+孤儿 行」，只剩孤儿时选项还会消失）。
+            totalTransactionCount = uiState.totalTransactionCount,
+            totalDividendCount = uiState.totalDividendCount,
             isExporting = uiState.isExporting,
             isBackingUp = uiState.isBackingUp,
             onExport = { type ->

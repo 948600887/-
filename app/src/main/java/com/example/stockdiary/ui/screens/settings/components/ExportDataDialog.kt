@@ -56,8 +56,15 @@ import com.example.stockdiary.ui.viewmodels.SettingsViewModel
 fun ExportDataDialog(
     assetCount: Int,
     snapshotCount: Int,
-    transactionCount: Int,
-    dividendCount: Int,
+    /**
+     * 交易/分红的**全表**行数（含孤儿记录），不是「我的」页的展示口径。
+     *
+     * 导出写的是整张表（`DataExporter` 直接按 list.size 落 CSV），所以对话框的「(N 条)」
+     * 与「该项是否出现」必须与真实导出一致；用过滤后的展示口径会出现两个错：
+     * 「显示 N 笔、CSV 是 N+孤儿 行」，以及记录只剩孤儿时本项从列表里消失、用户没法导。
+     */
+    totalTransactionCount: Int,
+    totalDividendCount: Int,
     isExporting: Boolean,
     isBackingUp: Boolean,
     onExport: (SettingsViewModel.ExportType) -> Unit,
@@ -69,10 +76,12 @@ fun ExportDataDialog(
     val contents = buildList {
         if (assetCount > 0) add(ExportContent.ASSET)
         if (snapshotCount > 0) add(ExportContent.SNAPSHOT)
-        if (transactionCount > 0) add(ExportContent.TRANSACTION)
-        if (dividendCount > 0) add(ExportContent.DIVIDEND)
+        if (totalTransactionCount > 0) add(ExportContent.TRANSACTION)
+        if (totalDividendCount > 0) add(ExportContent.DIVIDEND)
         // 综合对账单：四类任一非空才可选（四类全空时连表头都没意义）
-        if (assetCount > 0 || snapshotCount > 0 || transactionCount > 0 || dividendCount > 0) {
+        if (assetCount > 0 || snapshotCount > 0 ||
+            totalTransactionCount > 0 || totalDividendCount > 0
+        ) {
             add(ExportContent.STATEMENT)
         }
     }
@@ -108,8 +117,8 @@ fun ExportDataDialog(
                     val count = when (content) {
                         ExportContent.ASSET -> assetCount
                         ExportContent.SNAPSHOT -> snapshotCount
-                        ExportContent.TRANSACTION -> transactionCount
-                        ExportContent.DIVIDEND -> dividendCount
+                        ExportContent.TRANSACTION -> totalTransactionCount
+                        ExportContent.DIVIDEND -> totalDividendCount
                         ExportContent.STATEMENT -> null
                     }
                     Row(

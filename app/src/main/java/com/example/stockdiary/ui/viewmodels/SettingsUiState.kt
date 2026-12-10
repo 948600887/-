@@ -30,9 +30,21 @@ data class SettingsUiState(
      */
     val assetCount: Int = 0,
     val snapshotCount: Int = 0,
+    /**
+     * 「我的」页展示用的交易笔数：**只数当前资产 symbol 下的记录**（孤儿不计）。
+     * 不要拿它给导出对话框用——导出是全量的，见 [totalTransactionCount]。
+     */
     val transactionCount: Int = 0,
-    /** 分红条数：导出对话框用它决定「分红明细」是否可点（空库不该导出一个空文件） */
+    /** 分红条数（同上，展示口径：孤儿不计） */
     val dividendCount: Int = 0,
+    /**
+     * 交易流水**全表**行数（含孤儿），专供导出对话框：导出写的是整张表，
+     * 对话框的「(N 条)」与「选项是否出现」必须与真实导出服从同一口径，
+     * 否则会出现「显示 N 笔、CSV 是 N+孤儿 行」，甚至记录只剩孤儿时选项直接消失。
+     */
+    val totalTransactionCount: Int = 0,
+    /** 分红**全表**行数（含孤儿），专供导出对话框，口径同上 */
+    val totalDividendCount: Int = 0,
     val isExporting: Boolean = false,
     val isDeleting: Boolean = false,
     val isCheckingHealth: Boolean = false,

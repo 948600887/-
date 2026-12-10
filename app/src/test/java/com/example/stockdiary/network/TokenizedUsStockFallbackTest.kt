@@ -17,6 +17,7 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -30,7 +31,9 @@ import java.util.concurrent.atomic.AtomicInteger
  * 账户/分组/落库形态都不能动。于是在门面层做「币安失败才回退美股源」：
  * - 成功路径与白名单外资产**零额外请求**（下面 2、3 两条钉死）；
  * - 回退拿到的是美元价，汇率交给后续市值计算，不在这里乘；
- * - 回退也失败时原样返回失败，同步侧只在 onSuccess 写价，旧价自然不动。
+ * - 回退也失败时原样返回失败，同步侧只在 onSuccess 写价，旧价自然不动；
+ *   **但返回的是普通失败（IOException），不是币安那个 NonTradableAssetException**——
+ *   否则同步侧按「本就无可交易行情」记成跳过，卡片不会显示「上次更新未成功」（P1-1）。
  *
  * 全部用假 OkHttp Interceptor + mock 的 [StockDataManager]，不真出网、不碰 Room/Context。
  */
@@ -251,6 +254,54 @@ class TokenizedUsStockFallbackTest {
         assertTrue("两条源都失败必须继续记失败，不能编一个价", result.isFailure)
         assertEquals("失败结果里没有任何可用价格", null, result.getOrNull())
         coVerify(exactly = 1) { stockManager.getStockData(any(), any(), any()) }
+    }
+
+    @Test
+    fun `双源都失败_返回普通失败而不是不可交易_否则会被记成跳过`() = runBlocking {
+        // P1-1 的成因：原实现双源失败时原样返回币安那个
+        // NonTradableAssetException(invalidSymbol=true)，同步侧 isNonTradable 命中后记
+        // 「不可交易跳过」——不计失败、卡片不显示「上次更新未成功」，用户完全看不到问题。
+        coEvery { stockManager.getStockData(any(), any(), any()) } returns
+            CommonResult.Error(IllegalStateException("美股源也取不到价"))
+
+        val result = UnifiedPriceService.getCryptoPrice("SPY", client = invalidSymbolClient())
+        val error = result.exceptionOrNull()
+
+        assertFalse(
+            "双源失败不能被当成「本就无可交易行情」",
+            NonTradableAssetException.isNonTradable(error)
+        )
+        assertFalse(
+            "也不能再从回退前的币安失败推断出 invalidSymbol",
+            NonTradableAssetException.isInvalidSymbol(error)
+        )
+        assertTrue("应是普通网络/取价失败，走正常失败记账", error is IOException)
+        assertTrue("文案要让排障者看出是两个源都没取到", error?.message?.contains("币安与美股源均未取到") == true)
+    }
+
+    @Test
+    fun `美股源返回零价时也按普通失败上报_不能误记成不可交易跳过`() = runBlocking {
+        coEvery { stockManager.getStockData(any(), any(), any()) } returns
+            CommonResult.Success(spyStockData(0.0))
+
+        val result = UnifiedPriceService.getCryptoPrice("SPY", client = invalidSymbolClient())
+
+        assertTrue(result.isFailure)
+        assertFalse(
+            "0 价是「这次没取到」，不是「本来就不可交易」",
+            NonTradableAssetException.isNonTradable(result.exceptionOrNull())
+        )
+    }
+
+    @Test
+    fun `单源invalid且另一源成功_仍正常返回成功（原设计目的不能被破坏）`() = runBlocking {
+        // 币安明确「无 SPYUSDT」，美股源有价：这是回退存在的全部理由，必须保持成功
+        coEvery { stockManager.getStockData(any(), any(), any()) } returns CommonResult.Success(spyStockData())
+
+        val result = UnifiedPriceService.getCryptoPrice("SPY", client = invalidSymbolClient())
+
+        assertTrue("回退成功路径不能被双源失败的新口径牵连", result.isSuccess)
+        assertEquals(718.78, result.getOrThrow().price, 1e-9)
     }
 
     @Test

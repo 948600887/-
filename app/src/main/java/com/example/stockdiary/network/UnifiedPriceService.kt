@@ -1005,6 +1005,14 @@ object UnifiedPriceService {
      * 回退成功返回 `Result.success`，**不**记任何加密源失败计数；失败统计只走原有的
      * 批量/同步链路，门面不新增第二份记账。
      *
+     * ## 双源都失败时返回的是「普通失败」，不是 [NonTradableAssetException]
+     *
+     * 币安 `-1121` + 美股源也取不到价：这是「这次没取到」，不是「本就无可交易行情」。
+     * 若把币安的 `NonTradableAssetException` 原样抛出去，同步侧会记成**跳过**
+     * （`AssetSyncManager` 的 `isNonTradable` 分支），既不计失败、卡片也不会变红，
+     * 用户看到的是「一切正常」而价格其实已经停在旧值上。所以这条分支返回普通
+     * [IOException]，让它走正常失败记账。
+     *
      * 回退拿到的仍是**美元价**（新浪/腾讯 usSPY 口径），这里不自作主张乘汇率——
      * 人民币换算由后续市值计算统一处理，避免汇率在两处各乘一次。
      */
@@ -1030,11 +1038,19 @@ object UnifiedPriceService {
         val stockResult = getStockData(usCode, forceRefresh = false)
         val stock = (stockResult.getOrNull() as? AssetPrice.Stock)?.data
         if (stock == null || stock.price <= 0.0) {
+            val stockFailure = stockResult.exceptionOrNull()?.message ?: "美股源无有效价格"
             AppLogger.w(
-                "美股源 $usCode 也失败或返回无效价格（${stockResult.exceptionOrNull()?.message}），本次取价记失败",
+                "币安代币化美股 $code 与美股源 $usCode 双双失败（美股源：$stockFailure），本次取价记失败",
                 TAG
             )
-            binanceResult
+            // 不能原样返回 binanceResult：它是 NonTradableAssetException(invalidSymbol=true)，
+            // 同步侧会按「币安本就无可交易行情」记成**跳过**（AssetSyncManager 的 isNonTradable
+            // 分支），既不计失败、也不会让卡片显示「上次更新未成功」。
+            // 双源都失败是「这次没取到」，必须走正常失败记账 → 这里换成普通 IO 失败。
+            // 单源 invalid 且另一源成功的路径不受影响（上面就 return 成功结果了）。
+            Result.failure(
+                IOException("币安与美股源均未取到 $code 的价格（币安无此交易对，回退 $usCode 也失败：$stockFailure）")
+            )
         } else {
             AppLogger.i("币安代币化美股 $code 回退美股源成功，美元价 ${stock.price}", TAG)
             Result.success(

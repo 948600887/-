@@ -734,7 +734,12 @@ object FundAPI {
             try {
                 val url = "$LIGHTWEIGHT_NAV_URL?FCODE=$fundCode" +
                     "&deviceid=Wap&plat=Wap&product=EFund&version=2.0.0"
-                AppLogger.apiUrl("GET", url, TAG)
+                // 降为 v()（release 不落盘）：这一行经 apiUrl 的 sanitizeUrl **会整段去掉
+                // query**，于是 4000+ 行日志里每一行都一模一样（连基金代码都没有），
+                // 信息量为零；异常/非 2xx/解析失败另有 WARN/INFO（FailureLogFormat 带
+                // roundId + fundCode + 源 + 原因），分红排障线索不受影响。
+                // 仍走 sanitizeForLog 脱敏（同一条正则去 query），只降级不降隐私口径。
+                AppLogger.v(AppLogger.sanitizeForLog("GET $url"), TAG)
 
                 val request = Request.Builder()
                     .url(url)
@@ -820,7 +825,8 @@ object FundAPI {
             val roundId = RoundSourceFailureScope.currentRoundId()
             try {
                 val url = "$LEGACY_BASE_URL/${fundCode}.js?v=${System.currentTimeMillis()}"
-                AppLogger.apiUrl("GET", url, TAG)
+                // 同轻量源：纯请求流水（query 已被脱敏掉，行行相同），降为 v() 不落盘。
+                AppLogger.v(AppLogger.sanitizeForLog("GET $url"), TAG)
 
                 val request = Request.Builder()
                     .url(url)

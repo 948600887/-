@@ -8,8 +8,8 @@ import java.time.LocalDate
 /**
  * A 股交易日历单测：周末、调休上班日、长假日历边界、表外年份兜底。
  *
- * 日期全部取自上交所 2024–2027 休市公告（2027 年区间为公告发布前的推定，见 TradingCalendar 的 KDoc），
- * 纯函数不碰时钟。
+ * 日期全部取自官方休市公告（2024–2026 上交所公告，2027 为国务院办公厅
+ * 国办发明电〔2026〕10 号，2026-11-05 发布），纯函数不碰时钟。
  */
 class TradingCalendarTest {
 
@@ -68,10 +68,24 @@ class TradingCalendarTest {
         // 2027-01-01 是周五：不补表就会被当成普通交易日（P0 成因）
         assertFalse(TradingCalendar.isTradingDay(day("2027-01-01")))
         assertFalse(TradingCalendar.isTradingDay(day("2027-01-02")))
-        // 2027 春节：除夕 02-05（周五）、初一 02-06（周六）→ 取假期内的两个工作日
+        // 2027 春节：除夕 02-05（周五）、初一 02-06（周六）；官方假期 02-05~02-13
         assertFalse(TradingCalendar.isTradingDay(day("2027-02-08"))) // 周一
-        assertFalse(TradingCalendar.isTradingDay(day("2027-02-12"))) // 周五（假期最后一天）
+        assertFalse(TradingCalendar.isTradingDay(day("2027-02-12"))) // 周五
+        assertFalse(TradingCalendar.isTradingDay(day("2027-02-13"))) // 周六（官方假期最后一天）
         assertTrue(TradingCalendar.isTradingDay(day("2027-02-15"))) // 节后周一恢复
+    }
+
+    @Test
+    fun `2027端午与中秋各只放1天_相邻工作日必须是交易日`() {
+        // QA 抓 gov.cn 原文纠正：国办发明电〔2026〕10 号里端午、中秋各只放 1 天。
+        // 按「往年均 3 天」的惯例写会多闭 4 个**真实交易日**，代价是
+        // stockPriceTtl 走 MAX 不刷新 + 快照闸门跳过 → 净值曲线静默缺 4 个点。
+        assertFalse(TradingCalendar.isTradingDay(day("2027-06-09"))) // 端午当天（周三）
+        assertFalse(TradingCalendar.isTradingDay(day("2027-09-15"))) // 中秋当天（周三）
+        assertTrue("06-10 是真实交易日，不能被多闭进去", TradingCalendar.isTradingDay(day("2027-06-10")))
+        assertTrue("06-11 是真实交易日，不能被多闭进去", TradingCalendar.isTradingDay(day("2027-06-11")))
+        assertTrue("09-16 是真实交易日，不能被多闭进去", TradingCalendar.isTradingDay(day("2027-09-16")))
+        assertTrue("09-17 是真实交易日，不能被多闭进去", TradingCalendar.isTradingDay(day("2027-09-17")))
     }
 
     @Test

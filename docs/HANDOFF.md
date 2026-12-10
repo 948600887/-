@@ -9,7 +9,7 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
-| _(空，无在途认领)_ | | | |
+| 小伍 | 12-10 22:10 | `TradingCalendar.kt`、`TradingCalendarTest.kt`、`SettingsViewModel.kt`、`SettingsUiState.kt`、`SettingsScreen.kt`、`ExportDataDialog.kt` | QA 回归打回两处：①2027 端午/中秋按惯例写成 3 天（官文明文只放 1 天）；②导出对话框吃了过滤后的计数，与全量导出分叉 |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 

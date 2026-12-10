@@ -16,9 +16,42 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.HttpStatusException
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
 import kotlinx.coroutines.CancellationException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * 分红页 HTML 的抓取端口（OkHttp 路径失败后的那一次「Jsoup 兜底」）。
+ *
+ * ## 为什么要抽这一层
+ *
+ * 从前这里直接静态调 `Jsoup.connect(url).get()`：生产语义正确，但**不可注入**，于是
+ * `FundDividendApiServiceTest` 只能靠「先让假 OkHttp 客户端应答」把降级分支绕过去 ——
+ * 单测的 KDoc 自认「一旦走到 Jsoup 就会打真实网络」。这等于把一条真实线路留在了
+ * 单测里：跑测试时联网、CI 上不联网就红。
+ *
+ * ## 契约
+ *
+ * - 返回 `null` 表示「页面不存在」：与 OkHttp 路径的 404 同义，按「无分红」处理；
+ * - 抛异常表示「这次没拿到」：沿用原 try/catch 分支（限流 / DNS / 通用失败各走各的窗口）；
+ * - 生产默认实现 [JsoupHtmlFetcher] 就是原来那段 Jsoup 调用，**行为等价**：同样的
+ *   UA / referrer / 超时，仍然抛 [HttpStatusException]，404 仍走原分支。
+ */
+internal fun interface HtmlFetcher {
+    suspend fun fetch(url: String): Document?
+}
+
+/** 生产实现：直接调 Jsoup（阻塞调用，由上层 `withContext(Dispatchers.IO)` 承载）。 */
+internal object JsoupHtmlFetcher : HtmlFetcher {
+
+    override suspend fun fetch(url: String): Document? =
+        Jsoup.connect(url)
+            .userAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            .referrer("https://fundf10.eastmoney.com/")
+            .timeout(Timeouts.READ_MS)
+            .get()
+}
 
 /**
  * 场外基金分红API服务
@@ -320,6 +353,16 @@ class FundDividendApiService {
         .build()
 
     /**
+     * OkHttp 路径失败后那一次 HTML 兜底的抓取端口。
+     *
+     * 生产值是 [JsoupHtmlFetcher]（就是原来那段 Jsoup 调用）；**仅单测**会替换成假实现，
+     * 用来在不联网的前提下覆盖「降级到 HTML 抓取」这条分支（含 5xx / 空页 / 404）。
+     * 与 [client] 同样是 internal var：单测直接赋值，不引入构造参数（否则公开构造器会
+     * 暴露 internal 类型）。
+     */
+    internal var htmlFetcher: HtmlFetcher = JsoupHtmlFetcher
+
+    /**
      * 获取场外基金分红历史
      * @param fundCode 纯数字基金代码，如 "110011"
      *
@@ -566,14 +609,15 @@ class FundDividendApiService {
             }
         }
 
-        // 第二次尝试：使用 Jsoup 直接连接作为备用
+        // 第二次尝试：用可注入的 [HtmlFetcher] 抓 HTML 作为备用（生产实现是 Jsoup）
         try {
-            AppLogger.d("尝试使用 Jsoup 备用获取天天基金分红: $url", TAG)
-            val doc = Jsoup.connect(url)
-                .userAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-                .referrer("https://fundf10.eastmoney.com/")
-                .timeout(Timeouts.READ_MS)
-                .get()
+            AppLogger.d("尝试使用 HTML 兜底获取天天基金分红: $url", TAG)
+            val doc = htmlFetcher.fetch(url)
+            if (doc == null) {
+                // 端口约定 null = 页面不存在，与 OkHttp 路径的 404 同义
+                AppLogger.w("天天基金 fhsp 页不存在(404, HTML 兜底)，按无分红处理: $url", TAG)
+                return Result.success(pageMissingOutcome())
+            }
             val html = doc.html()
             AppLogger.d("Jsoup HTML长度: ${html.length}, 是否包含分红表格: ${html.contains("每10份分红") || html.contains("每份分红")}", TAG)
             val parsed = parseDividendHtmlDetailed(html, fundCode)
@@ -622,9 +666,9 @@ class FundDividendApiService {
                 AppLogger.w("天天基金限流（${e.statusCode}），本周期退避，不再用 Jsoup 兜底猛打", TAG)
                 return Result.failure(Exception("天天基金限流（${e.statusCode}），本周期退避"))
             }
-            AppLogger.e("Jsoup 获取天天基金分红失败: ${e.message}", e, TAG)
+            AppLogger.e("HTML 兜底获取天天基金分红失败（${e.statusCode}）: ${e.message}", e, TAG)
         } catch (e: Exception) {
-            AppLogger.e("Jsoup 获取天天基金分红失败: ${e.message}", e, TAG)
+            AppLogger.e("HTML 兜底获取天天基金分红失败: ${e.message}", e, TAG)
         }
 
         // 落到这里 = 通用失败（5xx 落到反爬页 / 超时 / 解析全空等）：累计触发整源熔断

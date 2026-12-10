@@ -2,6 +2,8 @@ package com.example.stockdiary.data
 
 import com.example.stockdiary.network.FundDividendApiService
 import com.example.stockdiary.network.FundDividendPageVerdict
+import com.example.stockdiary.network.HtmlFetcher
+import com.example.stockdiary.network.JsoupHtmlFetcher
 import com.example.stockdiary.network.classifyFundDividendPage
 import com.example.stockdiary.network.countDividendDataRows
 import com.example.stockdiary.network.fundDividendSuspiciousMessage
@@ -22,23 +24,33 @@ import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody
+import org.jsoup.HttpStatusException
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * 场外基金分红 API 服务 [FundDividendApiService] 的回归（解析 + 单位换算 + 网络层降级）。
  *
- * `client` 提为 `internal var` 注入 MockK 客户端；[isRealDividendPage] 与
- * [FundDividendApiService.parseFundDividendAmount] 本就是 internal，可直接单测。
- * 用本地 HTML fixture 覆盖：分红表解析、每份/每10份单位换算、以及「拿到真分红页即成功、
- * 否则走反爬页降级」的判定。
+ * `client` 与 `htmlFetcher` 都提为 `internal var` 注入：MockK 客户端负责 OkHttp 路径，
+ * [HtmlFetcher] 负责「OkHttp 失败后那一次 HTML 兜底」。**两者在单测里都是假实现，
+ * 本类不会发出任何真实网络请求** —— 从前 HTML 兜底是静态 `Jsoup.connect`，注入不了，
+ * 只能靠「先让假 client 应答」把降级分支绕开，KDoc 自认「一旦走到 Jsoup 就打真实网络」。
+ * [isRealDividendPage] 与 [FundDividendApiService.parseFundDividendAmount] 本就是 internal，
+ * 可直接单测。
  */
 class FundDividendApiServiceTest {
 
     private val service = FundDividendApiService()
+
+    /** 原始 OkHttp 客户端：`@After` 复原，避免用例之间用着彼此注入的假客户端。 */
+    private val defaultClient = service.client
 
     /**
      * 测试用：取页面**第一张**表的数据行数。
@@ -141,8 +153,9 @@ class FundDividendApiServiceTest {
      * 造一个「每次 execute 都是**全新**响应对象」的假客户端。
      *
      * 必须每次新建 [Response]：`Response.use {}` 会关掉 body，复用同一个 Response 时
-     * 第二次读到的不是页面，OkHttp 路径会降级到 Jsoup —— 而 Jsoup 打的是**真实网络**
-     * （见下面「有表头但解析 0 条」用例的注释），单测就变成了联网测试。
+     * 第二次读到的不是页面，OkHttp 路径会降级到 HTML 兜底那一支 —— 而那时若没有注入
+     * 假 [HtmlFetcher]，生产默认实现（Jsoup）就会打真实网络，单测变成联网测试。
+     * 本类现在对需要降级的用例一律注入假件；这条注释保留是因为它就是当初事故的成因。
      *
      * @param html 每次 execute 返回的响应体
      * @param requestedUrls 按调用顺序收集请求 URL（用于断言 cache-bust 重试真的发生）；
@@ -278,8 +291,9 @@ class FundDividendApiServiceTest {
      * - 先把 [FundDividendApiService.lastOtcRequestAt] 预置成「刚刚」，让第一只也要等满一个
      *   匀速闸门间隔（1s）。这段时间足够三个协程全部进入闸门，不会出现「第 3 只还没到、
      *   第 1 只已递归完」的侥幸窗口；
-     * - 匀速闸门是进程级共享状态，用例前后都复位，避免污染相邻用例（也把它对总耗时的
-     *   影响算进 30s 护栏预算：6 次真实请求 × 1s ≈ 6s）。
+     * - 匀速闸门是进程级共享状态，由 `@After resetBackoff` 统一复位（从前只在个别用例里
+     *   手动复位，KDoc 却写着「用例前后都复位」—— 注释比实现强，已补上）；这里额外说明
+     *   是为了把它的影响算进 30s 护栏预算：6 次真实请求 × 1s ≈ 6s。
      */
     @Test
     fun `健康档三只并发同时命中解析可疑不死锁_释放permit后才各自重抓`() = runBlocking {
@@ -507,6 +521,102 @@ class FundDividendApiServiceTest {
         FundDividendApiService.hostUnreachableUntil = 0L
         FundDividendApiService.backoffStore = null
         FundDividendApiService.fhspResetForTesting()
+        // 匀速闸门（OTC_POLITE_INTERVAL_MS = 1s）也是进程级静态：不在这里复位，
+        // 上一条用例留下的「刚刚请求过」会让下一条用例的首发白等 1 秒，
+        // 并发用例更会把它算进 30s 护栏预算（KDoc 里「用例前后都复位」指的正是这里）。
+        FundDividendApiService.resetPoliteGateForTesting()
+        // HTML 兜底端口是逐实例注入的：用例改过就必须还原，避免后面的用例意外走假件
+        service.htmlFetcher = JsoupHtmlFetcher
+        // 同理复原 OkHttp 客户端（各用例都自己注入 client，漏还原会让下一条用例用错假件）
+        service.client = defaultClient
+    }
+
+    // ---------- HTML 兜底端口（P2：Jsoup 不可注入、零覆盖） ----------
+
+    /**
+     * 记录型假 HTML 端口：按脚本应答并留下被请求的 URL。
+     *
+     * 它是「不联网」的证据：生产代码若绕过这个端口直接调 Jsoup，`urls` 就会是空的，
+     * 下列断言立刻红（真实网络是否可达都不影响该判定）。
+     */
+    private class FakeHtmlFetcher(
+        private val answer: (String) -> Document?
+    ) : HtmlFetcher {
+        val urls = CopyOnWriteArrayList<String>()
+
+        override suspend fun fetch(url: String): Document? {
+            urls.add(url)
+            return answer(url)
+        }
+    }
+
+    /** OkHttp 路径必失败的客户端：保证走到 HTML 兜底那一支。 */
+    private fun failingClient(): OkHttpClient {
+        val client = mockk<OkHttpClient>(relaxed = true)
+        every { client.newCall(any()) } throws IOException("okhttp boom")
+        return client
+    }
+
+    @Test
+    fun `HTML兜底5xx_走注入端口不联网_按通用失败累计整源熔断`() = runBlocking {
+        FundDividendApiService.fhspResetForTesting()
+        val fetcher = FakeHtmlFetcher { url ->
+            throw HttpStatusException("Service Unavailable", 503, url)
+        }
+        service.client = failingClient()
+        service.htmlFetcher = fetcher
+
+        val result = service.getFundDividendHistory("110011")
+
+        assertTrue("5xx 是通用失败：保留旧分红记录", result.isFailure)
+        assertEquals("必须由注入端口承接降级，证明没走真实 Jsoup", 1, fetcher.urls.size)
+        assertTrue(
+            "降级抓的是同一只基金的分红页: ${fetcher.urls}",
+            fetcher.urls.single().contains("fhsp_110011.html")
+        )
+        assertEquals(
+            "通用失败（非 514/429、非 DNS）累计整源熔断计数",
+            1,
+            FundDividendApiService.fhspConsecutiveForTesting()
+        )
+        assertEquals("5xx 不是限流，不能设限流退避", 0L, FundDividendApiService.rateLimitedUntil)
+    }
+
+    @Test
+    fun `HTML兜底拿到空页_按解析可疑处理而不是当成无分红`() = runBlocking {
+        FundDividendApiService.fhspResetForTesting()
+        val fetcher = FakeHtmlFetcher { Jsoup.parse("<html><body>反爬验证页面</body></html>") }
+        service.client = failingClient()
+        service.htmlFetcher = fetcher
+
+        val result = service.getFundDividendHistoryOutcome("110011")
+
+        assertTrue("反爬页/空页不是「确认无分红」", result.isFailure)
+        assertEquals(1, fetcher.urls.size)
+        assertTrue(
+            "空页必须归解析可疑（保留旧记录），不能固化成空列表",
+            result.exceptionOrNull()?.message?.contains("无法获取") == true ||
+                result.exceptionOrNull()?.message?.contains("可疑") == true
+        )
+    }
+
+    @Test
+    fun `HTML兜底返回null_按页面不存在处理_不清空旧分红`() = runBlocking {
+        FundDividendApiService.fhspResetForTesting()
+        val fetcher = FakeHtmlFetcher { null }
+        service.client = failingClient()
+        service.htmlFetcher = fetcher
+
+        val result = service.getFundDividendHistoryOutcome("110011")
+
+        assertTrue("404 等同「页面不存在」，是确定性无数据", result.isSuccess)
+        val outcome = result.getOrThrow()
+        assertTrue("确实没有分红记录", outcome.records.isEmpty())
+        assertFalse(
+            "身份无法确认（没有页面）不能当作可信空结论去清空旧记录",
+            outcome.isTrustworthyEmpty
+        )
+        assertEquals(1, fetcher.urls.size)
     }
 
     /**

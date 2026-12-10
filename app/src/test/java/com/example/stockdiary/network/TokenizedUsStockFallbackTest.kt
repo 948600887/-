@@ -1,6 +1,7 @@
 package com.example.stockdiary.network
 
 import com.example.stockdiary.common.Result as CommonResult
+import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.data.price.StockDataManager
 import com.example.stockdiary.network.model.StockData
 import io.mockk.coEvery
@@ -302,6 +303,46 @@ class TokenizedUsStockFallbackTest {
 
         assertTrue("回退成功路径不能被双源失败的新口径牵连", result.isSuccess)
         assertEquals(718.78, result.getOrThrow().price, 1e-9)
+    }
+
+    @Test
+    fun `forceRefresh一路透传到回退`() = runBlocking {
+        // P1-2：原实现把回退写死 getStockData(usCode, forceRefresh = false)，
+        // 15:00 后 PriceCacheManager 的收盘锚（STOCK_AFTER_CLOSE_TTL_MS=MAX）把价锁到次日，
+        // 美股 21:30 开盘后手动刷新也只有它不动。
+        coEvery { stockManager.getStockData(any(), any(), any()) } returns CommonResult.Success(spyStockData())
+        val forced = slot<Boolean>()
+
+        UnifiedPriceService.getCryptoPrice("SPY", client = invalidSymbolClient(), forceRefresh = true)
+
+        coVerify(exactly = 1) { stockManager.getStockData(any(), capture(forced), any()) }
+        assertTrue("forceRefresh=true 必须传到美股回退，不能写死 false", forced.captured)
+    }
+
+    @Test
+    fun `代币化美股回退默认不强制刷新_保持既有调用方行为`() = runBlocking {
+        coEvery { stockManager.getStockData(any(), any(), any()) } returns CommonResult.Success(spyStockData())
+        val forced = slot<Boolean>()
+
+        UnifiedPriceService.getCryptoPrice("SPY", client = invalidSymbolClient())
+
+        coVerify(exactly = 1) { stockManager.getStockData(any(), capture(forced), any()) }
+        assertFalse("默认值 false，不改既有调用方行为", forced.captured)
+    }
+
+    @Test
+    fun `getPrice的CRYPTO分支也透传forceRefresh`() = runBlocking {
+        // 门面入口那一层从前是 getCryptoPrice(code)，forceRefresh 在这里就被丢了
+        coEvery { stockManager.getStockData(any(), any(), any()) } returns CommonResult.Success(spyStockData())
+
+        val result = UnifiedPriceService.getPrice(
+            code = "SPY",
+            type = AssetType.CRYPTO,
+            forceRefresh = true
+        )
+
+        assertTrue(result.isSuccess)
+        coVerify(exactly = 1) { stockManager.getStockData(any(), eq(true), any()) }
     }
 
     @Test

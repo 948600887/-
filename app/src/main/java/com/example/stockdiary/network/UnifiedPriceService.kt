@@ -211,7 +211,7 @@ object UnifiedPriceService {
             val result: Result<AssetPrice> = when (type) {
                 AssetType.STOCK -> getStockData(code, forceRefresh, networkAvailable)
                 AssetType.FUND -> getFundPrice(code, forceRefresh).map { AssetPrice.Fund(it) }
-                AssetType.CRYPTO -> getCryptoPrice(code).map { AssetPrice.Crypto(it) }
+                AssetType.CRYPTO -> getCryptoPrice(code, forceRefresh = forceRefresh).map { AssetPrice.Crypto(it) }
                 else -> Result.failure(Exception("不支持的资产类型: $type"))
             }
 
@@ -1018,7 +1018,17 @@ object UnifiedPriceService {
      */
     internal suspend fun getCryptoPrice(
         code: String,
-        client: OkHttpClient = NetworkClient.binanceClient
+        client: OkHttpClient = NetworkClient.binanceClient,
+        /**
+         * 是否绕过缓存强制重抓。**必须一路透传到回退分支**：
+         *
+         * 从前这里没有这个参数，回退写死 `getStockData(usCode, forceRefresh = false)`，
+         * 而 [com.example.stockdiary.data.price.PriceCacheManager] 在 15:00 之后按
+         * `STOCK_AFTER_CLOSE_TTL_MS`（MAX）把「今天取到的那个价」锁到次日 —— 美股 21:30
+         * 才开盘，用户晚上点刷新时回退拿到的仍是下午锁住的旧价，表现为「只有代币化美股不动」。
+         * 默认 false 保持既有调用方行为不变。
+         */
+        forceRefresh: Boolean = false
     ): Result<CryptoData> = withContext(Dispatchers.IO) {
         val binanceResult = getCryptoPriceFromBinance(code, client)
         if (binanceResult.isSuccess) return@withContext binanceResult
@@ -1035,7 +1045,9 @@ object UnifiedPriceService {
             "币安代币化美股 $code 取价失败（${binanceResult.exceptionOrNull()?.message}），回退美股源 $usCode",
             TAG
         )
-        val stockResult = getStockData(usCode, forceRefresh = false)
+        // forceRefresh 必须透传：写死 false 会在 15:00 后命中 PriceCacheManager 的收盘锚
+        // （STOCK_AFTER_CLOSE_TTL_MS = MAX），美股 21:30 开盘后手动刷新也只能拿到下午锁住的旧价。
+        val stockResult = getStockData(usCode, forceRefresh)
         val stock = (stockResult.getOrNull() as? AssetPrice.Stock)?.data
         if (stock == null || stock.price <= 0.0) {
             val stockFailure = stockResult.exceptionOrNull()?.message ?: "美股源无有效价格"

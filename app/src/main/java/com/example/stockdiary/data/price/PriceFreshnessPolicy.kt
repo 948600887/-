@@ -1,8 +1,10 @@
 package com.example.stockdiary.data.price
 
+import com.example.stockdiary.data.contract.TradingCalendar
 import com.example.stockdiary.data.sync.MarketClock
 import java.time.DayOfWeek
 import java.time.Instant
+import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.ZoneId
@@ -27,6 +29,9 @@ private val MARKET_ZONE: ZoneId = MarketClock.zone
  *
  * 各层仍自己判断「命中/过期后的动作」，这里只提供时间边界，避免同一个「5 分钟」
  * 在四个文件里各写一份、改一处漏三处。
+ *
+ * 2026-12-10：动态 TTL 的「今天是不是交易日」也收口到 [TradingCalendar]，
+ * 本文件不再自带一套「数星期几」的判据（表外年份仍保留只认周末的兜底，见 [isTradingDay]）。
  */
 object PriceFreshnessPolicy {
 
@@ -51,16 +56,33 @@ object PriceFreshnessPolicy {
     /** 基金净值缓存 TTL。 */
     const val FUND_NAV_TTL_MS = 5 * 60 * 1000L
 
-    private fun isTradingDay(dayOfWeek: DayOfWeek): Boolean =
-        dayOfWeek != DayOfWeek.SATURDAY && dayOfWeek != DayOfWeek.SUNDAY
+    /**
+     * 该自然日是否 A 股交易日（**唯一口径**来自 [TradingCalendar]，这里不再自己数星期几）。
+     *
+     * 早先这里写的是 `dayOfWeek != 周六 && != 周日`：法定节假日的白天会被当成交易时段，
+     * 于是 10-01 这样的日子每 5 分钟白请求一次（违反 AGENTS.md「同一意图只此一处判定」）。
+     *
+     * **兜底是刻意的**：真交易日被误判成非交易日 → 走 MAX TTL 永久不刷新，比多刷几次严重。
+     * 所以表外年份（[TradingCalendar.coversYear] 为 false）回落到「只认周末」的原逻辑，
+     * 不让内置表缺失变成「整个年份都不刷新」。
+     */
+    private fun isTradingDay(date: LocalDate): Boolean =
+        if (TradingCalendar.coversYear(date.year)) {
+            TradingCalendar.isTradingDay(date)
+        } else {
+            date.dayOfWeek != DayOfWeek.SATURDAY && date.dayOfWeek != DayOfWeek.SUNDAY
+        }
 
     /**
      * 股票持久价的动态 TTL。
      *
-     * 顺序即优先级：周末 → 收盘后 → 开盘后（交易时段）→ 开盘前。
+     * 顺序即优先级：非交易日（周末/法定节假日）→ 收盘后 → 开盘后（交易时段）→ 开盘前。
+     *
+     * 日期只从入参 [now] 取，**不**在内部读 `LocalDate.now()`：调用方（如
+     * [PriceCacheManager]）注入时钟，单测才能把节假日/周末/表外年份逐一钉死。
      */
     fun stockPriceTtl(now: LocalDateTime): Long {
-        if (!isTradingDay(now.dayOfWeek)) return STOCK_WEEKEND_TTL_MS
+        if (!isTradingDay(now.toLocalDate())) return STOCK_WEEKEND_TTL_MS
         val time = now.toLocalTime()
         return when {
             !time.isBefore(MARKET_CLOSE_TIME) -> STOCK_AFTER_CLOSE_TTL_MS

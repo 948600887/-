@@ -320,6 +320,9 @@ class StockDiaryApplication : Application() {
      */
     private fun warnIfTradingCalendarOutdated() {
         val today = nowShanghai().toLocalDate()
+        // 单一判据：阈值（45 天/未覆盖当年）只在 TradingCalendar.needsRenewalNotice 里定义一次，
+        // 这里不重新比较日期，避免「告警阈值」在这两处各说一套。
+        if (!TradingCalendar.needsRenewalNotice(today)) return
         val latest = TradingCalendar.latestCoveredYear
         if (!TradingCalendar.coversYear(today.year)) {
             AppLogger.w(
@@ -330,15 +333,13 @@ class StockDiaryApplication : Application() {
             )
             return
         }
-        val daysLeft = TradingCalendar.daysUntilCoverageEnd(today)
-        if (daysLeft < TradingCalendar.RENEWAL_LEAD_DAYS) {
-            AppLogger.w(
-                "交易日历内置节假日表仅剩 $daysLeft 天（覆盖到 ${TradingCalendar.coverageEndDate}，" +
-                    "最新 $latest 年）；过期后 $latest 年之后的节假日会被误当交易日，" +
-                    "请提前到 data/contract/TradingCalendar.kt 的 CLOSED_RANGES 补 ${latest + 1} 年上交所休市公告",
-                "TradingCalendar"
-            )
-        }
+        AppLogger.w(
+            "交易日历内置节假日表仅剩 ${TradingCalendar.daysUntilCoverageEnd(today)} 天" +
+                "（覆盖到 ${TradingCalendar.coverageEndDate}，最新 $latest 年）；" +
+                "过期后 $latest 年之后的节假日会被误当交易日，" +
+                "请提前到 data/contract/TradingCalendar.kt 的 CLOSED_RANGES 补 ${latest + 1} 年上交所休市公告",
+            "TradingCalendar"
+        )
     }
 
     /**

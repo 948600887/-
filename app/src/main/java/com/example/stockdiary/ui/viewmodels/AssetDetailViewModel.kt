@@ -9,6 +9,7 @@ import com.example.stockdiary.data.sync.PriceSyncCoordinator
 import com.example.stockdiary.data.sync.PriceSyncRequest
 import com.example.stockdiary.data.sync.SyncScenario
 import com.example.stockdiary.data.dividend.DividendRecord
+import com.example.stockdiary.data.repository.ambiguousProbeHintFor
 import com.example.stockdiary.data.repository.staleDividendHint
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
@@ -55,6 +56,13 @@ class AssetDetailViewModel(private val container: AppContainer, private val asse
          * 否则年化收入会长期沿用旧值而毫无提示。
          */
         val dividendStaleHint: String? = null,
+        /**
+         * 歧义符号探测已落定的结论（双命中 / 双查无），纯读持久化守卫，不联网。
+         *
+         * 这两类结论刻意不改库，从前只有 WARN 日志：用户只看到「价格一直不更新」，
+         * 却不知道是因为「代码在股票源与基金源都查不到 / 都能查到」。
+         */
+        val ambiguousSymbolHint: String? = null,
         val isLoading: Boolean = true,
         val isDividendLoading: Boolean = false,
         val errorMessage: String? = null,
@@ -72,7 +80,13 @@ class AssetDetailViewModel(private val container: AppContainer, private val asse
         viewModelScope.launch {
             try {
                 val foundAsset = repository.getAssetById(assetId)
-                _uiState.update { it.copy(asset = foundAsset, errorMessage = null) }
+                _uiState.update {
+                    it.copy(
+                        asset = foundAsset,
+                        errorMessage = null,
+                        ambiguousSymbolHint = foundAsset?.let { asset -> ambiguousSymbolHintOf(asset) }
+                    )
+                }
                 if (foundAsset != null) {
                     loadDividendData(forceRefresh = forceRefreshDividend)
                 }
@@ -85,6 +99,19 @@ class AssetDetailViewModel(private val container: AppContainer, private val asse
                 _uiState.update { it.copy(isLoading = false, isRefreshing = false) }
             }
         }
+    }
+
+    /**
+     * 读该资产的歧义符号提示。
+     *
+     * 失败一律返回 null：这是**附加信息**，读不到偏好不该把整页打成「加载失败，请稍后重试」
+     * （外层 catch 会那样做）。数据来源是已持久化的 `decided:` 键，不触发任何探测。
+     */
+    private fun ambiguousSymbolHintOf(asset: Asset): String? = try {
+        ambiguousProbeHintFor(container.applicationContext, asset.id)
+    } catch (e: Exception) {
+        AppLogger.w("读取歧义符号提示失败: ${e.message}", "AssetDetailVM")
+        null
     }
 
     private suspend fun loadDividendData(forceRefresh: Boolean = false) {

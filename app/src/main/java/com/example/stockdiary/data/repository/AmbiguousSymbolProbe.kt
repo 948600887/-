@@ -123,6 +123,10 @@ internal fun decideAmbiguousProbe(
     val evidence = "sh=${label(shProbe)},sz=${label(szProbe)},fund=${label(fundProbe)}"
     // sh 在前：同一代码在沪深两市同时有行情的概率极低，固定顺序只为让结论可复现
     val stockHitPrefix = when {
+        // sh 在前：同一代码在沪深两市同时有行情的概率极低（127110 这类债号段两市都有，
+        // 才可能双命中）。**这个顺序是刻意的**：两所都命中时静默取 sh，让同一份数据每次
+        // 判定出同一个结果（可复现、可 grep），而不是按网络返回先后随机。若确属深市标的，
+        // 用户到编辑页改成 sz 即可；这里绝不做「猜一个更可能的」。
         shProbe is SourceProbe.Hit -> "sh"
         szProbe is SourceProbe.Hit -> "sz"
         else -> null
@@ -496,6 +500,36 @@ data class AmbiguousProbeSummary(
         return "$head；改动明细 ${changes.joinToString("，")}"
     }
 }
+
+/**
+ * 已持久化的探测结论 → 资产详情页那一行中文提示（null = 不需要提示）。
+ *
+ * ## 为什么要这一行
+ *
+ * 双命中 / 双查无这两类结论**刻意不改库**（改了就可能把用户资产改成错的品种，见
+ * [decideAmbiguousProbe]），可它们从前只打在 WARN 日志里：用户看到的只是「这只标的
+ * 价格一直不更新」，没有任何地方告诉他「因为代码在两个源都能查到 / 都查不到」。
+ *
+ * ## 为什么只读、不重新探测
+ *
+ * 结论在 [AmbiguousProbeGuardStore] 里已经持久化成 `decided:<原因>`，读一次偏好即可；
+ * 详情页每进一次就打三个源的网络，等于把启动期一次性任务变成用户交互级任务。
+ *
+ * 文案刻意区分两类原因：**都查不到**要用户核对代码，**两边都有**要用户到编辑页确认品种。
+ */
+internal fun ambiguousProbeHint(reason: String?): String? = when (reason) {
+    AmbiguousSymbolProbe.REASON_NEITHER_HIT ->
+        "代码在股票源与基金源都查不到，请核对该代码是否正确"
+
+    AmbiguousSymbolProbe.REASON_BOTH_HIT ->
+        "该代码在股票源与基金源都能查到（存在歧义），已保留当前品种，请到编辑页确认"
+
+    else -> null
+}
+
+/** 生产读法：取该资产已落定的探测结论并翻译成提示；没有结论时返回 null。 */
+internal fun ambiguousProbeHintFor(context: Context, assetId: Long): String? =
+    ambiguousProbeHint(AmbiguousProbeGuardStore.create(context).settledReason(assetId))
 
 /** [AmbiguousSymbolProbe.applyRewrite] 的三种结局。 */
 private enum class RewriteOutcome { APPLIED, ALREADY_CORRECT, ABANDONED }

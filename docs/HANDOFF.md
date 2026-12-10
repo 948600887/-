@@ -22,6 +22,8 @@
   **第 5 条的边界按 AI-B 建议**：`updateAsset()`（用户主动编辑路径）**保持现状不改**——「合并同日分红」是它刻意的语义，不能和启动修复一起收口。只改 3 个启动修复。
 - **2026-12-07 23:04** 依据：**用户在本轮对话明确授权**（原话「按这个把复核出来的问题全部修掉」，含 P2-5「条件 UPDATE 命中 0 行不要计 applied」）。用户已授权，由**本机**实施 `data/repository/SymbolRepairRunner.kt`、`data/repository/AssetRepository.kt`（仅启动修复段）。**属 AI-B 修复链**，只改执行器计数与 `apply` 返回行数，不动判定/三表级联口径；改完请 AI-B 复验。
 
+- **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
+
 ## 当前状态（2026-12-10 11:50）
 
 - **出包基线 `1362775`**（2026-12-10 11:50）：`releases/GoldVault-1.0.0-release-arm64-v8a-1362775.apk`，**26,824,915 B**，SHA-256 `ded9e0ab53e5c3522a3bbd556349a47c98b3c5539bf3047e40d733e92fc40212`。含 `73d3f06` 之后全部 **21 笔**（我方审查修复 3 笔、其他 AI 分红链路 12 笔、用户拍板口径修复 1 笔、日历 UI 修复 1 笔、其余交接/协作 4 笔）。出包前门禁 **2347 例 / 0 失败 / 0 错误 / 0 跳过 / 210 XML**。校验：v3 签名 / zipalign / 仅 arm64-v8a / dex DEFLATED / resources.arsc STORED 全过。

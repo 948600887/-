@@ -63,6 +63,7 @@ fun AssetDetailScreen(
     val errorMessage = uiState.errorMessage
     val isRefreshing = uiState.isRefreshing
     val dividendStaleHint = uiState.dividendStaleHint
+    val ambiguousSymbolHint = uiState.ambiguousSymbolHint
     // 订阅汇率版本：详情页的「¥ 当前价」在汇率刷新后立即更新（读普通字段不会触发重组）
     rememberExchangeRateRevision()
 
@@ -268,6 +269,17 @@ fun AssetDetailScreen(
                             // 到期日：存款/贷款/信用卡等固定期限资产才有，有值就显示
                             a.dueDate?.let { due ->
                                 DetailRow("到期日", due)
+                            }
+                            // 歧义符号探测已落定的结论（双命中 / 双查无）：这两类刻意不改库，
+                            // 从前只有 WARN 日志。放在基本信息卡内、不新建页面 —— 用户看
+                            // 「价格一直不更新」时，就地能看到「为什么没修」。
+                            ambiguousSymbolHint?.let { hint ->
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = hint,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AppTheme.colors.error
+                                )
                             }
                         }
                     }

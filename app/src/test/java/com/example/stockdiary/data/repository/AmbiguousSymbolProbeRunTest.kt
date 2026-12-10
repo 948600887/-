@@ -3,6 +3,7 @@ package com.example.stockdiary.data.repository
 import android.content.SharedPreferences
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,6 +11,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -142,7 +144,9 @@ class AmbiguousSymbolProbeRunTest {
         roundBudgetMillis: Long = AMBIGUOUS_PROBE_ROUND_BUDGET_MS,
         // 判定阶段（checkSymbolRename 读分红日期时）插入的副作用：
         // 用来模拟「判定之后、落库之前」用户改了资产 / 新增了同 symbol 的资产
-        onDividendDates: (String) -> Unit = {}
+        onDividendDates: (String) -> Unit = {},
+        // 单候选超时：默认走生产常量，超时用例注入 50ms 把 3s 预算压成可观测
+        perCandidateTimeoutMillis: Long = AMBIGUOUS_PROBE_PER_CANDIDATE_TIMEOUT_MS
     ) = AmbiguousSymbolProbe(
         store = FakeStore(tables, onDividendDates),
         // 生产实现 + 直通事务执行器：级联逻辑跑的是真代码，只有 DAO 与事务边界是假的
@@ -152,7 +156,7 @@ class AmbiguousSymbolProbeRunTest {
         failedAssetIds = failedAssetIds,
         nowMillis = nowMillis,
         roundBudgetMillis = roundBudgetMillis,
-        perCandidateTimeoutMillis = AMBIGUOUS_PROBE_PER_CANDIDATE_TIMEOUT_MS
+        perCandidateTimeoutMillis = perCandidateTimeoutMillis
     )
 
     private fun asset(
@@ -538,6 +542,38 @@ class AmbiguousSymbolProbeRunTest {
         assertEquals("第 11 条必须进入本轮", 1, summary.candidates)
         assertTrue("必须真的发出请求", prober.calls.contains("sz350011"))
         assertFalse("前十条已结算，不该再探", prober.calls.contains("sz350001"))
+    }
+
+    @Test
+    fun 单候选超时_三源全未定且不写任何结论() = runTest {
+        // P2 欠账：3s 超时分支此前零覆盖。老用例用「假件直接返回 Unknown("timeout")」
+        // 模拟网络失败，走的其实是判定层，withTimeoutOrNull 那段从没被执行过。
+        // 这里注入 50ms 预算 + 真的会卡住的假 prober，让超时分支真的跑一次。
+        val tables = tables(asset(1L, "fund_127110", AssetType.FUND))
+        val answered = AtomicInteger(0)
+        val slowProber = PriceProber { _, _ ->
+            delay(1_000)
+            answered.incrementAndGet()
+            SourceProbe.Hit("超时后这个结果必须被丢弃，不能用来判定")
+        }
+        val guard = AmbiguousProbeGuardStore.inMemory()
+        val summary = probe(
+            tables = tables,
+            prober = slowProber,
+            guard = guard,
+            perCandidateTimeoutMillis = 50L
+        ).run()
+
+        assertEquals("三源都超时：没有任何一个源给出证据", 0, answered.get())
+        assertEquals(1, summary.candidates)
+        assertEquals("三个源全 Unknown → 只能是无结论", 1, summary.inconclusive)
+        assertEquals(0, summary.rewritten)
+        assertEquals(0, summary.bothHit + summary.neitherHit + summary.unchanged)
+        assertFalse("超时不是结论，绝不能写 decided（写了就永不再探）", guard.isSettled(1L))
+        assertNull(guard.settledReason(1L))
+        assertTrue("只记时间退避，下次启动还能重试", guard.nextAttemptAt(1L) > 0L)
+        assertEquals("超时绝不动库", "fund_127110", tables.assets.getValue(1L).symbol)
+        assertTrue("超时不该发任何写操作", tables.cascadeCalls.isEmpty())
     }
 
     @Test

@@ -195,6 +195,32 @@ class AmbiguousSymbolProbeDecisionTest {
     }
 
     @Test
+    fun 沪深两市都命中时静默按sh处理_这是刻意的顺序() {
+        // 127110 这类债号段在沪深两市都有盘，可能真正的双命中（不是「股票 vs 基金」那种歧义）。
+        // 判定固定先 sh 后 sz：同一份数据每次出同一个结论，可复现、可 grep；
+        // 顺序写死在 decideAmbiguousProbe 的 stockHitPrefix 里（KDoc 已注明刻意）。
+        val decision = decide(sh = hit, sz = hit, fund = miss, code = "127110") as AmbiguousProbeDecision.Rewrite
+        assertEquals("两市都命中时静默取 sh，不随机、不猜「更可能」的那一个", "sh127110", decision.newSymbol)
+        assertEquals(AssetType.STOCK, decision.newType)
+    }
+
+    @Test
+    fun 两市都命中时若名称含转债也不改变顺序() {
+        // 名称证据只否决「股票源唯一命中 → 改成转债」，不参与两市先后顺序
+        val decision = decide(
+            sh = hit,
+            sz = hit,
+            fund = miss,
+            code = "110059",
+            kind = AmbiguousSymbolKind.FUND_MARKER_ON_BOND_RANGE,
+            name = "浦发转债"
+        ) as AmbiguousProbeDecision.Rewrite
+        assertEquals("sh110059", decision.newSymbol)
+        assertEquals(AssetType.STOCK, decision.newType)
+    }
+
+
+    @Test
     fun 名称证据不约束市场前缀型候选() {
         // sz003537 + FUND 的矛盾与债号段无关，名称不参与判定
         val decision = decide(
@@ -206,6 +232,24 @@ class AmbiguousSymbolProbeDecisionTest {
             name = "随便什么名字"
         )
         assertTrue(decision is AmbiguousProbeDecision.Rewrite)
+    }
+
+    // ---- 详情页提示：已落定的结论必须能翻译成用户看得懂的一行 -------------------
+
+    @Test
+    fun 双查无与双命中各自翻译成不同的一句中文_其它结论不提示() {
+        assertEquals(
+            "代码在股票源与基金源都查不到，请核对该代码是否正确",
+            ambiguousProbeHint(AmbiguousSymbolProbe.REASON_NEITHER_HIT)
+        )
+        assertEquals(
+            "该代码在股票源与基金源都能查到（存在歧义），已保留当前品种，请到编辑页确认",
+            ambiguousProbeHint(AmbiguousSymbolProbe.REASON_BOTH_HIT)
+        )
+        // 已改写成功的资产不需要提示（价格已经能正常更新）；没有结论也不提示
+        assertEquals(null, ambiguousProbeHint(AmbiguousSymbolProbe.REASON_REWRITE))
+        assertEquals(null, ambiguousProbeHint(AmbiguousSymbolProbe.REASON_UNCHANGED))
+        assertEquals(null, ambiguousProbeHint(null))
     }
 
     @Test

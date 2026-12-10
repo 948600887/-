@@ -9,7 +9,7 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
-| 小伍 | 12-10 22:10 | `TradingCalendar.kt`、`TradingCalendarTest.kt`、`SettingsViewModel.kt`、`SettingsUiState.kt`、`SettingsScreen.kt`、`ExportDataDialog.kt` | QA 回归打回两处：①2027 端午/中秋按惯例写成 3 天（官文明文只放 1 天）；②导出对话框吃了过滤后的计数，与全量导出分叉 |
+| _(空，无在途认领)_ | | | |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
@@ -116,6 +116,18 @@
 - [ ] **待对方执行**：`git config core.autocrlf false`。仓库已用 `.gitattributes` 统一 LF，这一项不设会重新引入换行噪声。
 
 ## 最近交接
+
+### 2026-12-10 22:40 · 小伍（本机）— QA 打回两处已修（`4d48ef8`、`dbf3da1`）
+
+- **为什么（QA 回归 IS_PASS: NO 的两条）**：
+  1. `2027 端午/中秋`：我在 `2fc8c46` 里按「往年均 3 天」的惯例写成区间，理由写在 KDoc 里是「官方公告未发布、只能推定」——**这个前提是错的**。国务院办公厅《关于 2027 年部分节假日安排的通知》（国办发明电〔2026〕10 号，2026-11-05 发布）早已发布，官方端午、中秋**各只放 1 天**，多闭的 06-10、06-11、09-16、09-17 是真实交易日（isTradingDay=false → stockPriceTtl 走 MAX 不刷新 + 快照闸门跳过，净值曲线静默缺 4 个点）。
+  2. `导出对话框口径分叉`：`4e830fb` 把「我的」页笔数改成只数当前资产，但 `ExportDataDialog` 吃的是同一组计数，而真实导出是全量的 → 「显示 N 笔、CSV 是 N+孤儿 行」，且记录只剩孤儿时选项从对话框**消失**（数据还在库里，用户没入口导）。
+- **改了什么 / 坑**：
+  - `data/contract/TradingCalendar.kt`：端午 `06-09~06-09`、中秋 `09-15~09-15`，春节放宽到官方全区间 `02-05~02-13`（02-13 周六本已闭市）；KDoc 删掉「推定/待核对」说法，改成引用文号 + 发布日期，并显式写「端午/中秋各 1 天、以后补年份请对公告逐条抄，不要套惯例长度」。
+  - `ui/viewmodels/SettingsViewModel.kt`：新增纯函数 `symbolScopedCounts(symbols, currentSymbols) -> SymbolScopedCounts(scoped, total)`，两条计数流在**同一次 Room 发射**里同时算出展示口径与全表口径；`SettingsUiState` 增 `totalTransactionCount` / `totalDividendCount`；`ExportDataDialog` 参数改名成 `totalTransactionCount` / `totalDividendCount` 并把「这里必须是全量」写进签名 KDoc。
+  - **坑（给下一个人）**：①「我的」页 = scoped，「导出对话框」= total，两者**不可混用**，改任一处都要同时看另一处；② 补休市表年份时**不要用惯例长度推断**，2027 就是被这条坑掉的；③ 加法定假日区间后必须补「相邻工作日 == true」的断言，否则整套测试对「多闭一天」完全不设防（这正是 QA 抓出问题的原因）。
+- **验证边界**：两笔都 `compileDebugKotlin` + 定向 `--tests` 全绿（TradingCalendarTest 10 例；ui.* 339 例，其中 SymbolScopedCountsTest 新增 4 例）。变异点各 1 个：端午改回 3 天 → 红 1/10；total 改成过滤口径 → 红 2/4。未跑全量 `check_gate.sh`（QA 会再跑）、未出包、未 push。
+- **订正上文**：上面 21:40 那条里「2027 休市区间是推定值、公告发布后需核对」的说法**作废**，以本条为准（2027 用的是官方文号数据）。
 
 ### 2026-12-10 21:40 · 小伍（本机）— 审计清单 T1–T7 全部修完（9 笔，均未进包）
 

@@ -3,6 +3,7 @@ package com.example.stockdiary.data.contract
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.temporal.ChronoUnit
 
 /**
  * A 股交易日历（北京时间）：周末 + 内置法定节假日休市表。
@@ -15,13 +16,18 @@ import java.time.LocalDateTime
  *
  * ## 数据来源
  *
- * 内置表只收录 **2024–2026** 三个完整年度，日期来自上交所「部分节假日休市安排」
+ * 内置表收录 **2024–2027** 四个完整年度，日期来自上交所「部分节假日休市安排」
  * 公告（含春节、国庆等长假区间）；表外的年份只按周末判断。跨年后需要补下一年的
  * 公告——这比「猜一个未来日期」安全：宁可把未知年份按普通工作日处理，也不要在
  * 真实交易日误挡快照。
  *
  * 周末即使因调休变成上班日（如 2025-01-26 周日、2025-02-08 周六），A 股也不开市，
  * 所以 [isTradingDay] 一律先判周末。
+ *
+ * 2027 年区间按「国务院节假日安排 + 上交所历年休市长度惯例」推定（元旦 3 天、春节 8 天、
+ * 清明 3 天、劳动节 5 天、端午 3 天、中秋 3 天、国庆 7 天）。**上交所 2027 年正式公告发布后
+ * 需逐条核对并替换**：宁可条目略有出入，也不能让 2027-01-01 这类「周五元旦」被当成交易日
+ * （那时后台会把前一交易日的收盘价当天价再落一个点）。
  *
  * 纯函数、无时钟：调用方注入日期，JVM 单测可直接钉死节假日与调休边界。
  */
@@ -54,7 +60,15 @@ object TradingCalendar {
         "2026-05-01" to "2026-05-05", // 劳动节
         "2026-06-19" to "2026-06-21", // 端午节
         "2026-09-25" to "2026-09-27", // 中秋节
-        "2026-10-01" to "2026-10-07" // 国庆节
+        "2026-10-01" to "2026-10-07", // 国庆节
+        // 2027（2027-01-01 是周五：不补表会被当成交易日，见 TradingCalendarTest）
+        "2027-01-01" to "2027-01-03", // 元旦
+        "2027-02-05" to "2027-02-12", // 春节（除夕 02-05 周五，初一 02-06 周六）
+        "2027-04-03" to "2027-04-05", // 清明节（清明当日 04-05 周一）
+        "2027-05-01" to "2027-05-05", // 劳动节
+        "2027-06-09" to "2027-06-11", // 端午节（五月初五 06-09 周三）
+        "2027-09-15" to "2027-09-17", // 中秋节（八月十五 09-15 周三）
+        "2027-10-01" to "2027-10-07" // 国庆节
     )
 
     private val CLOSED_DATES: Set<LocalDate> =
@@ -64,9 +78,34 @@ object TradingCalendar {
     private val COVERED_YEARS: Set<Int> =
         CLOSED_RANGES.map { (start, _) -> LocalDate.parse(start).year }.toSet()
 
-    /** 内置表覆盖到的最晚年份；2027 起需要补公告。 */
+    /** 内置表覆盖到的最晚年份；2028 起需要补公告。 */
     val latestCoveredYear: Int
         get() = COVERED_YEARS.maxOrNull() ?: 0
+
+    /** 内置表覆盖的最后一天（最新覆盖年份的 12-31）：这一天之后就不再有该年的休市数据。 */
+    val coverageEndDate: LocalDate
+        get() = LocalDate.of(latestCoveredYear, 12, 31)
+
+    /**
+     * 距表尾还剩几天（[today] 已过表尾时为负）。
+     *
+     * 单独抽出来是因为「还差几天」是纯日期算术：放在 Application 里就没法在 JVM 单测里钉死
+     * 「12-31 装旧包、次年 1-2 才更新」这条边界。
+     */
+    fun daysUntilCoverageEnd(today: LocalDate): Long =
+        ChronoUnit.DAYS.between(today, coverageEndDate)
+
+    /**
+     * 距表尾不足 [RENEWAL_LEAD_DAYS] 天就该提示补表（当年未被覆盖更不用说）。
+     *
+     * 提前量是刻意的：等到 1 月 1 日才告警，用户必须先过完一个「节假日被当交易日」的元旦
+     * 才会看到提示；提前 45 天，元旦前任意一次冷启动都会在诊断日志里留痕。
+     */
+    fun needsRenewalNotice(today: LocalDate): Boolean =
+        !coversYear(today.year) || daysUntilCoverageEnd(today) < RENEWAL_LEAD_DAYS
+
+    /** 提提示提前量（天）：距表尾不足这个数就提示补下一年休市公告。 */
+    const val RENEWAL_LEAD_DAYS: Long = 45L
 
     /** 当前年份是否已被内置节假日表覆盖；false 时调用方应打 WARN。 */
     fun coversYear(year: Int): Boolean = year in COVERED_YEARS

@@ -8,7 +8,8 @@ import java.time.LocalDate
 /**
  * A 股交易日历单测：周末、调休上班日、长假日历边界、表外年份兜底。
  *
- * 日期全部取自上交所 2024–2026 休市公告，纯函数不碰时钟。
+ * 日期全部取自上交所 2024–2027 休市公告（2027 年区间为公告发布前的推定，见 TradingCalendar 的 KDoc），
+ * 纯函数不碰时钟。
  */
 class TradingCalendarTest {
 
@@ -53,12 +54,37 @@ class TradingCalendarTest {
     }
 
     @Test
-    fun `内置表覆盖年份可查询_2027起应触发启动WARN`() {
+    fun `内置表覆盖年份可查询_2028起应触发启动WARN`() {
         assertTrue(TradingCalendar.coversYear(2024))
         assertTrue(TradingCalendar.coversYear(2025))
         assertTrue(TradingCalendar.coversYear(2026))
-        assertFalse(TradingCalendar.coversYear(2027))
-        assertTrue(TradingCalendar.latestCoveredYear == 2026)
+        assertTrue(TradingCalendar.coversYear(2027))
+        assertFalse(TradingCalendar.coversYear(2028))
+        assertTrue(TradingCalendar.latestCoveredYear == 2027)
+    }
+
+    @Test
+    fun `2027元旦是周五但休市_春节区间内的工作日也休市`() {
+        // 2027-01-01 是周五：不补表就会被当成普通交易日（P0 成因）
+        assertFalse(TradingCalendar.isTradingDay(day("2027-01-01")))
+        assertFalse(TradingCalendar.isTradingDay(day("2027-01-02")))
+        // 2027 春节：除夕 02-05（周五）、初一 02-06（周六）→ 取假期内的两个工作日
+        assertFalse(TradingCalendar.isTradingDay(day("2027-02-08"))) // 周一
+        assertFalse(TradingCalendar.isTradingDay(day("2027-02-12"))) // 周五（假期最后一天）
+        assertTrue(TradingCalendar.isTradingDay(day("2027-02-15"))) // 节后周一恢复
+    }
+
+    @Test
+    fun `距表尾不足45天才提示补表_过了表尾也算`() {
+        // 2027-11-01 距 2027-12-31 还有 60 天：不提示
+        assertFalse(TradingCalendar.needsRenewalNotice(day("2027-11-01")))
+        // 2027-11-17 距表尾 44 天：进入提示窗口
+        assertTrue(TradingCalendar.needsRenewalNotice(day("2027-11-17")))
+        assertTrue(TradingCalendar.needsRenewalNotice(day("2027-12-31")))
+        // 表外年份（2028）无论哪天都必须提示
+        assertTrue(TradingCalendar.needsRenewalNotice(day("2028-03-01")))
+        // 表内早年份不提示：今天 2026-12-10 距 2027-12-31 还有 386 天
+        assertFalse(TradingCalendar.needsRenewalNotice(day("2026-12-10")))
     }
 
     @Test

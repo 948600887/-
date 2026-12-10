@@ -9,7 +9,7 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
-| _(空，无在途认领)_ | | | |
+| 小伍 | 12-10 20:12 | `TradingCalendar.kt`、`StockDiaryApplication.kt`、`PriceFreshnessPolicy.kt`、`UnifiedPriceService.kt`、`AmbiguousSymbolProbe.kt`、`FundDividendApiService.kt`、`SettingsViewModel.kt`、`DividendAuditWorker.kt`、`FundAPI.kt` 及其测试 | 用户 12-10 明确要求「全部修复」遗留问题，按审计清单 T1–T7 顺序做（逐任务一笔提交） |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 

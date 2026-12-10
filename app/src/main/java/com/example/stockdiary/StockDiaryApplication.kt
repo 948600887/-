@@ -310,15 +310,32 @@ class StockDiaryApplication : Application() {
     }
 
     /**
-     * 内置节假日表只写到 2026 年；2027 起如果没人补表，会静默退化成「只判断周末」，
+     * 内置节假日表覆盖到 2027 年底；表外的年份会静默退化成「只判断周末」，
      * 节假日会被当成交易日。启动时打一条明确 WARN，避免无声失效。
+     *
+     * 2026-12-10 起告警提前：原来只在「当年未被覆盖」时报，等于 12-31 装旧包、1-2 才更新时
+     * 用户要先过一个错的元旦才知道。现在**每次冷启动**都检查，距表尾不足
+     * [TradingCalendar.RENEWAL_LEAD_DAYS] 天就报——元旦前任意一次打开都会在诊断日志里留痕。
+     * 判据是纯函数 [TradingCalendar.needsRenewalNotice]，这里只负责写日志（含怎么补）。
      */
     private fun warnIfTradingCalendarOutdated() {
-        val year = nowShanghai().year
-        if (!TradingCalendar.coversYear(year)) {
+        val today = nowShanghai().toLocalDate()
+        val latest = TradingCalendar.latestCoveredYear
+        if (!TradingCalendar.coversYear(today.year)) {
             AppLogger.w(
-                "交易日历内置节假日表未覆盖 $year 年（最新 ${TradingCalendar.latestCoveredYear}），" +
-                    "当前只会按周末判断，节假日可能被误当交易日；请补充当年休市公告",
+                "交易日历内置节假日表未覆盖 ${today.year} 年（最新 $latest），" +
+                    "当前只会按周末判断，节假日可能被误当交易日；" +
+                    "请到 data/contract/TradingCalendar.kt 的 CLOSED_RANGES 补 ${today.year} 年上交所休市公告",
+                "TradingCalendar"
+            )
+            return
+        }
+        val daysLeft = TradingCalendar.daysUntilCoverageEnd(today)
+        if (daysLeft < TradingCalendar.RENEWAL_LEAD_DAYS) {
+            AppLogger.w(
+                "交易日历内置节假日表仅剩 $daysLeft 天（覆盖到 ${TradingCalendar.coverageEndDate}，" +
+                    "最新 $latest 年）；过期后 $latest 年之后的节假日会被误当交易日，" +
+                    "请提前到 data/contract/TradingCalendar.kt 的 CLOSED_RANGES 补 ${latest + 1} 年上交所休市公告",
                 "TradingCalendar"
             )
         }

@@ -9,7 +9,7 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
-| 小伍 | 12-10 20:12 | `TradingCalendar.kt`、`StockDiaryApplication.kt`、`PriceFreshnessPolicy.kt`、`UnifiedPriceService.kt`、`AmbiguousSymbolProbe.kt`、`FundDividendApiService.kt`、`SettingsViewModel.kt`、`DividendAuditWorker.kt`、`FundAPI.kt` 及其测试 | 用户 12-10 明确要求「全部修复」遗留问题，按审计清单 T1–T7 顺序做（逐任务一笔提交） |
+| _(空，无在途认领)_ | | | |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
@@ -116,6 +116,19 @@
 - [ ] **待对方执行**：`git config core.autocrlf false`。仓库已用 `.gitattributes` 统一 LF，这一项不设会重新引入换行噪声。
 
 ## 最近交接
+
+### 2026-12-10 21:40 · 小伍（本机）— 审计清单 T1–T7 全部修完（9 笔，均未进包）
+
+- **为什么**：用户原话「全部修复」金库遗留问题（QA 12-10 审计逐条核实过 HEAD=be4f2cd）。按「一个任务一笔」提交，主题分别是：2027 休市表缺失（P0）、价格 TTL 的第二套交易日口径（P2）、代币化美股双源失败被吞成跳过（P1-1）、forceRefresh 在 CRYPTO 分支丢失（P1-2）、歧义符号结论只有 WARN 没有 UI（P1-3）、Jsoup 不可注入 + 测试漏复位静态节流（P2×2）、孤儿分红/流水读侧口径（用户可见数字变化）、FundAPI 请求流水降噪。
+- **改了哪些文件 / 坑**：
+  - `data/contract/TradingCalendar.kt`（+2027 七段休市、`coverageEndDate` / `daysUntilCoverageEnd` / `needsRenewalNotice` / `RENEWAL_LEAD_DAYS=45`）、`StockDiaryApplication.kt`（告警提前 + 只用 needsRenewalNotice 一个判据）、`data/price/PriceFreshnessPolicy.kt`（TTL 的交易日判据收口到 TradingCalendar，表外年份回落「只认周末」）。
+  - `network/UnifiedPriceService.kt`（双源失败改抛普通 `IOException` 而不是 `NonTradableAssetException`；`getCryptoPrice` 新增 `forceRefresh` 并透传到美股回退）。
+  - `data/repository/AmbiguousSymbolProbe.kt`（只加只读的 `ambiguousProbeHint` / `ambiguousProbeHintFor`，把 `decided:both_hit|neither_hit` 翻成详情页一行中文；判定规则未动）、`ui/viewmodels/AssetDetailViewModel.kt`、`ui/screens/AssetDetailScreen.kt`（基本信息卡内一行，未新建页面）。
+  - `network/FundDividendApiService.kt`（`HtmlFetcher` 端口 + `JsoupHtmlFetcher` 默认实现，行为逐字等价；`htmlFetcher` 为 internal var）、`FundDividendApiServiceTest.kt`（@After 补 `resetPoliteGateForTesting()` 并复原注入件）。
+  - `ui/viewmodels/SettingsViewModel.kt`、`data/sync/DividendAuditWorker.kt`（孤儿记录读侧过滤）、`network/FundAPI.kt`（两处 `apiUrl` → `v()`，仍走 sanitizeForLog）。
+  - **坑**：① 2027 休市区间是按国务院安排 + 上交所历年长度**推定**的，官方公告发布后必须逐条核对（KDoc 已注明）；② `getCryptoPrice` 双源失败现在返回 `IOException`，若有人仍按 `NonTradableAssetException` 判「跳过」会失去跳过语义——单源 invalid + 另一源成功仍成功，这条原设计未破；③ 下层 `StockDataSource.getStockData(symbol)` 接口不带 forceRefresh，SinaStockAPI 单只路径仍吃它自己 5 分钟内存缓存（已知局限，未扩接口）；④ 详情页提示只覆盖双命中/双查无，rewrite/unchanged 不提示；⑤ 孤儿口径是**用户可见数字变小**（「我的」页分红/交易笔数），回滚点就是 `4e830fb` 本笔。
+- **仍待决定的**：`repairLdDirtySymbols` / `applyLdSymbolRename` / `renameSymbolMerging` 口径（AI-B 链路，需单独授权）、`BackupCodec` 备份摘要启发式、`clearFetchState()` 的 commit 位置、`STOCK_AFTER_CLOSE_TTL_MS` 是否对美股分期、`TradingCalendar` 表外按工作日 fallback —— 均按审计结论不碰。
+- **验证边界**：每笔都 `:app:compileDebugKotlin` + 定向 `--tests` 全绿（detail：T1 contract 9 例、T2 data/price、T3/T4 network 401 例、T5 AmbiguousSymbol* 70 例、T6 FundDividend 24 例 + data/dividend、T7A sync.*+ui.*、T7B FundAPI*+utils.*）。新增测试均做了变异点验证（见各提交正文）。**未跑全量 `check_gate.sh`**（按 11-29 约定全量门禁只在出包前做一次，QA 会单独回归）、未出包、未 push（默认只 commit）。
 
 ### 2026-12-09 21:47 · 小伍（本机）— 日历当日分红明细长名称挤压金额
 

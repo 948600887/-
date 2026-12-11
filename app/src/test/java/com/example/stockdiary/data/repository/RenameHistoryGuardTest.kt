@@ -2,7 +2,7 @@ package com.example.stockdiary.data.repository
 
 import android.content.Context
 import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
-import com.example.stockdiary.data.sync.MarketClock
+import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
 import com.example.stockdiary.data.sync.SyncResult
 import com.example.stockdiary.database.Asset

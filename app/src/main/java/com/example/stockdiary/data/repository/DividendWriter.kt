@@ -4,7 +4,7 @@ import android.content.Context
 import androidx.room.withTransaction
 import com.example.stockdiary.common.DateFormats
 import com.example.stockdiary.data.dividend.DividendRecord
-import com.example.stockdiary.data.sync.MarketClock
+import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.database.Dividend
 import com.example.stockdiary.database.DividendDao
 import com.example.stockdiary.database.StockDatabase

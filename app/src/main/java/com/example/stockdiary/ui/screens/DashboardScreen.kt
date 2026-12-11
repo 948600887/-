@@ -22,7 +22,7 @@ import com.example.stockdiary.ui.components.*
 import com.example.stockdiary.ui.dialogs.AddAssetDialog
 import com.example.stockdiary.ui.theme.*
 import com.example.stockdiary.ui.viewmodels.DashboardViewModel
-import com.example.stockdiary.data.sync.MarketClock
+import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.PortfolioTotals
 import com.example.stockdiary.utils.sumTotalValueCny

@@ -1,12 +1,13 @@
 package com.example.stockdiary.data.sync
 
+import com.example.stockdiary.common.MarketClock
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneId
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.time.LocalDate
-import java.time.LocalDateTime
-import java.time.ZoneId
 
 /**
  * MarketClock 是写入型/键型日期的唯一时区来源。

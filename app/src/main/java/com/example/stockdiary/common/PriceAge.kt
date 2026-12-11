@@ -1,4 +1,4 @@
-package com.example.stockdiary.utils
+package com.example.stockdiary.common
 
 /**
  * 价格「数据年龄」的唯一判定口径（纯函数，无 Android / Compose 依赖，JVM 单测可直调）。

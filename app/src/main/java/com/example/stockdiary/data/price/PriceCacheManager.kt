@@ -1,7 +1,7 @@
 package com.example.stockdiary.data.price
 
 import android.content.Context
-import com.example.stockdiary.data.sync.MarketClock
+import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.network.SinaStockData
 import com.example.stockdiary.utils.AppLogger
 import kotlin.jvm.Volatile

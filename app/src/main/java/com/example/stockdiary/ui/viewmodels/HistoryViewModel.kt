@@ -14,7 +14,7 @@ import com.example.stockdiary.data.calculator.SnapshotStats
 import com.example.stockdiary.data.prefs.DashboardPreferencesManager
 import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
 import com.example.stockdiary.data.repository.AssetRepository
-import com.example.stockdiary.data.sync.MarketClock
+import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetSnapshot
 import com.example.stockdiary.di.AppContainer

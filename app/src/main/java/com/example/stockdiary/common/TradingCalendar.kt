@@ -1,4 +1,4 @@
-package com.example.stockdiary.data.contract
+package com.example.stockdiary.common
 
 import java.time.DayOfWeek
 import java.time.LocalDate

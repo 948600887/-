@@ -1,6 +1,6 @@
 package com.example.stockdiary.data.price
 
-import com.example.stockdiary.utils.priceAgeLabel
+import com.example.stockdiary.common.priceAgeLabel
 import java.util.concurrent.ConcurrentHashMap
 
 /**

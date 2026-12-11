@@ -8,6 +8,7 @@ import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkRequest
+import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.utils.AppLogger
 import java.time.Duration
 import java.time.LocalTime

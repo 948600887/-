@@ -1,6 +1,6 @@
 package com.example.stockdiary.data.sync
 
-import com.example.stockdiary.data.contract.TradingCalendar
+import com.example.stockdiary.common.TradingCalendar
 import com.example.stockdiary.database.Asset
 import java.time.Instant
 import java.time.LocalDateTime

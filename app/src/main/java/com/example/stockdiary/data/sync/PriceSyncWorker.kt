@@ -1,5 +1,6 @@
 package com.example.stockdiary.data.sync
 
+import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.data.contract.SyncErrorType
 import com.example.stockdiary.data.contract.SyncStrategy
 

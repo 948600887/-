@@ -1,7 +1,7 @@
 package com.example.stockdiary.network
 
 import com.example.stockdiary.common.DateFormats
-import com.example.stockdiary.data.sync.MarketClock
+import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.utils.AppLogger
 import java.time.Instant
 import java.time.ZonedDateTime

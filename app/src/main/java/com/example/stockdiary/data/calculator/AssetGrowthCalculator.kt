@@ -1,7 +1,7 @@
 package com.example.stockdiary.data.calculator
 
 import com.example.stockdiary.common.DateFormats
-import com.example.stockdiary.data.sync.MarketClock
+import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.database.AssetSnapshot
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter

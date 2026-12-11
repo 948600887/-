@@ -37,8 +37,8 @@ import com.example.stockdiary.utils.formatMoney
 import com.example.stockdiary.utils.CRYPTO_DECIMALS
 import com.example.stockdiary.utils.formatCryptoQuantity
 import com.example.stockdiary.utils.formatTrim
-import com.example.stockdiary.utils.isPriceStale
-import com.example.stockdiary.utils.priceAgeStamp
+import com.example.stockdiary.common.isPriceStale
+import com.example.stockdiary.common.priceAgeStamp
 import com.example.stockdiary.utils.pricePrecisionFor
 import com.example.stockdiary.utils.shareUnitWord
 import com.example.stockdiary.utils.totalValueCny

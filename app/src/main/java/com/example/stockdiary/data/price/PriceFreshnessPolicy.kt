@@ -1,7 +1,7 @@
 package com.example.stockdiary.data.price
 
-import com.example.stockdiary.data.contract.TradingCalendar
-import com.example.stockdiary.data.sync.MarketClock
+import com.example.stockdiary.common.TradingCalendar
+import com.example.stockdiary.common.MarketClock
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate

@@ -1,4 +1,4 @@
-package com.example.stockdiary.data.sync
+package com.example.stockdiary.common
 
 import java.time.Instant
 import java.time.LocalDate

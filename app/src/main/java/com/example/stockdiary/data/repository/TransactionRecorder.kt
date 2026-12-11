@@ -3,7 +3,7 @@ package com.example.stockdiary.data.repository
 import android.content.Context
 import com.example.stockdiary.database.StockDatabase
 import com.example.stockdiary.database.Transaction
-import com.example.stockdiary.data.sync.MarketClock
+import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.utils.AppLogger
 import java.util.Collections
 

@@ -1,6 +1,6 @@
 package com.example.stockdiary.data.calculator
 
-import com.example.stockdiary.data.sync.MarketClock
+import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.database.AssetSnapshot
 import com.example.stockdiary.utils.toLocalDate
 import java.time.Instant

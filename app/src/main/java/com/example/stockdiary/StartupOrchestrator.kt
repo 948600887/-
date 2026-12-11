@@ -1,7 +1,7 @@
 package com.example.stockdiary
 
 import android.content.Context
-import com.example.stockdiary.data.contract.TradingCalendar
+import com.example.stockdiary.common.TradingCalendar
 import com.example.stockdiary.data.export.DataExporter
 import com.example.stockdiary.data.sync.ColdStartCatchUpChain
 import com.example.stockdiary.data.sync.ColdStartCatchUpGate

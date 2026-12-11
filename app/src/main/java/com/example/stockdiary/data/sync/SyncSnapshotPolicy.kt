@@ -1,7 +1,7 @@
 package com.example.stockdiary.data.sync
 
 import com.example.stockdiary.common.DateFormats
-import com.example.stockdiary.data.contract.TradingCalendar
+import com.example.stockdiary.common.TradingCalendar
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.CancellationException

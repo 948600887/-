@@ -14,7 +14,7 @@ import com.example.stockdiary.data.dividend.cashDateOrNull
 import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.data.repository.batchFailedSymbols
 import com.example.stockdiary.data.repository.dividendCoverageHint
-import com.example.stockdiary.data.sync.MarketClock
+import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.data.sync.SyncBudget
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType

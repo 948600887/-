@@ -1,6 +1,6 @@
 package com.example.stockdiary.data.dividend
 
-import com.example.stockdiary.data.sync.MarketClock
+import com.example.stockdiary.common.MarketClock
 import java.time.Instant
 
 /**

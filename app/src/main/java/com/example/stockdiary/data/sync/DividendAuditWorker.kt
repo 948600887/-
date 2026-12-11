@@ -3,6 +3,7 @@ package com.example.stockdiary.data.sync
 import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.dividend.reconcileDividendRecords
 import com.example.stockdiary.database.Dividend

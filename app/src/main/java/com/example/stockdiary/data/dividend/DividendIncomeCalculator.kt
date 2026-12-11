@@ -1,7 +1,7 @@
 package com.example.stockdiary.data.dividend
 
 import com.example.stockdiary.database.Asset
-import com.example.stockdiary.data.sync.MarketClock
+import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.utils.ExchangeRateManager
 import com.example.stockdiary.utils.totalValueCny
 import com.example.stockdiary.utils.sumTotalValueCny

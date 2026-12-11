@@ -68,7 +68,7 @@ import com.example.stockdiary.ui.screens.calendar.components.TabButton
 import com.example.stockdiary.ui.theme.AppTheme
 import com.example.stockdiary.ui.viewmodels.CalendarViewModel
 import com.example.stockdiary.ui.viewmodels.aggregateAssetsBySymbol
-import com.example.stockdiary.data.sync.MarketClock
+import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.utils.format
 import com.example.stockdiary.ui.theme.profitColor
 import java.time.LocalDate

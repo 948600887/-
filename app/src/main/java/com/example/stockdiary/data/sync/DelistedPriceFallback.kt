@@ -1,5 +1,6 @@
 package com.example.stockdiary.data.sync
 
+import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.data.contract.PendingPriceWrite
 import com.example.stockdiary.data.price.LineageOrigin
 import com.example.stockdiary.data.price.PriceLineage

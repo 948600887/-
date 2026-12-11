@@ -24,7 +24,14 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-10 11:50）
+## 当前状态（2026-12-11 13:45）
+
+- **出包基线 `8b98414`**（2026-12-11 13:45）：`releases/GoldVault-1.0.0-release-arm64-v8a-8b98414.apk`，**26,902,938 B**，SHA-256 `0b1f3febdccfeae83768c5dcb8209fe03afb045516f744c395db6dfacc711e31`。含 `be4f2cd` 之后 **15 笔**（本轮遗留修复 11 笔 + 文档 4 笔）。出包前门禁 **2371 例 / 0 失败 / 0 错误 / 0 跳过 / 212 XML**（在 `91f17a0` 实跑；之后仅新增 `docs/reviews/` 一个 `.md`，代码零差异，故复用）。校验：v3 签名 / zipalign `-c -P 4` / 仅 arm64-v8a / dex DEFLATED / resources.arsc STORED 全过。
+- **进包验证用字符串**：`2027-09-15`、`2027-06-09`、`2027-02-13` 在 `classes*.dex` 中均命中（已实测），可用来判定是否新包；旧 `1362775` 里搜不到。
+- `releases/` 只留此包，旧 `1362775` 与 `*.idsig` 已删（已授权）。远端 main 仍在未推送队列（ahead 15，按约定只 commit 不 push）。
+- **本轮修的东西见下方「最近交接」2026-12-10 与 12-11 两条**；结构性问题与 17 条待授权条目见 `docs/reviews/2026-12-10-App构造全面体检.md`。
+
+## 历史状态（2026-12-10 11:50）
 
 - **出包基线 `1362775`**（2026-12-10 11:50）：`releases/GoldVault-1.0.0-release-arm64-v8a-1362775.apk`，**26,824,915 B**，SHA-256 `ded9e0ab53e5c3522a3bbd556349a47c98b3c5539bf3047e40d733e92fc40212`。含 `73d3f06` 之后全部 **21 笔**（我方审查修复 3 笔、其他 AI 分红链路 12 笔、用户拍板口径修复 1 笔、日历 UI 修复 1 笔、其余交接/协作 4 笔）。出包前门禁 **2347 例 / 0 失败 / 0 错误 / 0 跳过 / 210 XML**。校验：v3 签名 / zipalign / 仅 arm64-v8a / dex DEFLATED / resources.arsc STORED 全过。
 - **进包验证用生产日志文案**：新包含「改名未迁移历史记录」「分红对账不一致」「COLD_START_STALE_REFRESH」「nextAttemptAt」；`shouldMigrateHistory` 被 R8 混淆掉搜不到，别用它判定。UI 布局修复无新增字符串，dex/resources 都搜不到属正常。
@@ -116,6 +123,27 @@
 - [ ] **待对方执行**：`git config core.autocrlf false`。仓库已用 `.gitattributes` 统一 LF，这一项不设会重新引入换行噪声。
 
 ## 最近交接
+
+### 2026-12-11 13:45 · 小伍（本机）— 遗留全修 + 出包 `8b98414`
+
+- **为什么**：用户「全部修复」+「出包」。先做了只读审计（12-10，见 `docs/reviews/2026-12-10-App构造全面体检.md`），确认 HANDOFF 列的 12 条遗留里**6 条在这一周已被修掉**，不能照抄文档；再按可修清单实施。
+- **本轮 11 笔代码 + 4 笔文档**：
+  - `2fc8c46` 补 2027 休市表 + 补表告警提前到 45 天（`needsRenewalNotice`，`5a69e76` 收敛判据）
+  - `d81fef5` `PriceFreshnessPolicy` 交易日判定收口到 `TradingCalendar`（表外年份回落只认周末）
+  - `a100c87` 代币化美股双源失败不再吞成「不可交易跳过」（改抛 `IOException`，走正常失败记账）
+  - `a2f2dda` `getCryptoPrice` 增 `forceRefresh` 并透传到美股回退
+  - `02aa812` 歧义符号 `both_hit`/`neither_hit` 原因落到详情页一行（只读 SharedPreferences，无新网络调用）
+  - `185e7ed` `Jsoup.connect` 抽成可注入 `HtmlFetcher` + 测试复位静态节流窗口
+  - `4e830fb` 孤儿分红/流水**读侧**口径对齐当前资产
+  - `dbf3da1` 导出对话框改用全表笔数（修正 `4e830fb` 带出的口径分叉）
+  - `3e5f1d6` `FundAPI` 逐请求 URL 日志降为 VERBOSE（先 grep 确认无人依赖）
+  - `4d48ef8` 2027 端午/中秋按官文改回各 1 天（QA 打回返工）
+- **坑（给下一个人）**：
+  1. **补休市表年份不要套惯例长度**。2027 端午/中秋该年落在周三、官方各只放 1 天，按「均 3 天」写会多闭 4 个真实交易日（06-10/11、09-16/17），而这些日期错了**整套单测仍全绿**——因为 `TradingCalendarTest` 当时只测元旦和春节。加区间必须同时断言「相邻工作日 == true」。
+  2. **「我的」页计数 = scoped，「导出对话框」= total，两者不可混用**。改任一处都要看另一处，否则出现「显示 N 笔 / CSV N+孤儿行」。
+  3. `unitTests.isReturnDefaultValues = true`（`app/build.gradle.kts:91`）+ 201 处 `relaxed = true`：**全绿只能证明「已知会红的那批没红」**，不能证明「对」。落在无纯函数边界处（启动顺序、快照落点）的改动，门禁其实什么都没证明。
+  4. `DashboardViewModelTest :: refresh 同步抛异常时只写 errorMessage` 首次整包跑偶发 `UncaughtExceptionsBeforeTest`，单类重跑即绿（12-05 记过的协程污染）；本次全量门禁中该 12 例全 PASS，未复现。
+- **验证边界**：全量门禁 `GATE PASSED` 2371 例 / 0 失败 / 0 跳过 / 212 XML（`91f17a0`）。变异点共 10 个，QA 独立复现 4 个确认「先红后绿」为真。`AssetRepository.kt`、`BackupCodec.kt` 基线→HEAD **diff 为空**（AI-B 链路与备份取舍未被越界）。**真机未验**（本轮无新增真机项）。
 
 ### 2026-12-10 22:40 · 小伍（本机）— QA 打回两处已修（`4d48ef8`、`dbf3da1`）
 

@@ -102,6 +102,18 @@ python tools/check_collab.py --all       # 手动全量检查
   改文件前先 `git status` + `git diff` 看有无对方未提交的改动；`git add` 只列自己的文件，别 `git add .`。
 - **偏好写入走 Manager**：`DashboardPreferences` 一律用 `DashboardPreferencesManager.updatePreferences { it.copy(...) }`，
   **禁止整块 `savePreferences(_preferences.value)` 回写**（会冲掉对方刚改的字段）。详见 `AI_GUIDE.md`。
+- **测试接缝先问「能不能注入」，再问「要不要开侧门」**：新增测试专用机制**优先做成可替换的依赖**（端口接口 + 生产默认实现），
+  `*ForTesting` 只留给「无法注入的静态状态」。
+  - 正例：`network/FundDividendApiService.kt:41-54` 的 `HtmlFetcher`（fun interface）与 `JsoupHtmlFetcher`（**只有生产默认实现才调 Jsoup**），
+    测试替换 `htmlFetcher`（`:363`）即可离线覆盖降级分支，类形状不为测试而改。
+  - 反例：在 `object` / 单例里平白加一个 `var xxxForTesting` 让测试直接赋值——钩子进了生产产物、不进任何契约，随类演进越拖越重。
+  - 存量（体检第 10 条记的 53 处）**不批量改**，但新写的一律按上面来，改到哪个类就顺手收哪个类。
+- **`*ForTesting` 必须成对出现**：开了 `*ForTesting`，同一提交里补 `resetForTesting()`，并在测试类
+  `@After`（进程级静态状态用 `@AfterClass`）里调用。漏复位 = 顺序依赖，单测先绿后红
+  （`FundDividendApiService.lastOtcRequestAt` 即此类：测试直接赋值、`fhspResetForTesting` 不碰它）。
+- **禁止用 `relaxed = true` 掩盖未 stub 的协作者**：`relaxed` 会把「忘了 stub」变成返回默认值而不是报错，测试照样绿。
+  该 stub 的显式 stub，或换手写 fake；存量不批量改，新增一律不用。
+  规则出处：`docs/reviews/2026-12-10-App构造全面体检.md` 第 10 条（该文只读冻结，别去改它）。
 - **不要并发跑构建**：两个进程同时 `gradlew` 会抢 `app/build/`，容易出 `Unable to delete ...kotlin-classes` 假失败。
 - **出包（APK）**：产物落 `releases/`，文件名带 commit hash，用 debug keystore 签名，默认只留最新 1 个包。
   多 AI 环境下**先确认对方没在出包**；清理时只删「明确早于自己刚出的包」的旧包，**别误删对方刚出的包**。

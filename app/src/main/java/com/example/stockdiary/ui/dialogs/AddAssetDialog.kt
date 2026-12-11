@@ -165,9 +165,10 @@ fun AddAssetDialog(
     }
 
     // 只打一次首帧（此时 symbol 为空，runLookup 会立即返回）。
-    // **后续重启由 AddAssetFormState 自己在 onSymbolChanged / onTypeSelected 里负责**：
-    // 触发点放在 Kotlin 代码里，JVM 单测才驱动得了。曾经把 key 写成 (ui.symbol, ui.selectedType)
-    // ——那样能跑，但触发逻辑落在 Compose 里、测试够不着，改错也只是"门禁全绿功能已死"。
+    // **后续重启由 AddAssetFormState 自己在 onSymbolChanged / onTypeSelected 里负责**。
+    // 为什么不用 key 驱动（`LaunchedEffect(ui.symbol, ui.selectedType)`）：那版**能跑**、也与
+    // 改造前等价，但触发逻辑落在 Compose 里，JVM 单测驱动不了 —— 一旦有人把 key 收成只有 state，
+    // 就变成"门禁全绿、输入代码却一次都不查"。触发点放进 Kotlin，测试才够得着。
     LaunchedEffect(state) { state.startSymbolLookup() }
     // 弹窗收起时必须取消在途查询，否则关掉之后还在打网络。
     DisposableEffect(state) { onDispose { state.dispose() } }

@@ -364,9 +364,16 @@ internal class AddAssetFormState(
      * **重启责任在本类**：[onSymbolChanged] 与 [onTypeSelected] 在值真的变化后调用本方法。
      * Composable 侧只需要 `LaunchedEffect(state) { startSymbolLookup() }` 打一次首帧。
      *
-     * 曾经把重启交给 Compose 的 key（`LaunchedEffect(ui.symbol, ui.selectedType)`）：那样
-     * **编译绿、单测全绿、门禁全绿，而输入代码后一次查询都不发**，因为 JVM 测试里没有 key 机制。
-     * 现在触发点在 Kotlin 代码里，`AddAssetFormStateTest` 才能用"真实接线顺序"把它钉住。
+     * ## 历史：两个方向都错过，别只记一个
+     *
+     * - **把 key 收成只有 `state`**（`LaunchedEffect(state)`）：key 恒定 ⇒ effect 只在首帧跑一次
+     *   ⇒ **输入代码后一次查询都不发**，而且编译绿、单测全绿、门禁全绿（JVM 里没有 Compose 的
+     *   key 机制，测试又都手工调 `startSymbolLookup()`）。
+     * - **把重启交回 Compose**（`LaunchedEffect(ui.symbol, ui.selectedType)`）：这是**能查的**，
+     *   与改造前逐字对应；但它把触发逻辑留在框架里，单测够不着 —— 同一个坑下次仍会以别的形式回来。
+     *
+     * 现在的形态：触发点在 Kotlin 代码里，`AddAssetFormStateTest` 有 3 例契约测试
+     * （**除首帧模拟外不手工调本方法**）把它钉住；删掉触发行会当场红。
      */
     fun startSymbolLookup() {
         lookupJob?.cancel()

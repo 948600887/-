@@ -162,6 +162,11 @@
   5. **`LaunchedEffect` 的 key 一度被我收成只剩 `state`，功能是死的**：key 不变 → effect 只在首帧跑一次 → **输入代码后一次行情都不查**，而它**编译绿、2437 例单测全绿、门禁全绿**（JVM 测试里没有 Compose 的 key 机制，且测试都手工调 `startSymbolLookup()`）。我先按「key 改回 `(ui.symbol, ui.selectedType)`」修了一版（`6426113`），但 QA 指出这只回到"触发逻辑落在 Compose 里、测不到"的原点——**同一个坑下次还会以别的形式回来**。
      最终形态是 `00e5eb1`：**重启责任收回状态类**，`onSymbolChanged` / `onTypeSelected` 在值真的变化后自己调 `startSymbolLookup()`，Composable 只剩 `LaunchedEffect(state)` 打一次首帧。触发点落在 Kotlin 代码里，`AddAssetFormStateTest` 才能用生产接线顺序把它钉住（新增 3 例契约测试，删掉自动重启会红 3 例）。
      **这是本轮最有价值的一条教训**：能测的触发逻辑别放进框架机制里。
+     代价（如实记）：旧版把 `symbol`/`selectedType` 都当 key，所以**类内直接写这两个字段也会重启**——
+     `runLookup` 自动定类型、`applyAmbiguousResolution` 撞码落定各会再查一轮。新形态这两处是
+     `_ui.update{}` 直写、不经过 `onSymbolChanged`/`onTypeSelected`，**因此比旧版少两次冗余重查**。
+     行情在各自分支里已经取到并回填，**可见行为不变**，少的是两次多余的网络请求。
+     （口径订正：`6426113` 正文写的"与改造前完全一致"只对当时的 key 版成立，对最终形态不成立。）
 - **验证边界（两件事必须分开读）**：
   - **结构已验证**：`bash tools/check_gate.sh` **GATE PASSED 2437 例 / 0 失败 / 0 错误 / 0 跳过**（与 8b 前同数——本笔零新增测试，靠 8a 的 25 例覆盖判定规则）；`compileDebugKotlin` + `compileDebugAndroidTestKotlin` 绿；`AddAssetDialog.kt` 零 warning；美股置 USD 在 debounce 之前那条由 `识别出美股时在防抖之前就把币种切成USD` 守护，本轮实跑绿。
   - **行为未真机验收**：8b 改的是 Composable 接线，Compose UI 测试只在 `androidTestImplementation`、项目无 Robolectric、门禁只跑 JVM，**没有任何自动化手段能证明「改完打开弹窗还对」**。设计稿 §3.4 的 A/B/C 三组清单 14 项，**逐项均为「未验」**：

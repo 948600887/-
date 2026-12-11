@@ -219,6 +219,7 @@ internal class AddAssetFormState(
      * ④ 清掉上一个类型的行情卡片与错误。
      */
     fun onTypeSelected(type: AssetType) {
+        val typeChanged = _ui.value.selectedType != type
         val touchedCurrency = _ui.value.currencyTouched
         _ui.update {
             it.copy(
@@ -231,6 +232,10 @@ internal class AddAssetFormState(
             )
         }
         applyAccountForType(type)
+        // 类型真的变了才重启查询：重复点同一个 chip 不该白发一次网络请求。
+        // **重启责任在类里，不靠 Compose 的 key** —— 靠 key 的那版曾让整条链在首帧后就死了，
+        // 而 JVM 单测抓不到（测试是手工调 startSymbolLookup 的），见 6426113/8bbbca0。
+        if (typeChanged) startSymbolLookup()
     }
 
     /**
@@ -240,6 +245,7 @@ internal class AddAssetFormState(
      * 否则换成 000001 后名称还挂着「贵州茅台」（#1）。手填/手改的值保留（#10）。
      */
     fun onSymbolChanged(raw: String) {
+        val symbolChanged = raw != _ui.value.symbol
         _ui.update { current ->
             val autoName = current.autoFilledName
             val autoPrice = current.autoFilledPrice
@@ -260,6 +266,9 @@ internal class AddAssetFormState(
                 }
             )
         }
+        // 代码一变就重启查询（防抖在 runLookup 里，500ms 内继续输入会取消这一轮）。
+        // 这一句是「输入代码就能查行情」的唯一触发点，删了整条链就是死的（见 6426113）。
+        if (symbolChanged) startSymbolLookup()
     }
 
     /** 用户改了名称：不再算"行情自动填的"。 */
@@ -352,10 +361,12 @@ internal class AddAssetFormState(
      * 开始一轮代码查询。**等价于 `LaunchedEffect(symbol, selectedType)` 的取消-重启语义**：
      * 先取消上一条 job，再起一条新的。
      *
-     * Composable 侧是 `LaunchedEffect(ui.symbol, ui.selectedType) { startSymbolLookup() }`。
-     * **key 必须保留 symbol 与 selectedType 两个**：Compose 的「key 变了就取消并重启」是这条链
-     * 重启语义的一半，本方法只做另一半（取消上一条 job）。把 key 收成一个会让输入代码后
-     * 一次查询都不发——而这件事**编译期与 JVM 单测都发现不了**，只有真机点开弹窗才看得出来。
+     * **重启责任在本类**：[onSymbolChanged] 与 [onTypeSelected] 在值真的变化后调用本方法。
+     * Composable 侧只需要 `LaunchedEffect(state) { startSymbolLookup() }` 打一次首帧。
+     *
+     * 曾经把重启交给 Compose 的 key（`LaunchedEffect(ui.symbol, ui.selectedType)`）：那样
+     * **编译绿、单测全绿、门禁全绿，而输入代码后一次查询都不发**，因为 JVM 测试里没有 key 机制。
+     * 现在触发点在 Kotlin 代码里，`AddAssetFormStateTest` 才能用"真实接线顺序"把它钉住。
      */
     fun startSymbolLookup() {
         lookupJob?.cancel()

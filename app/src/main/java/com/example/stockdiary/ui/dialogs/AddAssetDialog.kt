@@ -164,11 +164,11 @@ fun AddAssetDialog(
         if (state.isFormDirty()) showExitConfirm = true else onDismiss()
     }
 
-    // key 必须与改造前**完全一致**（symbol + selectedType）：Compose 靠 key 变化取消并重启，
-    // 类里的 startSymbolLookup() 只负责「取消上一条 job + 起一条新的」这一半语义。
-    // 别改成 key 只有 state —— 那样输入代码之后一次查询都不会发（实测过：改完编译绿、单测绿，
-    // 只有真机点开弹窗才发现不出行情）。
-    LaunchedEffect(ui.symbol, ui.selectedType) { state.startSymbolLookup() }
+    // 只打一次首帧（此时 symbol 为空，runLookup 会立即返回）。
+    // **后续重启由 AddAssetFormState 自己在 onSymbolChanged / onTypeSelected 里负责**：
+    // 触发点放在 Kotlin 代码里，JVM 单测才驱动得了。曾经把 key 写成 (ui.symbol, ui.selectedType)
+    // ——那样能跑，但触发逻辑落在 Compose 里、测试够不着，改错也只是"门禁全绿功能已死"。
+    LaunchedEffect(state) { state.startSymbolLookup() }
     // 弹窗收起时必须取消在途查询，否则关掉之后还在打网络。
     DisposableEffect(state) { onDispose { state.dispose() } }
 
@@ -546,7 +546,9 @@ fun AddAssetDialog(
                 },
                 confirmButton = {
                     TextButton(
-                        // 记住选择 + 按股票口径落定，全在 state 里（一次调用原子完成）
+                        // 记住选择 + 按股票口径落定：**单一入口**，调用方不需要也不应该补写任何字段。
+                        // （state 内部是 4 次 _ui.update：6 个字段 → 账户 → 名称/单价 → loadError；
+                        //   同帧不渲染，但别据此说"一次写完"。）
                         onClick = { state.resolveAmbiguousAsStock() }
                     ) { Text("记作可转债") }
                 },

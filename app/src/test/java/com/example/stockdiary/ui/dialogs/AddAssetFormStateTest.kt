@@ -575,6 +575,107 @@ class AddAssetFormStateTest {
         assertNull("用户改了任意字段就把底部旧提示撤掉（#11）", state.ui.value.saveError)
     }
 
+    // ==================== 「谁触发查询」的契约（QA 指出：原 25 例全是手工补 startSymbolLookup）====================
+
+    /**
+     * 这一组**按生产接线顺序**驱动：只在开头模拟一次「首次组合」，之后全靠
+     * [AddAssetFormState.onSymbolChanged] / [onTypeSelected] 自己的重启。
+     *
+     * 为什么必须单独有一组：2026-12-11 出现过「重启责任交给 Compose 的 key」的写法，
+     * 结果**编译绿、2437 例单测全绿、完整门禁绿，而输入代码后一次查询都不发**。
+     * 原 25 例每例都手工补一次 `startSymbolLookup()`，所以全都发现不了。
+     */
+    @Test
+    fun `代码变化后自动发一次查询_不依赖外部再次启动`() = runTest {
+        val quotes = FakeQuotes().apply { stockResult = Result.success(quote("贵州茅台", 1500.0)) }
+        val state = newState(quotes = quotes)
+
+        // = Composable 的首次组合（symbol 为空，runLookup 立即返回）
+        state.startSymbolLookup()
+        advanceUntilIdle()
+        assertEquals("空代码不该发请求", 0, quotes.stockCalls.size)
+
+        // 用户输入代码：**不再手工调 startSymbolLookup()**
+        state.onSymbolChanged("600519")
+        advanceUntilIdle()
+
+        assertEquals(
+            "输入代码后必须自动发一次查询。为零就说明「谁触发查询」断了 —— " +
+                "那种断法门禁抓不到（JVM 里没有 Compose 的 key 机制）",
+            1,
+            quotes.stockCalls.size
+        )
+        assertEquals("行情应回填名称", "贵州茅台", state.ui.value.name)
+    }
+
+    @Test
+    fun `切类型后自动重查`() = runTest {
+        val quotes = FakeQuotes().apply { stockResult = Result.success(quote("贵州茅台", 1500.0)) }
+        val state = newState(quotes = quotes)
+
+        state.onSymbolChanged("600519")
+        advanceUntilIdle()
+        assertEquals(1, quotes.stockCalls.size)
+
+        state.onTypeSelected(AssetType.FUND)
+        advanceUntilIdle()
+        assertTrue(
+            "切类型后应重查（原实现靠 LaunchedEffect 的 selectedType key 重启）",
+            quotes.stockCalls.size >= 2 || quotes.fundCalls.isNotEmpty()
+        )
+    }
+
+    @Test
+    fun `重复点同一个类型不重复查询`() = runTest {
+        val quotes = FakeQuotes()
+        val state = newState(quotes = quotes)
+        state.onSymbolChanged("600519")
+        advanceUntilIdle()
+        val before = quotes.stockCalls.size + quotes.fundCalls.size
+
+        state.onTypeSelected(AssetType.STOCK)   // 与当前类型相同
+        advanceUntilIdle()
+
+        assertEquals(
+            "类型没变就不该白发一次网络请求",
+            before,
+            quotes.stockCalls.size + quotes.fundCalls.size
+        )
+    }
+
+    // ==================== QA 指出的两处「后半没断言」====================
+
+    @Test
+    fun `自动定类型时同步换预填账户`() = runTest {
+        val prefs = FakePrefs().apply { accounts[AssetType.FUND] = "基金账户" }
+        val state = newState(prefs = prefs)
+
+        // 512880 是 ETF → 自动落 FUND，并且必须按新类型换预填账户（原 runLookup 里 applyAccountForType）
+        state.onSymbolChanged("512880")
+        advanceUntilIdle()
+
+        assertEquals(AssetType.FUND, state.ui.value.selectedType)
+        assertEquals(
+            "代码自动改类型时必须同步换预填账户，否则用户会把基金记到股票的账户上",
+            "基金账户",
+            state.ui.value.account
+        )
+    }
+
+    @Test
+    fun `手改过币种时美股识别不覆盖`() = runTest {
+        val state = newState()
+        state.onCurrencyChanged("HKD")
+        state.onSymbolChanged("usSPY")
+        advanceUntilIdle()
+
+        assertEquals(
+            "用户手改过币种，美股识别不得自作主张置 USD（#14 的同一条规则）",
+            "HKD",
+            state.ui.value.currency
+        )
+    }
+
     @Test
     fun `校验结果与保存同一口径`() = runTest {
         val state = newState()

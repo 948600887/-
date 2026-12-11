@@ -21,6 +21,7 @@ import okio.Source
 import okio.Timeout
 import okio.buffer
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -41,6 +42,18 @@ import org.junit.Test
 class EastmoneyDividendApiServiceTest {
 
     private val service = EastmoneyDividendApiService(mockk<Context>())
+
+    /**
+     * 体检第 9 条：主机不可达退避窗口必须在用例之间复位。
+     *
+     * `hostUnreachableUntil` 是实例字段，JUnit 每个用例都新建本类实例，正常情况下不会串味；
+     * 但一旦以后有人把 service 提成共享单例 / `object`，缺复位就会让后续用例在窗口内
+     * 静默短路。统一走生产侧钩子，别在用例里直接赋值字段。
+     */
+    @After
+    fun resetHostBackoff() {
+        service.resetForTesting()
+    }
 
     private fun responseOf(json: String): Response =
         Response.Builder()
@@ -271,6 +284,44 @@ class EastmoneyDividendApiServiceTest {
         assertTrue(result.isFailure)
         assertTrue(result.exceptionOrNull() is IOException)
         assertEquals("network down", result.exceptionOrNull()!!.message)
+    }
+
+    // ---------- 主机不可达退避：置位短路 + 复位钩子（体检第 9 条） ----------
+
+    @Test
+    fun `主机不可达退避窗口内短路_复位后请求重新发出`() = runBlocking {
+        // 1) 置位：窗口推到未来，注入「一旦被调用就抛错」的客户端
+        service.hostUnreachableUntil = System.currentTimeMillis() + 60_000L
+        val exploding = mockk<OkHttpClient>(relaxed = true)
+        every { exploding.newCall(any()) } throws AssertionError("退避期间不应发起网络请求")
+        service.client = exploding
+
+        val blocked = service.getDividendHistory("600519")
+        assertTrue("退避窗口内应短路失败", blocked.isFailure)
+        assertTrue(
+            "短路文案应说明是主机不可达退避",
+            blocked.exceptionOrNull()?.message?.contains("退避中") == true
+        )
+
+        // 2) 复位：窗口归零
+        service.resetForTesting()
+        assertEquals("复位必须把窗口时间戳归零", 0L, service.hostUnreachableUntil)
+
+        // 3) 复位后：换成正常假客户端，请求必须真的发出去（计数证明不是短路）
+        var networkCalls = 0
+        val resp = responseOf("""{"code":0,"result":{"pages":1,"data":[]}}""")
+        val call = mockk<Call>()
+        every { call.execute() } answers {
+            networkCalls += 1
+            resp
+        }
+        val client = mockk<OkHttpClient>(relaxed = true)
+        every { client.newCall(any()) } returns call
+        service.client = client
+
+        val recovered = service.getDividendHistory("600519")
+        assertTrue("复位后应恢复成功", recovered.isSuccess)
+        assertEquals("复位后请求必须重新发出，否则复位是空实现", 1, networkCalls)
     }
 
     // ---------- 响应体读取：异常也必须关连接、读取必须有上限 ----------

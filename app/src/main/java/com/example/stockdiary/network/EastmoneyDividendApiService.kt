@@ -35,6 +35,27 @@ class EastmoneyDividendApiService(private val context: Context) {
     @Volatile
     internal var hostUnreachableUntil: Long = 0L
 
+    /**
+     * 测试专用复位：清掉「主机不可达」退避窗口，让下一次请求重新真正发出。
+     *
+     * ## 为什么需要它（体检第 9 条）
+     *
+     * 同族的 8 处熔断/退避状态都有 `resetForTesting()`（`BinanceHostGate`、`SourceCircuitBreaker`、
+     * `StockDataManager`、`FundAPI`、`FundDividendApiService`），只有这里与
+     * `EastmoneySkillApi.skillHostBlockedUntil` 没有。缺它的后果不是「测试少一条」，
+     * 而是**一条用例把东财标成主机不可达之后，后续所有用例在退避窗口内静默短路**——
+     * 只能靠进程重启恢复。配合 `maxParallelForks = 1`（串行），临床表现就是项目里
+     * 反复出现的「偶发协程污染 / 重跑即绿」。
+     *
+     * 本字段是**实例**字段（本类是 `class`），所以只在多个用例共享同一个 service 实例时才
+     * 会串味；仍然提供统一复位钩子，避免以后有人把它提成 `object` 或缓存实例时无声踩坑。
+     *
+     * 只复位窗口时间戳，**不动退避时长**（`hostUnreachableBackoffMs`）与任何判定逻辑。
+     */
+    internal fun resetForTesting() {
+        hostUnreachableUntil = 0L
+    }
+
     private val hostUnreachableBackoffMs = 60_000L
     
     suspend fun getDividendHistory(stockCode: String): Result<List<DividendData>> {

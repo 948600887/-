@@ -4,6 +4,7 @@ import com.example.stockdiary.common.Result
 import com.example.stockdiary.data.price.SkillDataSource
 import io.mockk.every
 import io.mockk.mockk
+import java.io.IOException
 import kotlinx.coroutines.runBlocking
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -13,6 +14,8 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody
 import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -36,10 +39,13 @@ class EastmoneySkillApiBackoffTest {
 
     @After
     fun resetBackoff() {
-        // 防止退避窗口与注入的 client/apiKey 污染相邻用例
+        // 防止退避窗口与注入的 client/apiKey 污染相邻用例。
+        // 退避窗口走生产侧统一钩子（体检第 9 条），不再在用例里直接赋值字段：
+        // EastmoneySkillApi 是 object，skillHostBlockedUntil 是**进程级**状态，
+        // 漏复位会让后续所有用例在窗口内静默短路，只能靠进程重启恢复。
+        EastmoneySkillApi.resetForTesting()
         EastmoneySkillApi.client = originalClient
         EastmoneySkillApi.apiKey = originalApiKey
-        EastmoneySkillApi.skillHostBlockedUntil = 0L
     }
 
     /**
@@ -113,5 +119,43 @@ class EastmoneySkillApiBackoffTest {
         val result = dataSource.getStockDataBatch(listOf("sh600519", "sz000001"))
 
         assertTrue("退避期间应直接失败", result is Result.Error)
+    }
+
+    // ------------------------------------------------------------------
+    // 体检第 9 条：复位钩子本身必须真的生效
+    // ------------------------------------------------------------------
+    //
+    // 只有「@After 调了 resetForTesting」是不够的——那个函数体写成空实现也能全绿。
+    // 下面用**计数客户端**证明：置位期间零请求、复位后请求重新发出。
+
+    @Test
+    fun `复位后解除退避_请求重新发出`() = runBlocking {
+        EastmoneySkillApi.apiKey = "test-key"
+        EastmoneySkillApi.skillHostBlockedUntil = System.currentTimeMillis() + 60_000L
+        assertTrue("置位后应处于退避窗口", EastmoneySkillApi.isSkillHostBlocked())
+
+        // 计数客户端：被真正调用就 +1，再抛 IOException 让上层安全降级成 Result.Error
+        var networkCalls = 0
+        val countingClient = mockk<OkHttpClient>(relaxed = true)
+        every { countingClient.newCall(any()) } answers {
+            networkCalls += 1
+            throw IOException("计数客户端：请求确实发出去了")
+        }
+        EastmoneySkillApi.client = countingClient
+
+        // 置位期间：顶部短路，零网络
+        val blocked = dataSource.getStockData("sh600519")
+        assertTrue("退避期间应直接失败", blocked is Result.Error)
+        assertEquals("退避期间必须零网络请求", 0, networkCalls)
+
+        // 复位：窗口清掉，判定翻转
+        EastmoneySkillApi.resetForTesting()
+        assertEquals("复位必须把窗口时间戳归零", 0L, EastmoneySkillApi.skillHostBlockedUntil)
+        assertFalse("复位后不该再处于退避窗口", EastmoneySkillApi.isSkillHostBlocked())
+
+        // 复位后：同一个客户端这次会被真的调用
+        val afterReset = dataSource.getStockData("sh600519")
+        assertTrue("复位后仍应失败（客户端抛 IOException）", afterReset is Result.Error)
+        assertEquals("复位后请求必须重新发出，否则复位是空实现", 1, networkCalls)
     }
 }

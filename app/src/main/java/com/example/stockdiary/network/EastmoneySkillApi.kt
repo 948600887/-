@@ -54,6 +54,26 @@ object EastmoneySkillApi {
     fun isSkillHostBlocked(): Boolean = System.currentTimeMillis() < skillHostBlockedUntil
 
     /**
+     * 测试专用复位：清掉进程级主机退避窗口。
+     *
+     * ## 为什么必须有（体检第 9 条）
+     *
+     * [EastmoneySkillApi] 是 `object`，`skillHostBlockedUntil` 是**真正的进程级**状态：
+     * 一条用例（如「命中 403 触发退避」）把它置位后，同一 JVM 里**所有后续用例**都会在
+     * 顶部短路、零网络直接失败，只能靠进程重启恢复。同族 8 处都有
+     * `resetForTesting()`（`BinanceHostGate:175`、`SourceCircuitBreaker:116`、
+     * `StockDataManager:772`、`FundAPI:1088,1156`、`FundDividendApiService:279`），
+     * 这里照抄同一命名与 `internal` 可见性，让 `@After` 有一处明确入口可调
+     * （此前 `EastmoneySkillApiBackoffTest` 是直接赋值 `skillHostBlockedUntil = 0L`，
+     * 能用但把复位口径散在用例里）。
+     *
+     * 只复位窗口时间戳，**不动退避时长**（[SKILL_BACKOFF_MS]）与 [isSkillHostBlocked] 的判定。
+     */
+    internal fun resetForTesting() {
+        skillHostBlockedUntil = 0L
+    }
+
+    /**
      * 是否已配置 API Key。
      *
      * 供 [com.example.stockdiary.data.price.StockDataManager] 在组候选源时判断：未配置则把妙想

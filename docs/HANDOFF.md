@@ -159,7 +159,9 @@
   2. **`errors` / `duplicateWarning` 不能塞进 `ui` 快照**。它们每次重组重算（`state.errors()` / `state.duplicateWarning(...)`，都是纯函数），塞进快照就等于每次 `copy` 都算一遍并制造第二份真相（R19）。
   3. **`isSaving` 必须留在 Composable**：它同时是「按钮禁用」和「重入守卫」，放进状态机就得等 StateFlow 回推一帧才能解禁（R20）。
   4. 接线用「只读投影」降低改动面：`val symbol = ui.symbol` 这一批 val 让 UI 树的 `symbol = ...` 绑定表达式一个字不用改，只有写入点改成 `state.onXxx()`。漏一个写入点会在编译期暴露（`val` 不可赋值），这是本笔唯一的安全网。
-  5. **`LaunchedEffect` 的 key 一度被我收成只剩 `state`，那是个真事故，已由 `6426113` 修回 `(ui.symbol, ui.selectedType)`。** 后果：`startSymbolLookup()` 只负责「取消上一条 job + 起一条新的」，触发这一半靠的是 Compose 的 key 变化；key 不变就永远只在首帧跑一次，**输入代码后一次行情都不查**。而它**编译绿、2437 例单测全绿、门禁全绿**——JVM 测试里没有 Compose 的 key 机制，测试是直接调 `startSymbolLookup()` 的。这条是复盘接线时自己发现的，不是测试抓到的。**结论：第 8 条那 14 项真机清单不是走形式，它们守的正是这类"门禁全绿但功能是死的"缺陷。**
+  5. **`LaunchedEffect` 的 key 一度被我收成只剩 `state`，功能是死的**：key 不变 → effect 只在首帧跑一次 → **输入代码后一次行情都不查**，而它**编译绿、2437 例单测全绿、门禁全绿**（JVM 测试里没有 Compose 的 key 机制，且测试都手工调 `startSymbolLookup()`）。我先按「key 改回 `(ui.symbol, ui.selectedType)`」修了一版（`6426113`），但 QA 指出这只回到"触发逻辑落在 Compose 里、测不到"的原点——**同一个坑下次还会以别的形式回来**。
+     最终形态是 `00e5eb1`：**重启责任收回状态类**，`onSymbolChanged` / `onTypeSelected` 在值真的变化后自己调 `startSymbolLookup()`，Composable 只剩 `LaunchedEffect(state)` 打一次首帧。触发点落在 Kotlin 代码里，`AddAssetFormStateTest` 才能用生产接线顺序把它钉住（新增 3 例契约测试，删掉自动重启会红 3 例）。
+     **这是本轮最有价值的一条教训**：能测的触发逻辑别放进框架机制里。
 - **验证边界（两件事必须分开读）**：
   - **结构已验证**：`bash tools/check_gate.sh` **GATE PASSED 2437 例 / 0 失败 / 0 错误 / 0 跳过**（与 8b 前同数——本笔零新增测试，靠 8a 的 25 例覆盖判定规则）；`compileDebugKotlin` + `compileDebugAndroidTestKotlin` 绿；`AddAssetDialog.kt` 零 warning；美股置 USD 在 debounce 之前那条由 `识别出美股时在防抖之前就把币种切成USD` 守护，本轮实跑绿。
   - **行为未真机验收**：8b 改的是 Composable 接线，Compose UI 测试只在 `androidTestImplementation`、项目无 Robolectric、门禁只跑 JVM，**没有任何自动化手段能证明「改完打开弹窗还对」**。设计稿 §3.4 的 A/B/C 三组清单 14 项，**逐项均为「未验」**：
@@ -167,7 +169,7 @@
     - B 组（异步时序）：⑤输 `usSPY` 币种在转圈**之前**变 USD ⑥连打 6 次只发一次请求 ⑦`fund_127110` 选股票 → 改写 `sz127110` 并查出转债行情 ⑧断网输 `600519` → 提示「行情源暂时不可用」且**类型不变** ⑨输 `512880` 自动切基金 ⑩先点股票再输 `512880` → 类型保持股票（#21）
     - C 组（撞码与退出）：⑪输 `127110` 弹二选一 → 选可转债 → `sz127110` ⑫关掉再输同码不再询问 ⑬空白表单点窗外不弹放弃确认 ⑭保存成功后重开同类弹窗预填上次账户
   - **对外结论只能写**：「第 8 条结构已验证、行为未真机验收」。**不许**写成「重构已验证」——8a 的 25 例证明的是新类自洽，不是与旧行为等价。
-  - **防抖语义已逐字核对（不是节流）**：改造前是 `LaunchedEffect(symbol, selectedType)`，`symbol` 是 `var symbol by remember { mutableStateOf("") }`、**每敲一个字符就变**；key 一变 Compose 取消旧 effect、`delay(SYMBOL_DEBOUNCE_MS)` 从头计时 → 这是**尾沿防抖（停手 500ms 才发一次）**，不是节流。改造后 key 是 `(ui.symbol, ui.selectedType)`，`ui.symbol` 同样逐字符更新，`delay(debounceMs)` 在新 job 里重新计时 —— **语义一致**。若哪天有人把 key 收成一个，就退化成「只在首帧查一次」。
+  - **防抖语义已逐字核对（不是节流）**：改造前是 `LaunchedEffect(symbol, selectedType)`，`symbol` 是 `var symbol by remember { mutableStateOf("") }`、**每敲一个字符就变**；key 一变 Compose 取消旧 effect、`delay(SYMBOL_DEBOUNCE_MS)` 从头计时 → **尾沿防抖（停手 500ms 才发一次）**，不是节流。现在 `onSymbolChanged` 每字符重启 job、`delay(debounceMs)` 在新 job 里重新计时 —— **语义一致**，且由 `防抖_停手之后才发一次请求` 与 MUT16 双向钉住。
 - **给接手人的提醒**：下一轮出包前必须先过上面 14 项；任何一项不对，回滚点是 `9f92556`（8a 之后、8b 之前，那时 Composable 还是原样）。
 
 ### 2026-12-11 22:20 · 小伍（本机）— 补 QA Known Issue 2（补快照顺序才有可执行断言）+ 三处数字订正

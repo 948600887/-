@@ -5,9 +5,7 @@ import androidx.room.withTransaction
 import com.example.stockdiary.data.calculator.SnapshotAmountEditor
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
 import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
-import com.example.stockdiary.data.sync.MarketClock
 import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
-import com.example.stockdiary.data.sync.isSnapshotGateOpen
 import com.example.stockdiary.data.sync.isSyncResultCompleteForSnapshot
 import com.example.stockdiary.data.sync.nowShanghai
 import com.example.stockdiary.database.AssetSnapshot
@@ -17,6 +15,8 @@ import com.example.stockdiary.utils.ExchangeRateManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 
 /**
  * 快照读写仓库。
@@ -38,38 +38,52 @@ class SnapshotRepository private constructor(
     /**
      * 手动新增/编辑/删除资产成功后，刷新「今天」这一条快照。
      *
-     * 与所有其它落点路径共用 **15:00 收盘闸门**（P1-1）：盘中/隔夜价不能冒充收盘点。
-     * 15:00 之后再按**时间戳**决定是否重写（L3 口径）：
-     * - 没有当日快照，或快照 timestamp 早于 [modifiedAtMillis] → 保存一次，
-     *   因为旧点没有反映这次持仓变更；
-     * - 快照 timestamp 不早于本次修改 → 已经是最新，不重复保存。
+     * ## 盘中点（2026-12-11 用户拍板）
+     *
+     * 这条路径**不再看 15:00 收盘闸门**：资产一变就立刻落点，用户在盘中就能在历史页/
+     * 日历上看到与首页数字一致的点。这么做的理由是「**一天一个点、以最晚为准**」——
+     * 快照同日只保留一行，盘中点只是当天的临时值，15:00 之后的收盘点会用
+     * [createSnapshot]（同日先删后插）把它覆盖掉；21:30 补偿轮与 21:40 兜底同样能覆盖，
+     * 因为盘中点的 timestamp 早于当日 15:00，`closeSnapshotExistsToday` 判据不成立。
+     *
+     * 盘中点**不会**打「手动修正」标记：只有用户显式编辑金额的
+     * [updateSnapshotAmounts] 会 [SnapshotManualAdjustmentStore.mark]，而自动落点走
+     * [createSnapshot]，它只会 [SnapshotManualAdjustmentStore.clear]。所以
+     * `saveTodaySnapshotIfEligible` 的「手动修正优先」保护不会把盘中点当成用户手改，
+     * 收盘点能正常覆盖它。
+     *
+     * ⚠️ **只放开这一条路径**。`refreshTodaySnapshotAfterImport` /
+     * `saveTodaySnapshotIfEligible` / [com.example.stockdiary.data.sync.SnapshotWorker] /
+     * 冷启动（`shouldCreateColdStartSnapshot`）/ 21:30 补偿仍保留 15:00 闸门：
+     * 那些路径写下的是**同步价**，午间价或隔夜价冒充收盘点会污染历史曲线；而这里写下的是
+     * 用户刚确认过的持仓/金额，本身就是当前最准确的状态。
+     *
+     * 保留的保护（一个都不拆）：
+     * - 最近一轮**全量同步不完整**时不重写（P1-2c）：截断 / 失败率过半 / 20:00 后基金仍 T-1，
+     *   不能用「部分新价 + 部分旧价」把已有金额（尤其用户手改过的）顶掉；
+     * - **时间戳**判据（L3 口径）：没有当日快照，或快照 timestamp 早于 [modifiedAtMillis]
+     *   → 保存一次（旧点没反映这次变更）；快照不早于本次修改 → 已是最新，不重复保存。
      *
      * 用户口径（2026-12-07 拍板）：**允许覆盖手动修正，以最新最准确的数据为准**。
-     * 这条路径不再看 [SnapshotManualAdjustmentStore] 的标记；覆盖成功由 [createSnapshot]
-     * 负责清掉「手动修正」标记，避免状态撒谎。但覆盖前必须确认最近一轮**全量同步是完整的**
-     * （P1-2c）：截断 / 全跳过 / 失败率过半 / 20:00 后基金仍 T-1 时一律不动，
-     * 不能用半旧数据把用户手改的金额顶掉。同步/导入/冷启动/21:30 补偿等其它路径仍保留
+     * 这条路径不看 [SnapshotManualAdjustmentStore] 的标记；覆盖成功由 [createSnapshot]
+     * 负责清掉标记，避免状态撒谎。同步/导入/冷启动/21:30 补偿等其它路径仍保留
      * 「手动修正优先」的保护。
      *
      * createSnapshot 对空组合返回 null 且不删旧行，因此清空最后一笔资产不会抹掉已有快照。
      * 快照是附属动作：刷新失败只记日志，不能把资产保存/删除本身打成失败。
      *
      * @param modifiedAtMillis 本次资产变更的时间（默认取调用时刻）
+     * @param now 当前北京时间（默认取真实时钟，单测注入以钉住盘中/收盘边界）
      */
     suspend fun refreshTodayAfterAssetChange(
-        modifiedAtMillis: Long = System.currentTimeMillis()
+        modifiedAtMillis: Long = System.currentTimeMillis(),
+        now: LocalDateTime = nowShanghai()
     ) {
         try {
-            // 快照 date 是键型日期，统一按北京时间（出国/跨零点也归北京这一日）
-            val today = MarketClock.todayKey()
-            val now = nowShanghai()
-            if (!isSnapshotGateOpen(now)) {
-                AppLogger.i(
-                    "未到 15:00（北京时间），资产变更后不写当日快照（盘中/隔夜价不能当收盘点）: $today",
-                    "AssetRepository"
-                )
-                return
-            }
+            // 快照 date 是键型日期，统一按北京时间（出国/跨零点也归北京这一日）。
+            // 从注入的 [now] 推导而不是另取一次 todayKey()：日期与判定用的时刻必须是同一瞬间，
+            // 否则跨零点那一刻可能出现「按今天判、写到昨天」的错位。
+            val today = now.toLocalDate().format(DateTimeFormatter.ISO_LOCAL_DATE)
             // 最近一轮全组合同步不完整时，资产变更也不重写：宁可保留旧点，
             // 也不拿「部分新价 + 部分旧价」覆盖（尤其是用户手动修正过的金额）。
             val lastFullSync = runCatching {

@@ -124,6 +124,16 @@
 
 ## 最近交接
 
+### 2026-12-11 14:45 · 小伍（本机）— 资产变更去掉 15:00 闸门，盘中点可落
+
+- **为什么**：用户拍板「盘中点留着，有新快照就覆盖」。此前 `refreshTodayAfterAssetChange` 与其它落点路径共用 15:00 闸门，盘中改完持仓回历史页看到的还是昨天/导入前的点，与首页数字对不上；而「一天一个点、以最晚为准」本身已经由 `createSnapshot` 的同日先删后插保证，不需要靠闸门来保证当天只有收盘点。
+- **改了什么（只动一条路径）**：`data/repository/SnapshotRepository.kt:78-129` 删掉 `:66-72` 的 `isSnapshotGateOpen(now)` 判定（连带去掉 `MarketClock` / `isSnapshotGateOpen` 两个 import）；`now` 提成可注入参数 `now: LocalDateTime = nowShanghai()`，`today` 改由它推导（原来是另取一次 `MarketClock.todayKey()`，注入后会有「按今天判、写到昨天」的错位）。`AssetRepository.kt`（AI-B 链路）**diff 为空**：门面方法签名与说明本来就与口径无关。
+- **坑（给下一个人）**：
+  1. **盘中点不能打「手动修正」标记**，否则 `SyncSnapshotPolicy.kt:160` 的 `isSnapshotManuallyAdjusted` 会把收盘覆盖挡死，当天那条点再也改不掉。已核实（全仓 `mark(` 调用点只有两处：`SnapshotRepository.kt:208` = `updateSnapshotAmounts`，用户显式改金额；`StockDiaryApplication.kt:725` 只是读）：**自动落点走 `createSnapshot`，它只 `clear`（`:181`），绝不 `mark`**，所以无此雷。变异点 C 反证：把 `:181` 的 `clear` 改成 `mark` → 立刻红 5 例（含覆盖链端到端）。
+  2. **`SnapshotWorker` 不会因「今日已有点」跳过**：它算的是 `closeSnapshotExistsToday = date == today && timestamp >= closeTimeMillis(today)`（`data/sync/SnapshotWorker.kt:107-112`），盘中点 timestamp 早于当日 15:00，判据不成立。改这条判据（比如退回「今天有任意快照就跳过」）会立刻让盘中点挡住 21:40 兜底。
+  3. `today` 现在从注入的 `now` 推导。以后写这条路径的测试，**别再只桩 `MarketClock.todayKey()`**——那已经不生效，日期桩要跟着 `now` 走（`20点后基金仍T1_资产变更不覆盖手改` 因此改成局部 `tradingDay`）。
+- **验证边界**：全量门禁 `GATE PASSED` 2374 例 / 0 失败 / 0 跳过 / 212 XML（`check_gate.sh` 实跑）。新增 5 例、改写 1 例（原 `15点前资产变更_不写当日快照` 随口径变更改写为 `盘中10点半资产变更_立即落点`）。**变异点 3 个，均实测「先红后绿」**：A 恢复 15:00 闸门 → 3 例红；B 拆掉 `existing.timestamp >= modifiedAtMillis` → 3 例红；C 把 `createSnapshot` 的 `clear` 改成 `mark` → 5 例红。覆盖链用内存版 `SnapshotDao`（`InMemorySnapshotStore`，只实现落点用的 4 个方法，语义对齐 Room）端到端跑通：10:30 持仓 10 股 @ 盘中价 100 落盘中点 A（netAssets 1000）→ 16:00 同步后价 120 经 `saveTodaySnapshotIfEligible` 覆盖成收盘点 B（netAssets 1200），断言同日仍 1 行（每次写先删旧行：delete=2/insert=2）、id 换新、timestamp 不回退；再用统计口径 `SnapshotAnalyzer.normalizeForDisplay` 复验，A/B 两行按两种顺序喂进去都只返回 B（id/netAssets/timestamp 三者均是 B 的）。**真机未验**；`AssetRepository.kt` / `BackupCodec` / 并发常量 / OkHttp 头 diff 为空。
+
 ### 2026-12-11 13:45 · 小伍（本机）— 遗留全修 + 出包 `8b98414`
 
 - **为什么**：用户「全部修复」+「出包」。先做了只读审计（12-10，见 `docs/reviews/2026-12-10-App构造全面体检.md`），确认 HANDOFF 列的 12 条遗留里**6 条在这一周已被修掉**，不能照抄文档；再按可修清单实施。

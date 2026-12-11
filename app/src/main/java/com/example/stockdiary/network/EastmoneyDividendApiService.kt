@@ -25,9 +25,17 @@ class EastmoneyDividendApiService(private val context: Context) {
     internal var client: OkHttpClient = NetworkClient.fundClient
 
     /**
-     * 进程级「主机不可达」退避窗口（毫秒时间戳）：datacenter-web.eastmoney.com 的 DNS
+     * 「主机不可达」退避窗口（毫秒时间戳）：datacenter-web.eastmoney.com 的 DNS
      * 解析失败是确定性故障，批量接口撞到之后回退成逐只重试，每只都会再等满一个超时
      * 然后同样失败——实测整轮同步因此被拖到 40~60 秒，结果全是失败。
+     *
+     * ## 作用域是**实例**，不是「进程级」
+     *
+     * 本类是 `class` 而非 `object`，所以这个窗口跟着 service 实例走；实例数取决于持有方
+     * （`DividendRepository.kt:37` 用 `by lazy` 持有一个），"进程级"的说法**不准确**，
+     * 不要据此推断「一处置位全进程短路」。同名的进程级状态是
+     * `EastmoneySkillApi.skillHostBlockedUntil`（那边才是 `object`），两者别混。
+     * 与下方 [resetForTesting] 的说明保持一致。
      *
      * 与天天基金（fundf10，见 FundDividendApiService.hostUnreachableUntil）**分开记**：
      * 两个域名虽同属东财，但可能只有一个不通，共用窗口会误伤还能用的那个。

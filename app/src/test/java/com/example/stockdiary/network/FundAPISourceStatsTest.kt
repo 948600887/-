@@ -4,7 +4,7 @@ import java.io.IOException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
-import com.example.stockdiary.data.price.RoundSourceFailureScope
+import com.example.stockdiary.common.RoundSourceFailureScope
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

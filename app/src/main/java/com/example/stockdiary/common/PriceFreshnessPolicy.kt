@@ -1,4 +1,4 @@
-package com.example.stockdiary.data.price
+package com.example.stockdiary.common
 
 import com.example.stockdiary.common.TradingCalendar
 import com.example.stockdiary.common.MarketClock

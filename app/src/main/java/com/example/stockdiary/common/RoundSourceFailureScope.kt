@@ -1,4 +1,4 @@
-package com.example.stockdiary.data.price
+package com.example.stockdiary.common
 
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext

@@ -1,11 +1,12 @@
 package com.example.stockdiary.data.price
 
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
-import org.junit.Test
+import com.example.stockdiary.common.shouldInvalidateForCloseAnchor
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
 
 /**
  * 价格缓存「收盘后锚点」单测。

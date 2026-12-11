@@ -1,9 +1,10 @@
 package com.example.stockdiary.data.price
 
-import org.junit.Assert.assertEquals
-import org.junit.Test
+import com.example.stockdiary.common.PriceFreshnessPolicy
 import java.time.LocalDate
 import java.time.LocalDateTime
+import org.junit.Assert.assertEquals
+import org.junit.Test
 
 /**
  * 股票持久价动态 TTL 的交易日口径单测。

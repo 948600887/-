@@ -3,10 +3,10 @@ package com.example.stockdiary.network
 import android.content.Context
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.FailureLogFormat
-import com.example.stockdiary.data.price.BoundedTtlCache
+import com.example.stockdiary.common.BoundedTtlCache
 import com.example.stockdiary.data.price.PriceCacheClearRegistry
-import com.example.stockdiary.data.price.PriceFreshnessPolicy
-import com.example.stockdiary.data.price.RoundSourceFailureScope
+import com.example.stockdiary.common.PriceFreshnessPolicy
+import com.example.stockdiary.common.RoundSourceFailureScope
 import com.example.stockdiary.data.price.SourceIds
 import com.example.stockdiary.common.Result
 import kotlinx.coroutines.Dispatchers
@@ -39,7 +39,7 @@ object SinaStockAPI : StockAPI {
     private const val MAX_CACHE_SIZE = 200
 
     /**
-     * 新浪内存价缓存。统一实现见 [com.example.stockdiary.data.price.BoundedTtlCache]；
+     * 新浪内存价缓存。统一实现见 [com.example.stockdiary.common.BoundedTtlCache]；
      * 这里保留自己的 **5 分钟扁平 TTL**（与 [PriceCacheManager] 的交易时段动态口径不同：
      * 本层是「本轮批量/逐只结果的短期复用」，不能因为合并实现改成动态 TTL）。
      */

@@ -8,7 +8,7 @@ package com.example.stockdiary.utils
  * 用户发来一份日志后仍然无法回答「是哪只票、哪个源、慢在哪」。
  *
  * 统一前缀 `[轮次#N][symbol][source]`：
- * - N 是同步轮次号（[com.example.stockdiary.data.price.RoundSourceFailureScope]），
+ * - N 是同步轮次号（[com.example.stockdiary.common.RoundSourceFailureScope]），
  *   0 表示**非同步轮次**（前台单标的查价、导入回显等），便于按轮次过滤；
  * - 三个方括号字段位置固定，诊断界面/脚本可以直接按 `]` 切分。
  */

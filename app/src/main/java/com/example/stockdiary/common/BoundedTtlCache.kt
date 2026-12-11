@@ -1,4 +1,4 @@
-package com.example.stockdiary.data.price
+package com.example.stockdiary.common
 
 import java.util.concurrent.ConcurrentHashMap
 

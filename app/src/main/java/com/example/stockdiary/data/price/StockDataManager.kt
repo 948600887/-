@@ -2,27 +2,29 @@ package com.example.stockdiary.data.price
 
 import android.annotation.SuppressLint
 import android.content.Context
+import com.example.stockdiary.common.BoundedTtlCache
 import com.example.stockdiary.common.Result
+import com.example.stockdiary.common.RoundSourceFailureScope
 import com.example.stockdiary.network.EastmoneySkillApi
 import com.example.stockdiary.network.NetworkRetryHelper
 import com.example.stockdiary.network.QuoteSuspendedException
-import com.example.stockdiary.network.StalePriceCacheException
 import com.example.stockdiary.network.SinaStockAPI
 import com.example.stockdiary.network.SinaStockData
+import com.example.stockdiary.network.StalePriceCacheException
 import com.example.stockdiary.network.TencentStockAPI
 import com.example.stockdiary.network.model.StockData
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.FailureLogFormat
 import com.example.stockdiary.utils.StockCodeManager
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import java.io.IOException
-import java.util.concurrent.ConcurrentHashMap
-import kotlinx.coroutines.CancellationException
 
 /**
  * 单个数据源的进程内统计快照（供同步轮次末的结构化汇总打印）。

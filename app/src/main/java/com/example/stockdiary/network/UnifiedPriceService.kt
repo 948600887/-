@@ -5,10 +5,10 @@ import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.data.price.LineageOrigin
 import com.example.stockdiary.data.price.PriceCacheClearRegistry
-import com.example.stockdiary.data.price.PriceFreshnessPolicy
+import com.example.stockdiary.common.PriceFreshnessPolicy
 import com.example.stockdiary.data.price.PriceLineage
 import com.example.stockdiary.data.price.PriceLineageRecorder
-import com.example.stockdiary.data.price.RoundSourceFailureScope
+import com.example.stockdiary.common.RoundSourceFailureScope
 import com.example.stockdiary.data.price.SourceIds
 import com.example.stockdiary.data.price.SourceStats
 import com.example.stockdiary.data.price.StockDataManager
@@ -88,7 +88,7 @@ object UnifiedPriceService {
     )
 
     private val priceCache =
-        com.example.stockdiary.data.price.BoundedTtlCache<String, CacheEntry>(PRICE_CACHE_MAX_ENTRIES)
+        com.example.stockdiary.common.BoundedTtlCache<String, CacheEntry>(PRICE_CACHE_MAX_ENTRIES)
     private val pendingRequests = ConcurrentHashMap<String, CompletableDeferred<Result<AssetPrice>>>()
 
     /**
@@ -146,14 +146,14 @@ object UnifiedPriceService {
     internal fun cryptoSourceStatsSnapshot(roundId: Int): List<SourceStats> =
         if (cryptoStats.hasActivity(roundId)) listOf(cryptoStats.snapshot(roundId)) else emptyList()
 
-    private fun isFresh(entry: com.example.stockdiary.data.price.BoundedTtlCache.Entry<CacheEntry>): Boolean =
+    private fun isFresh(entry: com.example.stockdiary.common.BoundedTtlCache.Entry<CacheEntry>): Boolean =
         System.currentTimeMillis() - entry.timestamp < PRICE_CACHE_TTL_MS
 
     /**
      * 价格缓存超过上限时淘汰最旧条目，防止进程内无限增长。
      * 先清一遍已过 TTL 的条目（新鲜度优先），还不够再按写入时间淘汰最旧的——
      * 刷新窗口内刚写入的条目时间戳最新，不会被误删（不会在同步进行中丢热点键）。
-     * 淘汰算法本身在 [com.example.stockdiary.data.price.BoundedTtlCache.trim]，与其它链路共用。
+     * 淘汰算法本身在 [com.example.stockdiary.common.BoundedTtlCache.trim]，与其它链路共用。
      */
     private fun trimPriceCacheIfNeeded() {
         priceCache.trim(System.currentTimeMillis() - PRICE_CACHE_TTL_MS)

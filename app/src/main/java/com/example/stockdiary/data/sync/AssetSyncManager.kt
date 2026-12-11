@@ -9,7 +9,7 @@ import com.example.stockdiary.data.contract.SyncStrategy
 import com.example.stockdiary.data.contract.withHeartbeat
 import com.example.stockdiary.data.price.ApiManager
 import com.example.stockdiary.data.price.PriceLineageRecorder
-import com.example.stockdiary.data.price.RoundSourceFailureScope
+import com.example.stockdiary.common.RoundSourceFailureScope
 import com.example.stockdiary.data.price.StockDataManager
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.repository.DividendRepository

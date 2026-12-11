@@ -1,7 +1,7 @@
 package com.example.stockdiary.network
 
 import com.example.stockdiary.common.Result
-import com.example.stockdiary.data.price.RoundSourceFailureScope
+import com.example.stockdiary.common.RoundSourceFailureScope
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.FailureLogFormat
 import com.example.stockdiary.utils.StockCodeManager

@@ -151,6 +151,8 @@
 ### 2026-12-11 23:10 · 小伍（本机）— 体检第 8 条 **8b**：Composable 接入状态机（1090 → 605 行，未进包）
 
 - **为什么**：8a（`9f92556`）把状态与判定搬进 `AddAssetFormState` 并配了 25 例测试，但那时 `AddAssetDialog.kt` 一行未改、新类无人调用。本笔（`8de37f0`）把它接上：Composable 从「29 个 `mutableStateOf` + 三个 `LaunchedEffect` + 内联查询逻辑」换成「读 `state.ui` 快照 + 调 `state.onXxx()`」。
+- **没有独立的「8b-B」提交，这是正确的判断不是漏做**：原计划 B 笔要做的三件事——撞码弹窗改调 `state.ui.ambiguousChoice` + `resolveAmbiguousAs*()`（2 行）、退出确认、`touched`/`markTouched`/`isSaving` 收尾——第一件在 A 里顺带完成，后两件按 R20/R21 **刻意留在 Composable**（`isSaving` 是重入锁、`touched` 是纯展示态）。29 个 `mutableStateOf` 已降到 6 个，全部是这类 UI 态。
+- **AI-B 复审请求已发出**：`docs/AI-BOX/2026-12-11-01-to-AI-B.md`（`36fd247`），**正在等 AI-B 回执**。复审要点三条：①`applyAmbiguousResolution` 的「写记忆 → 清 `ambiguousChoice` → 落定」顺序未变；②`userPickedType` 两处消费点仍都在 `runLookup` 里未拆散；③`buildForSave()` 与 `validateAssetInput` 仍同一口径。
 - **结果**：`AddAssetDialog.kt` 1090 → **605 行**（-572/+86）。残留 6 个 `mutableStateOf` 全是纯 UI 态：`isSaving`（重入锁）、`touched`、`accountExpanded` / `nameExpanded` / `notesExpanded`、`showExitConfirm`。业务字段与五个仲裁标记（`userPickedType` / `currencyTouched` / `accountTouched` / `autoFilledName` / `autoFilledPrice`）全部只在状态机里有一份。
 - **坑**：
   1. **设计稿的三段切法不成立，实际一笔做完**。8b-1 要求「字段搬走、三个 `LaunchedEffect` 暂不动」，但 effect 体内直接赋值 `fundInfo`/`stockInfo`/`loadError`/`isLoading`，还调 `applyAmbiguousResolution()`——那个函数一次写 6 个字段（`selectedType`/`symbol`/`currency` 属 G1，`stockInfo`/`fundInfo`/`loadError` 属 G3）。照切会造出 `symbol`/`selectedType` 各存两份的双真相源，正是最容易让 #21 复发的形态。**这种中间态宁可不要**。
@@ -165,6 +167,7 @@
     - B 组（异步时序）：⑤输 `usSPY` 币种在转圈**之前**变 USD ⑥连打 6 次只发一次请求 ⑦`fund_127110` 选股票 → 改写 `sz127110` 并查出转债行情 ⑧断网输 `600519` → 提示「行情源暂时不可用」且**类型不变** ⑨输 `512880` 自动切基金 ⑩先点股票再输 `512880` → 类型保持股票（#21）
     - C 组（撞码与退出）：⑪输 `127110` 弹二选一 → 选可转债 → `sz127110` ⑫关掉再输同码不再询问 ⑬空白表单点窗外不弹放弃确认 ⑭保存成功后重开同类弹窗预填上次账户
   - **对外结论只能写**：「第 8 条结构已验证、行为未真机验收」。**不许**写成「重构已验证」——8a 的 25 例证明的是新类自洽，不是与旧行为等价。
+  - **防抖语义已逐字核对（不是节流）**：改造前是 `LaunchedEffect(symbol, selectedType)`，`symbol` 是 `var symbol by remember { mutableStateOf("") }`、**每敲一个字符就变**；key 一变 Compose 取消旧 effect、`delay(SYMBOL_DEBOUNCE_MS)` 从头计时 → 这是**尾沿防抖（停手 500ms 才发一次）**，不是节流。改造后 key 是 `(ui.symbol, ui.selectedType)`，`ui.symbol` 同样逐字符更新，`delay(debounceMs)` 在新 job 里重新计时 —— **语义一致**。若哪天有人把 key 收成一个，就退化成「只在首帧查一次」。
 - **给接手人的提醒**：下一轮出包前必须先过上面 14 项；任何一项不对，回滚点是 `9f92556`（8a 之后、8b 之前，那时 Composable 还是原样）。
 
 ### 2026-12-11 22:20 · 小伍（本机）— 补 QA Known Issue 2（补快照顺序才有可执行断言）+ 三处数字订正

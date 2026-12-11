@@ -13,6 +13,12 @@
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
+- **2026-12-11 20:30** 依据 `docs/reviews/2026-12-10-App构造全面体检.md` 第 8 条 + `docs/reviews/2026-12-11-结构性重构设计.md`，用户已授权（原话「全部处理」，回应体检第 3/2/8 条清单）。涉及 AI-B 单主清单内的 `AddAssetDialog*.kt`（`tools/check_collab.py` CHAIN_AI_B）。由**本机**实施，与 12-04/12-05/12-07 三次先例同形；实施后请 AI-B 复审，**保留回滚权**，未动 AI-B 负责的其它修复段。
+  **约束**：只搬状态与判定规则，不改任何校验/归一判定本身；`EditAssetDialog*` 与 `AssetInputValidation*` **不碰**（同属 AI-B 链路，且会放大回归面）；`errors` / `duplicateWarning` / `isSaving` / `touched` 留在 Composable，不进状态类。
+
+- **2026-12-11 20:10** 依据 `docs/reviews/2026-12-11-结构性重构设计.md` §2 与主理人 2026-12-11 确认，**经主理人与用户确认，超体检清单 3 个文件**：`data/contract/TradingCalendar.kt`、`utils/PriceAge.kt`、`data/price/ApiManager.kt`。
+  **理由**：不搬 `TradingCalendar` / `PriceAge`，`common` 会反向 import `data.contract` / `utils`，验收红线「`common` 零反向依赖」自己就达不到，等于白做；`ApiManager` 是技术上必需——设计稿称 `SourceIds` 零依赖是错的，它引用 `ApiManager` 的三个中文源名常量，不搬就搬不动 `SourceIds`，进而搬不动 `PriceLineage`（2c 主体）。`ApiManager` 是纯常量 object（3 个 `const val`），搬时删掉其文件内一行死代码 `import android.content.Context`。
+
 - **2026-12-11 16:20** 依据 `docs/reviews/2026-12-10-App构造全面体检.md` 第 1/4/9 条，用户已授权（原话「修复」）。由本机实施：①`data/sync/SyncSnapshotPolicy.kt` + `data/sync/ColdStartRefreshPolicy.kt`（快照完整性判据收口 + 补交易日守卫，属**本机**主清单「收盘刷新 / 快照 / 调度」链路）；②新增 `BackupManagerRestoreGuardTest.kt`（**只加测试**，不动 `BackupManager` 生产逻辑）；③`network/EastmoneyDividendApiService.kt` + `network/EastmoneySkillApi.kt`（各加 `internal fun resetForTesting()`，只加测试复位钩子，不改熔断阈值与退避时长）。
   **约束**：不改阈值、不改闸门语义（15:00 闸门 / 20:00 发布时点 / 失败率阈值全部不动），不碰 `AssetRepository.kt` 修复段、`BackupCodec.kt` 格式、并发常量、OkHttp 头、`STOCK_AFTER_CLOSE_TTL_MS`。
 
@@ -133,6 +139,23 @@
 - [ ] **待对方执行**：`git config core.autocrlf false`。仓库已用 `.gitattributes` 统一 LF，这一项不设会重新引入换行噪声。
 
 ## 最近交接
+
+### 2026-12-11 21:10 · 小伍（本机）— 体检第 8 条 **8a**：`AddAssetFormState` + 25 例测试（1 笔，未进包）
+
+- **为什么**：体检第 8 条。`AddAssetDialog.kt` 里 29 个 `mutableStateOf` 全挂在 Composable 上，**不是任何可持有的对象**；五个「用户意图覆盖机器识别」的仲裁标记（`userPickedType` / `currencyTouched` / `accountTouched` / `autoFilledName` / `autoFilledPrice`）是 **#1 / #10 / #14 / #21** 四个历史 bug 的共同载体，却一直零覆盖（Compose UI 测试只在 `androidTestImplementation`，门禁只跑 `testDebugUnitTest`，项目无 Robolectric）。8a 把那部分状态与判定搬进普通类，**Composable 一行未改**。设计稿见 `docs/reviews/2026-12-11-结构性重构设计.md` §3。
+- **交付**：本文所在提交。新增两个文件：`ui/dialogs/AddAssetFormState.kt`（`QuoteLookup` / `FormPreferences` 两个端口 + `AmbiguousFormChoice` + `AddAssetFormUi` 快照 + `AddAssetFormState` + 两个生产适配器）与 `ui/dialogs/AddAssetFormStateTest.kt`（25 例）。**`AddAssetDialog.kt` 的 `git diff` 为空**，所以本笔对真机行为物理上不可能有影响。
+- **坑（给做 8b 的人）**：
+  1. **设计稿说「让 `AssetQuoteRepository : QuoteLookup`」编不过**：它是 `public class`，实现 `internal interface` 在 Kotlin 里是编译错误（public 类型不得暴露 internal 超类型）。已改成 ui 侧的 `AssetQuoteLookupAdapter`。副作用是好事：**8a 对生产代码零改动**，只新增文件。
+  2. **`SYMBOL_DEBOUNCE_MS` 撞名**：`AddAssetDialog.kt` 里那个是 file-private，我在同包再声明一个 `internal` 的会直接编译失败（`Conflicting declarations`）。已改名 `DEFAULT_SYMBOL_DEBOUNCE_MS`；8b 接线时把旧的删掉、只留这一份。
+  3. **设计稿的 `sh127110` 是错的**：`StockCodeManager.SH_CONVERTIBLE_BOND_PREFIXES = {110, 111, 113, 118}`，`127` 不在其中，所以 `127110` 的规范形态是 **`sz127110`**。测试按代码事实断言。
+  4. **`advanceTimeBy` 不执行「恰好落在目标时刻」的任务**。验 500ms 防抖必须 `advanceTimeBy(500) + runCurrent()`，只 `advanceTimeBy(1)` 会拿到 0 次调用——第一版就是这么假红了一次。
+  5. **`FormPreferences` 是四个单字段方法的窄口，不是整个 `DashboardPreferencesManager`**。两个理由：它构造要 `Context`，JVM 单测造不出来；而且窄口在**类型层面**钉死了 `AGENTS.md` 的硬规则「偏好只走单字段读写，禁止整块 `savePreferences` 回写」（R22）。
+  6. **`autoFilledName` 必须进快照**：设计稿的 `AddAssetFormUi` 只列了 `autoFilledPrice`，但规则「换代码只清仍等于自动填值的名称」（#1）离不开它。已补进 data class，并在 KDoc 里注明它只服务于清理判定、UI 不显示。
+  7. **8a 的测试证明的是「新类自洽」，不是「与旧行为等价」**。旧行为只有 8b 的真机 A/B/C 清单能对照（见设计稿 §3.4）。别把 25 例绿当成等价性证明。
+- **验证边界**：
+  - `bash tools/check_gate.sh` **GATE PASSED 2433 例 / 0 失败 / 0 错误 / 0 跳过 / 217 XML**（实跑非复用；比上一轮 2408 多 25 例，正好是本笔新增）。
+  - **变异 10 个，全部实测「先红后绿」**（每个都跑到对应测试变红才还原）：MUT1 删 `userPickedType` 守卫 → `手选类型不被代码自动识别覆盖` 红；MUT2 删手选撞码分支 → `手选类型下撞码只改写形态不弹窗` 红；MUT4 忽略 `currencyTouched` → `切类型只覆盖未手改的币种` 红；MUT6 把美股置 USD 挪到 debounce 之后 → `识别出美股时在防抖之前就把币种切成USD` 红；MUT7 忽略 `accountTouched` → `切类型只替换未手改的账户` 红；MUT9 不清自动填名称 → `换代码清掉自动填的名称保留手改的单价` 红；MUT11 改写后不重启 → `fund_深市转债改写成场内形态且只查一次` 红；MUT12 撞码不写记忆 → `撞码双命中弹窗_选择后按代码记住` 红；MUT14 回落改成「失败即回落」→ `网络失败不回落基金源也不改类型` 红；MUT16 去掉 delay → `防抖_停手之后才发一次请求` 红。
+  - **8b 未开始**：8b-1/2/3 三笔都要真机 A/B/C 冒烟清单（设计稿 §3.4，共 14 项），本机做不到。接手的人**先在本页「当前认领」开行**，并按上方 20:30 那条跨链路授权记录实施（C2 会拦 `AddAssetDialog*.kt`）。
 
 ### 2026-12-11 20:05 · 小伍（本机）— 体检第 2 条：共享内核下沉到 `common`（3 笔，未进包）
 

@@ -24,3 +24,7 @@ Thumbs.db
 *.apk
 # apksigner v4 签名副产物（ signing 时随 APK 生成，非源码）
 *.idsig
+
+# Python 字节码（tools/ 下的脚本会被直接执行，__pycache__ 不入库）
+__pycache__/
+*.pyc

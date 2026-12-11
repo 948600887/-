@@ -49,9 +49,7 @@ API_CONFIG = "app/src/main/java/com/example/stockdiary/common/APIConfig.kt"
 BUILD_GRADLE = "app/build.gradle.kts"
 PORTFOLIO_VM = "app/src/main/java/com/example/stockdiary/ui/viewmodels/PortfolioViewModel.kt"
 PRICE_CACHE_MANAGER = "app/src/main/java/com/example/stockdiary/data/price/PriceCacheManager.kt"
-STOCK_DIARY_APPLICATION = (
-    "app/src/main/java/com/example/stockdiary/StockDiaryApplication.kt"
-)
+STARTUP_PLAN = "app/src/main/java/com/example/stockdiary/data/sync/StartupSteps.kt"
 SCHEMA_18 = "app/schemas/com.example.stockdiary.database.StockDatabase/18.json"
 SCHEMA_19 = "app/schemas/com.example.stockdiary.database.StockDatabase/19.json"
 
@@ -143,10 +141,14 @@ BAD_CASES = [
                     "    private val repository = container.assetRepository",
                     "    private val repository = container.assetRepository\n"
                     "    private val _a8Probe = AssetSyncManager.syncAllAssets(")]},
+    # 2026-12-11 启动编排外提后，A10 的判据载体从 StockDiaryApplication.kt
+    # 换成 data/sync/StartupSteps.kt：删掉起第二阶段那个 launch 块里的 join 行，
+    # 断言 A10 必须抓到「探测会与修复并发」。这不是「换个文件而已」——
+    # 若 tools 还指着旧文件，A10 会读不到 StartupSteps 里的真实接线，变成假绿。
     {"rule": "A10", "label": "删掉可执行的 repairJob.join() 行（只留注释里的提及）",
-     "mutations": [(STOCK_DIARY_APPLICATION,
-                    "\n            repairJob.join()\n            probeAmbiguousSymbols()",
-                    "\n            probeAmbiguousSymbols()")]},
+     "mutations": [(STARTUP_PLAN,
+                    "\n        repairJob.join()\n        runStartupPlan(steps, startupAfterRepairsPlan())",
+                    "\n        runStartupPlan(steps, startupAfterRepairsPlan())")]},
     {"rule": "A9", "label": "PriceCacheManager 把 source 默认硬编码回 \"sina\"（重演腾讯源价谎称新浪）",
      "mutations": [(PRICE_CACHE_MANAGER,
                     'jsonObject.optString("source", SourceIds.SINA)',

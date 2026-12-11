@@ -48,49 +48,21 @@ class StartupRepairOrderTest {
         return assets.map { updates[it.id]?.let { type -> it.copy(type = type) } ?: it }
     }
 
-    @Test
-    fun 启动调用顺序_场外归一先于两项转债修复() {
-        // 直接读源码而不是只测纯函数：纯函数组合正确不代表 Application 真的按这个顺序调。
-        val source = File("src/main/java/com/example/stockdiary/StockDiaryApplication.kt").readText()
-        val otc = source.indexOf("repairOtcSymbolForms()")
-        val cbSymbol = source.indexOf("repairConvertibleBondSymbolForms()")
-        val cbType = source.indexOf("repairConvertibleBondTypeForms()")
-        val fundPrefixType = source.indexOf("repairFundPrefixTypeForms()")
-        assertTrue("源码里找不到四处调用", otc >= 0 && cbSymbol >= 0 && cbType >= 0 && fundPrefixType >= 0)
-        assertTrue("OTC 归一必须在 CB symbol 修复之前", otc < cbSymbol)
-        assertTrue("CB symbol 修复必须在 CB type 修复之前", cbSymbol < cbType)
-        // 必须先让 CB 修复把明确的可转债污染形态（fund_127110 等）修回 STOCK，
-        // 否则这里会把它们按 fund_ 前缀一律纠成 FUND
-        assertTrue("fund_ 前缀类型修复必须在 CB type 修复之后", cbType < fundPrefixType)
-    }
+    // ---- 顺序断言已迁到 data/sync/StartupPlanTest.kt ----
+    //
+    // 从前这里有两个 @Test 靠 `File(...).readText() + indexOf` 比字符偏移：
+    // 注释里多写一句就能把下标挪位，删掉真正的调用只留注释照样绿（A10 的 KDoc 记着
+    // QA 实测过这件事）。2026-12-11 启动编排外提到 `data/sync/StartupSteps.kt` 之后，
+    // 顺序变成**数据**（`startupRepairPlan()` 的 id 列表）＋**真执行**（手写 recorder 的
+    // 调用序列），两条原断言被 `StartupPlanTest` 的全等断言接手，且更强：
+    // 它连「某个 step 的 lambda 偷换了接口方法」都抓得住。
+    //
+    // 仓储层那条与启动编排无关，扫的是 `AssetRepository.kt` 的实现体（属 AI-B 修复链），
+    // 原样保留在这里。
 
     @Test
-    fun 新增的sz前缀基金修复没有打乱既有顺序_快照去重仍在最后() {
-        // 029073e 追加了第 7 个资产类修复（sz 前缀场外基金）。新增项允许扩展，
-        // 但不允许打乱既有约定：① 它必须排在前六个之后（不抢 CB/fund_ 前缀修复的活）；
-        // ② 老三板归一仍在它之后；③ 快照去重（唯一一个非资产类修复）必须压在最后。
-        val app = File("src/main/java/com/example/stockdiary/StockDiaryApplication.kt").readText()
-        val indices = listOf(
-            "repairOtcSymbolForms()",
-            "repairConvertibleBondSymbolForms()",
-            "repairConvertibleBondTypeForms()",
-            "repairFundPrefixTypeForms()",
-            "repairSzPrefixedFundForms()",
-            "repairDelistedSymbolForms()",
-            "repairDuplicateSnapshots()"
-        ).map { app.indexOf(it) }
-        assertTrue(
-            "源码里找不到全部七处调用（含快照去重）: $indices",
-            indices.all { it >= 0 }
-        )
-        indices.zipWithNext().forEachIndexed { i, (prev, next) ->
-            assertTrue(
-                "调用顺序被打乱：第 ${i + 1} 处必须早于第 ${i + 2} 处（$indices）",
-                prev < next
-            )
-        }
-
-        // 同一份顺序在仓储层再钉一次：runAssetRepair × 7 全部先于唯一的 runSnapshotDedup。
+    fun 仓储层的快照去重仍压在全部资产类修复之后() {
+        // runAssetRepair × 7 全部先于唯一的 runSnapshotDedup。
         val repo = File("src/main/java/com/example/stockdiary/data/repository/AssetRepository.kt").readText()
         val lastAssetRepair = repo.lastIndexOf("symbolRepairRunner.runAssetRepair(")
         val snapshotDedup = repo.indexOf("symbolRepairRunner.runSnapshotDedup(")

@@ -21,9 +21,10 @@
   A7 锁Room版本v18：不得出现 MIGRATION_18_19（本机无 adb，v19 迁移无法真机端到端验证，写错即老用户开库崩溃且不可自愈）。
   A8 同步入口收口：AssetSyncManager.syncAllAssets 的全部调用点必须位于 PriceSyncCoordinator.kt（统一同步入口），禁止其它文件直调绕过。
   A9 血缘零持久化 + 源标识唯一：PriceLineageRecorder 不得接任何持久化；价/源交汇文件（PriceCacheManager / UnifiedPriceService）的 source 字段不得硬编码源ID字面量，必须走 SourceIds。
-  A10 启动探测晚于修复任务：StockDiaryApplication.kt 里调用 probeAmbiguousSymbols() 的
-     applicationScope.launch 块内必须先有可执行的 repairJob.join()（注释里的提及不算）——
-     歧义符号探测读的是修复后的形态，与修复并发会按旧 symbol 判撞键。
+  A10 启动探测晚于修复任务：data/sync/StartupSteps.kt 里，探测步骤只允许出现在
+     startupAfterRepairsPlan()（且恰好一条），起它的那个 scope.launch 块内必须先有可执行的
+     repairJob.join()（注释里的提及不算）——歧义符号探测读的是修复后的形态，与修复并发会按旧
+     symbol 判撞键。（2026-12-11 启动编排从 StockDiaryApplication.kt 外提到 StartupSteps.kt。）
 
 ## 为什么行号必须精确、为什么注释要「抹成空格」而不是删掉
 每条规则都要输出 `PASS/FAIL: 规则名 — 文件:行号 — 期望 X，实际 Y`，人排障时直接跳到那一行。
@@ -62,8 +63,8 @@ STOCK_DATABASE = "app/src/main/java/com/example/stockdiary/database/StockDatabas
 SCHEMA_DIR = "app/schemas/com.example.stockdiary.database.StockDatabase"
 MAIN_SRC = "app/src/main"
 BUILD_GRADLE = "app/build.gradle.kts"
-STOCK_DIARY_APPLICATION = (
-    "app/src/main/java/com/example/stockdiary/StockDiaryApplication.kt"
+STARTUP_PLAN = (
+    "app/src/main/java/com/example/stockdiary/data/sync/StartupSteps.kt"
 )
 API_CONFIG = "app/src/main/java/com/example/stockdiary/common/APIConfig.kt"
 DASHBOARD_PREFS = (
@@ -147,12 +148,24 @@ SOURCE_LITERAL_PATTERNS = (
 CALL_MS_MIN = 20000
 
 # A10：启动期「歧义符号探测」必须等一次性修复跑完。
-# PROBE_CALL 用**裸调用**（launch 块里写的是 `probeAmbiguousSymbols()`）：
-# 带 `container.assetRepository.` 前缀的那处是私有 helper 体内的转发调用，不是启动接线，
-# 块内判定天然把它排除在外。
-LAUNCH_TOKEN = "applicationScope.launch"
+#
+# 判据载体是 data/sync/StartupSteps.kt（顺序表 + 两段 launch 的接线处），不是
+# StockDiaryApplication.kt —— 2026-12-11 启动编排外提后，Application 只剩
+# 「同步初始化 → 起编排器 → 注册生命周期回调」，顺序已经不在那里了。
+# 判据从「源码文本里 join 在 probe 之前」升级为三条**结构**断言：
+#   ① 修复序列（startupRepairPlan）里**不许**出现探测步骤；
+#   ② 第二阶段（startupAfterRepairsPlan）里**必须恰好一个**探测步骤；
+#   ③ 起第二阶段的那个 launch 块里**必须**先有 repairJob.join()。
+#
+# PROBE_CALL 仍用裸调用形态：`startupAfterRepairsPlan()` 的声明写作
+# `fun startupAfterRepairsPlan(): List<StartupStep>`（没有空括号），所以 `()` 形态只会命中
+# launch 块里的真实调用点。
+LAUNCH_TOKEN = "scope.launch"
 JOIN_CALL = "repairJob.join()"
-PROBE_CALL = "probeAmbiguousSymbols()"
+AFTER_PLAN_CALL = "startupAfterRepairsPlan()"
+REPAIR_PLAN_DECL = "fun startupRepairPlan(): List<StartupStep>"
+AFTER_PLAN_DECL = "fun startupAfterRepairsPlan(): List<StartupStep>"
+PROBE_STEP = 'StartupStep("probe_ambiguous_symbols")'
 
 
 class RuleResult:
@@ -692,26 +705,82 @@ def check_a9(root: str, result: RuleResult) -> None:
 
 
 def check_a10(root: str, result: RuleResult) -> None:
-    """A10 歧义符号探测必须等一次性修复跑完（同一个 launch 块内的真实调用，不看注释）。
+    """A10 歧义符号探测必须等一次性修复跑完（结构判定，不看注释、不靠字符偏移运气）。
 
     歧义符号探测读的是**修复之后**的 symbol/type，判「分红会不会撞唯一索引」又依赖已经
-    迁移好的分红行，所以它必须排在 `SymbolRepairRunner` 的七个修复 + 快照去重**之后**。
-    实现上靠 `repairJob.join()` 拿到真实时序，而不是「另起一个协程、恰好写在后面」。
+    迁移好的分红行，所以它必须排在七个资产类修复 + 快照去重**之后**。实现上靠
+    `repairJob.join()` 拿到真实时序，而不是「另起一个协程、恰好写在后面」。
 
     为什么必须做成静态不变量、而不是留在 Kotlin 单测里：
     `AmbiguousSymbolProbeRunTest` 原先用 `File(...).readText() + indexOf` 比字符偏移，
     QA 实测三个落点是「真调用点 / 注释里的文字 / 私有函数定义体」——
     断言退化成「125 < 143 < 354」，删掉真正的 `join()` 只留注释照样全绿（假绿）。
 
-    判据（**块内**判定，行号只在报告里出现，不参与比较）：
+    2026-12-11 启动编排外提后，判据从「Application 里的文本次序」改成
+    `data/sync/StartupSteps.kt` 里的三条结构断言（见文件头 LAUNCH_TOKEN 附近注释）：
+    探测不许在修复序列里、必须在第二阶段里恰好一条、起第二阶段时必须先 join。
+
+    判据：
     1. 用 `strip_comments` 把注释抹成等长空格（保留行号），注释里的提及自动失效；
-    2. 逐个定位 `applicationScope.launch` 后面的 `{ ... }` 块（`find_matching` 做括号配对，
-       不受嵌套 lambda 影响）；
-    3. 找到第一个块内出现 `probeAmbiguousSymbols()` 的块 —— 必须同时出现
-       `repairJob.join()`，且 join 的偏移早于探测调用；
-    4. 一处都没有也判 FAIL（既不允许「探测不接线」，也不允许「接线挪到别的块」）。
+    2. `startupRepairPlan` 的 `listOf(...)` 区间内不许出现 `StartupStep("probe_ambiguous_symbols")`；
+    3. `startupAfterRepairsPlan` 的 `listOf(...)` 区间内必须恰好出现一次；
+    4. 逐个定位 `scope.launch` 后面的 `{ ... }` 块（`find_matching` 做括号配对），
+       找到含 `startupAfterRepairsPlan()` 调用的那个块，里面必须有 `repairJob.join()` 且更早；
+    5. 一条都不成立也判 FAIL（既不允许「探测不接线」，也不允许「接线挪到别的块」）。
     """
-    clean = strip_comments(read_source(root, STOCK_DIARY_APPLICATION))
+    clean = strip_comments(read_source(root, STARTUP_PLAN))
+
+    def list_region(decl: str) -> tuple[int, int] | None:
+        """返回 `fun xxx(): List<StartupStep> = listOf( … )` 里圆括号内的区间。"""
+        at = clean.find(decl)
+        if at < 0:
+            return None
+        call = clean.find("listOf(", at)
+        if call < 0:
+            return None
+        open_paren = clean.find("(", call)
+        end = find_matching(clean, open_paren, "(", ")")
+        if end is None:
+            return None
+        return (open_paren, end)
+
+    repair_region = list_region(REPAIR_PLAN_DECL)
+    after_region = list_region(AFTER_PLAN_DECL)
+
+    if repair_region is None:
+        result.bad(
+            STARTUP_PLAN, 1,
+            f"存在 `{REPAIR_PLAN_DECL} = listOf( … )` 的顺序表",
+            "未找到修复序列的声明：启动顺序丢了，或函数被改名",
+        )
+        return
+    if after_region is None:
+        result.bad(
+            STARTUP_PLAN, 1,
+            f"存在 `{AFTER_PLAN_DECL} = listOf( … )` 的第二阶段表",
+            "未找到第二阶段的声明：探测没有接进启动序列",
+        )
+        return
+
+    repair_body = clean[repair_region[0]:repair_region[1]]
+    after_body = clean[after_region[0]:after_region[1]]
+
+    if PROBE_STEP in repair_body:
+        result.bad(
+            STARTUP_PLAN, line_no(clean, repair_region[0] + repair_body.find(PROBE_STEP)),
+            "探测步骤只允许出现在 startupAfterRepairsPlan() 里",
+            "探测混进修复序列就等于「另起一步排在后面」，而不是「真的等它跑完」",
+        )
+        return
+
+    probe_count = after_body.count(PROBE_STEP)
+    if probe_count != 1:
+        result.bad(
+            STARTUP_PLAN, line_no(clean, after_region[0]),
+            f"第二阶段必须恰好包含 1 个 `{PROBE_STEP}`",
+            f"实际 {probe_count} 个",
+        )
+        return
 
     blocks: list[tuple[int, int]] = []
     for match in re.finditer(re.escape(LAUNCH_TOKEN), clean):
@@ -724,37 +793,38 @@ def check_a10(root: str, result: RuleResult) -> None:
 
     for start, end in blocks:
         body = clean[start:end]
-        probe_at = body.find(PROBE_CALL)
-        if probe_at < 0:
+        after_at = body.find(AFTER_PLAN_CALL)
+        if after_at < 0:
             continue
         join_at = body.find(JOIN_CALL)
         if join_at < 0:
             result.bad(
-                STOCK_DIARY_APPLICATION, line_no(clean, start + probe_at),
-                f"调用 {PROBE_CALL} 的 launch 块里必须先有 {JOIN_CALL}"
+                STARTUP_PLAN, line_no(clean, start + after_at),
+                f"起第二阶段的 launch 块里必须先有 {JOIN_CALL}"
                 "（探测读的是修复后的形态；没有 join 就是与修复并发）",
                 "块内没有 join：探测会在一次性修复还没跑完时就发起",
             )
             return
-        if join_at > probe_at:
+        if join_at > after_at:
             result.bad(
-                STOCK_DIARY_APPLICATION, line_no(clean, start + probe_at),
-                f"{JOIN_CALL} 必须早于 {PROBE_CALL}",
+                STARTUP_PLAN, line_no(clean, start + after_at),
+                f"{JOIN_CALL} 必须早于 {AFTER_PLAN_CALL}",
                 f"join 在第 {line_no(clean, start + join_at)} 行，"
-                f"探测调用在第 {line_no(clean, start + probe_at)} 行",
+                f"启动第二阶段在第 {line_no(clean, start + after_at)} 行",
             )
             return
         result.ok(
-            STOCK_DIARY_APPLICATION, line_no(clean, start + join_at),
-            f"同一个 launch 块内 {JOIN_CALL} 早于 {PROBE_CALL}（探测读的是修复后的形态）",
+            STARTUP_PLAN, line_no(clean, start + join_at),
+            f"同一个 launch 块内 {JOIN_CALL} 早于 {AFTER_PLAN_CALL}（探测读的是修复后的形态）；"
+            f"探测不在修复序列里，且第二阶段恰好 1 条",
             f"join 在第 {line_no(clean, start + join_at)} 行，"
-            f"探测调用在第 {line_no(clean, start + probe_at)} 行",
+            f"启动第二阶段在第 {line_no(clean, start + after_at)} 行",
         )
         return
 
     result.bad(
-        STOCK_DIARY_APPLICATION, 1,
-        f"存在一个 `{LAUNCH_TOKEN} {{ … {PROBE_CALL} … }}` 的接线块",
+        STARTUP_PLAN, 1,
+        f"存在一个 `{LAUNCH_TOKEN} {{ … {JOIN_CALL} … {AFTER_PLAN_CALL} … }}` 的接线块",
         "未找到：探测没有接进启动序列",
     )
 

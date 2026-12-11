@@ -134,6 +134,27 @@
 
 ## 最近交接
 
+### 2026-12-11 19:20 · 小伍（本机）— 体检第 3 条：启动编排外提（2 笔，未进包）
+
+- **为什么**：体检第 3 条。`StockDiaryApplication.kt` 802 行、17 个私有方法把「启动顺序」直接写在 `onCreate` 的语句次序里，顺序只能靠**读源码文本**验证（`ColdStartRefreshOrderTest` 7 例 + `StartupRepairOrderTest` 2 例里一半断言是 `indexOf` 比大小），而且那只证明「写了这个顺序」，不证明「真的按这个顺序执行」。设计稿见 `docs/reviews/2026-12-11-结构性重构设计.md` §1。
+- **两笔**：
+  - `0184bd0`（3a，纯新增不接线）：`data/sync/StartupSteps.kt` —— `StartupSteps` 接口、`startupRepairPlan()` 的 14 步 id 列表、`launchStartupPlans()`（含 `repairJob.join()`）、`ColdStartCatchUpGate`（P2-4 一次性守卫）、`ColdStartCatchUpChain`（`finally` + `NonCancellable` 那条链）。测试 `StartupPlanTest` 6 例 + `ColdStartCatchUpChainTest` 10 例。**`Application` 一行未改**。
+  - 本文所在提交（3b，原子笔）：新增 `StartupOrchestrator.kt`（17 个方法体逐字搬），`StockDiaryApplication.kt` 802 行 → 148 行，删 `ColdStartRefreshOrderTest.kt`（7 例）、`StartupRepairOrderTest` 8→7 例、新增 `ApplicationEntryPointTest` 2 例；**同一笔**改 `tools/check_invariants.py`（A10 判据载体换成 `StartupSteps.kt`）与 `tools/check_invariants_selftest.py`（A10 变异文本）。
+- **坑（给下一个人）**：
+  1. **`this` → `appContext` 不是 1 处，是 4 处。** 设计稿 §0.2 只点了 `refreshPricesIfStale` 的 `context = this`；实际三个 Scheduler 调用也是 `this`（`SnapshotScheduler.scheduleDailySnapshot(this)` / `PriceSyncScheduler.scheduleSmartSync(this, …)` / `DividendPrefetchScheduler.schedule(this)`），搬进普通类后同样必须换。**设计稿「17 个方法 16 SAME / 1 DIFF」因此不成立**，实测 12 SAME / 5 DIFF（第 5 个是 `startColdStartCatchUp` 的体搬进了 `ColdStartCatchUpChain`）。
+  2. **orchestrator 放根包，不放 `data/sync`。** 它要 `AppContainer`（`di` 包），放进 `data/sync` 会新增 `data.sync → di` 反向边，而 `di` 本来就 import `data/sync`——体检第 4 条正在治这类环，不该在第 3 条里造一个新的。
+  3. **`registerActivityLifecycleCallbacks` 从 `onCreate` 开头挪到了初始化之后。** 回调体只转调 orchestrator，而它依赖 `container`。原实现若这期间真有 Activity 启动，会在 `container` 未建好时触发补刷；挪后行为不变且更安全。review 时别误以为启动顺序被动过。
+  4. **A10 换了判据载体。** `LAUNCH_TOKEN` 从 `applicationScope.launch` 改成 `scope.launch`，并加了「探测不许在修复序列里」「第二阶段必须恰好 1 条」两条结构断言。漏改的表现不是编译错，而是门禁两秒内红、报 `未找到：探测没有接进启动序列`——**看到这句去改 tools，别去改代码**。
+  5. **`runTest` 自带的 `backgroundScope` 不会把子协程交给 `advanceUntilIdle()` 执行**（实测 `calls` 为空，断言退化成恒真）。顺序测试改用 `CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))`。这是本轮差点漏掉的假绿。
+  6. **`AppLogger` 的 tag 一个都没改**，仍是 `"StockDiaryApplication"`（38 处代码引用 + `onCreate` 1 处 = 39，与基线逐行 diff 相等；另有 1 处 KDoc 提及，`grep -c` 会把它算进去，别拿 `grep -c` 直接比 39）。改 tag 是另一笔，且要在这里写「诊断 grep 口径变更」。
+  7. **`ColdStartCatchUpChainTest` 里那两条故意抛异常的用例**需要装 `CoroutineExceptionHandler`（链里刻意没有 catch），否则异常会打到 JUnit 线程的 `uncaughtExceptionHandler`。
+- **验证边界**：
+  - `bash tools/check_gate.sh` **GATE PASSED 2408 例 / 0 失败 / 0 错误 / 0 跳过 / 216 XML**（本轮实跑，非复用）。
+  - 用例账：基线 2398（`bf516b2` 补的 2 例之后），删 8（`ColdStartRefreshOrderTest` 7 + `StartupRepairOrderTest` 1）、新增 18（6 + 10 + 2）→ 2408。
+  - **函数体等价性**（归一化哈希：剥注释、剥 `private/override/suspend` 修饰符）：17 个搬走的方法 **12 SAME / 5 DIFF**，5 个 DIFF 逐行过目确认只有两类改动 —— 4 处 `this` → `appContext`（坑 1）、`startColdStartCatchUp` 的 26 行体搬进 `ColdStartCatchUpChain`。
+  - **变异 6 个，全部实测「先红后绿」**：A 交换 `repair_otc` 与 `repair_convertible_bond_symbol_forms` → 2 例红；B 只把 `repair_otc` 的 lambda 换成 CB 修复 → 恰好 1 例红（`id与实调方法一一对应`）；C 删 `repairJob.join()` → 恰好 1 例红（`第二阶段必须等第一阶段全部完成`）+ A10 由 selftest 反证；D `tryStart()` 恒返回 true → 3 例红；E 删 `started.set(false)` 回滚 → 2 例红；F `finally` 改成顺序执行（去 `NonCancellable`）→ 2 例红。
+  - **真机未验**：本轮只证「结构等价 + 顺序可断言」，**收益本身（周末 21:00 开 App 不再 2 小时内重复全量、打开 App 时一次性修复照跑）只能用真机日志确认**。第 3 条的交付口径是「结构改动已验证、收益未在真机复现」。
+
 ### 2026-12-11 16:35 · 小伍（本机）— 体检第 1/4/9 条防御性修复（3 笔，均未进包）
 
 - **为什么**：用户 2026-12-11 对架构体检报告原话「修复」，授权第 1、4、9 条（见上方「跨链路授权记录」16:20 那条）。三条都是**防御性**的：一条把已分叉的判据收口、一条给唯一会清空整库的功能补测试、一条补测试复位钩子——**没有任何用户可见的行为变更**。

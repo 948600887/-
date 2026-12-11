@@ -164,9 +164,11 @@ fun AddAssetDialog(
         if (state.isFormDirty()) showExitConfirm = true else onDismiss()
     }
 
-    // 只启动一次查询链：symbol/selectedType 变化由 state 自己重启内部 job。
-    // 这是「LaunchedEffect(symbol, selectedType) 的取消-重启语义」在普通类里的等价物。
-    LaunchedEffect(state) { state.startSymbolLookup() }
+    // key 必须与改造前**完全一致**（symbol + selectedType）：Compose 靠 key 变化取消并重启，
+    // 类里的 startSymbolLookup() 只负责「取消上一条 job + 起一条新的」这一半语义。
+    // 别改成 key 只有 state —— 那样输入代码之后一次查询都不会发（实测过：改完编译绿、单测绿，
+    // 只有真机点开弹窗才发现不出行情）。
+    LaunchedEffect(ui.symbol, ui.selectedType) { state.startSymbolLookup() }
     // 弹窗收起时必须取消在途查询，否则关掉之后还在打网络。
     DisposableEffect(state) { onDispose { state.dispose() } }
 

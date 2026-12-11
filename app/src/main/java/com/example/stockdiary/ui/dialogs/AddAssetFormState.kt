@@ -352,9 +352,10 @@ internal class AddAssetFormState(
      * 开始一轮代码查询。**等价于 `LaunchedEffect(symbol, selectedType)` 的取消-重启语义**：
      * 先取消上一条 job，再起一条新的。
      *
-     * Composable 侧只需要 `LaunchedEffect(state) { state.startSymbolLookup() }`——
-     * key 只有一个，重启交给类自己（symbol/type 变化时由 [onSymbolChanged] /
-     * [onTypeSelected] 触发）。
+     * Composable 侧是 `LaunchedEffect(ui.symbol, ui.selectedType) { startSymbolLookup() }`。
+     * **key 必须保留 symbol 与 selectedType 两个**：Compose 的「key 变了就取消并重启」是这条链
+     * 重启语义的一半，本方法只做另一半（取消上一条 job）。把 key 收成一个会让输入代码后
+     * 一次查询都不发——而这件事**编译期与 JVM 单测都发现不了**，只有真机点开弹窗才看得出来。
      */
     fun startSymbolLookup() {
         lookupJob?.cancel()

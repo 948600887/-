@@ -162,6 +162,10 @@
   5. **`LaunchedEffect` 的 key 一度被我收成只剩 `state`，功能是死的**：key 不变 → effect 只在首帧跑一次 → **输入代码后一次行情都不查**，而它**编译绿、2437 例单测全绿、门禁全绿**（JVM 测试里没有 Compose 的 key 机制，且测试都手工调 `startSymbolLookup()`）。我先按「key 改回 `(ui.symbol, ui.selectedType)`」修了一版（`6426113`），但 QA 指出这只回到"触发逻辑落在 Compose 里、测不到"的原点——**同一个坑下次还会以别的形式回来**。
      最终形态是 `00e5eb1`：**重启责任收回状态类**，`onSymbolChanged` / `onTypeSelected` 在值真的变化后自己调 `startSymbolLookup()`，Composable 只剩 `LaunchedEffect(state)` 打一次首帧。触发点落在 Kotlin 代码里，`AddAssetFormStateTest` 才能用生产接线顺序把它钉住（新增 3 例契约测试，删掉自动重启会红 3 例）。
      **这是本轮最有价值的一条教训**：能测的触发逻辑别放进框架机制里。
+     **规则 8 的时序边界（记录，不修）**：QA 观察到「改写后若界面卡顿 >500ms 才重组，key 驱动那版可能查 2 次」——
+     那是 `6426113`（key 驱动）形态下的边界；当前 B 形态里改写走 `_ui.update` 直写、不经 `onSymbolChanged`，
+     不触发重启，只由 `for (round in 0..1)` 第二轮查一次，**该边界已随之消失**。留此记录是为了让下一个人
+     知道曾经有过这条，不要为它加复杂度。
      代价（如实记）：旧版把 `symbol`/`selectedType` 都当 key，所以**类内直接写这两个字段也会重启**——
      `runLookup` 自动定类型、`applyAmbiguousResolution` 撞码落定各会再查一轮。新形态这两处是
      `_ui.update{}` 直写、不经过 `onSymbolChanged`/`onTypeSelected`，**因此比旧版少两次冗余重查**。

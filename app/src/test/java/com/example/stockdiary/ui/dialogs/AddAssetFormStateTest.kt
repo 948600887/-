@@ -664,11 +664,22 @@ class AddAssetFormStateTest {
 
     @Test
     fun `手改过币种时美股识别不覆盖`() = runTest {
-        val state = newState()
+        // 必须让查询**真的跑起来**：否则「币种没变」只能证明"什么都没发生"，
+        // 整条链死了这例照样绿 —— 那种断言挡不住任何东西。
+        val quotes = FakeQuotes().apply {
+            stockResult = Result.success(quote("SPY", 520.0))
+        }
+        val state = newState(quotes = quotes)
+
         state.onCurrencyChanged("HKD")
         state.onSymbolChanged("usSPY")
         advanceUntilIdle()
 
+        assertEquals(
+            "美股识别必须真的跑过（查一次），否则这条断言区分不了「被挡住」与「根本没跑」",
+            1,
+            quotes.stockCalls.size
+        )
         assertEquals(
             "用户手改过币种，美股识别不得自作主张置 USD（#14 的同一条规则）",
             "HKD",

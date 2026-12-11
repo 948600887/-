@@ -9,7 +9,7 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
-| 小伍 | 12-11 16:20 | `SyncSnapshotPolicy.kt`、`ColdStartRefreshPolicy.kt`、`BackupManagerRestoreGuardTest.kt`、`EastmoneyDividendApiService.kt`、`EastmoneySkillApi.kt` + 对应测试 | 体检第 1/4/9 条，用户已授权「修复」 |
+| _(空，无在途认领)_ | | | |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
@@ -133,6 +133,24 @@
 - [ ] **待对方执行**：`git config core.autocrlf false`。仓库已用 `.gitattributes` 统一 LF，这一项不设会重新引入换行噪声。
 
 ## 最近交接
+
+### 2026-12-11 16:35 · 小伍（本机）— 体检第 1/4/9 条防御性修复（3 笔，均未进包）
+
+- **为什么**：用户 2026-12-11 对架构体检报告原话「修复」，授权第 1、4、9 条（见上方「跨链路授权记录」16:20 那条）。三条都是**防御性**的：一条把已分叉的判据收口、一条给唯一会清空整库的功能补测试、一条补测试复位钩子——**没有任何用户可见的行为变更**。
+- **三笔提交**：
+  - `0da5d2a` 快照完整性判据收口 + 冷启动推进补交易日守卫。把「交易日 + 20:00 后 + `staleFundNavCount>0`」抽成 `isFundNavStaleForSnapshot`（`SyncSnapshotPolicy.kt:120`），`isSyncResultCompleteForSnapshot`（`:145`）与 `ColdStartRefreshPolicy.shouldAdvanceLastSyncTimeAfterColdStart`（`:196`）都调它。`saveTodaySnapshotIfEligible` 的内联副本改为调共享函数，`FAILURE_RATE` 的 WARN 用 `skipReason` 单独读归因、原样保留（共享函数是纯函数不打日志）。
+  - `d21433c` 新增 `BackupManagerRestoreGuardTest`（6 例，**生产代码零改动**，`git diff BackupManager.kt` 为空）。
+  - `56ca335` `EastmoneyDividendApiService.resetForTesting()` + `EastmoneySkillApi.resetForTesting()`，只复位窗口时间戳。
+- **坑（给下一个人）**：
+  1. **`BackupCodecTest` 里其实早有 5 例 `恢复契约_*`**（体检第 4 条说「只有编解码」不准确）。所以 `BackupManagerRestoreGuardTest` 刻意**不重抄**那 5 例，只补三处它没钉住的口子：①版本过高时**连 `db.beginTransaction()` 都不许发生**（把校验挪进事务内，DAO 调用数仍是 0，既有用例照样绿）；②7 张表全覆盖（既有零调用断言漏了 `transactionDao.deleteAllTransactions` / `dividendDao.deleteAll` / `stockBasicDao.clearAll`）；③`SnapshotDao` 的 `deleteAllSnapshots()` 与 `deleteAllSnapshotDetails()` **签名完全相同**，是全仓唯一一处类型系统挡不住的对调——其余 6 张表方法名/参数类型互不相同，写错编译不过。
+  2. **`shouldAdvanceLastSyncTimeAfterColdStart` 不能直接改成 `return isSyncResultCompleteForSnapshot(...)`**。两者意图不同：后者额外否决**失败率过半**。合并会让一次 1 成 3 败的补刷永不推进时间戳 → 变成「每次开 App 都全量」，那是体检没要求的语义变更。只收口双方确实同义的那一条子判据。
+  3. **`hostUnreachableUntil` 是实例字段不是进程级**（`EastmoneyDividendApiService` 是 `class`），真正进程级的是 `EastmoneySkillApi.skillHostBlockedUntil`（`object`）。加 `@After` 复位对前者只是预防（JUnit 每例新建实例），别据此认为它曾经在串味。
+  4. `EastmoneySkillApiBackoffTest` 原本在 `@After` 里直接赋值 `skillHostBlockedUntil = 0L`，能用但把复位口径散在用例里；已改成调生产侧钩子，行为等价、入口唯一。**以后新增碰这两处退避窗口的用例，请走 `resetForTesting()`，别再直接赋值字段。**
+  5. **`gradlew` 在本机需要 `env -u CODEBUDDY_MCP_CONFIG`**（该环境变量 17KB，会让 gradlew 里的 `xargs` 报 `environment is too large for exec` 并**静默退出 0**——看起来像跑过了，其实一条都没编译）。这是本机工具链问题，不是仓库问题。
+- **验证边界**：`bash tools/check_gate.sh` **GATE PASSED 2396 例 / 0 失败 / 0 错误 / 0 跳过 / 214 XML**（16:39 本轮实跑，非复用）。新增 16 例（`SyncSnapshotPolicyTest` +4、`ColdStartRefreshPolicyTest` +4、`BackupManagerRestoreGuardTest` +6、`EastmoneyDividendApiServiceTest` +1、`EastmoneySkillApiBackoffTest` +1），与 2380 基线之差正好对上。
+  **变异点 5 个，均实测「先红后绿」**：A 删 `isFundNavStaleForSnapshot` 的交易日守卫 → 6 例红（全部落在周末/节假日）；B 把 `assetDao.deleteAllAssets()` 挪到写回之后 → 4 例红；C 把 `snapshotDao.deleteAllSnapshotDetails()` 改成 `deleteAllSnapshots()`（能编译）→ 4 例红；D 把构造处 `db.snapshotDao()` 换成 `db.transactionDao()` → `compileDebugKotlin` 直接红（`Type mismatch`，2 处）；E 把两个 `resetForTesting()` 改成空实现 → 恰好 2 例红。
+  **真机未验**：第 1 条的收益是「周末 21:00 开 App 不再 2 小时内重复全量」，需上机看日志里 `lastSyncTimeMillis` 是否推进；第 4/9 条只加测试与复位钩子，无运行时行为变更。
+  **订正**：`0da5d2a` 提交正文写「ColdStartRefreshPolicyTest 3 例」，实际新增 **4 例**（漏写了「国庆21点基金T1_法定假日同样允许推进」）。总数与门禁一致，仅正文措辞不准，不回改历史。
 
 ### 2026-12-11 15:45 · 小伍（本机）— 盘中点放开 + 出包 `5084bfa`
 

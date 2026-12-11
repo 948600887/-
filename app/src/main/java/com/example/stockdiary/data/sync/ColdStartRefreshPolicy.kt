@@ -177,6 +177,25 @@ internal const val FUND_NAV_PUBLISH_HOUR = 20
  * 所以「不推进」的代价最多是**下一次进程启动**再跑一轮，而不是同一进程内循环；
  * 且只发生在 20:00~24:00 的晚间窗口。跨过午夜后基金进入新一天的 T-1，
  * 时间条件不再命中，会正常推进，避免整夜反复请求。
+ *
+ * ## 为什么这里也必须有交易日守卫（体检第 1 条）
+ *
+ * 本条此前自己写了一份 `now.hour >= FUND_NAV_PUBLISH_HOUR && staleFundNavCount > 0`，
+ * **漏了 `TradingCalendar.isTradingDay`**，而共享的 [isSyncResultCompleteForSnapshot]
+ * 有这道守卫。后果：周末 21:00 打开 App，场外基金本就是 T-1（周末没有当日净值），
+ * 本条据此拒绝推进 `lastSyncTimeMillis` → 下一个进程启动在 2 小时内又跑一轮全量，
+ * 与上面 `shouldRefreshOnColdStart` 的 `:96-97`（「周末 stale 是正常状态，别放开放宽」）
+ * 自述的取舍正好相反。现在改调 [isFundNavStaleForSnapshot]，三份副本收成一份。
+ *
+ * ## 为什么不能直接改成 `return isSyncResultCompleteForSnapshot(result, now)`
+ *
+ * 两个函数的**意图不同**，合并会改行为：
+ * - 本条问「能不能推进 2 小时节流时间戳」，只管「这一轮有没有真的把该拿的价拿到」；
+ * - [isSyncResultCompleteForSnapshot] 问「这一轮能否支撑一张准确的当日快照」，
+ *   额外否决**失败率过半**（[SnapshotSkipReason.FAILURE_RATE]）。
+ * 若在这里也否决失败率过半，一次 1 成 3 败的补刷就永远不推进时间戳，
+ * 变成「每次开 App 都全量」——那是体检没要求的语义变更。所以只收口
+ * **双方确实同义的那一条子判据**（基金净值时效），其余各自保留。
  */
 internal fun shouldAdvanceLastSyncTimeAfterColdStart(
     result: SyncResult,
@@ -184,7 +203,9 @@ internal fun shouldAdvanceLastSyncTimeAfterColdStart(
 ): Boolean {
     if (result.successCount <= 0) return false
     if (result.truncatedByTimeLimit) return false
-    if (now.hour >= FUND_NAV_PUBLISH_HOUR && result.staleFundNavCount > 0) return false
+    // 20:00 后（且是交易日）仍有基金停在 T-1 → 这一轮不算把该拿的价拿到。
+    // 判据本身与快照链路共用 [isFundNavStaleForSnapshot]，别再在这里重写一遍。
+    if (isFundNavStaleForSnapshot(result, now)) return false
     return true
 }
 

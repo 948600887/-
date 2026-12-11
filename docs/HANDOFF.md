@@ -9,9 +9,12 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
-| _(空，无在途认领)_ | | | |
+| 小伍 | 12-11 16:20 | `SyncSnapshotPolicy.kt`、`ColdStartRefreshPolicy.kt`、`BackupManagerRestoreGuardTest.kt`、`EastmoneyDividendApiService.kt`、`EastmoneySkillApi.kt` + 对应测试 | 体检第 1/4/9 条，用户已授权「修复」 |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
+
+- **2026-12-11 16:20** 依据 `docs/reviews/2026-12-10-App构造全面体检.md` 第 1/4/9 条，用户已授权（原话「修复」）。由本机实施：①`data/sync/SyncSnapshotPolicy.kt` + `data/sync/ColdStartRefreshPolicy.kt`（快照完整性判据收口 + 补交易日守卫，属**本机**主清单「收盘刷新 / 快照 / 调度」链路）；②新增 `BackupManagerRestoreGuardTest.kt`（**只加测试**，不动 `BackupManager` 生产逻辑）；③`network/EastmoneyDividendApiService.kt` + `network/EastmoneySkillApi.kt`（各加 `internal fun resetForTesting()`，只加测试复位钩子，不改熔断阈值与退避时长）。
+  **约束**：不改阈值、不改闸门语义（15:00 闸门 / 20:00 发布时点 / 失败率阈值全部不动），不碰 `AssetRepository.kt` 修复段、`BackupCodec.kt` 格式、并发常量、OkHttp 头、`STOCK_AFTER_CLOSE_TTL_MS`。
 
 - **2026-12-04** 依据：**用户在对话中明确授权**（原话「按你想的做」，针对「歧义符号双源探测」方案）。用户已授权，由**本机**实施 `data/repository/AmbiguousSymbol{Candidates,Probe,Rename}.kt`、`OtcSymbolRepair.kt`（共享常量）、`AssetRepository.kt`（新增探测入口）、`AssetDao.kt`（新增 `updateSymbolAndTypeById`）。
   **本应属 AI-B 链路**（AGENTS.md「单主清单」：符号归一 / 修复链）。当时无法联系 AI-B，且真机三个标的永久取价失败；已按流程补此记录，并在 `docs/AI-BOX/2026-12-04-01-to-AI-B.md` 请 AI-B 复审、保留回滚权。**这 18 笔均未进包**（出包基线仍 `42d048f`），回滚成本低。

@@ -429,6 +429,56 @@ class ColdStartRefreshPolicyTest {
         )
     }
 
+    // ---------- 体检第 1 条：本条曾漏掉交易日守卫（三份副本里唯一漏的那一份） ----------
+
+    @Test
+    fun `周末21点基金T1_是正常状态_允许推进时间戳`() {
+        // 2026-11-28 是周六。周末场外基金本就是 T-1（没有当日净值可等），
+        // 此时拒绝推进 lastSyncTimeMillis 会让下一个进程启动在 2 小时内又跑一轮全量，
+        // 与 shouldRefreshOnColdStart 的 `:96-97` 自述取舍正好相反。
+        // 守卫加回前的实现会在这里返回 false（红）。
+        assertTrue(
+            shouldAdvanceLastSyncTimeAfterColdStart(
+                syncResult(success = 10, staleFunds = 2),
+                at("2026-11-28", 21, 0)
+            )
+        )
+    }
+
+    @Test
+    fun `交易日21点基金T1_拒绝推进时间戳`() {
+        // 交易日 21:00 已过 20:00 净值公布时点，基金仍是 T-1 说明这一轮没拿到当日净值，
+        // 必须保留重试机会（不推进 = 下次冷启动再补一轮）。加守卫不得把这条放宽。
+        assertFalse(
+            shouldAdvanceLastSyncTimeAfterColdStart(
+                syncResult(success = 10, staleFunds = 2),
+                at("2026-12-04", 21, 0)
+            )
+        )
+    }
+
+    @Test
+    fun `周日21点基金T1_同样允许推进`() {
+        // 2026-12-06 是周日：与周六同一口径，别只对周六特判。
+        assertTrue(
+            shouldAdvanceLastSyncTimeAfterColdStart(
+                syncResult(success = 10, staleFunds = 2),
+                at("2026-12-06", 21, 0)
+            )
+        )
+    }
+
+    @Test
+    fun `国庆21点基金T1_法定假日同样允许推进`() {
+        // 2026-10-01 国庆（TradingCalendar 内置休市表）：长假里基金净值停在节前属正常。
+        assertTrue(
+            shouldAdvanceLastSyncTimeAfterColdStart(
+                syncResult(success = 10, staleFunds = 2),
+                at("2026-10-01", 21, 0)
+            )
+        )
+    }
+
     // ---------- M1：补刷成功时覆盖 15:10 兜底点 ----------
 
     private fun asset(

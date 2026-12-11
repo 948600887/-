@@ -98,29 +98,55 @@ internal fun snapshotSkipReason(result: SyncResult): SnapshotSkipReason {
 }
 
 /**
+ * 「基金净值时效」这一条子判据的**唯一定义**：20:00 公布当日净值之后，只要还有基金停在
+ * T-1，这一轮就不是完整的收盘口径。
+ *
+ * ## 为什么单独抽出来（这是体检第 1 条的根因）
+ *
+ * 这条条件此前有三份字面量副本：
+ * 1. [isSyncResultCompleteForSnapshot]（共享函数）；
+ * 2. `saveTodaySnapshotIfEligible` 内联重写一遍；
+ * 3. `ColdStartRefreshPolicy.shouldAdvanceLastSyncTimeAfterColdStart` 里的一份
+ *    —— 而**只有它漏了 [TradingCalendar.isTradingDay] 守卫**。
+ *
+ * 漏守卫的代价是真实可见的：周末 21:00 打开 App，场外基金本就是 T-1
+ * （`staleFundNavCount > 0` 属正常），第 3 处据此拒绝推进 `lastSyncTimeMillis`，
+ * 于是下一个进程启动在 2 小时内又跑一轮全量——正是 `ColdStartRefreshPolicy:96-97`
+ * 自述要避免的场景。三份副本里错一份，整套单测仍全绿，因为每份都被各自的用例
+ * 「按自己的口径」钉住。收成一个函数后，改条件只改这里。
+ *
+ * 口径（三处必须一致，别再各写一遍）：
+ * - **20:00 前** stale 属正常（当日净值本来就没出），不能据此否决白天临时点；
+ * - **非交易日**（周末/长假）stale 也是正常——手里就是最近交易日的净值，照常放行。
+ */
+internal fun isFundNavStaleForSnapshot(
+    result: SyncResult,
+    now: LocalDateTime
+): Boolean =
+    TradingCalendar.isTradingDay(now) &&
+        now.hour >= FUND_NAV_PUBLISH_HOUR &&
+        result.staleFundNavCount > 0
+
+/**
  * 一轮同步结果是否足以支撑一张「准确」的当日快照。
  *
- * 在 [snapshotSkipReason]（截断 / 全跳过 / 失败率过半）之外补一条**基金净值时效**：
- * 20:00 公布当日净值之后，只要还有基金停在 T-1，这一轮就不是完整的收盘口径。
- * 该判定供三条没有本轮结果、或需要额外收紧的落点复用：
+ * 在 [snapshotSkipReason]（截断 / 全跳过 / 失败率过半）之外补一条**基金净值时效**
+ * （[isFundNavStaleForSnapshot]）。该判定是「这一轮能否支撑准确当日快照」的**唯一入口**，
+ * 供三条没有本轮结果、或需要额外收紧的落点复用：
  * - 每日兜底 [SnapshotWorker]；
  * - 冷启动 LEGACY 分支（数据新鲜、未补刷，但上一轮可能是截断/半旧）；
- * - 21:30 补偿与普通轮共用的 [saveTodaySnapshotIfEligible]。
+ * - 21:30 补偿与普通轮共用的 [saveTodaySnapshotIfEligible]；
+ * - 导入后落点 [refreshTodaySnapshotAfterImport]。
  *
- * 20:00 前 stale 属正常（当日净值本来就没出），不能据此否决白天临时点；
- * 非交易日（周末/长假）stale 也是正常——手里就是最近交易日的净值，此时照常落点。
+ * 失败率过半的**归因日志**不在这里发（纯函数不打日志），由调用方在拿到
+ * [SnapshotSkipReason.FAILURE_RATE] 时自己补 WARN——判定收口了，排障信息不能跟着丢。
  */
 internal fun isSyncResultCompleteForSnapshot(
     result: SyncResult,
     now: LocalDateTime = nowShanghai()
 ): Boolean {
     if (snapshotSkipReason(result) != SnapshotSkipReason.NONE) return false
-    if (TradingCalendar.isTradingDay(now) &&
-        now.hour >= FUND_NAV_PUBLISH_HOUR &&
-        result.staleFundNavCount > 0
-    ) {
-        return false
-    }
+    if (isFundNavStaleForSnapshot(result, now)) return false
     return true
 }
 
@@ -162,31 +188,36 @@ suspend fun saveTodaySnapshotIfEligible(
         return false
     }
     val skipReason = snapshotSkipReason(result)
-    if (skipReason != SnapshotSkipReason.NONE) {
-        // 失败率过半（或全失败）是唯一「本该有快照却没有」的静默分支：补一条 WARN，
-        // 带上轮次与三项计数，事后能从日志判断当天净值为什么停在前一天，
-        // 而不是只能猜「是不是刷新根本没跑」。
-        if (skipReason == SnapshotSkipReason.FAILURE_RATE) {
+    // 失败率过半（或全失败）是唯一「本该有快照却没有」的静默分支：补一条 WARN，
+    // 带上轮次与三项计数，事后能从日志判断当天净值为什么停在前一天，
+    // 而不是只能猜「是不是刷新根本没跑」。
+    //
+    // 注意：这条 WARN 的**触发条件**必须留在这里（用 skipReason 读归因），
+    // 不能因为完整性判定收口到 [isSyncResultCompleteForSnapshot] 就把它删掉——
+    // 共享函数是纯函数、不打日志，排障依赖的 roundId + 三项计数只能由调用方输出。
+    if (skipReason == SnapshotSkipReason.FAILURE_RATE) {
+        AppLogger.w(
+            "[轮次#${result.roundId}] 失败率过半，跳过当日快照：" +
+                "success=${result.successCount}, failed=${result.failedCount}, " +
+                "skipped=${result.skippedCount}",
+            tag
+        )
+    }
+    // 完整性判据收口：截断 / 全跳过 / 失败率过半 / 20:00 后基金仍是 T-1 一律不落点。
+    // 与 [refreshTodaySnapshotAfterImport]、[SnapshotWorker]、冷启动 LEGACY 分支共用
+    // 同一个 [isSyncResultCompleteForSnapshot]，不再在这里重写一遍条件。
+    if (!isSyncResultCompleteForSnapshot(result, now)) {
+        // 基金净值时效这一条（共享判据里的第二条）只有在此前没有任何 skipReason 时才成立，
+        // 此时补一条带计数的 WARN，与 FAILURE_RATE 那条互斥、不重复输出。
+        if (skipReason == SnapshotSkipReason.NONE) {
+            // 20:00 后基金仍是 T-1：写下去就是「股票收盘价 + 旧净值」的混合点。
+            // 无论补偿轮还是普通轮，都宁可留缺口等下一轮，也不固化一张假收盘点。
             AppLogger.w(
-                "[轮次#${result.roundId}] 失败率过半，跳过当日快照：" +
-                    "success=${result.successCount}, failed=${result.failedCount}, " +
-                    "skipped=${result.skippedCount}",
+                "[轮次#${result.roundId}] 20:00 后仍有 ${result.staleFundNavCount} 只基金净值未更新到当日，" +
+                    "跳过当日快照（不写混合日期点）",
                 tag
             )
         }
-        return false
-    }
-    // 20:00 后基金仍是 T-1：写下去就是「股票收盘价 + 旧净值」的混合点。
-    // 无论补偿轮还是普通轮，都宁可留缺口等下一轮，也不固化一张假收盘点。
-    if (TradingCalendar.isTradingDay(now) &&
-        now.hour >= FUND_NAV_PUBLISH_HOUR &&
-        result.staleFundNavCount > 0
-    ) {
-        AppLogger.w(
-            "[轮次#${result.roundId}] 20:00 后仍有 ${result.staleFundNavCount} 只基金净值未更新到当日，" +
-                "跳过当日快照（不写混合日期点）",
-            tag
-        )
         return false
     }
     return try {
@@ -217,6 +248,11 @@ suspend fun saveTodaySnapshotIfEligible(
  * 截断、全跳过、失败率过半、20:00 后基金仍是 T-1 一律不落点。导入后的同步虽然只覆盖
  * 导入的标的，但此时库里的价格就是整张快照要用的价格；用同一口径否决，比拿「有成功就写」
  * 把混合价固化更安全。
+ *
+ * **这条 KDoc 此前是假的**：两处各自重写了一遍条件，谁也没调 [isSyncResultCompleteForSnapshot]。
+ * 体检第 1 条把它收口成真正共用——本函数与 [saveTodaySnapshotIfEligible] 现在都直接调用它，
+ * 改判据只需改那一处。两边剩下的差异只有各自的**前置条件**（本函数要求
+ * `successCount > 0`，落点闸门与手动修正标记也各自先判），与完整性判据无关。
  *
  * ## 硬约束（调用方必须遵守）
  *

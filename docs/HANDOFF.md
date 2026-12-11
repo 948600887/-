@@ -134,6 +134,28 @@
 
 ## 最近交接
 
+### 2026-12-11 20:05 · 小伍（本机）— 体检第 2 条：共享内核下沉到 `common`（3 笔，未进包）
+
+- **为什么**：体检第 2 条。`MarketClock` 一个文件就撑起了 `data/price ⇄ data/sync` 的目录级环（那两条 import 全是它），`network` 又要为「时钟 / 新鲜度 / 缓存 / 血缘 / 源ID」这些纯核件去 import `data.*`。目标是让 `common` 变成真正的零下游依赖层。设计稿见 `docs/reviews/2026-12-11-结构性重构设计.md` §2。
+- **三笔**：
+  - `054b656`（2a）`MarketClock` / `TradingCalendar` / `PriceAge` → `common`（41 文件）。
+  - `a477920`（2b）`PriceFreshnessPolicy` / `RoundSourceFailureScope` / `BoundedTtlCache` → `common`（18 文件）。
+  - `d00ca61`（2c）`PriceCacheMaintenance`（整份三类型）/ `PriceLineage` / `SourceIds` / `ApiManager` → `common`；同笔改 `tools/check_invariants.py` 的 A9a 路径，并把 `SyncStrategy.ZONE_SHANGHAI` 改引用 `MarketClock.zone`（体检第 16 条，1 行）。
+- **坑（给下一个人）**：
+  1. **设计稿 §2.1 说 `SourceIds`「零依赖（只有一行 package）」是错的。** 它第 56-58 行引用 `data.price.ApiManager` 的三个中文源名常量。所以链路是 `SourceIds → ApiManager → (无依赖)`：先搬 `ApiManager` 才搬得动 `SourceIds`，再才搬得动 `PriceLineage`。**2c 实际搬了 4 个文件，全条 10 个（设计写 9 个）。**
+  2. **`ApiManager` 那行 `import android.content.Context` 是死代码**（全文件无使用，类体只有 3 个 `const val`）。搬进 `common` 时删掉了——公共层一旦出现 `android.*`，下一个人就会认为 common 可以依赖 Android。搬走后它 KDoc 里 `[StockDataManager.candidateSourceNames]` 两处链接已解析不到（KDoc 不参与编译，但点进去是空的），要修得连 `StockDataManager` 一起下沉，超出本轮。
+  3. **有一类引用不是 `import` 而是全限定名内联**：`UnifiedPriceService.kt` 的 `com.example.stockdiary.data.price.BoundedTtlCache<…>`、`SinaStockAPI.kt` 的同款、`FailureLogFormat.kt` 的 `RoundSourceFailureScope`。只改 import 的脚本会漏掉它们，编译期以 `Unresolved reference` 暴露。**下次搬包先 `grep -rn "com.example.stockdiary.<旧包>\."` 兜一遍全限定名。**
+  4. **A9a 的报告行号原来写死 89**，删掉一条同包 import 就会飘一行。已改成按内容现算（`lineage_line`），以后文件头再动也不会指错行。
+  5. **`common` 的红线是三条不是一条**：`import data/network/utils` = 0、`import android.*` = 0、`data/price → data/sync` = 0。搬完 `MarketClock` 那一步环就断了；后两条要等 `SourceIds`/`ApiManager` 进来才满足。
+  6. **测试文件不跟着搬**（`MarketClockTest` 仍在 `data.sync` 包、`PriceAgeTest` 仍在 `utils` 包），只补 import。理由：搬测试会产生一大片与收益无关的路径改动，而且 `--tests "包名.*"` 的选择器会静默失效。
+- **验证边界**：
+  - `bash tools/check_gate.sh` **GATE PASSED 2408 例 / 0 失败 / 0 错误 / 0 跳过 / 216 XML**（2c 后实跑，非复用）；`check_invariants` 10/10、`check_invariants_selftest` 14/14。
+  - **`network → data.*` 显式 import：31 → 11 条**（另 1 条 `database.AssetType`，不计入），与设计稿终值一致；`data/price → data/sync` 由 2 条变 0；`common` 三条红线全空。
+  - 每笔的 diff 白名单（除 import/package 行外）逐条过目：2a 为空；2b 只有 6 行（2 行全限定名 + 4 行 KDoc 链接）；2c 只有 `SyncStrategy` 那 1 行 + A9a 的常量/行号计算。
+  - `git diff -M` 全部识别为 rename，相似度 94~99%（`ApiManager` 94% 是因为删了那行死 import）。
+  - **本条没有新逻辑，所以没有针对新逻辑的变异**。唯一实测的是 A9a 真的在读新路径：`check_invariants_selftest` 的 A9 变异（把 `SourceIds.SINA` 改成字面量 `"sina"`）仍然被点名拦住。
+  - **未做的**：`SourceStats` 没搬（它定义在 `StockDataManager.kt:34`，属 `PROJECT_MEMORY` 6.2 锁死的巨型类）；`data → network` 那 44 条一条没动。**所以「第 2 条做完依赖网就没环了」不成立**，别在后续交接里这么写。
+
 ### 2026-12-11 19:20 · 小伍（本机）— 体检第 3 条：启动编排外提（2 笔，未进包）
 
 - **为什么**：体检第 3 条。`StockDiaryApplication.kt` 802 行、17 个私有方法把「启动顺序」直接写在 `onCreate` 的语句次序里，顺序只能靠**读源码文本**验证（`ColdStartRefreshOrderTest` 7 例 + `StartupRepairOrderTest` 2 例里一半断言是 `indexOf` 比大小），而且那只证明「写了这个顺序」，不证明「真的按这个顺序执行」。设计稿见 `docs/reviews/2026-12-11-结构性重构设计.md` §1。

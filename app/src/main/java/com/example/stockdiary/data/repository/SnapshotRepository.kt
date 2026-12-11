@@ -38,6 +38,13 @@ class SnapshotRepository private constructor(
     /**
      * 手动新增/编辑/删除资产成功后，刷新「今天」这一条快照。
      *
+     * ## ⚠️ 时区口径：[now] 必须是北京时间（Asia/Shanghai）语义
+     *
+     * 即 `nowShanghai()` 的结果，**不是设备本地时间、不是 UTC**。快照 `date` 是键型日期，
+     * `today` 直接由它推导；传进一个按 UTC（或纽约/伦敦）取的 `LocalDateTime`，
+     * 北京时间 00:30 就会被归到前一天，当日点写到昨天上去。
+     * 单测注入时同理：`LocalDateTime.of(2026, 12, 7, 0, 30)` 的语义就是「北京时间 12-07 00:30」。
+     *
      * ## 盘中点（2026-12-11 用户拍板）
      *
      * 这条路径**不再看 15:00 收盘闸门**：资产一变就立刻落点，用户在盘中就能在历史页/
@@ -73,7 +80,8 @@ class SnapshotRepository private constructor(
      * 快照是附属动作：刷新失败只记日志，不能把资产保存/删除本身打成失败。
      *
      * @param modifiedAtMillis 本次资产变更的时间（默认取调用时刻）
-     * @param now 当前北京时间（默认取真实时钟，单测注入以钉住盘中/收盘边界）
+     * @param now 当前时刻，**必须已是北京时间（Asia/Shanghai）语义**；默认取 `nowShanghai()`，
+     *   单测注入以钉住盘中/收盘/跨零点边界
      */
     suspend fun refreshTodayAfterAssetChange(
         modifiedAtMillis: Long = System.currentTimeMillis(),

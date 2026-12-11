@@ -105,7 +105,32 @@ class SnapshotRepositoryAssetChangeGuardTest {
     @After
     fun tearDown() = unmockkAll()
 
-    private fun repository(): SnapshotRepository = SnapshotRepository.getInstance(ctx)
+    /**
+     * 绕开 `SnapshotRepository.getInstance` 单例：它跨用例共享，虽然 dao 在每次调用时
+     * 经 `StockDatabase.getInstance(context)` 重取（对象 mock 会返回本例的假 dao），
+     * 但依赖「单例恰好容忍」是隐性耦合。反射构造后每例都是干净实例。
+     */
+    private fun repository(): SnapshotRepository {
+        val ctor = SnapshotRepository::class.java.getDeclaredConstructor(Context::class.java)
+        ctor.isAccessible = true
+        return ctor.newInstance(ctx)
+    }
+
+    /**
+     * 同样绕开 `AssetRepository.getInstance`：它的 `assetDao` / `snapshotDao` 在**首次构造时
+     * 就被捕获**（`AssetRepository.kt:767-775`），而它是 JVM 级单例——同一 JVM 里只要有别的
+     * 用例先构造过它，这里就会拿到别人的假 dao，变成假红/假绿，且与用例执行顺序绑定。
+     * 反射构造与 `RenameHistoryGuardTest` 同一手法，结果与顺序无关。
+     */
+    private fun assetRepository(): AssetRepository {
+        val ctor = AssetRepository::class.java.getDeclaredConstructor(
+            AssetDao::class.java,
+            SnapshotDao::class.java,
+            Context::class.java
+        )
+        ctor.isAccessible = true
+        return ctor.newInstance(assetDao, snapshotDao, ctx)
+    }
 
     private fun manualSnapshot(netAssets: Double, timestamp: Long = 0L) = AssetSnapshot(
         date = today,
@@ -251,7 +276,7 @@ class SnapshotRepositoryAssetChangeGuardTest {
         // ② 收盘点覆盖（同步成功后走 15:00 后仍保留闸门的那条路径）
         assets.value = listOf(stockAsset(balance = 10.0, price = 120.0))
         val saved = saveTodaySnapshotIfEligible(
-            repository = AssetRepository.getInstance(ctx),
+            repository = assetRepository(),
             result = SyncResult(successCount = 5, failedCount = 0),
             tag = "test",
             now = LocalDateTime.of(2026, 12, 6, 16, 0)

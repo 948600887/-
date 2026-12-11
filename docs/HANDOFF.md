@@ -124,6 +124,20 @@
 
 ## 最近交接
 
+### 2026-12-11 15:20 · 小伍（本机）— 收尾 QA 三条非阻塞项（防假绿）+ 收进 QA 用例
+
+- **为什么**：QA 回归 IS_PASS: YES（2380 例），但提了 3 条非阻塞项，其中「3 例碰巧绿」属于本项目禁区（`unitTests.isReturnDefaultValues=true` + `relaxed` mock 下全绿只证明「已知会红的那批没红」）。离闸门最近的一次假绿必须先收掉。
+- **改了什么**：
+  1. `data/repository/RenameHistoryGuardTest.kt`：`setUp` 里原注释声称「快照闸门关掉（10:00）→ 早退」，但闸门已删，这 3 例实际是靠 `getAllAssets().first()` 抛异常被 `catch` 吞掉才没红。改为**显式桩 `prefs.getLastFullSyncResult()` = 截断轮**，让刷新走 `SnapshotRepository` 里 `isSyncResultCompleteForSnapshot` 这道**真实生产保护**短路；同时给 `assetDao.getAllAssets()` 一条真实持仓（短路失效就会真落库），并在 `update()` 末尾加 `assertNoSnapshotWrite()`（delete/insert/clear 三处零调用）。注释同步改写成「不再依赖 15:00 闸门」。
+  2. `data/repository/SnapshotRepositoryAssetChangeGuardTest.kt`：`AssetRepository.getInstance()` → 反射构造（同 `RenameHistoryGuardTest`），`SnapshotRepository.getInstance()` 同样改反射——前者 dao 在首次构造时被捕获（`AssetRepository.kt:767-775`）而它是 JVM 级单例，将来别处先构造过就会拿到别人的假 dao。
+  3. `data/repository/SnapshotRepository.kt`：`now` 的时区语义写进 KDoc 首节 + `@param`（**必须是 Asia/Shanghai 语义，不是设备本地时间/UTC**）。参数名保留 `now`，与 `saveTodaySnapshotIfEligible(now=)` / `refreshTodaySnapshotAfterImport(now=)` 保持一致，不制造第二套命名。
+  4. 收进 QA 独立回归 `data/repository/SnapshotIntradayOverlayQaTest.kt`（6 例，原本 untracked）：它的 `MultiRowSnapshotStore` 能装多行，证伪了工程师版 `InMemorySnapshotStore` 只有单个 `row` 变量、「同日 1 行」恒真的缺陷；并额外钉了 `normalizeForDisplay` 展示口径、跨零点归属、`todaySnapshotReplaceReason`。
+- **坑（给下一个人）**：
+  1. **「闸门被删」会静默改变别人测试的语义**。`RenameHistoryGuardTest` 的注释写着靠闸门早退，闸门没了它仍然绿——但绿的原因是异常被吞。删任何全局判据后，`grep` 一遍提到它的注释与桩。
+  2. `AssetRepository` / `SnapshotRepository` 都是 JVM 级单例，前者 dao 在构造时捕获。用例之间串味的典型表现是「单独跑绿、整包跑红/绿」，别用 `getInstance` 写测试。
+  3. 我原版 `InMemorySnapshotStore` 只有一个 `row` 字段，「同日 1 行」这条断言在假件上恒真 —— 假件的能力边界必须覆盖被断言的属性（QA 已用多行版本补齐，两版都留在仓库）。
+- **验证边界**：`compileDebugKotlin` + `RenameHistoryGuardTest`(3) + `SnapshotRepositoryAssetChangeGuardTest`(12) + `SnapshotIntradayOverlayQaTest`(6) + `data.sync.*` + `data.calculator.*` = **284 例 / 0 失败**；按要求**未重跑全量 check_gate**（QA 刚跑过 2380 全绿，本轮只动测试与 KDoc）。**变异点 D（本轮新增）**：把 `RenameHistoryGuardTest` 的桩从「截断轮」改成「完整轮」（即短路失效），3 例全红（`deleteSnapshotsByDate(2026-12-06) should not be called`）→ 证明零写入断言是活的，不是碰巧绿；改回后 3/3 绿。**真机未验**。
+
 ### 2026-12-11 14:45 · 小伍（本机）— 资产变更去掉 15:00 闸门，盘中点可落
 
 - **为什么**：用户拍板「盘中点留着，有新快照就覆盖」。此前 `refreshTodayAfterAssetChange` 与其它落点路径共用 15:00 闸门，盘中改完持仓回历史页看到的还是昨天/导入前的点，与首页数字对不上；而「一天一个点、以最晚为准」本身已经由 `createSnapshot` 的同日先删后插保证，不需要靠闸门来保证当天只有收盘点。

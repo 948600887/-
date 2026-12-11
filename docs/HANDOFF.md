@@ -16,8 +16,9 @@
 - **2026-12-11 20:30** 依据 `docs/reviews/2026-12-10-App构造全面体检.md` 第 8 条 + `docs/reviews/2026-12-11-结构性重构设计.md`，用户已授权（原话「全部处理」，回应体检第 3/2/8 条清单）。涉及 AI-B 单主清单内的 `AddAssetDialog*.kt`（`tools/check_collab.py` CHAIN_AI_B）。由**本机**实施，与 12-04/12-05/12-07 三次先例同形；实施后请 AI-B 复审，**保留回滚权**，未动 AI-B 负责的其它修复段。
   **约束**：只搬状态与判定规则，不改任何校验/归一判定本身；`EditAssetDialog*` 与 `AssetInputValidation*` **不碰**（同属 AI-B 链路，且会放大回归面）；`errors` / `duplicateWarning` / `isSaving` / `touched` 留在 Composable，不进状态类。
 
-- **2026-12-11 20:10** 依据 `docs/reviews/2026-12-11-结构性重构设计.md` §2 与主理人 2026-12-11 确认，**经主理人与用户确认，超体检清单 3 个文件**：`data/contract/TradingCalendar.kt`、`utils/PriceAge.kt`、`data/price/ApiManager.kt`。
-  **理由**：不搬 `TradingCalendar` / `PriceAge`，`common` 会反向 import `data.contract` / `utils`，验收红线「`common` 零反向依赖」自己就达不到，等于白做；`ApiManager` 是技术上必需——设计稿称 `SourceIds` 零依赖是错的，它引用 `ApiManager` 的三个中文源名常量，不搬就搬不动 `SourceIds`，进而搬不动 `PriceLineage`（2c 主体）。`ApiManager` 是纯常量 object（3 个 `const val`），搬时删掉其文件内一行死代码 `import android.content.Context`。
+- **2026-12-11 20:10** 依据 `docs/reviews/2026-12-11-结构性重构设计.md` §2 与主理人 2026-12-11 追认，**经主理人与用户确认，超体检清单 3 个文件**（`data/contract/TradingCalendar.kt`、`utils/PriceAge.kt`、`data/price/ApiManager.kt`）。
+  **理由**：不搬 `TradingCalendar` / `PriceAge`，`common` 会反向 import `data.contract` / `utils`，验收红线「`common` 零反向依赖」自己就达不到，等于白做；`ApiManager` 为**技术上必需**——`SourceIds` 引用其三个源名常量，不搬则 `common` 会反向依赖 `data.price`，`SourceIds` 与 `PriceLineage` 都动不了。`ApiManager` 是纯常量 object（3 个 `const val`），搬时顺带删掉其文件内一行死代码 `import android.content.Context`（全文件无使用，属清理不属行为变更，已写进 `d00ca61` 提交正文）。
+  **已复核**：`data/price` 下无 `ApiManager` 副本，全部引用（`StockDataManager.kt`、`SourceIds.kt`）都已指向 `common`。
 
 - **2026-12-11 16:20** 依据 `docs/reviews/2026-12-10-App构造全面体检.md` 第 1/4/9 条，用户已授权（原话「修复」）。由本机实施：①`data/sync/SyncSnapshotPolicy.kt` + `data/sync/ColdStartRefreshPolicy.kt`（快照完整性判据收口 + 补交易日守卫，属**本机**主清单「收盘刷新 / 快照 / 调度」链路）；②新增 `BackupManagerRestoreGuardTest.kt`（**只加测试**，不动 `BackupManager` 生产逻辑）；③`network/EastmoneyDividendApiService.kt` + `network/EastmoneySkillApi.kt`（各加 `internal fun resetForTesting()`，只加测试复位钩子，不改熔断阈值与退避时长）。
   **约束**：不改阈值、不改闸门语义（15:00 闸门 / 20:00 发布时点 / 失败率阈值全部不动），不碰 `AssetRepository.kt` 修复段、`BackupCodec.kt` 格式、并发常量、OkHttp 头、`STOCK_AFTER_CLOSE_TTL_MS`。
@@ -138,7 +139,29 @@
 - [ ] **待对方执行**：在自有分支提交（如 `ai-b/<主题>`），不直接改 `main`；完成后再由本机合并或开 PR。
 - [ ] **待对方执行**：`git config core.autocrlf false`。仓库已用 `.gitattributes` 统一 LF，这一项不设会重新引入换行噪声。
 
+## 已知 flaky（与本轮重构无关，但会污染门禁可信度）
+
+- **`ImportWizardCancellationTest.币安拉取进行中取消会复位 fetching 与 step`**（`app/src/test/java/com/example/stockdiary/ui/viewmodels/ImportWizardCancellationTest.kt`）。
+  - 现象：全量跑偶发红（断言「取消后 fetching/step 未复位，弹窗会卡在「正在拉取…」」），单跑该类 7 秒绿，紧接着再全量跑也绿。2026-12-11 第 2 条 2a 后与第 8 条 8b 前的两次全量各撞见过一次。
+  - 判断：**取消时序类断言对调度时序敏感**，与被测改动无关（走的是导入向导的取消路径，本轮没碰 `ImportWizard*` 的任何文件）。
+  - 处置：本轮**不修**，单独立项。**不要**用「重跑到绿」当成已修；谁改了它要在提交正文写清是「修时序」还是「放宽断言」。
+
 ## 最近交接
+
+### 2026-12-11 22:20 · 小伍（本机）— 补 QA Known Issue 2（补快照顺序才有可执行断言）+ 三处数字订正
+
+- **为什么**：QA 回归第 3/2 条给 `IS_PASS: YES`，但指出设计稿 §1.3.1 承诺的 `ColdStartCatchUpOrderTest` **从未创建**（`find app/src/test -name ColdStartCatchUpOrderTest.kt` 为 0）。缺口很实：8b 之前「补快照必须先判完整性、判定不过就一次都不写库」只存在于 `StartupOrchestrator.fillMissingSnapshots` 开头的 `if (!shouldWrite...) { log; return }`，删掉或挪到写库之后**编译过、单测全绿**，而它守的正是「混合价被固化成当日净值、timestamp ≥ 15:00 挡住后续修正」（¥382 那类事故）。
+- **做法**：新增 `data/sync/ColdStartSnapshotWriteGate.kt` —— 把「判定 + 写库」收成一个只做两件事的类，`write` 是参数，判定没过就根本不会被调用，于是**顺序变成结构性质**。`StartupOrchestrator.fillMissingSnapshots` 拆成「闸门 + `fillGuardedSnapshot`（原第二段逐字搬）」，判据函数与三处 `createSnapshot` / `saveTodaySnapshotIfEligible` 全部原样，**没有新增任何逻辑**。新增 `ColdStartCatchUpOrderTest` 4 例：①判定索引早于写库索引（judge 委派真实判据，不是自造一个假判断）；②取消 → 写库 0 次；③异常 → 写库 0 次；④通过 → 写库恰好 1 次。
+- **坑**：
+  1. **设计稿假设的接缝不存在**。它写的是「`RecordingSnapshotRepo` + `RecordingColdStart`」，但 `fillMissingSnapshots` 的依赖全来自 `AppContainer`（Room），JVM 造不出来。所以没有照抄，而是把「判完再写」这一对动作本身抽出来测——比造假仓库更窄，也不改任何判据。
+  2. **判定函数自身早有测试**（`ColdStartRefreshPolicyTest`）。这条测试测的是**调用时机与后果**，不是判据内容，别把两者混为一谈。
+- **QA Known Issue 1（`fillMissingSnapshots` 单调用点无保护）：如实记录，不补**。理由：8b 后两个方法都是 `private`，第二个调用点只能写在同一个类里、离现有那一处不到 200 行，review 时看得见；而可行的手段只有「正则数源码里出现几次」，正是本轮刚推翻的弱断言（旧版那条还同时数了声明行）。**接受这个缺口，不拿文本扫描凑数。**
+- **三处数字订正（不改历史提交，只在此订正）**：
+  1. `StockDiaryApplication.kt` 实际 **129 行**；`637a809` 提交正文与设计稿都写 148 行（多算了空行/import 块）。`StartupOrchestrator.kt` 726 行（拆分前 690）。
+  2. 第 2 条 2b/2c 提交正文里的 `network → data` 中间计数写「25 → 20」，**QA 实测 29（严格口径 28）→ 11**。我那个数只 grep 了 `app/src/main/.../network/` 且用 `awk` 求和，漏了 `network/model/` 子包与 `database.AssetType` 那条；**终值 11 与 QA 一致**，错的只是中间态。
+  3. 设计稿 §0.2 说「`this` → `appContext` 是**唯一**一处实现体非等价替换」，实为 **4 处**（三个 Scheduler 调用也是 `this`）。设计稿只读冻结，**不改它**，以本条与 `637a809` 的 12 SAME / 5 DIFF 为准。
+  - 另：`a477920` 提交正文把 `common` 打成了 `conmon`，纯错字，不回改历史。
+- **验证**：`bash tools/check_gate.sh` **GATE PASSED 2437 例 / 0 失败 / 0 错误 / 0 跳过**（2433 + 本笔 4 例）。变异：把闸门里的判定挪到 `write()` **之后** → `先判完整性再落点`、`完整性判定不过时写库调用数为零`、`补刷异常时写库调用数为零` 三例当场红（正向对照那例保持绿），还原后源码与基准逐字节一致。
 
 ### 2026-12-11 21:10 · 小伍（本机）— 体检第 8 条 **8a**：`AddAssetFormState` + 25 例测试（1 笔，未进包）
 

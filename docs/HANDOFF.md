@@ -148,6 +148,24 @@
 
 ## 最近交接
 
+### 2026-12-11 23:10 · 小伍（本机）— 体检第 8 条 **8b**：Composable 接入状态机（1090 → 605 行，未进包）
+
+- **为什么**：8a（`9f92556`）把状态与判定搬进 `AddAssetFormState` 并配了 25 例测试，但那时 `AddAssetDialog.kt` 一行未改、新类无人调用。本笔（`8de37f0`）把它接上：Composable 从「29 个 `mutableStateOf` + 三个 `LaunchedEffect` + 内联查询逻辑」换成「读 `state.ui` 快照 + 调 `state.onXxx()`」。
+- **结果**：`AddAssetDialog.kt` 1090 → **605 行**（-572/+86）。残留 6 个 `mutableStateOf` 全是纯 UI 态：`isSaving`（重入锁）、`touched`、`accountExpanded` / `nameExpanded` / `notesExpanded`、`showExitConfirm`。业务字段与五个仲裁标记（`userPickedType` / `currencyTouched` / `accountTouched` / `autoFilledName` / `autoFilledPrice`）全部只在状态机里有一份。
+- **坑**：
+  1. **设计稿的三段切法不成立，实际一笔做完**。8b-1 要求「字段搬走、三个 `LaunchedEffect` 暂不动」，但 effect 体内直接赋值 `fundInfo`/`stockInfo`/`loadError`/`isLoading`，还调 `applyAmbiguousResolution()`——那个函数一次写 6 个字段（`selectedType`/`symbol`/`currency` 属 G1，`stockInfo`/`fundInfo`/`loadError` 属 G3）。照切会造出 `symbol`/`selectedType` 各存两份的双真相源，正是最容易让 #21 复发的形态。**这种中间态宁可不要**。
+  2. **`errors` / `duplicateWarning` 不能塞进 `ui` 快照**。它们每次重组重算（`state.errors()` / `state.duplicateWarning(...)`，都是纯函数），塞进快照就等于每次 `copy` 都算一遍并制造第二份真相（R19）。
+  3. **`isSaving` 必须留在 Composable**：它同时是「按钮禁用」和「重入守卫」，放进状态机就得等 StateFlow 回推一帧才能解禁（R20）。
+  4. 接线用「只读投影」降低改动面：`val symbol = ui.symbol` 这一批 val 让 UI 树的 `symbol = ...` 绑定表达式一个字不用改，只有写入点改成 `state.onXxx()`。漏一个写入点会在编译期暴露（`val` 不可赋值），这是本笔唯一的安全网。
+- **验证边界（两件事必须分开读）**：
+  - **结构已验证**：`bash tools/check_gate.sh` **GATE PASSED 2437 例 / 0 失败 / 0 错误 / 0 跳过**（与 8b 前同数——本笔零新增测试，靠 8a 的 25 例覆盖判定规则）；`compileDebugKotlin` + `compileDebugAndroidTestKotlin` 绿；`AddAssetDialog.kt` 零 warning；美股置 USD 在 debounce 之前那条由 `识别出美股时在防抖之前就把币种切成USD` 守护，本轮实跑绿。
+  - **行为未真机验收**：8b 改的是 Composable 接线，Compose UI 测试只在 `androidTestImplementation`、项目无 Robolectric、门禁只跑 JVM，**没有任何自动化手段能证明「改完打开弹窗还对」**。设计稿 §3.4 的 A/B/C 三组清单 14 项，**逐项均为「未验」**：
+    - A 组（字段接线）：①输 `600519` 自动带出名称/单价 ②手改单价后换 `000001`，名称换、单价保留 ③切「存款」→ 单价/到期日消失、年利率出现 ④取消时非空弹「放弃填写？」
+    - B 组（异步时序）：⑤输 `usSPY` 币种在转圈**之前**变 USD ⑥连打 6 次只发一次请求 ⑦`fund_127110` 选股票 → 改写 `sz127110` 并查出转债行情 ⑧断网输 `600519` → 提示「行情源暂时不可用」且**类型不变** ⑨输 `512880` 自动切基金 ⑩先点股票再输 `512880` → 类型保持股票（#21）
+    - C 组（撞码与退出）：⑪输 `127110` 弹二选一 → 选可转债 → `sz127110` ⑫关掉再输同码不再询问 ⑬空白表单点窗外不弹放弃确认 ⑭保存成功后重开同类弹窗预填上次账户
+  - **对外结论只能写**：「第 8 条结构已验证、行为未真机验收」。**不许**写成「重构已验证」——8a 的 25 例证明的是新类自洽，不是与旧行为等价。
+- **给接手人的提醒**：下一轮出包前必须先过上面 14 项；任何一项不对，回滚点是 `9f92556`（8a 之后、8b 之前，那时 Composable 还是原样）。
+
 ### 2026-12-11 22:20 · 小伍（本机）— 补 QA Known Issue 2（补快照顺序才有可执行断言）+ 三处数字订正
 
 - **为什么**：QA 回归第 3/2 条给 `IS_PASS: YES`，但指出设计稿 §1.3.1 承诺的 `ColdStartCatchUpOrderTest` **从未创建**（`find app/src/test -name ColdStartCatchUpOrderTest.kt` 为 0）。缺口很实：8b 之前「补快照必须先判完整性、判定不过就一次都不写库」只存在于 `StartupOrchestrator.fillMissingSnapshots` 开头的 `if (!shouldWrite...) { log; return }`，删掉或挪到写库之后**编译过、单测全绿**，而它守的正是「混合价被固化成当日净值、timestamp ≥ 15:00 挡住后续修正」（¥382 那类事故）。

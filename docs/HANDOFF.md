@@ -24,7 +24,14 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-11 13:45）
+## 当前状态（2026-12-11 15:45）
+
+- **出包基线 `5084bfa`**（2026-12-11 15:45）：`releases/GoldVault-1.0.0-release-arm64-v8a-5084bfa.apk`，**26,902,938 B**，SHA-256 `776a4f01cf950c027328d445cf0541fb37a9e064465ec6eddc7bc1be25efabdc`。含 `be4f2cd` 之后 17 笔。出包前门禁 **2380 例 / 0 失败 / 0 错误 / 0 跳过 / 213 XML**（15:35 实跑，非复用）。
+- **⚠️ 体积与上一包 `8b98414` 完全相同（26,902,938 B），别据此判定没重打**：SHA 不同；内容特征——新包**不含**「资产变更后不写当日快照」旧文案（闸门已删）、仍含 `2027-09-15`。dex 两个均 DEFLATED、`resources.arsc` STORED、ABI 仅 arm64-v8a、v3 签名、`zipalign -c -P 4` 全过。
+- `releases/` 只留此包，旧 `8b98414` 与 `*.idsig` 已删（已授权）。远端 main 未推（ahead 18，按约定只 commit 不 push）。
+- 遗留与结构性问题见 `docs/reviews/2026-12-10-App构造全面体检.md`（17 条待授权）。
+
+## 历史状态（2026-12-11 13:45）
 
 - **出包基线 `8b98414`**（2026-12-11 13:45）：`releases/GoldVault-1.0.0-release-arm64-v8a-8b98414.apk`，**26,902,938 B**，SHA-256 `0b1f3febdccfeae83768c5dcb8209fe03afb045516f744c395db6dfacc711e31`。含 `be4f2cd` 之后 **15 笔**（本轮遗留修复 11 笔 + 文档 4 笔）。出包前门禁 **2371 例 / 0 失败 / 0 错误 / 0 跳过 / 212 XML**（在 `91f17a0` 实跑；之后仅新增 `docs/reviews/` 一个 `.md`，代码零差异，故复用）。校验：v3 签名 / zipalign `-c -P 4` / 仅 arm64-v8a / dex DEFLATED / resources.arsc STORED 全过。
 - **进包验证用字符串**：`2027-09-15`、`2027-06-09`、`2027-02-13` 在 `classes*.dex` 中均命中（已实测），可用来判定是否新包；旧 `1362775` 里搜不到。
@@ -123,6 +130,18 @@
 - [ ] **待对方执行**：`git config core.autocrlf false`。仓库已用 `.gitattributes` 统一 LF，这一项不设会重新引入换行噪声。
 
 ## 最近交接
+
+### 2026-12-11 15:45 · 小伍（本机）— 盘中点放开 + 出包 `5084bfa`
+
+- **为什么**：用户 2026-12-11 拍板「盘中点留着，有新快照就覆盖」。原口径是资产变动后有 15:00 闸门、盘中不落点；用户认为「一天一个点、以最晚为准」，宁可要一个可能用盘中价的点，也不要缺一天。
+- **改了什么**：`data/repository/SnapshotRepository.kt` `refreshTodayAfterAssetChange()` 删掉 `isSnapshotGateOpen` 闸门，签名加可注入 `now: LocalDateTime = nowShanghai()`，`today` 改由 `now` 推导（原实现另取 `MarketClock.todayKey()`，注入后会「按今天判、写昨天」）。**只放开这一条路径**：导入后刷新 / `saveTodaySnapshotIfEligible` / `SnapshotWorker` / 冷启动 / 21:30 补偿的闸门全部保留（基线 6 处闸门调用点 → HEAD 5 处，只少这一处）。
+- **为什么安全（覆盖链）**：`createSnapshot` 是 `deleteSnapshotsByDate` → `insertSnapshot`（同日删旧行重建）；统计走 `SnapshotAnalyzer.normalizeForDisplay()` 的 `sortedByDescending{timestamp}.distinctBy{date}`，收盘点后写即被取用。`mark()` 全仓只有一处（`updateSnapshotAmounts`），自动落点只 `clear`，所以 `saveTodaySnapshotIfEligible:160` 不会挡。
+- **坑（给下一个人）**：
+  1. **`refreshTodayAfterAssetChange` 的 `today` 必须由注入的 `now` 推导**，不能另取 `MarketClock.todayKey()`——注入时钟下两者会错位一天。
+  2. **测试假件必须能装多行**：初版 `InMemorySnapshotStore` 只有一个 `row` 变量，「同日仍 1 行」是恒真断言，证不了 delete-before-insert。改用 `MultiRowSnapshotStore` 才有效（`SnapshotIntradayOverlayQaTest`）。
+  3. **`RenameHistoryGuardTest` 原靠「闸门早退」才不落点**，闸门删掉后 3 例变「碰巧绿」（异常被 catch 吞）。已改成显式桩「截断轮」短路 + 三处 `exactly = 0` 探针，变异点 D 证明会真红。
+  4. 测试里别用 `AssetRepository.getInstance()`（`AssetRepository.kt:767-775` 首次构造捕获 dao，JVM 单例会被别的用例污染），改反射构造。
+- **验证边界**：`check_gate.sh` **GATE PASSED** 2380 例 / 0 失败 / 0 跳过 / 213 XML（15:35 本轮实跑，非复用）。变异点 A–D 全实测先红后绿（恢复闸门红 7 例、拆 timestamp 红 3 例、`clear` 改 `mark` 红 5 例、截断桩失效红 3 例）。**真机未验**：盘中落点是否真表现为「当天已有点」，需上机看。
 
 ### 2026-12-11 15:20 · 小伍（本机）— 收尾 QA 三条非阻塞项（防假绿）+ 收进 QA 用例
 

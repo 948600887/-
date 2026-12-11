@@ -479,6 +479,53 @@ class ColdStartRefreshPolicyTest {
         )
     }
 
+    // ---------- 与快照判据「刻意不同义」的两处（不要合并） ----------
+    //
+    // QA 实测：把 shouldAdvanceLastSyncTimeAfterColdStart 整体改成
+    // `return isSyncResultCompleteForSnapshot(result, now)`，sync 包 236 例**全绿、0 红**。
+    // 也就是说「不合并」这个决定此前没有任何测试保护 —— 任何人按「消除重复」的直觉合并，
+    // 都会静默改掉行为且无红灯。下面两例就是那个缺口的钉子：
+    //   ① 失败率过半：advance=true 而 complete=false（合并会让 1 成 3 败永不推进时间戳
+    //      → 变成「每次开 App 都全量」）；
+    //   ② 全 0 空轮：advance=false 而 complete=true（合并会让空轮也推进时间戳
+    //      → 当晚不再重试）。
+    // 两处方向**相反**，所以「哪个更宽松」这种直觉在这里不成立，只能逐条钉住。
+
+    @Test
+    fun `失败率过半_推进时间戳但不算完整快照_两函数刻意不同义`() {
+        // 1 成 3 败、交易日 21:30（已过 20:00 净值发布时点、无基金 stale）：
+        // 拿到 1 份有效价，2 小时节流该推进；但不足一半，落快照会固化假尖峰。
+        val oneOfFour = syncResult(success = 1, failed = 3)
+        val tradingEvening = at("2026-12-04", 21, 30)
+
+        assertTrue(
+            "1 成 3 败必须推进时间戳：否则每次开 App 都全量",
+            shouldAdvanceLastSyncTimeAfterColdStart(oneOfFour, tradingEvening)
+        )
+        assertFalse(
+            "1 成 3 败不能落快照：少数新价 + 多数旧价会固化假尖峰",
+            isSyncResultCompleteForSnapshot(oneOfFour, tradingEvening)
+        )
+    }
+
+    @Test
+    fun `全0空轮_不推进时间戳但算完整快照_两函数刻意不同义`() {
+        // success=0 / failed=0 / skipped=0（全退市组合的极端，或资产被偏好全过滤）：
+        // 一份价都没拿到 → 时间戳不能推进，否则空轮也把 2 小时节流推掉、当晚不再重试；
+        // 但快照侧按既有「无害覆盖」语义放行（本来就是同一批价）。
+        val emptyRound = syncResult(success = 0, failed = 0)
+        val tradingEvening = at("2026-12-04", 21, 30)
+
+        assertFalse(
+            "全 0 空轮不得推进时间戳：空轮推掉 2 小时节流会让当晚不再重试",
+            shouldAdvanceLastSyncTimeAfterColdStart(emptyRound, tradingEvening)
+        )
+        assertTrue(
+            "全 0 空轮按既有口径仍可覆盖快照（无害覆盖）",
+            isSyncResultCompleteForSnapshot(emptyRound, tradingEvening)
+        )
+    }
+
     // ---------- M1：补刷成功时覆盖 15:10 兜底点 ----------
 
     private fun asset(

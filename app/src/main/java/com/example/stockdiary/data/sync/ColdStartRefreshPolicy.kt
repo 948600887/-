@@ -189,13 +189,26 @@ internal const val FUND_NAV_PUBLISH_HOUR = 20
  *
  * ## 为什么不能直接改成 `return isSyncResultCompleteForSnapshot(result, now)`
  *
- * 两个函数的**意图不同**，合并会改行为：
- * - 本条问「能不能推进 2 小时节流时间戳」，只管「这一轮有没有真的把该拿的价拿到」；
- * - [isSyncResultCompleteForSnapshot] 问「这一轮能否支撑一张准确的当日快照」，
- *   额外否决**失败率过半**（[SnapshotSkipReason.FAILURE_RATE]）。
- * 若在这里也否决失败率过半，一次 1 成 3 败的补刷就永远不推进时间戳，
- * 变成「每次开 App 都全量」——那是体检没要求的语义变更。所以只收口
- * **双方确实同义的那一条子判据**（基金净值时效），其余各自保留。
+ * 两个函数的**意图不同**，合并会改行为。分叉**有两处**，两处都是刻意的，都有单测钉住
+ * （`ColdStartRefreshPolicyTest` 的「与快照判据刻意不同义」两例）：
+ *
+ * | 情形 | 本条（推进时间戳） | [isSyncResultCompleteForSnapshot]（能否落快照） |
+ * |---|---|---|
+ * | 1 成 3 败（失败率过半） | **true**（拿到了 1 份有效价，时间戳该推进） | **false**（不足一半，会固化假尖峰） |
+ * | 全 0 空轮（success=0 / failed=0 / skipped=0） | **false**（一份价都没拿到） | **true**（无害覆盖：本来就是同一批价） |
+ *
+ * - **失败率过半**：本条只管「这一轮有没有真的把该拿的价拿到」。若也否决失败率过半，
+ *   一次 1 成 3 败的补刷就永远不推进时间戳 → 变成「每次开 App 都全量」。
+ *   快照侧必须否决，否则「少数新价 + 多数旧价」会被固化成净值曲线上的假尖峰。
+ * - **全 0 空轮**：本条要求至少一份有效价（`successCount <= 0` → 不推进，否则空轮也会
+ *   把 2 小时节流推掉、当晚不再重试）；快照侧按既有「无害覆盖」语义放行（全退市组合
+ *   一个都没同步、但也没失败，覆盖一次同日快照无害）。
+ *
+ * 所以只收口**双方确实同义的那一条子判据**（基金净值时效 [isFundNavStaleForSnapshot]），
+ * 其余各自保留。**看到这两处「重复」不要去合并**：合并任一处都会静默改行为，而
+ * 上面的表格就是防止这件事发生的护栏——把本条改成 `return isSyncResultCompleteForSnapshot(...)`
+ * 会让「1 成 3 败」那一格从 true 变 false、让「全 0 空轮」那一格从 false 变 true，
+ * 对应两个用例会立刻红。
  */
 internal fun shouldAdvanceLastSyncTimeAfterColdStart(
     result: SyncResult,

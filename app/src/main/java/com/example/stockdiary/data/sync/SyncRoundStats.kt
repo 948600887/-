@@ -1,7 +1,7 @@
 package com.example.stockdiary.data.sync
 
 import com.example.stockdiary.data.contract.SyncErrorType
-import com.example.stockdiary.data.price.PriceLineageRecorder
+import com.example.stockdiary.common.PriceLineageRecorder
 import com.example.stockdiary.data.price.SourceStats
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.FailureLogFormat

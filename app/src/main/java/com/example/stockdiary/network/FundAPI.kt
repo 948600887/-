@@ -3,7 +3,7 @@ package com.example.stockdiary.network
 import com.example.stockdiary.common.Result
 import com.example.stockdiary.common.ThreeStateCircuitBreaker
 import com.example.stockdiary.common.BoundedTtlCache
-import com.example.stockdiary.data.price.PriceCacheClearRegistry
+import com.example.stockdiary.common.PriceCacheClearRegistry
 import com.example.stockdiary.common.PriceFreshnessPolicy
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.common.RoundSourceFailureScope

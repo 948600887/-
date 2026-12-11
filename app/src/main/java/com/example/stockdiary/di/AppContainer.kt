@@ -21,8 +21,8 @@ import com.example.stockdiary.data.sync.AssetSyncFailureStore
 import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
 import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
 import com.example.stockdiary.data.fund.FundNavCacheStoreImpl
-import com.example.stockdiary.data.price.DefaultPriceCacheMaintenance
-import com.example.stockdiary.data.price.PriceCacheMaintenance
+import com.example.stockdiary.common.DefaultPriceCacheMaintenance
+import com.example.stockdiary.common.PriceCacheMaintenance
 import com.example.stockdiary.database.StockDatabase
 import com.example.stockdiary.network.FundNavCacheStore
 import com.example.stockdiary.utils.AppLogger

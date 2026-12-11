@@ -2,6 +2,7 @@ package com.example.stockdiary.data.contract
 
 import com.example.stockdiary.common.FailureClassifier
 import com.example.stockdiary.common.FailureKind
+import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.database.AssetType
 import java.time.DayOfWeek
 import java.time.LocalDateTime
@@ -40,7 +41,9 @@ object SyncStrategy {
     private val AFTERNOON_START = LocalTime.of(13, 0)
     private val AFTERNOON_END = LocalTime.of(15, 0)
 
-    private val ZONE_SHANGHAI = ZoneId.of("Asia/Shanghai")
+    // 与 MarketClock.zone 是同一个时区对象：时区口径只允许有一处定义（体检第 16 条）。
+    // 从前这里自己写了一遍 ZoneId.of("Asia/Shanghai")，是「交易时段判定」里唯一的重复源。
+    private val ZONE_SHANGHAI = MarketClock.zone
 
     /**
      * 判断当前是否处于 A 股交易时段（工作日 9:30-11:30、13:00-15:00）

@@ -1,5 +1,6 @@
 package com.example.stockdiary.data.price
 
+import com.example.stockdiary.common.SourceIds
 import org.junit.Assert.assertEquals
 import org.junit.Test
 

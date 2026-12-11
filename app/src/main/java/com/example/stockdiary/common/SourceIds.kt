@@ -1,4 +1,5 @@
-package com.example.stockdiary.data.price
+package com.example.stockdiary.common
+
 
 /**
  * 行情「稳定源 ID」的唯一映射中心（纯 Kotlin，无 Android / Context 依赖，JVM 单测可直调）。

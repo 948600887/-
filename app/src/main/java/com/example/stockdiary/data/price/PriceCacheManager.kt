@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.stockdiary.common.BoundedTtlCache
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.common.PriceFreshnessPolicy
+import com.example.stockdiary.common.SourceIds
 import com.example.stockdiary.common.shouldInvalidateForCloseAnchor
 import com.example.stockdiary.network.SinaStockData
 import com.example.stockdiary.utils.AppLogger

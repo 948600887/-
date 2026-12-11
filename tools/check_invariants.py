@@ -74,7 +74,7 @@ DIVIDEND_SERVICE = (
     "app/src/main/java/com/example/stockdiary/data/dividend/DividendService.kt"
 )
 PRICE_LINEAGE = (
-    "app/src/main/java/com/example/stockdiary/data/price/PriceLineage.kt"
+    "app/src/main/java/com/example/stockdiary/common/PriceLineage.kt"
 )
 PRICE_CACHE_MANAGER = (
     "app/src/main/java/com/example/stockdiary/data/price/PriceCacheManager.kt"
@@ -668,17 +668,24 @@ def check_a9(root: str, result: RuleResult) -> None:
     """
     # 9a 零持久化
     lineage_clean = strip_comments(read_source(root, PRICE_LINEAGE))
+    # 行号现算，不写死：文件头改一行（例如 2026-12-11 搬包时删掉一条同包 import）就会
+    # 让硬编码的 89 指向别处，而报告里的行号是给人跳转用的，不能飘。
+    lineage_line = next(
+        (no for no, text in enumerate(lineage_clean.splitlines(), start=1)
+         if "PriceLineageRecorder" in text),
+        1,
+    )
     hits_persist = [token for token in PERSISTENCE_TOKENS if token in lineage_clean]
     if hits_persist:
         for token in hits_persist:
             result.bad(
-                PRICE_LINEAGE, 89,
+                PRICE_LINEAGE, lineage_line,
                 "PriceLineageRecorder 不得接任何持久化（血缘是进程内内存方案，重启即空）",
                 f"出现持久化原语 {token!r}",
             )
     else:
         result.ok(
-            PRICE_LINEAGE, 89,
+            PRICE_LINEAGE, lineage_line,
             "PriceLineageRecorder 零持久化：无 Room/SP/DataStore/Repository 依赖",
             "未出现持久化原语",
         )

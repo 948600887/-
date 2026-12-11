@@ -10,7 +10,7 @@ import com.example.stockdiary.data.sync.SKIP_REASON_FUND_NAV_STALE
 import android.content.Context
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
-import com.example.stockdiary.data.price.ApiManager
+import com.example.stockdiary.common.ApiManager
 import com.example.stockdiary.data.price.SourceStats
 import com.example.stockdiary.network.UnifiedPriceService
 import com.example.stockdiary.network.EastmoneyDelistedQuoteApi

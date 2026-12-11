@@ -1,6 +1,4 @@
-package com.example.stockdiary.data.price
-
-import android.content.Context
+package com.example.stockdiary.common
 
 /**
  * API管理类：行情数据源的**标识常量**与自动优先级说明。

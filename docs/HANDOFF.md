@@ -157,6 +157,7 @@
   2. **`errors` / `duplicateWarning` 不能塞进 `ui` 快照**。它们每次重组重算（`state.errors()` / `state.duplicateWarning(...)`，都是纯函数），塞进快照就等于每次 `copy` 都算一遍并制造第二份真相（R19）。
   3. **`isSaving` 必须留在 Composable**：它同时是「按钮禁用」和「重入守卫」，放进状态机就得等 StateFlow 回推一帧才能解禁（R20）。
   4. 接线用「只读投影」降低改动面：`val symbol = ui.symbol` 这一批 val 让 UI 树的 `symbol = ...` 绑定表达式一个字不用改，只有写入点改成 `state.onXxx()`。漏一个写入点会在编译期暴露（`val` 不可赋值），这是本笔唯一的安全网。
+  5. **`LaunchedEffect` 的 key 一度被我收成只剩 `state`，那是个真事故，已由 `6426113` 修回 `(ui.symbol, ui.selectedType)`。** 后果：`startSymbolLookup()` 只负责「取消上一条 job + 起一条新的」，触发这一半靠的是 Compose 的 key 变化；key 不变就永远只在首帧跑一次，**输入代码后一次行情都不查**。而它**编译绿、2437 例单测全绿、门禁全绿**——JVM 测试里没有 Compose 的 key 机制，测试是直接调 `startSymbolLookup()` 的。这条是复盘接线时自己发现的，不是测试抓到的。**结论：第 8 条那 14 项真机清单不是走形式，它们守的正是这类"门禁全绿但功能是死的"缺陷。**
 - **验证边界（两件事必须分开读）**：
   - **结构已验证**：`bash tools/check_gate.sh` **GATE PASSED 2437 例 / 0 失败 / 0 错误 / 0 跳过**（与 8b 前同数——本笔零新增测试，靠 8a 的 25 例覆盖判定规则）；`compileDebugKotlin` + `compileDebugAndroidTestKotlin` 绿；`AddAssetDialog.kt` 零 warning；美股置 USD 在 debounce 之前那条由 `识别出美股时在防抖之前就把币种切成USD` 守护，本轮实跑绿。
   - **行为未真机验收**：8b 改的是 Composable 接线，Compose UI 测试只在 `androidTestImplementation`、项目无 Robolectric、门禁只跑 JVM，**没有任何自动化手段能证明「改完打开弹窗还对」**。设计稿 §3.4 的 A/B/C 三组清单 14 项，**逐项均为「未验」**：

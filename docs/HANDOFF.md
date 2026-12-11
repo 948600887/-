@@ -152,6 +152,42 @@
   **真机未验**：第 1 条的收益是「周末 21:00 开 App 不再 2 小时内重复全量」，需上机看日志里 `lastSyncTimeMillis` 是否推进；第 4/9 条只加测试与复位钩子，无运行时行为变更。
   **订正**：`0da5d2a` 提交正文写「ColdStartRefreshPolicyTest 3 例」，实际新增 **4 例**（漏写了「国庆21点基金T1_法定假日同样允许推进」）。总数与门禁一致，仅正文措辞不准，不回改历史。
 
+### 2026-12-11 17:20 · 小伍（本机）— QA 回归后的四条收尾（2 笔代码/测试 + 2 笔文档）
+
+QA 回归结论 IS_PASS: YES，无源码 Bug。四条要收的已收完，**其中两条是对我自己上一轮的订正**。
+
+- **为什么**：QA 实测把 `shouldAdvanceLastSyncTimeAfterColdStart` 整体改成
+  `return isSyncResultCompleteForSnapshot(result, now)`，sync 包 236 例**全绿 0 红**——
+  我在 `0da5d2a` 里说「不能合并」的理由成立，但这个决定**没有任何测试保护**。
+- **`bf516b2`**：补 2 组断言钉住「刻意不同义」并写进 KDoc 表格。
+  两处方向**相反**：1 成 3 败 → advance=**true** / complete=false；全 0 空轮 → advance=**false** / complete=true。
+  KDoc 明写「看到这两处重复不要去合并、合并后哪两例会红」。
+  **变异点 F**：改成 `return isSyncResultCompleteForSnapshot(...)` → 恰好这 2 例红、其余 236 例绿
+  （sync 包 236→238 例）。
+- **`fcbfb50`**：订正 `EastmoneyDividendApiService.kt:28` 的「**进程级**」——我自己在 `56ca335`
+  新增的 KDoc 写的是「**实例**字段（本类是 class）」，两句挨着打脸。
+  以实例为准（`DividendRepository.kt:37` 用 `by lazy` 持有，全仓唯一生产持有方）。
+  真正的进程级状态只有 `EastmoneySkillApi.skillHostBlockedUntil`（object）。
+- **`1c82533`**：新开 `docs/reviews/2026-12-11-体检第4条前提订正.md`（首行 `待授权 0 条`），
+  **原体检文件一字未改**（README 第 3 条：写完即冻结，要补充就新开一份）。
+- **坑（这条最值得记）：`d21433c` 的正文夸大了，实际是「1 个真口子 + 2 处加固」。**
+  QA 逐条验证过：
+  1. 「版本过高时连 `beginTransaction()` 都不许发生」——**真口子且不可替代**。
+     把版本校验从 `withTransaction` 之前挪到之内，`BackupCodecTest:585` 的
+     `assertTrue(calls.isEmpty())` 照样绿（异常在第一步就抛），只有
+     `verify(exactly = 0) { db.beginTransaction() }` 能挡。
+  2. 「7 张表全覆盖」——**不成立**。`:585` 的 `calls.isEmpty()` 本来就覆盖全部 14 步，
+     比逐个 `coVerify` 更强。新类的逐表断言是**加固**（报错更具体），不是补洞。
+  3. 「类型系统挡不住对调、既有用例漏了」——**前半成立、后半不成立**。
+     `SnapshotDao.deleteAllSnapshots()` 与 `deleteAllSnapshotDetails()` 签名相同、对调
+     **能编译**属实；但变异点 C 实测既有 `:559` 的精确顺序断言**会红**，既有用例没漏。
+  已按 AGENTS.md「优先新提交而非 --amend」不回改历史，订正写在
+  `docs/reviews/2026-12-11-体检第4条前提订正.md` 第四节与本节。
+- **验证边界**：`compileDebugKotlin --rerun` BUILD SUCCESSFUL；
+  `data.sync.*` 17 XML / **238 例** / 0 失败 0 错误 0 跳过。
+  本轮**没有重跑完整门禁**——只改了 KDoc 与测试断言、零生产逻辑变更，
+  且新增的 2 例已在 `data.sync.*` 局部实跑（236→238）。要出包时仍需无条件跑一次完整档。
+
 ### 2026-12-11 15:45 · 小伍（本机）— 盘中点放开 + 出包 `5084bfa`
 
 - **为什么**：用户 2026-12-11 拍板「盘中点留着，有新快照就覆盖」。原口径是资产变动后有 15:00 闸门、盘中不落点；用户认为「一天一个点、以最晚为准」，宁可要一个可能用盘中价的点，也不要缺一天。

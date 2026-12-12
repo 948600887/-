@@ -23,7 +23,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
 import com.example.stockdiary.data.dividend.dividendInputFingerprint
-import com.example.stockdiary.data.prefs.DashboardPreferences
 import com.example.stockdiary.data.prefs.SortOrder
 import com.example.stockdiary.data.prefs.lowValueThreshold
 import com.example.stockdiary.database.Asset

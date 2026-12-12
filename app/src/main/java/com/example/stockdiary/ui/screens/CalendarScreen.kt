@@ -28,7 +28,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -70,7 +69,6 @@ import com.example.stockdiary.ui.viewmodels.CalendarViewModel
 import com.example.stockdiary.ui.viewmodels.aggregateAssetsBySymbol
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.utils.format
-import com.example.stockdiary.ui.theme.profitColor
 import java.time.LocalDate
 import java.time.format.TextStyle
 import java.util.Locale

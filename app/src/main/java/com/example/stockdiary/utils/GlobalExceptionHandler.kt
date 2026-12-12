@@ -3,16 +3,13 @@ package com.example.stockdiary.utils
 import com.example.stockdiary.common.DateFormats
 import com.example.stockdiary.data.export.dedupedFileName
 import com.example.stockdiary.data.export.fileNameStamp
-import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.os.Build
-import android.os.Bundle
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.time.LocalDateTime
-import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.CancellationException
 
 object GlobalExceptionHandler {

@@ -18,7 +18,6 @@ import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.NotificationHelper
 import com.example.stockdiary.utils.ExchangeRateManager
 import kotlinx.coroutines.flow.first
-import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.CancellationException
 
 /**

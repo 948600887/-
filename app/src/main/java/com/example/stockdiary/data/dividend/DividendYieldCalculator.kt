@@ -3,7 +3,6 @@ package com.example.stockdiary.data.dividend
 import com.example.stockdiary.common.DateFormats
 import com.example.stockdiary.common.MarketClock
 import java.time.LocalDate
-import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.CancellationException
 
 /**

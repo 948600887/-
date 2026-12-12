@@ -45,7 +45,6 @@ import com.example.stockdiary.utils.format
 import com.example.stockdiary.ui.theme.profitColor
 import java.time.LocalDate
 import java.time.YearMonth
-import java.time.format.DateTimeFormatter
 
 @Composable
 fun CalendarCard(

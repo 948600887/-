@@ -36,7 +36,6 @@ import com.example.stockdiary.data.dividend.DividendProgressCalculator
 import com.example.stockdiary.ui.theme.AppTheme
 import com.example.stockdiary.utils.format
 import java.time.LocalDate
-import kotlin.math.ceil
 
 /**
  * 今年收息进度：已收 / 今年预计。

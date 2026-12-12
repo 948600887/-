@@ -6,7 +6,6 @@ import okhttp3.*
 import org.jsoup.Jsoup
 import java.io.IOException
 import com.example.stockdiary.utils.AppLogger
-import kotlin.math.min
 import com.example.stockdiary.network.NetworkClient
 import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.common.Result as AppResult

@@ -1,12 +1,10 @@
 package com.example.stockdiary.ui.components
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Sort
-import androidx.compose.material.icons.automirrored.filled.TrendingDown
 import androidx.compose.material.icons.automirrored.filled.TrendingUp
 import androidx.compose.material.icons.filled.AccountBalance
 import androidx.compose.material.icons.filled.Add
@@ -29,7 +27,6 @@ import com.example.stockdiary.utils.format
 import com.example.stockdiary.utils.formatMoney
 import com.example.stockdiary.utils.toProfitDisplay
 import com.example.stockdiary.utils.totalValueCny
-import kotlin.math.absoluteValue
 
 @Composable
 fun TotalAssetCard(

@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
 import com.example.stockdiary.utils.AppLogger
-import com.example.stockdiary.utils.ExchangeRateManager
 import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.utils.SymbolPolicy
 import androidx.room.withTransaction
@@ -17,8 +16,6 @@ import com.example.stockdiary.database.StockDatabase
 import com.example.stockdiary.database.SnapshotDao
 import com.example.stockdiary.database.TransactionType
 import com.example.stockdiary.data.contract.PendingPriceWrite
-import com.example.stockdiary.data.contract.planSnapshotDedup
-import com.example.stockdiary.data.calculator.SnapshotAmountEditor
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
 import com.example.stockdiary.data.prefs.QuoteAsOfStore
 import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore

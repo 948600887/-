@@ -2,7 +2,6 @@ package com.example.stockdiary.utils
 
 import com.example.stockdiary.common.DateFormats
 import android.content.Context
-import android.os.Build
 import android.util.Log
 import java.io.File
 import java.io.FileWriter

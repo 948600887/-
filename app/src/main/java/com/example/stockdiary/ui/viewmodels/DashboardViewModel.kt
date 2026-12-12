@@ -8,11 +8,9 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.lifecycle.viewModelScope
 import com.example.stockdiary.data.sync.SyncScenario
 import com.example.stockdiary.data.dividend.DividendIncomeLoader
-import com.example.stockdiary.data.dividend.DividendIncomeUseCase
 import com.example.stockdiary.data.dividend.DividendProgressCalculator
 import com.example.stockdiary.data.dividend.daysInCurrentYear
 import com.example.stockdiary.data.dividend.dividendInputFingerprint
-import com.example.stockdiary.data.prefs.SortOrder
 import com.example.stockdiary.data.sync.SyncProgress
 import com.example.stockdiary.data.sync.SyncResult
 import com.example.stockdiary.database.Asset

@@ -54,26 +54,3 @@ fun DividendRecord.cashDateOrNull(): LocalDate? {
         null
     }
 }
-
-/**
- * 分红指标模型
- * 用于存储分红相关的计算指标
- */
-data class DividendMetrics(
-    val totalRecords: Int = 0,                      // 总记录数
-    val recentRecord: DividendRecord? = null,       // 最近记录
-    val totalCashDividend: Double = 0.0,            // 总现金分红
-    val avgAnnualDividend: Double = 0.0,            // 平均年化分红
-    val dividendFrequency: Float = 0f,              // 分红频率
-    val dividendStability: Float = 0f               // 分红稳定性
-)
-
-/**
- * API响应模型
- * 用于解析Tsanghi API的响应数据
- */
-data class DividendApiResponse(
-    val code: Int,
-    val msg: String,
-    val data: List<DividendData>
-)

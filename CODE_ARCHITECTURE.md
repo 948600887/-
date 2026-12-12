@@ -47,7 +47,6 @@ com.example.stockdiary/
 │   ├── ApiManager.kt               # API 管理器
 │   ├── StockAPIManager.kt         # 股票 API 管理
 │   ├── StockData.kt               # 股票数据模型
-│   ├── StockBasicInfo.kt          # 股票基本信息
 │   ├── ApiError.kt                # API 错误模型
 │   # --- 分红相关 ---
 │   ├── DividendApi.kt             # 分红 API 接口

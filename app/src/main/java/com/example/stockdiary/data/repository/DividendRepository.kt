@@ -350,12 +350,14 @@ class DividendRepository private constructor(
                 }
             }
 
+            // 增量轮拿到可信空结论时也必须清：下面 mergedData 不能再把内存里的旧值合并回来。
+            var trustworthyEmptyCleared = false
             if (data.isNotEmpty()) {
                 writer.saveFromFetch(normalizedSymbol, data, isIncremental)
                 // 展示簿记：这批记录确实是「今天抓回来的」，陈旧提示据此折算天数
                 fetchStateStore.markDataFetched(normalizedSymbol)
-            } else if (!isIncremental) {
-                // 全量刷新拿到空结果：清库前先看这次空结论是否可信。
+            } else {
+                // 空结果：清库前先看这次空结论是否可信。
                 //
                 // 真机诊断：刷新时 forceRefresh=true 走全量路径，一批基金页面「有表头但解析 0 条」
                 // 曾被当成「确实无分红」，这里 deleteNonManualBySymbol 把旧记录删光并写 7 天负缓存，
@@ -364,14 +366,22 @@ class DividendRepository private constructor(
                 // 只有「页面明确声明暂无分红 **且** 页面确属本基金」的空结论才清空旧自动记录，
                 // 其余空结果（反爬页 / 404 / title 缺失 / 非基金源）一律保留旧值。
                 // 手动记录始终保留。
+                //
+                // **不再用 `!isIncremental` 当闸门**：增量只说明「不需要全量重建缓存」，
+                // 不代表页面结论不可信。015598 的 16 条自动记录就是这么留下来的——页面明明
+                // 写「暂无分红信息」且身份匹配，但内存里有 24h 内的旧缓存 → isIncremental=true
+                // → 整个空结果分支被跳过，自动记录一直清不掉。可信空结论是页面给的权威答案，
+                // 增量/全量都该执行；不可信空结论两种路径都保留（下面 else 分支）。
                 val currentAutoCount = dividendDao.getBySymbol(normalizedSymbol).count { !it.isManual }
                 val trustworthyEmpty = fundOutcome.get()?.isTrustworthyEmpty == true
                 if (trustworthyEmpty) {
                     AppLogger.w(
-                        "页面明确无分红且确属本基金，清理 $currentAutoCount 条旧自动记录: $normalizedSymbol",
+                        "页面明确无分红且确属本基金，清理 $currentAutoCount 条旧自动记录: " +
+                            "$normalizedSymbol（增量=$isIncremental）",
                         "DividendRepository"
                     )
                     dividendDao.deleteNonManualBySymbol(normalizedSymbol)
+                    trustworthyEmptyCleared = true
                 } else if (currentAutoCount > 0) {
                     // 展示簿记：这次确实没取到新数据，旧记录继续沿用 ——
                     // 详情页据此提示「最近一次未取到、来自 N 天前」
@@ -390,7 +400,7 @@ class DividendRepository private constructor(
                 }
             }
 
-            val mergedData = if (isIncremental && existingEntry != null) {
+            val mergedData = if (isIncremental && existingEntry != null && !trustworthyEmptyCleared) {
                 mergeDividendRecords(existingEntry.data, data)
             } else {
                 // 全量刷新后从数据库读取完整记录（含保留的手动记录），保证缓存与DB一致

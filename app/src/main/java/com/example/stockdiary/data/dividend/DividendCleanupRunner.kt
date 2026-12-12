@@ -20,6 +20,25 @@ import java.io.File
  * 只删 isManual=0 的自动记录，删前把完整行写入 filesDir 的 JSON 备份；
  * 备份失败就中止删除，绝不“没备份先删”。
  *
+ * ## 守卫必须按 symbol 独立（2026-12-13）
+ *
+ * 旧实现只有一个全局布尔键：任一 symbol 处理完就置位，下一次 `runIfNeeded()`
+ * 直接整体返回。真机上 sz160719 的 5 条被清掉后，sz161226 的 30 条污染记录
+ * 因为守卫已置位再也没被碰过。现在每个 target 各有自己的完成键，互不阻塞：
+ * 一个 symbol 备份失败只跳过它自己，其余 symbol 仍会继续清理。
+ *
+ * 旧全局键 [LEGACY_GLOBAL_KEY] 刻意**不迁移**：它正是漏掉 sz161226 的原因，
+ * 迁移过来等于把 bug 固化。升级后每个 target 会各跑一次，已清过的只是空操作
+ * （没有自动记录 → 直接置该 symbol 的完成键，不写备份、不删任何行）。
+ *
+ * ## 015598 为什么不放进 [DEFAULT_TARGETS]
+ *
+ * 它属于「页面明确写暂无分红、但库里仍有 16 条自动记录」。这类只能用
+ * [com.example.stockdiary.network.FundDividendFetchOutcome.isTrustworthyEmpty]
+ * 那条规则处理（页面声明无分红 **且** 页面确属本基金才允许清空自动记录），
+ * 不能靠一份写死的 symbol 名单强删——名单无法证明库里的 16 条一定是污染。
+ * 本 Runner 只处理**已由诊断确认来源页属于别的基金**的 161226/160719。
+ *
  * 挂点放在 [com.example.stockdiary.data.sync.DividendPrefetchWorker] 开头，
  * 避免改另一个会话正在编辑的 StockDiaryApplication。
  */
@@ -31,8 +50,8 @@ internal interface DividendCleanupStore {
 internal class DividendCleanupRunner(
     private val store: DividendCleanupStore,
     private val backupDir: File,
-    private val isDone: () -> Boolean,
-    private val markDone: () -> Unit,
+    private val isDone: (String) -> Boolean,
+    private val markDone: (String) -> Unit,
     private val onDeleted: () -> Unit = {},
     private val now: () -> Long = { System.currentTimeMillis() },
     private val writeBackup: (File, String) -> Boolean = { file, text ->
@@ -44,43 +63,50 @@ internal class DividendCleanupRunner(
 ) {
 
     suspend fun runIfNeeded() = withContext(Dispatchers.IO) {
-        if (isDone()) return@withContext
-
-        try {
-            val rows = targets
-                .flatMap { store.getBySymbol(it) }
-                .filter { !it.isManual }
-
-            if (rows.isEmpty()) {
-                markDone()
-                AppLogger.i("分红清理: 目标标的已无自动分红记录", TAG)
-                return@withContext
+        targets.forEach { symbol ->
+            try {
+                cleanSymbolIfNeeded(symbol)
+            } catch (e: Exception) {
+                // 单个 symbol 失败不连坐其它 symbol：每个 target 的完成键各自独立，
+                // 失败的那个保持未置位，下个周期只重试它自己。
+                AppLogger.e("分红清理失败[$symbol]，下次启动重试: ${e.message}", e, TAG)
             }
-
-            val backupFile = File(backupDir, "dividend_cleanup_${now()}.json")
-            val backupText = buildBackupJson(rows)
-            if (!writeBackup(backupFile, backupText)) {
-                AppLogger.e(
-                    "分红清理: 备份写入失败，已中止删除（下次启动重试）: ${backupFile.absolutePath}",
-                    null,
-                    TAG
-                )
-                return@withContext
-            }
-
-            targets.forEach { store.deleteNonManualBySymbol(it) }
-            onDeleted()
-            markDone()
-            AppLogger.i(
-                "分红清理完成: 删除 ${rows.size} 条自动记录，手动记录保留；备份=${backupFile.absolutePath}",
-                TAG
-            )
-        } catch (e: Exception) {
-            AppLogger.e("分红清理失败，下次启动重试: ${e.message}", e, TAG)
         }
     }
 
-    private fun buildBackupJson(rows: List<Dividend>): String {
+    private suspend fun cleanSymbolIfNeeded(symbol: String) {
+        if (isDone(symbol)) return
+
+        val rows = store.getBySymbol(symbol).filter { !it.isManual }
+        if (rows.isEmpty()) {
+            markDone(symbol)
+            AppLogger.i("分红清理: $symbol 已无自动分红记录", TAG)
+            return
+        }
+
+        val backupFile = File(backupDir, "dividend_cleanup_${symbol}_${now()}.json")
+        val backupText = buildBackupJson(symbol, rows)
+        if (!writeBackup(backupFile, backupText)) {
+            AppLogger.e(
+                "分红清理: $symbol 备份写入失败，已中止该 symbol 的删除（下次启动重试）: " +
+                    backupFile.absolutePath,
+                null,
+                TAG
+            )
+            return
+        }
+
+        store.deleteNonManualBySymbol(symbol)
+        onDeleted()
+        markDone(symbol)
+        AppLogger.i(
+            "分红清理完成: $symbol 删除 ${rows.size} 条自动记录，手动记录保留；" +
+                "备份=${backupFile.absolutePath}",
+            TAG
+        )
+    }
+
+    private fun buildBackupJson(symbol: String, rows: List<Dividend>): String {
         val array = JSONArray()
         rows.forEach { row ->
             array.put(
@@ -96,7 +122,8 @@ internal class DividendCleanupRunner(
         }
         return JSONObject()
             .put("createdAt", now())
-            .put("reason", "161226/160719 contaminated dividend cleanup")
+            .put("symbol", symbol)
+            .put("reason", "$symbol contaminated dividend cleanup")
             .put("count", rows.size)
             .put("rows", array)
             .toString(2)
@@ -111,7 +138,17 @@ internal class DividendCleanupRunner(
     companion object {
         private const val TAG = "DividendCleanup"
         private const val PREFS = "dividend_cleanup_prefs"
-        private const val KEY = "v1_sz161226_sz160719"
+
+        /**
+         * 旧版全局键（一次性清理 v1）。**只保留名字供文档与排查识别，不再读取**：
+         * 它一旦为 true 就会让 sz161226 永远跳过，正是本笔要修的 bug。
+         */
+        internal const val LEGACY_GLOBAL_KEY = "v1_sz161226_sz160719"
+
+        /** 每个 symbol 自己的完成键前缀（v2）。 */
+        internal const val SYMBOL_KEY_PREFIX = "v2_symbol_"
+
+        internal fun symbolKey(symbol: String): String = SYMBOL_KEY_PREFIX + symbol
 
         internal val DEFAULT_TARGETS = listOf(
             "sz161226",
@@ -127,8 +164,10 @@ internal class DividendCleanupRunner(
             return DividendCleanupRunner(
                 store = RoomCleanupStore(dao),
                 backupDir = appContext.filesDir,
-                isDone = { prefs.getBoolean(KEY, false) },
-                markDone = { prefs.edit().putBoolean(KEY, true).apply() },
+                isDone = { symbol -> prefs.getBoolean(symbolKey(symbol), false) },
+                markDone = { symbol ->
+                    prefs.edit().putBoolean(symbolKey(symbol), true).apply()
+                },
                 onDeleted = { DividendRepository.getInstance(appContext).clearCache() }
             )
         }

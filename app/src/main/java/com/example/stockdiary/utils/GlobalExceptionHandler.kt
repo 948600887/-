@@ -386,12 +386,6 @@ class CrashRecoveryManager private constructor() {
     }
 }
 
-inline fun <T> safeLet(vararg elements: T?, block: (List<T>) -> Unit) {
-    if (elements.all { it != null }) {
-        block(elements.filterNotNull())
-    }
-}
-
 /**
  * 读取 App 版本标签 "versionName(versionCode)"。
  *

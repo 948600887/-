@@ -857,23 +857,3 @@ object AppLogger {
         flushLogs()
     }
 }
-
-inline fun <T> measureTime(label: String, tag: String = "Performance", block: () -> T): T {
-    val start = System.currentTimeMillis()
-    return try {
-        block()
-    } finally {
-        val duration = System.currentTimeMillis() - start
-        AppLogger.d("$label: ${duration}ms", tag)
-    }
-}
-
-suspend fun <T> measureTimeSuspend(label: String, tag: String = "Performance", block: suspend () -> T): T {
-    val start = System.currentTimeMillis()
-    return try {
-        block()
-    } finally {
-        val duration = System.currentTimeMillis() - start
-        AppLogger.d("$label: ${duration}ms", tag)
-    }
-}

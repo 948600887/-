@@ -84,21 +84,3 @@ sealed class Result<out T> {
         is Loading -> onFailure(IllegalStateException("Result is still loading"))
     }
 }
-
-inline fun <T> runCatching(block: () -> T): Result<T> {
-    return try {
-        Result.Success(block())
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        Result.Error(e)
-    }
-}
-
-fun <T> Result<T>.getOrThrow(): T {
-    return when (this) {
-        is Result.Success -> data
-        is Result.Error -> throw exception
-        is Result.Loading -> throw IllegalStateException("Result is still loading")
-    }
-}

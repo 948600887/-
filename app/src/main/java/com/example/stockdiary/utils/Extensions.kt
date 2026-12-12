@@ -255,13 +255,6 @@ fun String.toTimestamp(format: String = DateFormats.ISO_DATE): Long {
 }
 
 /**
- * 是否落在「今天」的本地时间区间内（以系统时区与真实当前时间为准）。
- *
- * @see isTodayAt 真正的实现；本函数只是取默认 now/zone 的便捷入口
- */
-fun Long.isToday(): Boolean = isTodayAt(System.currentTimeMillis(), ZoneId.systemDefault())
-
-/**
  * 是否与 [nowMillis] 处在同一个本地自然日（按 [zone] 判定）。
  *
  * ## 为什么把 now 与时区都做成参数
@@ -291,10 +284,6 @@ internal fun Long.isTodayAt(nowMillis: Long, zone: ZoneId): Boolean {
 fun String?.orEmpty(): String = this ?: ""
 
 // ========== 集合处理 ==========
-
-fun <T> List<T>?.orEmpty(): List<T> = this ?: emptyList()
-
-fun <K, V> Map<K, V>?.orEmpty(): Map<K, V> = this ?: emptyMap()
 
 fun List<com.example.stockdiary.data.dividend.DividendData>.getLatest(): List<com.example.stockdiary.data.dividend.DividendData> =
     this.sortedByDescending { it.date }.take(1)

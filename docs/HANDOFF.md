@@ -34,7 +34,15 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-11 15:45）
+## 当前状态（2026-12-12 21:05）
+
+- **出包基线 `4b4b6df`**（2026-12-12 21:05）：`releases/GoldVault-1.0.0-release-arm64-v8a-4b4b6df.apk`，**26,902,938 B**，SHA-256 `bc7da1676cb99a3d7391fc6f3d3595873468d7f90934c15161e4a2fbbe444c93`。含 `5084bfa` 之后全部（三轮结构重构 + 死代码清理 + 日历地雷修复）。
+- **⚠️ 体积第三次与上一包完全相同（26,902,938 B）**，别据此判定没重打。区分靠 SHA（`776a4f01…` → `bc7da167…`）与内容特征：新包 `StockBasicInfo`/`DividendMetrics`/`DividendApiResponse`/`measureTimeSuspend` **全部 MISSING**，`AddAssetFormState`/`StartupOrchestrator`/`2027-09-15` **FOUND**（均已实测）。
+- 门禁 **2442 例 / 0 失败 / 0 错误 / 0 跳过 / 218 XML**（20:46 本轮实跑）。dex 均 DEFLATED、`resources.arsc` STORED、仅 arm64-v8a、v3 签名、`zipalign -c -P 4` 全过。
+- **第 8 条（录入表单重构）结构已验证、行为未真机验收**，14 项清单见下方 12-11 20:20 条；进包后首次使用建议先过前两项。
+- `releases/` 只留此包，旧 `5084bfa` 与 `*.idsig` 已删（已授权）。远端 main 未推。
+
+## 历史状态（2026-12-11 15:45）
 
 - **出包基线 `5084bfa`**（2026-12-11 15:45）：`releases/GoldVault-1.0.0-release-arm64-v8a-5084bfa.apk`，**26,902,938 B**，SHA-256 `776a4f01cf950c027328d445cf0541fb37a9e064465ec6eddc7bc1be25efabdc`。含 `be4f2cd` 之后 17 笔。出包前门禁 **2380 例 / 0 失败 / 0 错误 / 0 跳过 / 213 XML**（15:35 实跑，非复用）。
 - **⚠️ 体积与上一包 `8b98414` 完全相同（26,902,938 B），别据此判定没重打**：SHA 不同；内容特征——新包**不含**「资产变更后不写当日快照」旧文案（闸门已删）、仍含 `2027-09-15`。dex 两个均 DEFLATED、`resources.arsc` STORED、ABI 仅 arm64-v8a、v3 签名、`zipalign -c -P 4` 全过。
@@ -147,6 +155,22 @@
   - 处置：本轮**不修**，单独立项。**不要**用「重跑到绿」当成已修；谁改了它要在提交正文写清是「修时序」还是「放宽断言」。
 
 ## 最近交接
+
+### 2026-12-12 21:05 · 小伍（本机）— 死代码清理 + 日历地雷 + 出包 `4b4b6df`
+
+- **为什么**：用户要求「检查有没有之前版本替换导致遗留的没用的代码」。扫描结论：**三轮重构本身几乎没留孤儿**（第 2 条 0 处；第 3、8 条各 2 处），真正该清的是历史死代码。用户随后说「全部处理」并「顺便出包」。
+- **清掉了什么（9 笔，52 文件，+66/−195）**：
+  - A 批本轮孤儿：`StartupOrchestrator` 1 个未用 import、`AddAssetDialog` 8 个（其中 7 个恰好全部出现在 `AddAssetFormState`，是"搬家指纹"）、`AddAssetForm` 1 个；5 处失效注释/日志路径（`data/contract/TradingCalendar.kt` → `common/`、`StockDiaryApplication.kt:651-653` 行号指针 → `StartupOrchestrator.kt:357-359`）
+  - B 批历史死代码：`StockBasicInfo.kt` 整文件、`DividendMetrics`/`DividendApiResponse`、`Long.isToday()`、`List?`/`Map?` 的 `orEmpty`、`common.runCatching`/`getOrThrow`、`measureTime`/`measureTimeSuspend`/`safeLet`、`Color.kt` 14 个暗色残骸、57 行未用 import、`STALE_CEILING_MS` 收口
+- **坑（给下一个人）**：
+  1. **「注释提及不算引用」这条规则要分场景**：散文提及不算，但 **KDoc 链接 `[AssetType.displayName]` 是真实渲染依赖**——`PortfolioSearch.kt:20` 的 import 因此不能删。这是我给的纪律写粗了，工程师纠正的。
+  2. **`common/Result.kt` 的 `runCatching`/`getOrThrow` 与 stdlib 同名**：全仓 23 处 `.getOrThrow()` 全打在 `kotlin.Result` 上，不是这个自定义 `Result`。删扩展、保留类（类被 13 个 main 文件 import）。
+  3. **`Color.kt` 那段 KDoc 谎称所有 val 被配色方案引用**——正是这句话让 14 个死色藏了几个月（读者以为有人用不敢动）。已改写并注明"已清掉的名字"。
+  4. 删类要顺手看 `CODE_ARCHITECTURE.md` 的目录树，否则文档还列着已删文件。
+- **顺带挖出的两个日历地雷（比死代码重要）**：
+  1. `DividendProgressCalculatorTest > 月度柱图区分已到账与待到账` 用 `LocalDate.now()+20`，**每年 12/12–12/31 必红**（跨年导致被测代码不画次年那笔）。`7ac5e4e` 钉死该用例的 today。
+  2. 类级 `today` 仍是系统时钟（35 例共用）。`4b4b6df` 钉成 `2026-06-15`。**窗口是实测量出来的**：下界 04-10、上界 12-11，06-15 距两端 66/179 天。越上界 12-20 红 1 例、越下界 01-05 红 3 例 → 双向 load-bearing。硬编码期望值 **0 处需要改**（所有 `$year` 派生自 `year`，非 `today` 的月日）。
+- **验证边界**：门禁 **2442 例 / 0 失败 / 0 跳过 / 218 XML**（20:46 实跑）。**测试例数全程不变（2442）——删了 195 行而例数不减，才说明删的全是 main 侧死代码。** 第 8 条 14 项真机**仍全部未验**。
 
 ### 2026-12-12 00:20 · 小伍（本机）— 第 8 条**结构层收口**（QA 给 PASS；代码冻结）
 

@@ -23,8 +23,10 @@ internal data class DividendCacheEntry(
 ) {
     fun isValid(ttl: Long): Boolean = System.currentTimeMillis() - timestamp < ttl
 
+    // 与冷启动「过期数据上限」同一口径，引用 [STALE_CEILING_MS] 而不是再写一遍 30 天字面量：
+    // 两者说的都是「分红数据最多能容忍多旧」，改动时应当一处生效。
     fun needsFullFetch(): Boolean =
-        System.currentTimeMillis() - lastFullFetch > 30L * 24 * 60 * 60 * 1000
+        System.currentTimeMillis() - lastFullFetch > STALE_CEILING_MS
 }
 
 /**

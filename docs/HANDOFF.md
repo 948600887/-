@@ -156,6 +156,13 @@
 
 ## 最近交接
 
+### 2026-12-13 00:05 · 小伍（本机）— 协作检查器授权日期取法 + `needsFullFetch` 30 天边界测试
+
+- **为什么**：`tools/check_collab.py` 的授权时效取「行内第一个日期」，而 `依据 docs/reviews/2026-12-04-xxx.md 第 3 条，用户已授权（今天）` 这种合法写法，首个日期是**评审文档日期**，超过 `AUTH_TTL_DAYS=7` 就被判过期（自测 case 5 已实际变红）。另一方面 `needsFullFetch` / `STALE_CEILING_MS` 的 30 天硬上限此前零测试，改常量或把 `>` 写成 `>=` 都不会变红。
+- **改法**：授权行日期两级取法——①优先 `用户已授权（YYYY-MM-DD）` 括号内日期；②没有才退回行内**最后一个**日期。自测补 5g（只有旧文档日期 → 过期 FAIL，钉住回退语义）与 5h（多个日期取最后一个 → PASS），原 case 5 恢复 PASS，共 18 条。新增 `DividendCacheStaleCeilingTest` 4 例：常量必须是 30 天整、29 天不触发、30 天+1s 触发、正好 30 天整不触发。
+- **坑**：`>` 与 `>=` 只在「差值恰好等于阈值」这一格有区别，而 `needsFullFetch` 读实时时钟、没有注入点——只能反复构造到「捕获 now 与判定在同一毫秒内」才测得到，否则把那格用例删掉，改成 `>=` 照样全绿。授权日期也不能取「首个日期」：HANDOFF 授权行普遍引用带日期的评审文档。
+- **验证边界**：`check_collab_selftest.py` **18 条全 PASS**；`check_collab.py --all` PASS；`check_invariants.py` 10/10 + 其 selftest 14 条全过；`gradlew :app:testDebugUnitTest --tests "...DividendCacheStaleCeilingTest"` **4 例 / 0 失败**（BUILD SUCCESSFUL，含主源码编译）。**未跑全量门禁**（无 main 业务逻辑改动）。
+
 ### 2026-12-12 21:05 · 小伍（本机）— 死代码清理 + 日历地雷 + 出包 `4b4b6df`
 
 - **为什么**：用户要求「检查有没有之前版本替换导致遗留的没用的代码」。扫描结论：**三轮重构本身几乎没留孤儿**（第 2 条 0 处；第 3、8 条各 2 处），真正该清的是历史死代码。用户随后说「全部处理」并「顺便出包」。

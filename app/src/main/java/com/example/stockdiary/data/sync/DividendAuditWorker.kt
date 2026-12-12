@@ -5,6 +5,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.data.dividend.DividendRecord
+import com.example.stockdiary.data.dividend.DividendReconcileDirection
 import com.example.stockdiary.data.dividend.reconcileDividendRecords
 import com.example.stockdiary.database.Dividend
 import com.example.stockdiary.database.StockDatabase
@@ -138,9 +139,16 @@ class DividendAuditWorker(
                     checked++
                     if (!reconciliation.consistent) {
                         mismatched++
+                        val directionText = when (reconciliation.direction) {
+                            DividendReconcileDirection.RECORDS_MISSING -> "库里偏少，疑似分红漏抓/刷新滞后"
+                            DividendReconcileDirection.RECORDS_EXCESS -> "库里偏多，疑似串页污染或拆分/折算口径"
+                            DividendReconcileDirection.CONSISTENT -> "一致"
+                        }
                         AppLogger.w(
                             "分红对账不一致[$symbol]：累计净值差=${"%.4f".format(reconciliation.expectedPerShare)}" +
                                 "，记录累计=${"%.4f".format(reconciliation.actualPerShare)}" +
+                                "（${reconciliation.recordCount} 条）" +
+                                "，方向=$directionText" +
                                 "，容差=${"%.4f".format(reconciliation.tolerance)}" +
                                 "（净值日=${reconciliation.navDate}，只告警不自动删除）",
                             TAG

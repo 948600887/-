@@ -78,6 +78,31 @@ class DividendReconcilerTest {
     }
 
     @Test
+    fun `方向字段区分漏抓与库多`() {
+        // 累计差 1.0，记录只有 0.5 → 库少
+        val missing = reconcileDividendRecords(
+            "sz161226", 1.5, 2.5, "2026-12-05", false,
+            listOf(record("5.0")), today
+        )!!
+        assertEquals(DividendReconcileDirection.RECORDS_MISSING, missing.direction)
+        assertEquals(1, missing.recordCount)
+
+        // 累计差 1.0，记录 1.5 → 库多
+        val excess = reconcileDividendRecords(
+            "sz161226", 1.5, 2.5, "2026-12-05", false,
+            listOf(record("5.0"), record("5.0"), record("5.0")), today
+        )!!
+        assertEquals(DividendReconcileDirection.RECORDS_EXCESS, excess.direction)
+        assertEquals(3, excess.recordCount)
+
+        val consistent = reconcileDividendRecords(
+            "sz161226", 1.5, 2.5, "2026-12-05", false,
+            listOf(record("5.0"), record("5.0")), today
+        )!!
+        assertEquals(DividendReconcileDirection.CONSISTENT, consistent.direction)
+    }
+
+    @Test
     fun `货币基金与缺累计净值、缺记录一律跳过`() {
         assertNull(
             reconcileDividendRecords(

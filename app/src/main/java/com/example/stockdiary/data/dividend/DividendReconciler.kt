@@ -20,8 +20,33 @@ internal data class DividendReconciliation(
     val expectedPerShare: Double,
     val actualPerShare: Double,
     val tolerance: Double,
-    val consistent: Boolean
-)
+    val consistent: Boolean,
+    val recordCount: Int = 0
+) {
+    /**
+     * 不一致的方向，用来直接区分两类完全不同的成因：
+     * - [RECORDS_MISSING]：库里之和 < 净值差 → 分红漏抓 / 抓取滞后，该去查抓取；
+     * - [RECORDS_EXCESS]：库里之和 > 净值差 → 库多，常见于串页污染或拆分/折算口径。
+     *
+     * 日志里明确写方向，排障时不用再自己拿两个数字比大小。
+     */
+    val direction: DividendReconcileDirection
+        get() = when {
+            consistent -> DividendReconcileDirection.CONSISTENT
+            actualPerShare < expectedPerShare -> DividendReconcileDirection.RECORDS_MISSING
+            else -> DividendReconcileDirection.RECORDS_EXCESS
+        }
+}
+
+internal enum class DividendReconcileDirection {
+    CONSISTENT,
+
+    /** 库里记录之和偏少：疑似漏抓/刷新滞后。 */
+    RECORDS_MISSING,
+
+    /** 库里记录之和偏多：疑似串页污染，或拆分/份额折算后口径不可直接相加。 */
+    RECORDS_EXCESS
+}
 
 /** 净值日期超过这么多天视为过期，跳过对账（避免拿长假前的旧净值做判断）。 */
 internal const val DIVIDEND_RECONCILE_MAX_NAV_AGE_DAYS = 10L
@@ -72,6 +97,7 @@ internal fun reconcileDividendRecords(
         expectedPerShare = expectedPerShare,
         actualPerShare = actualPerShare,
         tolerance = tolerance,
-        consistent = abs(expectedPerShare - actualPerShare) <= tolerance
+        consistent = abs(expectedPerShare - actualPerShare) <= tolerance,
+        recordCount = records.size
     )
 }

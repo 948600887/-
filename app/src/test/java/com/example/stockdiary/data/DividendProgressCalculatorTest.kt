@@ -98,21 +98,35 @@ class DividendProgressCalculatorTest {
         assertEquals(800.0, progress.yearProjected, 0.001)
     }
 
+    /**
+     * 月度柱图区分已到账与待到账。
+     *
+     * **本用例曾经用类级的 `today = LocalDate.now()` 去推 past/future 日期，2026-12-12 起必红**：
+     * 那天 `today.plusDays(20)` 跨到次年（2027-01-01），而 [DividendProgressCalculator] 的柱图
+     * **只归今年 12 个月**（`if (exDate.startsWith("$year-"))`，见其注释「跨年除息的那笔不画进
+     * 今年的图」），次年那笔不进 `monthlyScheduled` → expected 600 实得 0。
+     * 同一个 commit 在 12-11 跑是绿的、12-12 跑红：**门禁结论会随日历漂移**。
+     *
+     * 所以这里把「今天」钉死成常量——本用例不得再引入系统时钟。
+     * （本文件 [:42-45] 早写过「用固定日期而不是 LocalDate.now()，用例才不会跑着跑着就漂」，
+     * 但只有那一条遵守了，所以把教训写在出事的这一条旁边。）
+     */
     @Test
     fun `月度柱图区分已到账与待到账`() {
-        val lastMonthDate = today.minusDays(20)
-        val nextMonthDate = today.plusDays(20)
+        val fixedToday = LocalDate.of(2026, 6, 15)
+        val pastDate = LocalDate.of(2026, 5, 26)      // 早于 fixedToday → 已到账
+        val futureDate = LocalDate.of(2026, 7, 5)     // 晚于 fixedToday → 待到账
         val assets = listOf(asset("长江电力", "600900", 1000.0))
         val records = mapOf(
             "600900" to listOf(
-                record(lastMonthDate.toString(), 2.0),
-                record(nextMonthDate.toString(), 6.0)
+                record(pastDate.toString(), 2.0),
+                record(futureDate.toString(), 6.0)
             )
         )
-        val progress = DividendProgressCalculator.calculate(assets, records, today)
+        val progress = DividendProgressCalculator.calculate(assets, records, fixedToday)
 
-        val past = progress.monthly[lastMonthDate.monthValue - 1]
-        val future = progress.monthly[nextMonthDate.monthValue - 1]
+        val past = progress.monthly[pastDate.monthValue - 1]
+        val future = progress.monthly[futureDate.monthValue - 1]
         assertEquals(200.0, past.received, 0.001)
         assertEquals(0.0, past.scheduled, 0.001)
         assertEquals(0.0, future.received, 0.001)

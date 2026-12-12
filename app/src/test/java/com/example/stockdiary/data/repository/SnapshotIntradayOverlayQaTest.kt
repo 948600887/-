@@ -236,7 +236,7 @@ class SnapshotIntradayOverlayQaTest {
     @Test
     fun `盘中点不算今日收盘点_21点30补偿与冷启动仍会覆盖`() = runBlocking {
         // 这是本单最要命的一条：盘中点一旦被下游当成「今日已有收盘点」，收盘点就永远补不上。
-        // 下游判据（SnapshotWorker.kt:110-112 / StockDiaryApplication.kt:651-653）是
+        // 下游判据（SnapshotWorker.kt:110-112 / StartupOrchestrator.kt:357-359）是
         // 「date == today && timestamp >= closeTimeMillis(today)」。
         val today = LocalDate.of(2026, 12, 6)
         val intradayTs = LocalDateTime.of(2026, 12, 6, 10, 30)

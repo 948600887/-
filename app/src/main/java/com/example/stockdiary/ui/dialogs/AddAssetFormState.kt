@@ -60,8 +60,8 @@ internal interface FormPreferences {
  * 只有股票源与基金源**都**命中时才会出现；两份行情都带名称/价格，用户选完后直接回填
  * 对应那一份，不再重新请求。
  *
- * 名字带 `Form` 是为了和 `AddAssetDialog.kt` 里那个 file-private 的 `AmbiguousCodeChoice`
- * 区分（8a 阶段两者并存，8b 接线时那边会被删掉）。
+ * 名字带 `Form` 是 8a/8b 接线期留下的：当时 `AddAssetDialog.kt` 里还有一个 file-private 的同名
+ * 类并存，需要区分。接线完成后那边已删，现在全仓只有这一个 `AmbiguousChoice` 语义的类型。
  */
 internal data class AmbiguousFormChoice(
     val digits: String,
@@ -380,8 +380,8 @@ internal class AddAssetFormState(
         lookupJob = scope.launch { runLookup() }
     }
 
-    /** 弹窗收起 / 离开时调用，取消在途查询。 */
-    fun stopSymbolLookup() {
+    /** 取消在途查询。只由 [dispose] 调用（弹窗收起 → Composable 侧 `onDispose` 走同一入口）。 */
+    private fun stopSymbolLookup() {
         lookupJob?.cancel()
         lookupJob = null
     }
@@ -873,8 +873,8 @@ internal class AddAssetFormState(
 /**
  * 代码查询防抖时长（毫秒）：连续输入只在停手这么久后才真正发请求（#6）。
  *
- * 名字带 `DEFAULT_` 是为了不和 `AddAssetDialog.kt` 里那个 file-private 的
- * `SYMBOL_DEBOUNCE_MS` 撞名（8b 接线时那一份会被删掉，只剩这一份）。
+ * 名字带 `DEFAULT_` 也是 8a/8b 接线期留下的：当时 `AddAssetDialog.kt` 里还有一个 file-private
+ * 的 `SYMBOL_DEBOUNCE_MS` 并存，需要区分。接线完成后那边已删，全仓只剩这一份。
  */
 internal const val DEFAULT_SYMBOL_DEBOUNCE_MS = 500L
 

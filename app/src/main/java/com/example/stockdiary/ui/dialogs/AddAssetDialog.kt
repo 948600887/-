@@ -21,7 +21,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -36,17 +35,10 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
-import com.example.stockdiary.data.repository.AssetQuoteRepository
-import com.example.stockdiary.data.repository.FundQuote
-import com.example.stockdiary.data.repository.StockCodeNotFoundException
-import com.example.stockdiary.data.repository.StockQuote
 import com.example.stockdiary.di.LocalAppContainer
 import com.example.stockdiary.ui.components.DialogSectionHeader
 import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.utils.StockCodeManager.CodeCategory
-import com.example.stockdiary.utils.SymbolPolicy
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
 
 /**
  * 添加资产弹窗。

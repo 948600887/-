@@ -26,7 +26,6 @@ import com.example.stockdiary.data.sync.nowShanghai
 import com.example.stockdiary.data.sync.saveTodaySnapshotIfEligible
 import com.example.stockdiary.data.sync.shouldAdvanceLastSyncTimeAfterColdStart
 import com.example.stockdiary.data.sync.shouldRefreshOnColdStart
-import com.example.stockdiary.data.sync.shouldWriteSnapshotAfterColdStartRefresh
 import com.example.stockdiary.data.sync.snapshotSkipReason
 import com.example.stockdiary.data.sync.todaySnapshotReplaceReason
 import com.example.stockdiary.di.AppContainer
@@ -626,7 +625,7 @@ class StartupOrchestrator(
             AppLogger.w(
                 "交易日历内置节假日表未覆盖 ${today.year} 年（最新 $latest），" +
                     "当前只会按周末判断，节假日可能被误当交易日；" +
-                    "请到 data/contract/TradingCalendar.kt 的 CLOSED_RANGES 补 ${today.year} 年上交所休市公告",
+                    "请到 common/TradingCalendar.kt 的 CLOSED_RANGES 补 ${today.year} 年上交所休市公告",
                 "TradingCalendar"
             )
             return
@@ -635,7 +634,7 @@ class StartupOrchestrator(
             "交易日历内置节假日表仅剩 ${TradingCalendar.daysUntilCoverageEnd(today)} 天" +
                 "（覆盖到 ${TradingCalendar.coverageEndDate}，最新 $latest 年）；" +
                 "过期后 $latest 年之后的节假日会被误当交易日，" +
-                "请提前到 data/contract/TradingCalendar.kt 的 CLOSED_RANGES 补 ${latest + 1} 年上交所休市公告",
+                "请提前到 common/TradingCalendar.kt 的 CLOSED_RANGES 补 ${latest + 1} 年上交所休市公告",
             "TradingCalendar"
         )
     }

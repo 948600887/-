@@ -205,7 +205,7 @@ internal class ColdStartCatchUpGate(
         onRollback()
     }
 
-    /** 当前是否已被占用（只给测试与诊断日志用）。 */
+    /** 当前是否已被占用（仅供测试断言守卫状态用，main 侧无调用）。 */
     fun isStarted(): Boolean = started.get()
 }
 

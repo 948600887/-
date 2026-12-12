@@ -7,24 +7,20 @@ import androidx.compose.ui.graphics.Color
  *
  * 这些是主题令牌的浅色基值，深色变体见 AppColors（ui/theme/AppColors.kt 的 DarkAppColors）；
  * 页面请改用 AppTheme.colors.xxx（Composable 内唯一读取入口），不要直接引用本文件的语义 val。
- * 本文件 val 保留的原因：被 LightAppColors / DarkAppColors / Light(Dark)ColorScheme 引用，
- * 以及 StockCodeManager.CodeCategory.color 等非 Composable 上下文仍会使用。
+ *
+ * **本文件只放有真实引用的基值**：要么被 LightAppColors / DarkAppColors / Light(Dark)ColorScheme
+ * 或 StockCodeManager.CodeCategory.color 等非 Composable 上下文用到，要么是本文件内别名 val
+ * （Primary / Secondary / Outline 那一组）的来源。零引用的基值不留在这里——曾经有一批
+ * 「浅色有、深色没有」的基值（DarkGray / DarkCard / SurfaceContainer 系列等 14 个）
+ * 从没进过任何配色方案，已清掉，所以本文件的深浅两组并不是一一对称的。
  */
 
 val WhiteSurface = Color(0xFFFFFFFF)
 val WhiteBackground = Color(0xFFF5F5F5)
 val LightGray = Color(0xFFF0F0F0)
 val MidGray = Color(0xFFE0E0E0)
-val DarkGray = Color(0xFF9E9E9E)
 val TextPrimary = Color(0xFF1A1A1A)
 val TextSecondary = Color(0xFF666666)
-
-val BlackSurface = Color(0xFF121212)
-val BlackBackground = Color(0xFF0A0A0A)
-val DarkCard = Color(0xFF1E1E1E)
-val DarkBorder = Color(0xFF2A2A2A)
-val DarkTextPrimary = Color(0xFFEAEAEA)
-val DarkTextSecondary = Color(0xFFAAAAAA)
 
 val PrimaryGreen = Color(0xFF2E7D32)
 val PrimaryGreenLight = Color(0xFF4CAF50)
@@ -48,9 +44,7 @@ val ProfitGreenBright = Color(0xFF81C784)
 val WarningBright = Color(0xFFFFB74D)
 
 val DividerLight = Color(0xFFE0E0E0)
-val DividerDark = Color(0xFF333333)
 val BorderLight = Color(0xFFEEEEEE)
-val BorderDark = Color(0xFF2A2A2A)
 
 val Primary = PrimaryGreen
 val PrimaryLight = PrimaryGreenLight
@@ -78,15 +72,11 @@ val ErrorContainerDark = Color(0xFF1E1212)
 
 val Surface = WhiteSurface
 val SurfaceDark = Color(0xFF121212)
-val SurfaceContainerLowest = WhiteBackground
 val SurfaceContainerLowestDark = Color(0xFF0E0E0E)
 val SurfaceContainerLow = LightGray
 val SurfaceContainerLowDark = Color(0xFF181818)
-val SurfaceContainer = WhiteSurface
 val SurfaceContainerDark = Color(0xFF1E1E1E)
-val SurfaceContainerHigh = LightGray
 val SurfaceContainerHighDark = Color(0xFF242424)
-val SurfaceContainerHighest = MidGray
 val SurfaceContainerHighestDark = Color(0xFF2A2A2A)
 
 val Background = WhiteBackground
@@ -125,5 +115,3 @@ val Warning = AccentOrange
 val Info = AccentBlue
 val Disabled = Color(0xFFBDBDBD)
 val DisabledDark = Color(0xFF424242)
-
-val GlassBorder = Color(0x202E7D32)

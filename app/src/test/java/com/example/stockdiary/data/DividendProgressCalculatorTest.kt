@@ -15,7 +15,32 @@ import java.time.LocalDate
 
 class DividendProgressCalculatorTest {
 
-    private val today: LocalDate = LocalDate.now()
+    /**
+     * 固定「今天」= 2026-06-15。
+     *
+     * 从前这里是 `LocalDate.now()`，于是**整类的结论随运行日期漂移**：`月度柱图区分已到账与待到账`
+     * 就因为 `today.plusDays(20)` 跨年而 2026-12-12 起必红（柱图只归今年 12 个月）。同仓同一个
+     * commit，12-11 跑是绿的、12-12 跑是红的——这种红灯跟「谁改了什么」毫无关系，最容易被误判成新 bug。
+     *
+     * 选 06-15 是量出来的，不是拍的。本类有几条**硬编码月份**的记录给「今天」划了窗口，
+     * 两个方向我都实跑验证过：
+     * - 下界 **04-10**：`dateIn(4, 10)`（`进度比例与剩余额计算正确且不超过100%` 要求它已到账）、
+     *   `dateIn(1, 15)`、`dateIn(1, 10)` 也都要求已过。把 today 改成 01-05 实测红 3 例
+     *   （300→0、isEstimated true→false、500→0）。
+     * - 上界 **12-11**：`$year-12-20` 必须仍是「还没到」（`今年已收只统计今年1月1日到今天之间的派息`
+     *   靠它当「未到」样本）⇒ 须 < 12-20；再叠加 `today.plusDays(20)` 不跨年 ⇒ 须 ≤ 12-11。
+     *   把 today 改成 12-20 实测红 1 例（已收 300→500，那笔从「未到」翻成「已到账」）。
+     *
+     * 于是可行窗口是 **[04-10, 12-11]**，06-15 距下界 66 天、距上界 179 天，是窗口里离**两个年边界**
+     * 都最远的位置——跨年/年末逻辑碰不到它。挑 15 号而非月初月末，是因为任何月份都有 15 日，
+     * `minusMonths(n)` 不会像 31 号那样被钳到相邻月。它仍落在 2026 年，所以本类所有 `$year` 拼出的
+     * 日期串与原先**一字不差**——这也是钉死 `today` 可以不改任何一条期望值的原因（本笔 diff 里
+     * 期望值一行未动）。与 `月度柱图` 用例内那个自带的 fixedToday 取同一天，全文件只剩一个基准日期。
+     *
+     * 本类不得再引入系统时钟。新增用例若需要另一个「今天」，照 [moneyFundToday] 的做法自带一个
+     * 固定注入值，不要改这里，也不要写 `LocalDate.now()`。
+     */
+    private val today: LocalDate = LocalDate.of(2026, 6, 15)
     private val year: Int = today.year
 
     private fun asset(name: String, symbol: String, balance: Double) = Asset(

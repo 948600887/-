@@ -23,7 +23,6 @@ import com.example.stockdiary.database.Asset
 import com.example.stockdiary.ui.dialogs.sanitizeDecimalInput
 import com.example.stockdiary.ui.theme.AppTheme
 import com.example.stockdiary.utils.format
-import com.example.stockdiary.utils.totalValueCny
 import com.example.stockdiary.utils.sumTotalValueCny
 import com.example.stockdiary.utils.sumDebtValueCny
 import com.example.stockdiary.utils.excludingDebts

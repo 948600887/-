@@ -1,7 +1,6 @@
 package com.example.stockdiary.ui.viewmodels
 
 import android.net.Uri
-import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory

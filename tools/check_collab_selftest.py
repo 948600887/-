@@ -13,7 +13,7 @@
 用假数据测这三条等于测了个不存在的实现 —— 上一轮歧义符号的教训就是「假件代替了逻辑、
 删掉生产代码照样全绿」（见 docs/HANDOFF.md 2026-12-04 18:55 第 1 条坑）。
 
-覆盖 14 条断言（对应 C1~C4 与身份映射）：
+覆盖 18 条断言（对应 C1~C4 与身份映射）：
   1. C1 命中（别人认领 data/sync/* + 我改该目录下文件）→ FAIL
   2. C1 不命中（别人认领 A 目录 + 我改 B）→ PASS
   3. C1 过期认领（5 小时前）→ 不拦，WARN 提示清理
@@ -22,6 +22,10 @@
   5b. C2 授权只写 AmbiguousSymbol，改无关的 AddAssetDialog → FAIL（授权粒度反证）
   5c. C2 授权写明 AmbiguousSymbolProbe，改它 → PASS（逐文件匹配）
   5d. C2 无文件范围授权 → 放行但 WARN 含「无文件范围」（旧格式兼容）
+  5e. C2 授权 token 只是函数名 → FAIL（不能退化为整体放行）
+  5f. C2 「未经用户授权」→ 不算授权，FAIL
+  5g. C2 授权行只有旧文档日期、无「用户已授权（日期）」→ 取行内最后一个日期判过期 FAIL
+  5h. C2 授权行多个日期 → 取最后一个（最新）判时效，不取文档名里的首个日期
   6. C3 只有标题 → FAIL
   7. C3 三段齐全 → PASS
   8. C4 文档里写「禁止 git reset --hard」→ 不误报（无 WARN）
@@ -172,8 +176,11 @@ def write_msg(root: str, name: str, text: str) -> str:
 def main() -> None:
     """跑完全部用例并一次列出所有不成立项。"""
     failures: list[str] = []
+    checks = 0
 
     def expect(label: str, condition: bool, detail: str = "") -> None:
+        nonlocal checks
+        checks += 1
         if condition:
             print(f"  PASS: {label}")
         else:
@@ -338,6 +345,44 @@ def main() -> None:
             f"rc={code}, 输出={output[-700:]!r}",
         )
 
+        # ---------------- 5g. 授权行只有旧文档日期、没有括号日期 → 取行内最后一个日期 ----------------
+        # 「依据 docs/reviews/<日期>-标题.md 第 N 条，用户已授权」是合法写法，但文档日期不是授权日期。
+        # 本行没有「（YYYY-MM-DD）」，退回行内最后一个日期（2019-01-01）→ 必须判过期 FAIL。
+        case = os.path.join(tmp, "c2_doc_date_only")
+        init_repo(case, "小伍")
+        stage_handoff(
+            case,
+            extra=(
+                "\n- 依据 docs/reviews/2019-01-01-旧评审.md 第 3 条，用户已授权："
+                "本机实施 `AmbiguousSymbolProbe.kt` 的改动\n"
+            ),
+        )
+        stage(case, AMBIGUOUS_FILE)
+        code, output = run_checker(case, "--staged")
+        expect(
+            "C2 授权行只有旧文档日期（无括号日期）→ 取行内最后一个日期判时效，过期 FAIL",
+            code == 1 and "FAIL: C2 链路归属" in output,
+            f"rc={code}, 输出={output[-700:]!r}",
+        )
+
+        # ---------------- 5h. 授权行多个日期 → 取最后一个（最新），不取首个 ----------------
+        case = os.path.join(tmp, "c2_multi_date")
+        init_repo(case, "小伍")
+        stage_handoff(
+            case,
+            extra=(
+                f"\n- 用户已授权：2020-01-01 的旧结论已复核，{datetime.now():%Y-%m-%d} "
+                "起实施 `AmbiguousSymbolProbe.kt` 的改动\n"
+            ),
+        )
+        stage(case, AMBIGUOUS_FILE)
+        code, output = run_checker(case, "--staged")
+        expect(
+            "C2 授权行含旧文档日期 + 最新日期 → 取最后一个（今天）判时效 → PASS",
+            code == 0 and "PASS: C2 链路归属" in output and "FAIL: C2" not in output,
+            f"rc={code}, 输出={output[-700:]!r}",
+        )
+
         # ---------------- 6. C3 只有标题 → FAIL ----------------
         case = os.path.join(tmp, "c3_title_only")
         init_repo(case, "小伍")
@@ -443,7 +488,8 @@ def main() -> None:
             print("  -", item)
         sys.exit(1)
     print(
-        "SELFTEST PASSED: 14 条断言全部成立（C1 命中/不命中/过期、C2 有授权/无授权/授权粒度三向、"
+        f"SELFTEST PASSED: {checks} 条断言全部成立（C1 命中/不命中/过期、C2 有授权/无授权/授权粒度、"
+        "C2 授权日期取法（括号日期优先 / 退回行内最后一个日期）、"
         "C3 只有标题/三段齐全、C4 不误报/真记录、身份互换两个方向）"
     )
 

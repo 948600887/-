@@ -492,6 +492,12 @@ def _is_authorization_line(line: str) -> bool:
             start = index + len(keyword)
     return False
 DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})|(\d{1,2}-\d{1,2})")
+# 授权语义自己的日期：`用户已授权（2026-12-12）` / `用户授权(2026-12-12)`。
+# 必须与行内其它日期（常出现在 `docs/reviews/<日期>-标题.md` 的文档名里）区分开，
+# 否则「依据 2026-12-04 的评审，用户已授权（今天）」会被按 8 天前判过期。
+AUTH_PAREN_DATE_RE = re.compile(
+    r"(?:用户已授权|用户授权)[^()（）\n]{0,12}?[（(]\s*(\d{4}-\d{2}-\d{2})\s*[）)]"
+)
 # 授权行里反引号包住的文件 / 模块 token。例：`AmbiguousSymbol*.kt`、
 # `data/repository/AmbiguousSymbol{Probe,Rename}.kt`、中文模块名 `符号归一 / 修复链`。
 AUTH_TOKEN_RE = re.compile(r"`([^`]+)`")
@@ -504,19 +510,28 @@ def parse_authorizations(text: str, now: datetime) -> list[dict]:
     tokens 是该行里反引号包住的文件/模块范围；没有范围 token 的授权按「无文件范围」
     处理，check_c2 会**拒绝**（无法证明覆盖本文件），不再整体放行。
     时效判定取该行之前最近的一个日期（交接条目标题形如 `### 2026-12-04 18:55 …`）；
-    行内自带日期（「用户已授权（2026-12-04）」）以行内为准。找不到日期 → undated。
+    行内自带日期时以行内为准，取法分两级：
+    1. `用户已授权（2026-12-04）` 括号内的日期（授权语义自己的日期，优先）；
+    2. 没有第 1 级时取行内**最后一个**日期（行内第一个日期常常只是
+       `docs/reviews/<日期>-标题.md` 的文档日期，不代表授权发生在哪天）。
+    找不到日期 → undated。
     """
     lines = text.splitlines()
     auths: list[dict] = []
     last_date: datetime | None = None
     for line in lines:
         if _is_authorization_line(line):
-            inline = DATE_RE.search(line)
             effective_date = last_date
-            if inline is not None:
-                parsed = _parse_loose_date(inline.group(0), now)
-                if parsed is not None:
-                    effective_date = parsed
+            paren = AUTH_PAREN_DATE_RE.search(line)
+            parsed = _parse_loose_date(paren.group(1), now) if paren is not None else None
+            if parsed is not None:
+                effective_date = parsed
+            else:
+                inline_dates = list(DATE_RE.finditer(line))
+                if inline_dates:
+                    parsed = _parse_loose_date(inline_dates[-1].group(0), now)
+                    if parsed is not None:
+                        effective_date = parsed
             tokens = [token.strip() for token in AUTH_TOKEN_RE.findall(line) if token.strip()]
             auths.append(
                 {

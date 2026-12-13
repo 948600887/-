@@ -12,6 +12,17 @@ class DividendYieldCalculatorTest {
     private val formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
     private val now = LocalDate.now()
 
+    /**
+     * TTM 断言专用的「今天」：固定为**当前自然年的 12-31**。
+     *
+     * 不能直接用真实今天：`sampleDividends` 里今年那笔是 6-15，真实日期在 1-1～6-14 之间时
+     * 它还没到除息日，而 `calculateTTMDividendYield` 只卡下界、不卡上界，会把去年 6-15 那笔
+     * 也算进 TTM，`只含今年 15 元` 的断言每年有一半时间必红。
+     * 取当年 12-31 后，去年 6-15 永远早于 `ttmToday - 12 个月`（去年 12-31），今年 6-15 永远在窗口内，
+     * 与真实运行日期无关。
+     */
+    private val ttmToday = LocalDate.of(now.year, 12, 31)
+
     // 今年的分红（在 TTM 内）
     private val thisYearDate = LocalDate.of(now.year, 6, 15).format(formatter)
     // 去年的分红（不在 TTM 内，但属于去年）
@@ -38,13 +49,13 @@ class DividendYieldCalculatorTest {
 
     @Test
     fun `calculateTTMDividendYield returns zero for zero price`() {
-        val result = DividendYieldCalculator.calculateTTMDividendYield(sampleDividends, 0.0)
+        val result = DividendYieldCalculator.calculateTTMDividendYield(sampleDividends, 0.0, ttmToday)
         assertEquals(0.0, result, 0.01)
     }
 
     @Test
     fun `calculateTTMDividendYield returns zero for negative price`() {
-        val result = DividendYieldCalculator.calculateTTMDividendYield(sampleDividends, -10.0)
+        val result = DividendYieldCalculator.calculateTTMDividendYield(sampleDividends, -10.0, ttmToday)
         assertEquals(0.0, result, 0.01)
     }
 
@@ -52,7 +63,7 @@ class DividendYieldCalculatorTest {
     fun `calculateTTMDividendYield calculates correctly with recent dividends`() {
         // Only this year's dividend (15.0) is in TTM range (June 15 is within 12 months)
         // 15 per 10 shares → 1.5 per share → 1.5/100 * 100% = 1.5%
-        val result = DividendYieldCalculator.calculateTTMDividendYield(sampleDividends, 100.0)
+        val result = DividendYieldCalculator.calculateTTMDividendYield(sampleDividends, 100.0, ttmToday)
         assertEquals(1.5, result, 0.01)
     }
 
@@ -61,7 +72,7 @@ class DividendYieldCalculatorTest {
         val oldDividends = listOf(
             DividendRecord(threeYearsAgoDate, "20.0", "2023-01-01", "2023")
         )
-        val result = DividendYieldCalculator.calculateTTMDividendYield(oldDividends, 100.0)
+        val result = DividendYieldCalculator.calculateTTMDividendYield(oldDividends, 100.0, ttmToday)
         assertEquals(0.0, result, 0.01)
     }
 
@@ -103,7 +114,7 @@ class DividendYieldCalculatorTest {
     @Test
     fun `getTTMDividend sums recent dividends`() {
         // Only this year's dividend (15.0) is in TTM range
-        val result = DividendYieldCalculator.getTTMDividend(sampleDividends)
+        val result = DividendYieldCalculator.getTTMDividend(sampleDividends, ttmToday)
         assertEquals(15.0, result, 0.01)
     }
 
@@ -125,7 +136,7 @@ class DividendYieldCalculatorTest {
         val oldDividends = listOf(
             DividendRecord("2020-01-01", "100.0", "2020-01-01", "2020")
         )
-        assertEquals(0.0, DividendYieldCalculator.getTTMDividend(oldDividends), 0.01)
+        assertEquals(0.0, DividendYieldCalculator.getTTMDividend(oldDividends, ttmToday), 0.01)
     }
 
     // ========== getLastYearDividend ==========
@@ -192,7 +203,7 @@ class DividendYieldCalculatorTest {
             DividendRecord(thisYearDate, "invalid", "2026-04-20", now.year.toString()),
             DividendRecord(thisYearDate, "15.0", "2026-04-20", now.year.toString())
         )
-        val result = DividendYieldCalculator.calculateTTMDividendYield(badDividends, 100.0)
+        val result = DividendYieldCalculator.calculateTTMDividendYield(badDividends, 100.0, ttmToday)
         assertEquals(1.5, result, 0.01)
     }
 
@@ -203,7 +214,7 @@ class DividendYieldCalculatorTest {
             DividendRecord(thisYearDate, "10.0", "2026-04-20", now.year.toString())
         )
         // Only the valid date dividend counted
-        val result = DividendYieldCalculator.calculateTTMDividendYield(badDateDividends, 100.0)
+        val result = DividendYieldCalculator.calculateTTMDividendYield(badDateDividends, 100.0, ttmToday)
         assertEquals(1.0, result, 0.01)
     }
 }

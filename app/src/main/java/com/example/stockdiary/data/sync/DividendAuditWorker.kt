@@ -57,7 +57,7 @@ class DividendAuditWorker(
             val all = db.dividendDao().getAllSync()
             if (all.isEmpty()) {
                 AppLogger.i("库里没有分红记录，跳过分红对账", TAG)
-                return Result.success()
+                return successResult()
             }
 
             // 只对账**当前资产**的分红（2026-12-10 口径对齐）。
@@ -80,14 +80,14 @@ class DividendAuditWorker(
             val scoped = if (orphanCount == 0) all else all.filter { it.symbol in currentSymbols }
             if (scoped.isEmpty()) {
                 AppLogger.i("当前资产下没有分红记录，跳过分红对账", TAG)
-                return Result.success()
+                return successResult()
             }
 
             val bySymbol = scoped.groupBy { it.symbol }
             val fundSymbols = bySymbol.keys.filter(::isFundLike)
             if (fundSymbols.isEmpty()) {
                 AppLogger.i("库里没有基金类分红记录，跳过分红对账", TAG)
-                return Result.success()
+                return successResult()
             }
 
             val today = MarketClock.today()
@@ -176,13 +176,23 @@ class DividendAuditWorker(
                     "（耗时 ${(System.currentTimeMillis() - startedAt) / 1000}s，只告警不自动删除）",
                 TAG
             )
-            Result.success()
+            successResult()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             AppLogger.e("分红对账异常: ${e.message}", e, TAG)
             Result.retry()
         }
+    }
+
+    /**
+     * 对账完整跑完（含「确实没有可对账的记录」这类确定性结论）后落盘成功日期，
+     * 供 [DividendAuditScheduler] 在下次启动时判断要不要追赶。
+     * **自动同步总开关关闭的提前返回不算**：那是对账被有意停用，不是今天已经跑过。
+     */
+    private fun successResult(): Result {
+        DividendAuditScheduler.markSucceeded(applicationContext)
+        return Result.success()
     }
 
     private fun Dividend.toDividendRecord(): DividendRecord = DividendRecord(

@@ -4,7 +4,9 @@ import android.content.Context
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkRequest
@@ -35,6 +37,12 @@ object DividendAuditScheduler {
     /** 每天对账时刻（北京时间）。 */
     private val AUDIT_TIME: LocalTime = LocalTime.of(22, 30)
 
+    /** 补跑的一次性工作名：与每日周期任务分开，避免 KEEP 把补跑当成重复周期。 */
+    internal const val CATCH_UP_WORK_NAME = "com.example.stockdiary.DividendAuditWorker.catchUp"
+
+    internal const val PREFS = "dividend_audit_state"
+    internal const val LAST_SUCCESS_DATE = "last_success_date"
+
     suspend fun schedule(context: Context) {
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -57,6 +65,77 @@ object DividendAuditScheduler {
             request
         )
         AppLogger.i("分红对账已调度：每日 22:30（首次延迟 ${initialDelayMillis() / 60_000} 分钟）", TAG)
+
+        catchUpIfMissed(context)
+    }
+
+    /**
+     * 启动追赶：今天的 22:30 已经过了、但对账还没成功跑过，就补一个一次性任务。
+     *
+     * 为什么需要：WorkManager 的周期任务在 Doze / App Standby / 网络约束不满足时会被系统
+     * **整体推迟**，周期还会按实际执行时刻重新锚定。12-12（周六）22:30 那次没跑、次日凌晨
+     * 才补，就是系统侧推迟，不是调度表达式漏了非交易日——[DividendAuditWorker] 本身没有任何
+     * 交易日闸门。真机限制无法消除，只能在下次启动时主动追赶，避免拖到第二天。
+     *
+     * 只补「今天该跑却没成功」的一次；成功日期由 Worker 落盘，同一天不会重复补。
+     * 仍然要求联网约束，且不设前台服务/通知。
+     */
+    private fun catchUpIfMissed(context: Context) {
+        // 用户关掉「自动刷新价格与分红」时，对账本来就不该联网；不为它排队补跑。
+        if (!PriceSyncPreferencesManager.getInstance(context).isAutoSyncEnabled()) return
+        val now = MarketClock.now()
+        val lastSuccess = lastSuccessDate(context)
+        if (!shouldCatchUpAudit(now, lastSuccess)) return
+
+        val request = OneTimeWorkRequestBuilder<DividendAuditWorker>()
+            .setConstraints(
+                Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build()
+            )
+            .addTag(DividendAuditWorker.WORK_NAME)
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            CATCH_UP_WORK_NAME,
+            ExistingWorkPolicy.KEEP,
+            request
+        )
+        AppLogger.i("今天 22:30 的对账尚未成功执行，启动时补跑一次（上次成功=$lastSuccess）", TAG)
+    }
+
+    /**
+     * 是否需要启动追赶。纯函数，便于 JVM 单测钉死跨日边界：
+     *
+     * 取「最近一个已经到期的 22:30」：今天已过 22:30 就是今天，否则是昨天。
+     * 上次成功日期早于它 → 说明那个窗口被系统推迟/漏掉了，启动时补一次；
+     * 否则不补（交给周期任务）。
+     */
+    internal fun shouldCatchUpAudit(
+        now: java.time.LocalDateTime,
+        lastSuccessDate: String?
+    ): Boolean {
+        val today = now.toLocalDate()
+        val latestDueDate = if (now.isBefore(today.atTime(AUDIT_TIME))) {
+            today.minusDays(1)
+        } else {
+            today
+        }
+        val lastSuccess = lastSuccessDate
+            ?.let { runCatching { java.time.LocalDate.parse(it) }.getOrNull() }
+            ?: return true
+        return lastSuccess.isBefore(latestDueDate)
+    }
+
+    internal fun lastSuccessDate(context: Context): String? =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(LAST_SUCCESS_DATE, null)
+
+    /** 对账完整跑完（或确认无数据可对）后落盘，供下一次启动判断是否要追赶。 */
+    internal fun markSucceeded(context: Context, now: java.time.LocalDateTime = MarketClock.now()) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(LAST_SUCCESS_DATE, now.toLocalDate().toString())
+            .apply()
     }
 
     /** 距下一个 22:30 的毫秒数；用业务时区（Asia/Shanghai）计算。 */

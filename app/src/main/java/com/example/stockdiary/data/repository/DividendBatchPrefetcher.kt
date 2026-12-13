@@ -137,7 +137,7 @@ internal class DividendBatchPrefetcher(
         // 按接口返回的 SECURITY_CODE 归组，再发回给各个标的。
         // 同一标的可能靠多种格式命中，取并集并按除息日去重。
         // 这里要把 [DividendData]（接口层）转成 [DividendRecord]（领域层）——
-        // 口径与逐条路径 fetchFromEastmoneyWithFormat 保持一致，否则同一天的分红
+        // 口径与逐条路径 DividendSourceFetcher.fetchFromEastmoney 保持一致，否则同一天的分红
         // 会因为走了批量还是逐条而算出不同的金额
         val batchResults = HashMap<String, List<DividendRecord>>(eastmoneySymbols.size)
         for (symbol in eastmoneySymbols) {

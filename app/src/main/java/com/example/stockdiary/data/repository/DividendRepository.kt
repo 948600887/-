@@ -6,10 +6,14 @@ import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.dividend.isFetchedToday
 import com.example.stockdiary.database.Dividend
 import com.example.stockdiary.database.StockDatabase
+import com.example.stockdiary.network.AnnualDividendLookup
 import com.example.stockdiary.network.EastmoneyDividendApiService
 import com.example.stockdiary.network.FundDividendApiService
 import com.example.stockdiary.network.FundDividendFetchOutcome
+import com.example.stockdiary.network.FundDividendPageVerdict
 import com.example.stockdiary.network.OtcBackoffStore
+import com.example.stockdiary.network.SinaFundDividendResult
+import com.example.stockdiary.network.SourceIdentity
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.StockCodeManager
 import java.util.concurrent.atomic.AtomicBoolean
@@ -188,6 +192,12 @@ class DividendRepository private constructor(
     companion object {
         /** 场外基金退避窗口持久化名（跨进程存活，见 [SharedPreferencesOtcBackoffStore]）。 */
         private const val OTC_BACKOFF_PREFS = "otc_backoff_state"
+
+        /** 新浪基金分红 JSON 的溯源标识（侧 car provenance 用）。 */
+        private const val SOURCE_SINA_FUND = "sina_fund_dividend"
+
+        /** 东财年度分红库的溯源标识。 */
+        private const val SOURCE_ANNUAL = "eastmoney_annual_dividend"
 
         @SuppressLint("StaticFieldLeak")
         @Volatile
@@ -558,7 +568,6 @@ class DividendRepository private constructor(
         // 批量预取优先。[prefetchDividendsBatch] 已经用少量请求把这批标的问完了，
         // 命中就直接用，省掉逐条的级联（ETF 空手还要顺序试三种代码格式，再 3 个请求）
         val prefetched = batchResults?.get(normalizedSymbol)
-        if (prefetched != null && prefetched.isNotEmpty()) return prefetched
 
         // 有条目 ⇔ 这个标的参与过东财批量查询（场外基金与批量失败时无条目，行为不变）。
         // 批量说没有的标的，级联里跳过重复问东财那一步，但保留 Sina 兜底 ——
@@ -586,6 +595,13 @@ class DividendRepository private constructor(
             (category == StockCodeManager.CodeCategory.EXCHANGE_FUND ||
                 category == StockCodeManager.CodeCategory.LOF))
 
+        // 批量结果只对**股票**短路：场内基金的批量来自东财股票分红报告，而基金分红
+        // 主源已经改成新浪基金 JSON（覆盖 ETF/REIT/LOF），不能被一份覆盖面更窄的
+        // 批量结果抢先返回。场外基金本来就不进批量。
+        if (prefetched != null && prefetched.isNotEmpty() && !isOTCFund && !isExchangeFund) {
+            return prefetched
+        }
+
         // 「本轮有没有任何一个数据源应答过」。只要有一个应答，空结果就是有效结论
         // （该写负缓存）；一个都没应答说明是网络/限流问题，上抛让调用方什么都不写。
         //
@@ -596,26 +612,13 @@ class DividendRepository private constructor(
         val answered = AtomicBoolean(eastmoneyAnswered && !isExchangeFund)
 
         var data: List<DividendRecord> = when {
-            isOTCFund -> fetchSource("天天基金", stockCode, answered) {
-                fetchFromFundApi(stockCode).also { fundOutcomeOut?.set(it) }.records
-            }
+            // 基金（场外 + ETF/REIT/LOF/封基）：新浪基金 JSON → 东财年度库 → fhsp。
+            // 两条链路的分工见 [fetchFundDividendCascade]。
+            isOTCFund || isExchangeFund ->
+                fetchFundDividendCascade(stockCode, isExchangeFund, fundOutcomeOut)
+                    .also { answered.set(true) }
             eastmoneyAnswered -> emptyList()  // 批量已经问过东财了，答案是空，别再逐条重问
             else -> fetchSource("东方财富", stockCode, answered) { fetchFromEastmoney(stockCode) }
-        }
-
-        if (data.isEmpty() && isExchangeFund) {
-            // 批量已经覆盖了东财的三种代码格式，别再问一遍；
-            // 直接走天天基金这个独立数据源，只砍重复问东财
-            // （fetchETFDividends 内部最后本来就会调 fetchFromFundApiForETF，不损失数据源）。
-            // 非 ETF 的场内基金（REITs、封基）此前被 isEtf 这道门槛挡在基金源之外，
-            // 改走天天基金后才能拿到收益分配记录——东财股票分红表与 Sina 都不覆盖它们。
-            data = if (eastmoneyAnswered || !isEtf) {
-                fetchSource("天天基金(场内)", stockCode, answered) {
-                    fetchFromFundApiForETF(stockCode).also { fundOutcomeOut?.set(it) }.records
-                }
-            } else {
-                fetchSource("ETF", stockCode, answered) { fetchETFDividends(stockCode, fundOutcomeOut) }
-            }
         }
 
         if (data.isEmpty() && !isOTCFund && !isExchangeFund) {
@@ -632,42 +635,134 @@ class DividendRepository private constructor(
         return data
     }
 
-    private suspend fun fetchETFDividends(
-        stockCode: String,
-        fundOutcomeOut: AtomicReference<FundDividendFetchOutcome?>? = null
+    /**
+     * 基金分红链：新浪基金 JSON → 东财年度库 → fhsp。
+     *
+     * ## 空结论的判定（用户已拍板的口径）
+     *
+     * 新浪对不存在的代码也返回 `fh:[]`，**不能单独当「确实没分红」**。只有三条同时成立
+     * 才返回可信空结论（[FundDividendFetchOutcome.isTrustworthyEmpty]）：
+     * 新浪空、基金档案接口确认该代码存在、东财年度库该基金无记录。
+     * 任一不成立就继续落 fhsp；最终仍无可信结论时抛 [DividendSourceUnavailableException]，
+     * 让仓库层保留旧值、不写负缓存、不清库。
+     *
+     * @param onExchange 场内份额（ETF/REIT/LOF）：新浪日期优先取 `*_cn`；场外取 `*_cw`。
+     */
+    private suspend fun fetchFundDividendCascade(
+        fundCode: String,
+        onExchange: Boolean,
+        fundOutcomeOut: AtomicReference<FundDividendFetchOutcome?>?
     ): List<DividendRecord> {
-        val marketPre = if (stockCode.startsWith("5")) "SH" else "SZ"
-        val formats = listOf(
-            "${marketPre}.${stockCode}",
-            "${marketPre}${stockCode}",
-            "${stockCode}.${marketPre}"
-        )
-        var answered = false
-        for (fmt in formats) {
-            val data = try {
-                fetchFromEastmoneyWithFormat(fmt).also { answered = true }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: DividendSourceUnavailableException) {
-                AppLogger.w("ETF东方财富格式[$fmt]未应答: ${e.message}", "DividendRepository")
-                emptyList()
+        // 1. 新浪基金分红（主源）
+        var sinaAnsweredEmpty = false
+        var sinaHasSplit = false
+        try {
+            val sina = fetchFromSinaFund(fundCode, onExchange)
+            sinaHasSplit = sina.hasSplit
+            if (sina.records.isNotEmpty()) {
+                fundOutcomeOut?.set(
+                    FundDividendFetchOutcome(
+                        records = sina.records,
+                        verdict = FundDividendPageVerdict.HAS_RECORDS,
+                        identity = SourceIdentity.MATCH,
+                        observedCode = fundCode,
+                        source = SOURCE_SINA_FUND,
+                        hasSplit = sina.hasSplit
+                    )
+                )
+                return sina.records
             }
-            if (data.isNotEmpty()) {
-                AppLogger.d("ETF东方财富格式[$fmt]成功，获取到${data.size}条记录", "DividendRepository")
-                return data
-            }
-        }
-
-        return try {
-            fetchFromFundApiForETF(stockCode).also { fundOutcomeOut?.set(it) }.records
+            sinaAnsweredEmpty = true
         } catch (e: CancellationException) {
             throw e
         } catch (e: DividendSourceUnavailableException) {
-            // 三个格式里只要有一个应答过，空结果就是「确实没有」；全没应答才算抓取失败
-            if (!answered) throw e
-            AppLogger.w("ETF天天基金接口未应答: ${e.message}", "DividendRepository")
-            emptyList()
+            AppLogger.w("新浪基金分红源未应答[$fundCode]: ${e.message}", "DividendRepository")
         }
+
+        // 2. 东财年度库（兜底 + 对账）
+        var annualAnswered = false
+        var annualNoRecord = false
+        try {
+            val annual = fetchFromEastmoneyAnnual(fundCode)
+            annualAnswered = true
+            if (annual.records.isNotEmpty()) {
+                fundOutcomeOut?.set(
+                    FundDividendFetchOutcome(
+                        records = annual.records,
+                        verdict = FundDividendPageVerdict.HAS_RECORDS,
+                        identity = SourceIdentity.MATCH,
+                        observedCode = fundCode,
+                        source = SOURCE_ANNUAL,
+                        hasSplit = sinaHasSplit
+                    )
+                )
+                return annual.records
+            }
+            annualNoRecord = !annual.codeFound
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: DividendSourceUnavailableException) {
+            AppLogger.w("东财年度分红库未应答[$fundCode]: ${e.message}", "DividendRepository")
+        }
+
+        // 3. 可信空：三条同时成立
+        var profileExists: Boolean? = null
+        if (sinaAnsweredEmpty && annualAnswered && annualNoRecord) {
+            profileExists = try {
+                fundProfileExists(fundCode)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+            if (profileExists == true) {
+                fundOutcomeOut?.set(
+                    FundDividendFetchOutcome(
+                        records = emptyList(),
+                        verdict = FundDividendPageVerdict.NO_DIVIDEND_DECLARED,
+                        identity = SourceIdentity.MATCH,
+                        observedCode = fundCode,
+                        source = SOURCE_SINA_FUND,
+                        hasSplit = sinaHasSplit
+                    )
+                )
+                AppLogger.i(
+                    "基金分红确认为空（新浪空 + 档案存在 + 年度库无记录）: $fundCode",
+                    "DividendRepository"
+                )
+                return emptyList()
+            }
+            AppLogger.w(
+                "基金分红空结果无法确认（档案接口=$profileExists），继续落 fhsp: $fundCode",
+                "DividendRepository"
+            )
+        }
+
+        // 4. 最后一道：保留现有 fhsp HTML 链路（含熔断/退避/身份校验）
+        try {
+            val outcome = if (onExchange) {
+                fetchFromFundApiForETF(fundCode)
+            } else {
+                fetchFromFundApi(fundCode)
+            }
+            fundOutcomeOut?.set(outcome)
+            if (outcome.records.isNotEmpty() || outcome.isTrustworthyEmpty) {
+                return outcome.records
+            }
+            AppLogger.w(
+                "fhsp 空结论不可信（verdict=${outcome.verdict} identity=${outcome.identity}），保留旧值: $fundCode",
+                "DividendRepository"
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: DividendSourceUnavailableException) {
+            AppLogger.w("天天基金分红源未应答[$fundCode]: ${e.message}", "DividendRepository")
+        }
+
+        // 5. 没有一个可信结论：抛未应答，绝不能把空结果固化成「确实没分红」
+        throw DividendSourceUnavailableException(
+            "基金分红无任何可信结论[$fundCode]（新浪空=$sinaAnsweredEmpty 年度库空=$annualNoRecord 档案=$profileExists 场内=$onExchange）"
+        )
     }
 
     // 数据源访问保留为成员方法：既有单测用 spyk 桩掉 fetchFromSina / fetchFromFundApiForETF
@@ -675,8 +770,16 @@ class DividendRepository private constructor(
     private suspend fun fetchFromEastmoney(stockCode: String): List<DividendRecord> =
         sourceFetcher.fetchFromEastmoney(stockCode)
 
-    private suspend fun fetchFromEastmoneyWithFormat(securityCode: String): List<DividendRecord> =
-        sourceFetcher.fetchFromEastmoneyWithFormat(securityCode)
+    internal suspend fun fetchFromSinaFund(
+        fundCode: String,
+        onExchange: Boolean
+    ): SinaFundDividendResult = sourceFetcher.fetchFromSinaFund(fundCode, onExchange)
+
+    internal suspend fun fetchFromEastmoneyAnnual(fundCode: String): AnnualDividendLookup =
+        sourceFetcher.fetchFromEastmoneyAnnual(fundCode)
+
+    internal suspend fun fundProfileExists(fundCode: String): Boolean? =
+        sourceFetcher.fundProfileExists(fundCode)
 
     internal suspend fun fetchFromFundApiForETF(fundCode: String): FundDividendFetchOutcome =
         sourceFetcher.fetchFromFundApiForETF(fundCode)

@@ -10,7 +10,7 @@
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
 | 小伍 | 12-13 13:38 | `PortfolioScreen.kt`、`AssetCards.kt`、`PortfolioGroupingTest.kt` | 持仓页「抵押」行并入同币种普通行（只改展示），代码已提交 `7dcfb193`；交接记录见下方 13:38 条，无后续改动则 4 小时后自动过期 |
-| 小伍 | 12-13 14:18 | `DividendCleanupRunner.kt`、`DividendFetchStateStore.kt`、`DividendRepository.kt`、`FundDividendApiService.kt`、`DividendSourceFetcher.kt`、`StockDataManager.kt`、`UnifiedPriceService.kt`、`APIConfig.kt`、`NetworkClient.kt`、`SnapshotRepository.kt` | 用户授权的五步分红/取价链路改造（清理白名单、新浪基金主源、候选链收口、扶摇补充源、收尾）；按步提交，动手期间勿改这些文件 |
+| 小伍 | 12-13 14:18 | `DividendCleanupRunner.kt`、`DividendFetchStateStore.kt`、`DividendRepository.kt`、`FundDividendApiService.kt`、`DividendSourceFetcher.kt`、`SinaFundDividendApiService.kt`、`EastmoneyFundDividendAnnualApiService.kt`、`StockDataManager.kt`、`UnifiedPriceService.kt`、`APIConfig.kt`、`NetworkClient.kt`、`SnapshotRepository.kt` | 用户授权的五步分红/取价链路改造（清理白名单、新浪基金主源、候选链收口、扶摇补充源、收尾）；按步提交，动手期间勿改这些文件 |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
@@ -156,6 +156,14 @@
   - 处置：本轮**不修**，单独立项。**不要**用「重跑到绿」当成已修；谁改了它要在提交正文写清是「修时序」还是「放宽断言」。
 
 ## 最近交接
+
+### 2026-12-13 14:45 · 小伍（本机）— 基金分红主源改为新浪 JSON → 东财年度库 → fhsp
+
+- **为什么**：fhsp 是 HTML 页，受表头改版、反爬、串页身份校验影响，一次只覆盖一只基金；新浪 `FdFundService.getJJFHAll` 一次返回全历史结构化 JSON（场外/ETF/LOF/REIT/老封基），金额本身就是元/10 份，`cf[]` 还能直接判拆分。
+- **改法**：新增 `SinaFundDividendApiService.kt`（纯解析 `parseSinaFundDividendResponse` + 基金档案 `fundExists`）与 `EastmoneyFundDividendAnnualApiService.kt`（年度库按代码二分页查找，约 10 个请求）。`DividendRepository.fetchFundDividendCascade` 固定顺序：新浪 → 年度库 → 现有 fhsp（熔断/退避/身份校验原样保留）。场内基金日期优先 `*_cn`、场外优先 `*_cw`；年度库金额元/份 ×10 后再去尾零。批量预取结果只对股票短路，不再抢在场内基金前面。
+- **可信空口径**：新浪 `fh` 空 **且** 基金档案确认存在 **且** 年度库无该代码记录，三条同时成立才写 `NO_DIVIDEND_DECLARED/MATCH`；缺一继续落 fhsp，最终仍无可信结论抛 `DividendSourceUnavailableException`，让上层保留旧值、不写负缓存、不清库。
+- **坑**：① 新浪对 `999999` 与「真没分红」返回同形 `fh:[]`，单看新浪必错；② 年度库不能按代码过滤，是「按代码升序分页」，只能用二分页定位，页内/相邻页都要扫同代码；③ 年度库金额是元/份，别和新浪的元/10 份混用；④ 新浪场内/场外派息日不同，不能固定挑一个。
+- **验证边界**：新增 4 个真实响应 fixture（110011 有分红、161226 无分红、510050 拆分、999999 空 symbol）+ 年度库真实页；`SinaFundDividendContractTest` 7 例、`EastmoneyFundDividendAnnualContractTest` 4 例不联网。`bash tools/check_gate.sh` 全绿：**2481 例 / 0 失败 / 0 错误 / 0 跳过 / 221 XML**（含 compileDebugAndroidTestKotlin、三项迁移校验）。**真机未验收**，需要看 163415/002301 清理后首轮预取是否按新浪重建。
 
 ### 2026-12-13 13:38 · 小伍（本机）— 持仓页「抵押」行并入同币种普通行（只改展示，`7dcfb193`）
 

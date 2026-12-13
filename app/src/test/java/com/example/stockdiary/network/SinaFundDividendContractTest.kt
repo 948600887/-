@@ -1,0 +1,120 @@
+package com.example.stockdiary.network
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * 真实响应契约测试：fixture 全部来自对线上接口的一次实际抓取，测试本身不联网。
+ *
+ * 覆盖用户点名的四类应答：有分红、无分红、拆分、空 symbol。
+ * 一旦上游改字段名/改空态结构，这里会先红，而不是等真机分红静默归零。
+ */
+class SinaFundDividendContractTest {
+
+    private fun fixture(name: String): String =
+        javaClass.classLoader.getResourceAsStream("dividend/$name")
+            ?.bufferedReader()
+            ?.use { it.readText() }
+            ?: error("fixture 不存在: $name")
+
+    @Test
+    fun `有分红_110011_字段映射与金额尾零`() {
+        val parsed = parseSinaFundDividendResponse(
+            fixture("sina_fund_110011_with_dividend.json"),
+            onExchange = false
+        ) ?: error("真实应答应能解析")
+
+        assertEquals(4, parsed.records.size)
+        assertFalse(parsed.hasSplit)
+        val latest = parsed.records.first()
+        assertEquals("2021-02-25", latest.exDividendDate)
+        assertEquals("9", latest.dividendPerShare)
+        assertEquals("2021-02-25", latest.announceDate)
+        assertEquals("2021", latest.fiscalYear)
+        assertEquals("2021-02-26", latest.paymentDate)
+        assertEquals(listOf("9", "5", "3.5", "0.4"), parsed.records.map { it.dividendPerShare })
+    }
+
+    @Test
+    fun `无分红_161226_返回空列表且不算拆分`() {
+        // 161226 正是被污染的那只：新浪明确没有分红记录，年度库也没有（由仓库层再核对）。
+        val parsed = parseSinaFundDividendResponse(
+            fixture("sina_fund_161226_empty.json"),
+            onExchange = false
+        ) ?: error("真实应答应能解析")
+
+        assertTrue(parsed.records.isEmpty())
+        assertFalse(parsed.hasSplit)
+    }
+
+    @Test
+    fun `拆分_510050_cf非空即判定拆分`() {
+        val parsed = parseSinaFundDividendResponse(
+            fixture("sina_fund_510050_split.json"),
+            onExchange = true
+        ) ?: error("真实应答应能解析")
+
+        assertTrue(parsed.hasSplit)
+        assertTrue(parsed.records.isNotEmpty())
+        val latest = parsed.records.first()
+        assertEquals("2026-12-02", latest.exDividendDate)
+        assertEquals("0.52", latest.dividendPerShare)
+        assertEquals("2026-12-07", latest.paymentDate)
+    }
+
+    @Test
+    fun `空symbol_999999_与真的没分红同形_只能返回空`() {
+        // 上游对不存在的代码同样返回 fh:[]，所以「空」绝不能在本层被当成可信结论。
+        val parsed = parseSinaFundDividendResponse(
+            fixture("sina_fund_999999_empty.json"),
+            onExchange = false
+        ) ?: error("真实应答应能解析")
+
+        assertTrue(parsed.records.isEmpty())
+        assertFalse(parsed.hasSplit)
+    }
+
+    @Test
+    fun `场内外派息日按资产类型选择且不混用`() {
+        val json = """
+            {"result":{"status":{"code":0},"data":{"fh":[
+              {"qydjr":"2025-06-01","sqhlmsf":"1.2000",
+               "hlffr_cw":"2025-06-10","hlffr_cn":"2025-06-12",
+               "cqcxr_cw":"2025-06-05","cqcxr_cn":"2025-06-06"}
+            ],"cf":[]}}}
+        """.trimIndent()
+
+        val otc = parseSinaFundDividendResponse(json, onExchange = false)!!
+        assertEquals("2025-06-05", otc.records.single().exDividendDate)
+        assertEquals("2025-06-10", otc.records.single().paymentDate)
+
+        val exchange = parseSinaFundDividendResponse(json, onExchange = true)!!
+        assertEquals("2025-06-06", exchange.records.single().exDividendDate)
+        assertEquals("2025-06-12", exchange.records.single().paymentDate)
+    }
+
+    @Test
+    fun `基金档案接口_有Datas才算存在_空Datas是不存在_失败是未知`() {
+        val exists = """{"Datas":{"FCODE":"110011","SHORTNAME":"x"},"Success":true}"""
+        val missing = """{"Datas":null,"Success":true}"""
+        val broken = """not-json"""
+
+        assertEquals(true, parseFundProfileExists(exists, "110011"))
+        assertEquals(false, parseFundProfileExists(missing, "999999"))
+        assertNull(parseFundProfileExists(broken, "110011"))
+        assertEquals(false, parseFundProfileExists(exists, "161226"))
+    }
+
+    @Test
+    fun `金额去尾零与非法值`() {
+        assertEquals("9", normalizeAmountPerTen("9.0000"))
+        assertEquals("0.4", normalizeAmountPerTen("0.4000"))
+        assertEquals("0.085", normalizeAmountPerTen("0.0850"))
+        assertNull(normalizeAmountPerTen("0.0000"))
+        assertNull(normalizeAmountPerTen(""))
+        assertNull(normalizeAmountPerTen("abc"))
+    }
+}

@@ -2,9 +2,13 @@ package com.example.stockdiary.data.repository
 
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.dividend.DividendService
+import com.example.stockdiary.network.AnnualDividendLookup
 import com.example.stockdiary.network.EastmoneyDividendApiService
+import com.example.stockdiary.network.EastmoneyFundDividendAnnualApiService
 import com.example.stockdiary.network.FundDividendApiService
 import com.example.stockdiary.network.FundDividendFetchOutcome
+import com.example.stockdiary.network.SinaFundDividendApiService
+import com.example.stockdiary.network.SinaFundDividendResult
 import com.example.stockdiary.utils.AppLogger
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
@@ -32,6 +36,51 @@ internal class DividendSourceFetcher(
 ) {
     private val sinaService = DividendService()
     private val fundDividendApi = FundDividendApiService()
+    private val sinaFundDividendApi = SinaFundDividendApiService()
+    private val annualDividendApi = EastmoneyFundDividendAnnualApiService()
+
+    /**
+     * 新浪基金分红 JSON（基金分红链第一顺位）。
+     *
+     * 失败一律转 [DividendSourceUnavailableException]；成功但空列表是**有效应答**，
+     * 由仓库层结合基金档案与年度库判断能否当「确实没分红」。
+     */
+    suspend fun fetchFromSinaFund(
+        fundCode: String,
+        onExchange: Boolean
+    ): SinaFundDividendResult {
+        return try {
+            val result = sinaFundDividendApi.fetchDividendHistory(fundCode, onExchange)
+            result.getOrNull() ?: throw DividendSourceUnavailableException("新浪基金分红接口未应答[$fundCode]")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: DividendSourceUnavailableException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.w("新浪基金分红获取失败[$fundCode]: ${e.message}", "DividendRepository")
+            throw DividendSourceUnavailableException("新浪基金分红获取失败[$fundCode]")
+        }
+    }
+
+    /** 东财年度分红库（第二顺位 / 对账）。失败转源未应答。 */
+    suspend fun fetchFromEastmoneyAnnual(fundCode: String): AnnualDividendLookup {
+        return try {
+            val result = annualDividendApi.findDividendHistory(fundCode)
+            result.getOrNull()
+                ?: throw DividendSourceUnavailableException("东财年度分红库未应答[$fundCode]")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: DividendSourceUnavailableException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.w("东财年度分红库查询失败[$fundCode]: ${e.message}", "DividendRepository")
+            throw DividendSourceUnavailableException("东财年度分红库查询失败[$fundCode]")
+        }
+    }
+
+    /** 基金档案是否存在；网络失败返回 null（未知），绝不当作「不存在」。 */
+    suspend fun fundProfileExists(fundCode: String): Boolean? =
+        sinaFundDividendApi.fundExists(fundCode)
 
     suspend fun fetchFromEastmoney(stockCode: String): List<DividendRecord> {
         return try {
@@ -57,33 +106,6 @@ internal class DividendSourceFetcher(
         } catch (e: Exception) {
             AppLogger.w("东方财富分红数据获取失败: ${e.message}", "DividendRepository")
             throw DividendSourceUnavailableException("东方财富分红数据获取失败[$stockCode]")
-        }
-    }
-
-    suspend fun fetchFromEastmoneyWithFormat(securityCode: String): List<DividendRecord> {
-        return try {
-            val result = eastmoneyApi.getDividendHistoryBySecurityCode(securityCode)
-            if (result.isSuccess) {
-                val dividendDataList = result.getOrNull() ?: emptyList()
-                dividendDataList.map { divData ->
-                    DividendRecord(
-                        exDividendDate = divData.date,
-                        dividendPerShare = divData.dividendPerShare.toString(),
-                        announceDate = divData.reportDate ?: "",
-                        fiscalYear = divData.date.take(4),
-                        paymentDate = divData.paymentDate
-                    )
-                }
-            } else {
-                throw DividendSourceUnavailableException("东方财富带格式分红接口未应答[$securityCode]")
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: DividendSourceUnavailableException) {
-            throw e
-        } catch (e: Exception) {
-            AppLogger.w("ETF东方财富带格式[$securityCode]获取失败: ${e.message}", "DividendRepository")
-            throw DividendSourceUnavailableException("东方财富带格式分红获取失败[$securityCode]")
         }
     }
 

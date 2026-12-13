@@ -1,0 +1,193 @@
+package com.example.stockdiary.network
+
+import com.example.stockdiary.data.dividend.DividendDateValidator
+import com.example.stockdiary.data.dividend.DividendRecord
+import com.example.stockdiary.utils.AppLogger
+import java.io.IOException
+import java.math.BigDecimal
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+
+/**
+ * 新浪基金分红 JSON 源（`FdFundService.getJJFHAll`）。
+ *
+ * ## 为什么把它放在基金分红链的最前面
+ *
+ * fhsp 是 HTML 页面：解析受表头改版、反爬页、串页身份校验影响，且一次只覆盖一只基金。
+ * 新浪这个接口一次返回**全历史**结构化 JSON，覆盖场外、ETF、LOF、REIT 与老封基，
+ * 字段口径（元/10 份）与 [DividendRecord.dividendPerShare] 一致，映射不需要二次换算。
+ *
+ * ## 空结果不能单独当结论
+ *
+ * 新浪对**不存在的代码**也返回同样的 `fh:[]`（`999999` 与「真的没分红」同形），
+ * 所以本类只负责「把应答解析成记录」；「空结果是否可信」由仓库层结合基金档案
+ * （[fundExists]）与东财年度库（[EastmoneyFundDividendAnnualApiService]）三方判定。
+ *
+ * ## 拆分判定
+ *
+ * `cf[]` 是拆分/份额折算。非空就说明这只基金发生过拆分——比在 HTML 里扫拆分表更准，
+ * 而且这个事实会影响分红对账的净值恒等式（见 `FundDividendFetchOutcome.hasSplit`）。
+ */
+class SinaFundDividendApiService {
+
+    internal var client: OkHttpClient = NetworkClient.defaultClient
+
+    /**
+     * 拉取一只基金的全历史分红。
+     *
+     * @param onExchange 场内份额（ETF / REIT / LOF）为 true：除息日与派息日优先取 `*_cn`；
+     *        场外份额为 false：优先取 `*_cw`。两套日期在场内外可能不同，不能混用。
+     * @return 失败（HTTP 非 2xx / JSON 异常 / status.code != 0）返回 failure；
+     *         成功但无分红返回 success(空记录)，**不代表**「确实没分红」。
+     */
+    internal suspend fun fetchDividendHistory(
+        fundCode: String,
+        onExchange: Boolean
+    ): Result<SinaFundDividendResult> = withContext(Dispatchers.IO) {
+        try {
+            val url = "$BASE_URL?symbol=$fundCode"
+            AppLogger.apiUrl("GET", url, TAG)
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", USER_AGENT)
+                .build()
+            val response = client.newCall(request).execute()
+            val text = response.use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(IOException("新浪基金分红 HTTP ${resp.code}"))
+                }
+                ResponseBodyLimits.readTextLimited(resp.body)
+                    ?: return@withContext Result.failure(IOException("新浪基金分红响应体为空或超限"))
+            }
+            val parsed = parseSinaFundDividendResponse(text, onExchange)
+                ?: return@withContext Result.failure(IOException("新浪基金分红响应无法解析[$fundCode]"))
+            Result.success(parsed)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.w("新浪基金分红获取失败[$fundCode]: ${e.message}", TAG)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * 基金档案是否存在（用东财轻量档 `FundMNBasicInformation`）。
+     *
+     * 只回答「这个代码是不是一只真实存在的基金」，不返回净值/名称。
+     * 网络失败或响应异常返回 `null`（未知），调用方**不得**把未知当「不存在」。
+     */
+    suspend fun fundExists(fundCode: String): Boolean? = withContext(Dispatchers.IO) {
+        try {
+            val request = Request.Builder()
+                .url("$PROFILE_URL?FCODE=$fundCode&deviceid=1&plat=Android&product=EFund&version=1")
+                .header("User-Agent", USER_AGENT)
+                .build()
+            val response = client.newCall(request).execute()
+            val text = response.use { resp ->
+                if (!resp.isSuccessful) return@withContext null
+                ResponseBodyLimits.readTextLimited(resp.body) ?: return@withContext null
+            }
+            parseFundProfileExists(text, fundCode)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.w("基金档案确认失败[$fundCode]: ${e.message}", TAG)
+            null
+        }
+    }
+
+    companion object {
+        private const val TAG = "SinaFundDividend"
+        private const val BASE_URL =
+            "https://stock.finance.sina.com.cn/fundInfo/api/openapi.php/FdFundService.getJJFHAll"
+        private const val PROFILE_URL =
+            "https://fundmobapi.eastmoney.com/FundMNewApi/FundMNBasicInformation"
+        private const val USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    }
+}
+
+/** 新浪基金分红的一次应答：记录 + 是否发生过拆分。 */
+internal data class SinaFundDividendResult(
+    val records: List<DividendRecord>,
+    val hasSplit: Boolean
+)
+
+/**
+ * 解析新浪 `getJJFHAll` 的真实应答。
+ *
+ * @return 结构不可用（status.code != 0 / 缺 data）返回 null；空 `fh` 返回空记录。
+ */
+internal fun parseSinaFundDividendResponse(
+    json: String,
+    onExchange: Boolean
+): SinaFundDividendResult? = runCatching {
+    val root = JSONObject(json)
+    val result = root.optJSONObject("result") ?: return null
+    val statusCode = result.optJSONObject("status")?.optInt("code", -1) ?: -1
+    if (statusCode != 0) return null
+    val data = result.optJSONObject("data") ?: return null
+
+    val splitArray = data.optJSONArray("cf")
+    val hasSplit = splitArray != null && splitArray.length() > 0
+
+    val fh = data.optJSONArray("fh") ?: return SinaFundDividendResult(emptyList(), hasSplit)
+    val records = mutableListOf<DividendRecord>()
+    for (index in 0 until fh.length()) {
+        val item = fh.optJSONObject(index) ?: continue
+        val registerDate = DividendDateValidator.normalizeOrNull(item.optString("qydjr"))
+        val exRaw = if (onExchange) {
+            firstNonBlank(item.optString("cqcxr_cn"), item.optString("cqcxr_cw"))
+        } else {
+            firstNonBlank(item.optString("cqcxr_cw"), item.optString("cqcxr_cn"))
+        }
+        val exDate = DividendDateValidator.normalizeOrNull(exRaw)
+            ?: registerDate
+            ?: continue
+        val amount = normalizeAmountPerTen(item.optString("sqhlmsf")) ?: continue
+        val payRaw = if (onExchange) {
+            firstNonBlank(item.optString("hlffr_cn"), item.optString("hlffr_cw"))
+        } else {
+            firstNonBlank(item.optString("hlffr_cw"), item.optString("hlffr_cn"))
+        }
+        records.add(
+            DividendRecord(
+                exDividendDate = exDate,
+                dividendPerShare = amount,
+                announceDate = registerDate ?: exDate,
+                fiscalYear = exDate.take(4),
+                paymentDate = DividendDateValidator.normalizeOrNull(payRaw)
+            )
+        )
+    }
+    SinaFundDividendResult(
+        records = records.sortedByDescending { it.exDividendDate },
+        hasSplit = hasSplit
+    )
+}.getOrNull()
+
+/** 基金档案接口：`Datas` 非空且 FCODE 对得上才算存在。 */
+internal fun parseFundProfileExists(json: String, fundCode: String): Boolean? = runCatching {
+    val root = JSONObject(json)
+    if (!root.optBoolean("Success", false)) return null
+    val datas = root.optJSONObject("Datas") ?: return false
+    val code = datas.optString("FCODE")
+    if (code.isBlank()) false else code == fundCode
+}.getOrNull()
+
+/**
+ * 把「元/10 份」字符串去掉尾零，对齐现有 `DividendRecord.dividendPerShare` 形态。
+ * 非数字或 <= 0 返回 null（该行丢弃）。
+ */
+internal fun normalizeAmountPerTen(raw: String): String? = runCatching {
+    val value = BigDecimal(raw.trim())
+    if (value <= BigDecimal.ZERO) return null
+    value.stripTrailingZeros().toPlainString()
+}.getOrNull()
+
+private fun firstNonBlank(first: String, second: String): String =
+    first.trim().ifEmpty { second.trim() }

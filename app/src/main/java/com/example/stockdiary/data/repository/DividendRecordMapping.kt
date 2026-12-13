@@ -40,7 +40,7 @@ internal fun mergeDividendRecords(
 /**
  * 接口层 [DividendData] → 领域层 [DividendRecord]。
  *
- * 与逐条路径 `fetchFromEastmoneyWithFormat` 里的映射是同一套口径:
+ * 与逐条路径 `DividendSourceFetcher.fetchFromEastmoney` 里的映射是同一套口径:
  * 东财的 `PRETAX_BONUS_RMB` 实际是「每 10 股」分红，与应用内 `dividendPerShare` 单位一致，
  * 不做换算。抽成扩展函数是为了让批量路径和逐条路径不可能各写一份而对不上 ——
  * 分红金额差一位就是一个数量级，而且是静默的。

@@ -20,12 +20,14 @@ import kotlinx.coroutines.CancellationException
  * 
  * 客户端用途：
  * - defaultClient: 通用请求，无 BaseUrlInterceptor
- * - sinaClient:    新浪股票 API，使用完整 URL (hq.sinajs.cn)，无 BaseUrlInterceptor
- * - tencentClient: 腾讯股票 API，使用完整 URL (qt.gtimg.cn)，无 BaseUrlInterceptor
+ * - sinaClient:    新浪股票 API 的**别名**，复用 defaultClient（完整 URL，无需额外拦截器）
+ * - tencentClient: 腾讯股票 API 的**别名**，复用 defaultClient（完整 URL，无需额外拦截器）
  * - fundClient:    天天基金/东方财富 API，使用 BaseUrlInterceptor 补全相对路径
  * - binanceClient: 币安 API，使用 BaseUrlInterceptor 补全相对路径
  * 
  * 注意：新增客户端时，除非 API 使用相对路径，否则不要加 BaseUrlInterceptor。
+ * 新浪/腾讯曾经各 `newBuilder().build()` 一份字面相同的客户端：没有任何独立配置，
+ * 却多出两个 OkHttpClient 对象与各自的连接池引用。现在它们是同一个实例的别名。
  */
 object NetworkClient {
 
@@ -137,13 +139,11 @@ object NetworkClient {
         baseClient.newBuilder().build()
     }
 
-    val sinaClient: OkHttpClient by lazy {
-        baseClient.newBuilder().build()
-    }
+    /** 新浪股票 API 与通用客户端配置完全相同，直接复用同一实例。 */
+    val sinaClient: OkHttpClient get() = defaultClient
 
-    val tencentClient: OkHttpClient by lazy {
-        baseClient.newBuilder().build()
-    }
+    /** 腾讯股票 API 与通用客户端配置完全相同，直接复用同一实例。 */
+    val tencentClient: OkHttpClient get() = defaultClient
 
     val fundClient: OkHttpClient by lazy {
         baseClient.newBuilder()

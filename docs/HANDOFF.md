@@ -157,6 +157,14 @@
 
 ## 最近交接
 
+### 2026-12-13 16:40 · 小伍（本机）— 收尾：快照写入口互斥、删零引用常量、合并重复 client
+
+- **为什么**：后台 Worker 与冷启动补刷曾在 2 秒内各写一次同日快照；`APIConfig` 里积了一批零引用常量；`NetworkClient` 的新浪/腾讯/通用三个 client 配置字面相同却各建一个实例。
+- **改法**：`SnapshotRepository.createSnapshot` 加 `snapshotWriteMutex`，只串行化「落点入口」，日期/判空/时间戳/手动标记语义原样。删 `APIConfig` 里零引用常量：`Sina.DIVIDEND_PAGE/BONUS_PAGE`、`Eastmoney.FUND_DATA/FUND_DETAIL/FHSP`、整个 `Tsanghi` 与 `Headers.TSANGHI_REFERER`、`CacheConfig` 中 `PORTFOLIO/FUND/FUND_DETAIL/FUND_HISTORY/DIVIDEND_CACHE_MS` 与 `MAX_CACHE_ENTRIES/MAX_FUND_CACHE_ENTRIES`（后者经全仓 grep 确认零引用，属同一批死常量）。`NetworkClient.sinaClient/tencentClient` 改为 `defaultClient` 的别名。
+- **删了影响什么**：常量删除只影响常量表，编译与全量单测证明无调用点；`CacheConfig` 现在只剩 `EXCHANGE_RATE_TTL_MS`。client 合并后新浪/腾讯与通用客户端是同一实例（连接池/Dispatcher 本来就共享，且二者没有独立拦截器），行为零变化，仅少两个对象。快照互斥只让并发写排队，不改变谁写、写哪一天、写什么。
+- **不确定所以没删**：`Sina.BASE_URL/HQ_API`、`Eastmoney.BASE_URL`、`Binance.*`、`Headers.*` 仍有引用或语义不清，保留。
+- **验证边界**：新增 `NetworkClientDedupTest` 2 例（引用相等）；`SnapshotIntradayOverlayQaTest` 6 例、`SnapshotRepositoryAssetChangeGuardTest` 12 例全绿。`bash tools/check_gate.sh` 全绿：**2495 例 / 0 失败 / 0 错误 / 0 跳过 / 224 XML**。**快照并发只做了串行化，没有新增并发压测**（现有测试桩件无法可靠模拟两入口同时到达）。
+
 ### 2026-12-13 15:50 · 小伍（本机）— 同花顺扶摇作为分红补充源（第三顺位，可选）
 
 - **为什么**：新浪基金 JSON 与东财年度库仍有覆盖缺口（老封基、部分 ETF/REIT），fhsp 又受 HTML 页面影响；扶摇提供结构化分红记录，适合做「有则用、无则回落」的补充。它没有累计净值，不能接净值对账，所以**只做分红**。

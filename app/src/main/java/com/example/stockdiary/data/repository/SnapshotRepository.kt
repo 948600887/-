@@ -15,6 +15,8 @@ import com.example.stockdiary.utils.ExchangeRateManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 
@@ -34,6 +36,16 @@ class SnapshotRepository private constructor(
         get() = StockDatabase.getInstance(context)
 
     private val snapshotDao get() = db.snapshotDao()
+
+    /**
+     * 「同一时刻只允许一个入口落点」的写闸。
+     *
+     * 后台 Worker 与冷启动补刷曾在 2 秒内各写一次同日快照：两次都先读到「当天无行/旧行」，
+     * 再各自 delete + insert，虽然最终仍是一行，但会多一次无意义的整行重写，且两次
+     * 计算依据可能不同（一次用了新一轮价格、一次用了旧价）。这里把 [createSnapshot]
+     * 串行化，只保证**落点入口互斥**，不改变落点日期、判空、时间戳与手动标记语义。
+     */
+    private val snapshotWriteMutex = Mutex()
 
     /**
      * 手动新增/编辑/删除资产成功后，刷新「今天」这一条快照。
@@ -137,7 +149,7 @@ class SnapshotRepository private constructor(
      *
      * @return 新建的快照；当天没有任何可计入的持仓时返回 null（主动跳过，不删旧行）
      */
-    suspend fun createSnapshot(date: String): AssetSnapshot? {
+    suspend fun createSnapshot(date: String): AssetSnapshot? = snapshotWriteMutex.withLock {
         val created = try {
             db.withTransaction {
                 // 先取持仓、确认非空，才删同日旧行。
@@ -187,7 +199,7 @@ class SnapshotRepository private constructor(
         // 重存/自动快照覆盖都是机器重算，该日原来的「手动修正」标记不再成立。
         // 失败或主动跳过（null）不动标记：库里那一行并没有被覆盖。
         created?.let { SnapshotManualAdjustmentStore.getInstance(context).clear(date) }
-        return created
+        created
     }
 
     /**

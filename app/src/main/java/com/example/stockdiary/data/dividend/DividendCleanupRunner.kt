@@ -31,6 +31,19 @@ import java.io.File
  * 迁移过来等于把 bug 固化。升级后每个 target 会各跑一次，已清过的只是空操作
  * （没有自动记录 → 直接置该 symbol 的完成键，不写备份、不删任何行）。
  *
+ * ## 2026-12-13 追加 fund_163415 / fund_002301
+ *
+ * 这两个 symbol 的自动分红同样被确认是串页污染（页面属于别的基金）。白名单只写
+ * 这两个**精确 symbol**，不扩大到号段或前缀：名单本身无法证明库里的行一定是污染，
+ * 只能处理已经由诊断确认过的标的。
+ *
+ * ## 清完必须把抓取簿记一起清掉
+ *
+ * 只删 Room 行不够：[DividendFetchStateStore] 里还留着「今天抓过」的时间戳，
+ * 同一轮预取的 `tryGetFromCache` 会直接命中旧结论，刚删掉的分红要等 TTL 过期才会重建。
+ * 所以删除成功后回调 [onCleaned]，由仓库层把该 symbol 的内存缓存与抓取/失败/溯源簿记
+ * 一并清掉；拆分标记（历史事实）刻意保留。
+ *
  * ## 015598 为什么不放进 [DEFAULT_TARGETS]
  *
  * 它属于「页面明确写暂无分红、但库里仍有 16 条自动记录」。这类只能用
@@ -52,7 +65,7 @@ internal class DividendCleanupRunner(
     private val backupDir: File,
     private val isDone: (String) -> Boolean,
     private val markDone: (String) -> Unit,
-    private val onDeleted: () -> Unit = {},
+    private val onCleaned: (String) -> Unit = {},
     private val now: () -> Long = { System.currentTimeMillis() },
     private val writeBackup: (File, String) -> Boolean = { file, text ->
         file.parentFile?.mkdirs()
@@ -77,10 +90,15 @@ internal class DividendCleanupRunner(
     private suspend fun cleanSymbolIfNeeded(symbol: String) {
         if (isDone(symbol)) return
 
-        val rows = store.getBySymbol(symbol).filter { !it.isManual }
+        val allRows = store.getBySymbol(symbol)
+        val rows = allRows.filter { !it.isManual }
+        val manualCount = allRows.size - rows.size
         if (rows.isEmpty()) {
             markDone(symbol)
-            AppLogger.i("分红清理: $symbol 已无自动分红记录", TAG)
+            AppLogger.i(
+                "分红清理: $symbol 已无自动分红记录（保留手动 $manualCount 条）",
+                TAG
+            )
             return
         }
 
@@ -97,10 +115,11 @@ internal class DividendCleanupRunner(
         }
 
         store.deleteNonManualBySymbol(symbol)
-        onDeleted()
+        // 删除后立刻让该 symbol 的缓存与抓取簿记失效，同一轮预取才会真正重建。
+        onCleaned(symbol)
         markDone(symbol)
         AppLogger.i(
-            "分红清理完成: $symbol 删除 ${rows.size} 条自动记录，手动记录保留；" +
+            "分红清理完成: $symbol 删除 ${rows.size} 条自动记录，保留手动 $manualCount 条；" +
                 "备份=${backupFile.absolutePath}",
             TAG
         )
@@ -154,7 +173,10 @@ internal class DividendCleanupRunner(
             "sz161226",
             "fund_161226",
             "sz160719",
-            "fund_160719"
+            "fund_160719",
+            // 2026-12-13 追加：同样确认过来源页属于别的基金
+            "fund_163415",
+            "fund_002301"
         )
 
         fun getInstance(context: Context): DividendCleanupRunner {
@@ -168,7 +190,9 @@ internal class DividendCleanupRunner(
                 markDone = { symbol ->
                     prefs.edit().putBoolean(symbolKey(symbol), true).apply()
                 },
-                onDeleted = { DividendRepository.getInstance(appContext).clearCache() }
+                onCleaned = { symbol ->
+                    DividendRepository.getInstance(appContext).clearSymbolStateAfterCleanup(symbol)
+                }
             )
         }
     }

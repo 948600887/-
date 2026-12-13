@@ -52,23 +52,29 @@ class DividendCleanupRunnerTest {
         )
         val store = FakeStore(rows)
         val done = mutableSetOf<String>()
-        var deletedCallback = false
+        val cleaned = mutableListOf<String>()
 
         val runner = DividendCleanupRunner(
             store = store,
             backupDir = tmp.root,
             isDone = { it in done },
             markDone = { done.add(it) },
-            onDeleted = { deletedCallback = true },
+            onCleaned = { cleaned.add(it) },
             now = { 123456789L }
         )
         runner.runIfNeeded()
 
-        assertTrue(deletedCallback)
+        assertEquals(listOf("sz161226", "sz160719"), cleaned)
         assertEquals(1, rows.size)
         assertEquals("2025-05-29", rows[0].date)
         assertTrue(rows[0].isManual)
-        assertEquals(setOf("sz161226", "fund_161226", "sz160719", "fund_160719"), done)
+        assertEquals(
+            setOf(
+                "sz161226", "fund_161226", "sz160719", "fund_160719",
+                "fund_163415", "fund_002301"
+            ),
+            done
+        )
 
         val backup161226 = File(tmp.root, "dividend_cleanup_sz161226_123456789.json")
         val backup160719 = File(tmp.root, "dividend_cleanup_sz160719_123456789.json")
@@ -104,7 +110,13 @@ class DividendCleanupRunnerTest {
         runner.runIfNeeded()
 
         assertTrue(rows.isEmpty())
-        assertEquals(setOf("sz161226", "fund_161226", "sz160719", "fund_160719"), done)
+        assertEquals(
+            setOf(
+                "sz161226", "fund_161226", "sz160719", "fund_160719",
+                "fund_163415", "fund_002301"
+            ),
+            done
+        )
         assertTrue(store.deletedSymbols.containsAll(listOf("sz161226", "sz160719")))
     }
 
@@ -157,7 +169,13 @@ class DividendCleanupRunnerTest {
         )
         runner.runIfNeeded()
 
-        assertEquals(setOf("sz161226", "fund_161226", "sz160719", "fund_160719"), done)
+        assertEquals(
+            setOf(
+                "sz161226", "fund_161226", "sz160719", "fund_160719",
+                "fund_163415", "fund_002301"
+            ),
+            done
+        )
         assertEquals(1, rows.size)
         assertFalse(File(tmp.root, "dividend_cleanup_sz161226_42.json").exists())
     }
@@ -183,6 +201,76 @@ class DividendCleanupRunnerTest {
         assertEquals("sz161226", rows[0].symbol)
         assertFalse(store.deletedSymbols.contains("sz161226"))
         assertEquals(listOf("sz160719"), store.deletedSymbols)
+    }
+
+    /**
+     * 2026-12-13 真机确认 sz161226 的 30 条污染记录仍在。
+     * 按 symbol 独立守卫后，这个 symbol 必须被清掉，且不能因为同轮别的 symbol 先完成而被跳过。
+     */
+    @Test
+    fun `sz161226的30条污染记录会被清掉`() = runBlocking {
+        val rows = mutableListOf<Dividend>()
+        repeat(30) { index ->
+            rows.add(dividend("sz161226", "2025-01-${(index + 1).toString().padStart(2, '0')}", 0.1))
+        }
+        rows.add(dividend("sz161226", "2025-05-29", 0.14, manual = true))
+        val store = FakeStore(rows)
+        val done = mutableSetOf<String>()
+        val cleaned = mutableListOf<String>()
+
+        val runner = DividendCleanupRunner(
+            store = store,
+            backupDir = tmp.root,
+            isDone = { it in done },
+            markDone = { done.add(it) },
+            onCleaned = { cleaned.add(it) },
+            now = { 99L }
+        )
+        runner.runIfNeeded()
+
+        assertEquals(1, rows.size)
+        assertTrue(rows[0].isManual)
+        assertEquals(listOf("sz161226"), cleaned)
+        assertEquals(
+            30,
+            JSONObject(File(tmp.root, "dividend_cleanup_sz161226_99.json").readText())
+                .getInt("count")
+        )
+    }
+
+    /** 2026-12-13 新增的两个白名单 symbol：只删自动记录，手动记录保留，删后回调清簿记。 */
+    @Test
+    fun `163415与002301只删自动记录并回调清簿记`() = runBlocking {
+        val rows = mutableListOf(
+            dividend("fund_163415", "2025-12-01", 0.2),
+            dividend("fund_163415", "2025-06-01", 0.1),
+            dividend("fund_163415", "2025-03-01", 0.3, manual = true),
+            dividend("fund_002301", "2025-11-11", 0.05)
+        )
+        val store = FakeStore(rows)
+        val done = mutableSetOf<String>()
+        val cleaned = mutableListOf<String>()
+
+        val runner = DividendCleanupRunner(
+            store = store,
+            backupDir = tmp.root,
+            isDone = { it in done },
+            markDone = { done.add(it) },
+            onCleaned = { cleaned.add(it) },
+            now = { 2026L }
+        )
+        runner.runIfNeeded()
+
+        assertEquals(listOf("fund_163415", "fund_002301"), cleaned)
+        assertEquals(1, rows.size)
+        assertEquals("2025-03-01", rows[0].date)
+        assertTrue(rows[0].isManual)
+        assertEquals(
+            2,
+            JSONObject(File(tmp.root, "dividend_cleanup_fund_163415_2026.json").readText())
+                .getInt("count")
+        )
+        assertTrue(File(tmp.root, "dividend_cleanup_fund_002301_2026.json").exists())
     }
 
     /**

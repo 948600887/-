@@ -10,6 +10,7 @@
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
 | 小伍 | 12-13 13:38 | `PortfolioScreen.kt`、`AssetCards.kt`、`PortfolioGroupingTest.kt` | 持仓页「抵押」行并入同币种普通行（只改展示），代码已提交 `7dcfb193`；交接记录见下方 13:38 条，无后续改动则 4 小时后自动过期 |
+| 小伍 | 12-13 14:18 | `DividendCleanupRunner.kt`、`DividendFetchStateStore.kt`、`DividendRepository.kt`、`FundDividendApiService.kt`、`DividendSourceFetcher.kt`、`StockDataManager.kt`、`UnifiedPriceService.kt`、`APIConfig.kt`、`NetworkClient.kt`、`SnapshotRepository.kt` | 用户授权的五步分红/取价链路改造（清理白名单、新浪基金主源、候选链收口、扶摇补充源、收尾）；按步提交，动手期间勿改这些文件 |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 

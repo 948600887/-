@@ -204,6 +204,18 @@ class DividendRepository private constructor(
         memoryCache.clear()
     }
 
+    /**
+     * 一次性脏数据清理删除某个 symbol 的自动记录后调用。
+     *
+     * 只清该 symbol 的内存缓存与抓取簿记，不动其它标的；清完同一轮预取才会真正重建。
+     * 抓取簿记里刻意保留拆分标记（历史事实），见 [DividendFetchStateStore.clearForSymbol]。
+     */
+    internal fun clearSymbolStateAfterCleanup(symbol: String) {
+        val normalized = StockCodeManager.normalizeSymbol(symbol)
+        memoryCache.remove(normalized)
+        fetchStateStore.clearForSymbol(normalized)
+    }
+
     fun getCacheStats(): Map<String, Any> = memoryCache.stats()
 
     fun close() {

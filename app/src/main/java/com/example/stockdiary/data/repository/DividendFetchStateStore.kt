@@ -124,9 +124,42 @@ internal class DividendFetchStateStore(
         }
     }
 
+    /**
+     * 清掉**单个** symbol 的全部抓取簿记（一次性脏数据清理后用）。
+     *
+     * 只删 Room 行不够：这里还留着「今天抓过」的时间戳与旧来源页指纹，同一轮预取的
+     * `tryGetFromCache` 会直接命中旧结论，刚清掉的分红要等 24h TTL 才重建。
+     *
+     * 刻意**不清**拆分标记 `split_`：拆分/折算一旦发生就是永久事实，清理污染记录
+     * 不代表这只基金没拆分过。
+     *
+     * 同步 commit：调用点在 `DividendPrefetchWorker` 开头的 IO 上下文中，且紧接着就要
+     * 发起预取，异步 apply 的排队窗口里进程被杀会让「已清掉」的结论复活。
+     */
+    fun clearForSymbol(symbol: String) {
+        val normalized = StockCodeManager.normalizeSymbol(symbol)
+        synchronized(lock) {
+            pendingFetched.remove(normalized)
+            pendingFailureAt.remove(normalized)
+            pendingFailureCount.remove(normalized)
+            pendingFailureCleared.remove(normalized)
+            pendingDataAt.remove(normalized)
+            pendingMissAt.remove(normalized)
+        }
+        runCatching {
+            prefs.edit()
+                .remove(normalized)
+                .remove(FAILURE_KEY_PREFIX + normalized)
+                .remove(FAILURE_COUNT_PREFIX + normalized)
+                .remove(DATA_AT_PREFIX + normalized)
+                .remove(MISS_AT_PREFIX + normalized)
+                .remove(PROVENANCE_KEY_PREFIX + normalized)
+                .commit()
+        }
+    }
+
     /** 记录一次抓取完成（不管抓没抓到）。必须在抓取**成功**后写，失败时写会把错误固化 24 小时 */
-    fun markFetched(symbol: String) {
-        val now = clock()
+    fun markFetched(symbol: String) {        val now = clock()
         synchronized(lock) {
             if (batchDepth > 0) {
                 pendingFetched[symbol] = now

@@ -257,8 +257,64 @@ internal fun shouldCreateColdStartSnapshot(
     now: LocalDateTime,
     quoteAsOfDates: Map<String, String> = emptyMap()
 ): Boolean =
-    isSnapshotGateOpen(now) &&
-        shouldCreateCloseFallbackSnapshot(assets, closeSnapshotExistsToday, now, quoteAsOfDates)
+    coldStartSnapshotSkipReason(assets, closeSnapshotExistsToday, now, quoteAsOfDates) ==
+        ColdStartSnapshotSkipReason.NONE
+
+/**
+ * 冷启动/21:40 兜底快照被跳过的**互斥**具体原因。
+ *
+ * 从前 [shouldCreateColdStartSnapshot] 只返回布尔，Worker 只能把「未到 15:00 / 没有已同步
+ * 行情价 / 今天已有收盘点」三件事合并成一句日志，排障时分不清到底是闸门没开还是价格没到。
+ * 这里把判据拆成有优先级的单一原因（第一个不满足的条件），返回值与布尔判据严格同源：
+ * `shouldCreateColdStartSnapshot == (reason == NONE)`。
+ *
+ * 优先级：15:00 闸门 → 今日收盘点 → 无持仓 → 有行情资产但没有达到收盘口径的价格。
+ */
+internal fun coldStartSnapshotSkipReason(
+    assets: List<Asset>,
+    closeSnapshotExistsToday: Boolean,
+    now: LocalDateTime,
+    quoteAsOfDates: Map<String, String> = emptyMap()
+): ColdStartSnapshotSkipReason {
+    if (!isSnapshotGateOpen(now)) return ColdStartSnapshotSkipReason.BEFORE_CLOSE_GATE
+    if (closeSnapshotExistsToday) return ColdStartSnapshotSkipReason.CLOSE_SNAPSHOT_EXISTS
+    val holdings = assets.filter { !it.isDebt }
+    if (holdings.isEmpty()) return ColdStartSnapshotSkipReason.NO_HOLDINGS
+    val hasPriceAssets = holdings.any { it.type.isPriceSynced }
+    if (!hasPriceAssets) return ColdStartSnapshotSkipReason.NONE
+    return if (hasPriceAfterMarketClose(holdings, now, quoteAsOfDates)) {
+        ColdStartSnapshotSkipReason.NONE
+    } else {
+        ColdStartSnapshotSkipReason.NO_QUOTE_AT_CLOSE
+    }
+}
+
+/** [coldStartSnapshotSkipReason] 的互斥结果；[NONE] 表示允许落点。 */
+internal enum class ColdStartSnapshotSkipReason {
+    /** 允许落点。 */
+    NONE,
+
+    /** 北京时间还没到 15:00，午间价/隔夜价不能当收盘点。 */
+    BEFORE_CLOSE_GATE,
+
+    /** 今天已经有 15:00 后的收盘点，不重复覆盖。 */
+    CLOSE_SNAPSHOT_EXISTS,
+
+    /** 组合里没有非债务持仓。 */
+    NO_HOLDINGS,
+
+    /** 有行情资产，但没有达到收盘口径的已同步价（从未同步 / as-of 不是今天）。 */
+    NO_QUOTE_AT_CLOSE
+}
+
+/** 跳过原因的排障文案（与枚举一一对应，保证日志只说一个原因）。 */
+internal fun describeColdStartSnapshotSkip(reason: ColdStartSnapshotSkipReason): String = when (reason) {
+    ColdStartSnapshotSkipReason.NONE -> "允许落点"
+    ColdStartSnapshotSkipReason.BEFORE_CLOSE_GATE -> "未到 15:00（北京时间）"
+    ColdStartSnapshotSkipReason.CLOSE_SNAPSHOT_EXISTS -> "今天已有 15:00 后的收盘点"
+    ColdStartSnapshotSkipReason.NO_HOLDINGS -> "组合里没有非债务持仓"
+    ColdStartSnapshotSkipReason.NO_QUOTE_AT_CLOSE -> "组合里有行情资产，但没有达到收盘口径的已同步行情价"
+}
 
 /** 冷启动落点层要不要覆盖今日快照的原因（供日志归因与单测，与准入层共用一套口径） */
 internal enum class TodaySnapshotReplaceReason {

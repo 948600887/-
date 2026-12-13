@@ -111,18 +111,18 @@ class SnapshotWorker(
                 latestSnapshot.date == today &&
                 latestSnapshot.timestamp >= closeTimeMillis(todayDate)
 
-            // 与冷启动完全同一道准入：15:00 前、今天已有收盘点、或组合里没有可用价才跳过。
-            // 周末也按用户拍板的同一规则落点（用的是最近一次同步到的价）。
-            if (!shouldCreateColdStartSnapshot(
-                    assets,
-                    closeSnapshotExistsToday,
-                    now,
-                    repository.getQuoteAsOfDates()
-                )
-            ) {
+            // 与冷启动完全同一道准入，但把跳过原因拆成互斥的一条，排障时不用再猜
+            // 是闸门没开、价格没到、还是今天已经有收盘点。
+            val skipReason = coldStartSnapshotSkipReason(
+                assets = assets,
+                closeSnapshotExistsToday = closeSnapshotExistsToday,
+                now = now,
+                quoteAsOfDates = repository.getQuoteAsOfDates()
+            )
+            if (skipReason != ColdStartSnapshotSkipReason.NONE) {
                 AppLogger.i(
-                    "未到 15:00、组合里没有已同步的行情价，或今天已有收盘点，跳过 21:40 兜底快照" +
-                        "（避免把午间价/隔夜价固化成当日净值）",
+                    "跳过 21:40 兜底快照：${describeColdStartSnapshotSkip(skipReason)}" +
+                        "（$today，避免把午间价/隔夜价固化成当日净值）",
                     "SnapshotWorker"
                 )
                 return Result.success()

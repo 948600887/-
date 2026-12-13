@@ -460,6 +460,48 @@ class CloseRefreshPolicyTest {
         assertFalse(shouldCreateColdStartSnapshot(closed, true, at("2026-11-30", 15, 10)))
     }
 
+    @Test
+    fun `跳过原因互斥_能和布尔判据一一对上`() {
+        val closed = listOf(asset(lastSyncTime = millisAt("2026-11-30", 15, 1)))
+        val lunch = listOf(asset(lastSyncTime = millisAt("2026-11-30", 14, 0)))
+
+        assertEquals(
+            ColdStartSnapshotSkipReason.BEFORE_CLOSE_GATE,
+            coldStartSnapshotSkipReason(closed, false, at("2026-11-30", 14, 59))
+        )
+        assertEquals(
+            ColdStartSnapshotSkipReason.CLOSE_SNAPSHOT_EXISTS,
+            coldStartSnapshotSkipReason(closed, true, at("2026-11-30", 15, 10))
+        )
+        assertEquals(
+            ColdStartSnapshotSkipReason.NO_HOLDINGS,
+            coldStartSnapshotSkipReason(emptyList(), false, at("2026-11-30", 15, 10))
+        )
+        assertEquals(
+            ColdStartSnapshotSkipReason.NO_QUOTE_AT_CLOSE,
+            coldStartSnapshotSkipReason(lunch, false, at("2026-11-30", 15, 10))
+        )
+        assertEquals(
+            ColdStartSnapshotSkipReason.NONE,
+            coldStartSnapshotSkipReason(closed, false, at("2026-11-30", 15, 10))
+        )
+        // 纯存款没有行情价概念，仍允许落点
+        assertEquals(
+            ColdStartSnapshotSkipReason.NONE,
+            coldStartSnapshotSkipReason(
+                listOf(asset(AssetType.BANK_DEPOSIT)),
+                false,
+                at("2026-11-30", 15, 10)
+            )
+        )
+        // 布尔判据与枚举同源
+        assertTrue(
+            shouldCreateColdStartSnapshot(closed, false, at("2026-11-30", 15, 10)) ==
+                (coldStartSnapshotSkipReason(closed, false, at("2026-11-30", 15, 10)) ==
+                    ColdStartSnapshotSkipReason.NONE)
+        )
+    }
+
     // ---------- 冷启动落点层：今日午间价快照能否被收盘价覆盖 ----------
 
     private val today = LocalDate.parse("2026-11-30")

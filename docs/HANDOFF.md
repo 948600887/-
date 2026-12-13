@@ -10,7 +10,7 @@
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
 | 小伍 | 12-13 13:38 | `PortfolioScreen.kt`、`AssetCards.kt`、`PortfolioGroupingTest.kt` | 持仓页「抵押」行并入同币种普通行（只改展示），代码已提交 `7dcfb193`；交接记录见下方 13:38 条，无后续改动则 4 小时后自动过期 |
-| 小伍 | 12-13 14:18 | `DividendCleanupRunner.kt`、`DividendFetchStateStore.kt`、`DividendRepository.kt`、`FundDividendApiService.kt`、`DividendSourceFetcher.kt`、`SinaFundDividendApiService.kt`、`EastmoneyFundDividendAnnualApiService.kt`、`StockDataManager.kt`、`UnifiedPriceService.kt`、`APIConfig.kt`、`NetworkClient.kt`、`SnapshotRepository.kt` | 用户授权的五步分红/取价链路改造（清理白名单、新浪基金主源、候选链收口、扶摇补充源、收尾）；按步提交，动手期间勿改这些文件 |
+| 小伍 | 12-13 14:18 | `DividendCleanupRunner.kt`、`DividendFetchStateStore.kt`、`DividendRepository.kt`、`FundDividendApiService.kt`、`DividendSourceFetcher.kt`、`SinaFundDividendApiService.kt`、`EastmoneyFundDividendAnnualApiService.kt`、`StockDataManager.kt`、`PriceSourceCatalog.kt`、`UnifiedPriceService.kt`、`DataSourceHealthChecker.kt`、`AssetSyncManager.kt`、`APIConfig.kt`、`NetworkClient.kt`、`SnapshotRepository.kt` | 用户授权的五步分红/取价链路改造（清理白名单、新浪基金主源、候选链收口、扶摇补充源、收尾）；按步提交，动手期间勿改这些文件 |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
@@ -156,6 +156,14 @@
   - 处置：本轮**不修**，单独立项。**不要**用「重跑到绿」当成已修；谁改了它要在提交正文写清是「修时序」还是「放宽断言」。
 
 ## 最近交接
+
+### 2026-12-13 15:05 · 小伍（本机）— 候选链收成一份配置表 + 去掉假血缘字段
+
+- **为什么**：候选顺序此前在逐标的（`StockDataManager.candidateSourceNames`）、批量预取（`UnifiedPriceService.prewarmStockPrices` 写死新浪）、数据源体检（`DataSourceHealthChecker.checkAllHealth` 自己再排一遍）三处各维护一份。三处只要有一处漏改，就会出现「逐标的降到腾讯、批量还在打新浪」的矛盾诊断。`UnifiedPriceService.CacheEntry.sourceId` 只写不读，且 STOCK 恒写 `sina`，是假血缘。
+- **改法**：新增 `data/price/PriceSourceCatalog.kt`：股票源固定「妙想（需 Key）→ 新浪 → 腾讯」，`configuredStockSources()` 按 Key 配置过滤，`preferredBatchStockSource()` 只挑第一个支持批量端点的源（当前恒为新浪）。逐标的、批量预取与批量失败记账、体检三处都只读它。`CacheEntry.sourceId` 直接删除（全仓无读取点），保留同函数内真实算出的局部 `sourceId` 供 FUND/CRYPTO 血缘上报。
+- **删了影响什么**：删 `CacheEntry.sourceId` 只影响缓存条目的构造参数，没有任何读取点，因此行为零变化；血缘仍由 `PriceLineage` 的真实取价路径上报。批量预取行为也不变（新浪仍是唯一支持批量的源），只是「为什么是新浪」从调用点写死变成配置表算出。
+- **坑**：① 妙想虽然有 `getStockDataBatch`，但实现是 for 循环逐只问，`supportsBatch=false` 不能改成 true，否则一批会退化成 N 次单标的请求；② 体检遇到配置表里的未知源直接 `error()`，新增源时必须同时补体检分支，不能静默跳过。
+- **验证边界**：新增 `PriceSourceCatalogTest` 3 例（无 Key/有 Key 顺序、批量源恒新浪）；`StockDataManagerTest` 11 例、`DataSourceHealthCheckerTest` 2 例全绿。`bash tools/check_gate.sh` 全绿：**2484 例 / 0 失败 / 0 错误 / 0 跳过 / 222 XML**。**真机未验收**。
 
 ### 2026-12-13 14:45 · 小伍（本机）— 基金分红主源改为新浪 JSON → 东财年度库 → fhsp
 

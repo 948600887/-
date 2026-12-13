@@ -281,11 +281,8 @@ class StockDataManager(
      *
      * 抽出来便于单测（妙想 Key 的过滤 + 自动顺序）。
      */
-    internal fun candidateSourceNames(): List<String> {
-        val skillConfigured = EastmoneySkillApi.isApiKeyConfigured()
-        return listOf(ApiManager.API_SKILL, ApiManager.API_SINA, ApiManager.API_TENCENT)
-            .filter { it != ApiManager.API_SKILL || skillConfigured }
-    }
+    internal fun candidateSourceNames(): List<String> =
+        PriceSourceCatalog.candidateSourceNames()
     
     /**
      * 缓存命中分支的血缘上报。来源优先取缓存条目里记录的原始源（已归一化），

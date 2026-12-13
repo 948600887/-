@@ -5,6 +5,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.Request
+import com.example.stockdiary.common.ApiManager
+import com.example.stockdiary.data.price.PriceSourceCatalog
 import com.example.stockdiary.network.EastmoneySkillApi
 import com.example.stockdiary.network.FundNavParser
 import com.example.stockdiary.network.NetworkClient
@@ -50,27 +52,29 @@ object DataSourceHealthChecker {
     fun lastHealthSummaryForDiagnostics(): String? = lastSummary.get()
     
     /**
-     * 并行体检**完整取价链路**：妙想Skill（配了 Key 才参与）→ 新浪 → 腾讯，外加持仓用到的
-     * 天天基金（基金净值）与 Binance（加密货币行情）。
+     * 并行体检**完整取价链路**：股票源顺序直接读 [PriceSourceCatalog]（与逐标的、批量
+     * 预取共用一份配置；妙想没 Key 时不参与），外加持仓用到的天天基金（基金净值）
+     * 与 Binance（加密货币行情）。
      *
-     * 原先只探「新浪 / 天天基金 / Binance」：腾讯是真实存在的二级降级源却从不体检，
-     * 妙想（配置后是首选源）更是完全缺席；而三家串行探测，任一源超时都要把整体拖到十几秒。
+     * 原先这里自己排了一遍「妙想→新浪→腾讯」：配置表新增/调整源时，逐标的与体检会
+     * 悄悄不同步。现在三处都只读 [PriceSourceCatalog.configuredStockSources]。
      */
     suspend fun checkAllHealth(): List<DataSourceHealth> = coroutineScope {
-        val skill = if (EastmoneySkillApi.isApiKeyConfigured()) {
-            async(Dispatchers.IO) { checkSkillAPI() }
-        } else {
-            null
+        val stockChecks = PriceSourceCatalog.configuredStockSources().map { spec ->
+            async(Dispatchers.IO) {
+                when (spec.apiName) {
+                    ApiManager.API_SKILL -> checkSkillAPI()
+                    ApiManager.API_SINA -> checkSinaStock()
+                    ApiManager.API_TENCENT -> checkTencentStock()
+                    else -> error("未注册体检实现的股票源: ${spec.apiName}")
+                }
+            }
         }
-        val sina = async(Dispatchers.IO) { checkSinaStock() }
-        val tencent = async(Dispatchers.IO) { checkTencentStock() }
         val fund = async(Dispatchers.IO) { checkFundAPI() }
         val binance = async(Dispatchers.IO) { checkBinanceAPI() }
 
         val results = buildList {
-            if (skill != null) add(skill.await())
-            add(sina.await())
-            add(tencent.await())
+            stockChecks.forEach { add(it.await()) }
             add(fund.await())
             add(binance.await())
         }

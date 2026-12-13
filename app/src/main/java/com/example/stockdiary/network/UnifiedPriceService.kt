@@ -2,6 +2,7 @@ package com.example.stockdiary.network
 
 import android.content.Context
 import com.example.stockdiary.common.APIEndpoints
+import com.example.stockdiary.common.ApiManager
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.common.LineageOrigin
 import com.example.stockdiary.common.PriceCacheClearRegistry
@@ -10,6 +11,7 @@ import com.example.stockdiary.common.PriceLineage
 import com.example.stockdiary.common.PriceLineageRecorder
 import com.example.stockdiary.common.RoundSourceFailureScope
 import com.example.stockdiary.common.SourceIds
+import com.example.stockdiary.data.price.PriceSourceCatalog
 import com.example.stockdiary.data.price.SourceStats
 import com.example.stockdiary.data.price.StockDataManager
 import com.example.stockdiary.network.cache.CacheManager
@@ -76,14 +78,13 @@ object UnifiedPriceService {
     /**
      * 缓存条目：价格 + 写入时间，用于判断过期。
      *
-     * [sourceId] / [asOf] 为 G3 血缘预留的稳定源 ID 与数据 as-of 时间，
-     * 域默认值：STOCK→[SourceIds.SINA]、FUND→[SourceIds.EASTMONEY_FUND]、
-     * CRYPTO→[SourceIds.BINANCE]，[asOf] 取写入时间戳。
+     * [asOf] 是数据 as-of 时间，取写入时间戳。血缘源标识不在这里存：缓存条目只写不读
+     * 的 `sourceId` 曾恒写新浪，会把腾讯源的价格标的血缘说成新浪；现在由各处真实
+     * 取价路径上报（见下方 FUND/CRYPTO 分支与 StockDataManager）。
      */
     private data class CacheEntry(
         val price: AssetPrice,
         val timestamp: Long,
-        val sourceId: String,
         val asOf: Long
     )
 
@@ -230,7 +231,6 @@ object UnifiedPriceService {
                     CacheEntry(
                         price = price,
                         timestamp = entryTimestamp,
-                        sourceId = sourceId,
                         asOf = entryTimestamp
                     ),
                     entryTimestamp
@@ -359,6 +359,13 @@ object UnifiedPriceService {
             ?: return@withContext Result.failure(
                 IllegalStateException("行情门面未初始化（UnifiedPriceService.init 未调用）")
             )
+        // 批量源由配置表算出（第一个「已配置且支持批量」的源），不在调用点写死新浪。
+        val batchSource = PriceSourceCatalog.preferredBatchStockSource()
+            ?: return@withContext Result.success(emptyMap())
+        if (batchSource.apiName != ApiManager.API_SINA) {
+            // 当前只有新浪有真正的批量端点；其它源不把「一批」退化成 N 次单标的请求。
+            return@withContext Result.success(emptyMap())
+        }
         when (val result = manager.getBatchStockDataThroughSina(codes, forceRefresh)) {
             is com.example.stockdiary.common.Result.Success -> {
                 val priceMap = result.data.mapValues { (_, stockData) -> AssetPrice.Stock(stockData) }
@@ -370,7 +377,6 @@ object UnifiedPriceService {
                         CacheEntry(
                             price = price,
                             timestamp = entryTimestamp,
-                            sourceId = SourceIds.SINA,
                             asOf = entryTimestamp
                         ),
                         entryTimestamp
@@ -751,7 +757,6 @@ object UnifiedPriceService {
                 CacheEntry(
                     price = price,
                     timestamp = now,
-                    sourceId = SourceIds.BINANCE,
                     asOf = now
                 ),
                 now

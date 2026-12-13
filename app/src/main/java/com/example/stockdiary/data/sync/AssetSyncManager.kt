@@ -7,9 +7,9 @@ import com.example.stockdiary.data.contract.PendingPriceWrite
 import com.example.stockdiary.data.contract.SyncErrorType
 import com.example.stockdiary.data.contract.SyncStrategy
 import com.example.stockdiary.data.contract.withHeartbeat
-import com.example.stockdiary.common.ApiManager
 import com.example.stockdiary.common.PriceLineageRecorder
 import com.example.stockdiary.common.RoundSourceFailureScope
+import com.example.stockdiary.data.price.PriceSourceCatalog
 import com.example.stockdiary.data.price.StockDataManager
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.repository.DividendRepository
@@ -631,11 +631,15 @@ object AssetSyncManager {
             // 凑成 1+N 次、把单波并发抖动放大成误熔。返回 false（批内没有普通股票）时
             // 不登记，逐标的真实 IO 失败照常记账。
             if (batchPriceMap.isEmpty()) {
-                val reported = stockManager.reportBatchTotalMiss(
-                    ApiManager.API_SINA, batchStockCodes, roundId
-                )
-                if (reported) {
-                    roundFailureScope.reportedSources.add(ApiManager.API_SINA)
+                // 批量源与预取共用同一份配置表，别在这里再写死一次新浪。
+                val batchSource = PriceSourceCatalog.preferredBatchStockSource()?.apiName
+                if (batchSource != null) {
+                    val reported = stockManager.reportBatchTotalMiss(
+                        batchSource, batchStockCodes, roundId
+                    )
+                    if (reported) {
+                        roundFailureScope.reportedSources.add(batchSource)
+                    }
                 }
             }
 

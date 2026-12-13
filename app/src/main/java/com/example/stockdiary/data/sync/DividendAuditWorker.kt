@@ -7,6 +7,7 @@ import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.dividend.DividendReconcileDirection
 import com.example.stockdiary.data.dividend.reconcileDividendRecords
+import com.example.stockdiary.data.repository.DividendFetchStateStore
 import com.example.stockdiary.database.Dividend
 import com.example.stockdiary.database.StockDatabase
 import com.example.stockdiary.network.FundAPI
@@ -91,9 +92,11 @@ class DividendAuditWorker(
 
             val today = MarketClock.today()
             val startedAt = System.currentTimeMillis()
+            val fetchStateStore = DividendFetchStateStore(applicationContext)
             var checked = 0
             var mismatched = 0
             var skipped = 0
+            var splitSkipped = 0
 
             AppLogger.i("分红对账开始：${fundSymbols.size} 只基金，预算 ${RUN_BUDGET_MS / 1000}s", TAG)
 
@@ -104,6 +107,15 @@ class DividendAuditWorker(
                 }
                 val pureCode = pureFundCode(symbol)
                 if (pureCode == null) {
+                    skipped++
+                    continue
+                }
+
+                // 拆分/份额折算过的基金不适用「累计净值差 ≈ 分红之和」：折算前的名义
+                // 每 10 份分红与折算后的净值差不同口径，强行对账只会长期误报（260101）。
+                // 在发净值请求之前就跳过，既避免噪声也不浪费预算。
+                if (fetchStateStore.hasSplit(symbol)) {
+                    splitSkipped++
                     skipped++
                     continue
                 }
@@ -160,6 +172,7 @@ class DividendAuditWorker(
 
             AppLogger.i(
                 "分红对账结束：检查 $checked 只、不一致 $mismatched 只、跳过 $skipped 只" +
+                    "（其中含拆分折算 $splitSkipped 只）" +
                     "（耗时 ${(System.currentTimeMillis() - startedAt) / 1000}s，只告警不自动删除）",
                 TAG
             )

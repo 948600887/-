@@ -752,9 +752,11 @@ class FundDividendApiService {
         // 所有真正产出记录的分红表的数据行数之和；多表拆分页也能给出正确分母。
         var expectedRowCount = 0
         val seenRecordKeys = mutableSetOf<String>()
+        var hasSplit = false
 
         try {
             val doc = Jsoup.parse(html)
+            hasSplit = detectFundShareSplit(doc)
             val tables = doc.select("table")
 
             for (table in tables) {
@@ -893,7 +895,8 @@ class FundDividendApiService {
             identity = identityCheck.status,
             observedCode = identityCheck.observedCode,
             pageTitle = identityCheck.pageTitle,
-            pageFingerprint = fingerprint
+            pageFingerprint = fingerprint,
+            hasSplit = hasSplit
         )
     }
 
@@ -981,7 +984,13 @@ internal data class FundDividendParseResult(
     val identity: SourceIdentity = SourceIdentity.UNVERIFIABLE,
     val observedCode: String? = null,
     val pageTitle: String? = null,
-    val pageFingerprint: String? = null
+    val pageFingerprint: String? = null,
+    /**
+     * 本页「拆分详情」里有真实折算记录。拆分/份额折算后，
+     * `累计净值 - 单位净值` 不再是「名义每份分红之和」的同口径量，
+     * 对账必须跳过（否则 260101 这类 2007 年 1:2.1307 折算的基金会长期误报）。
+     */
+    val hasSplit: Boolean = false
 )
 
 /**
@@ -997,7 +1006,8 @@ internal data class FundDividendFetchOutcome(
     val observedCode: String? = null,
     val pageTitle: String? = null,
     val pageFingerprint: String? = null,
-    val source: String = "eastmoney_fhsp"
+    val source: String = "eastmoney_fhsp",
+    val hasSplit: Boolean = false
 ) {
     /**
      * 可信空结论：页面明确声明「暂无分红信息」**且**页面确属请求的基金。
@@ -1020,7 +1030,8 @@ internal fun FundDividendParseResult.toFetchOutcome(
     identity = identity,
     observedCode = observedCode,
     pageTitle = pageTitle,
-    pageFingerprint = pageFingerprint
+    pageFingerprint = pageFingerprint,
+    hasSplit = hasSplit
 )
 
 /** 404（该基金在天天基金没有 fhsp 页）：能确定「没有数据」，但无从确认页面归属。 */
@@ -1066,6 +1077,29 @@ internal fun fundDividendSuspiciousMessage(
  */
 internal fun isRealDividendPage(html: String): Boolean =
     html.contains("权益登记日") || html.contains("暂无分红信息")
+
+/**
+ * 页面「拆分详情」里是否有真实折算记录。
+ *
+ * 天天基金的无拆分基金也会渲染拆分表，但表体是「暂无拆分信息!」；有拆分的基金
+ * 则是 `拆分折算日 | 拆分类型 | 拆分折算比例` 的真实数据行（如 260101 的
+ * 2007-03-19 份额折算 1:2.1307）。先按表头锁定拆分表，再用空态提示排除。
+ *
+ * 拆分/份额折算会重述份额，折算前的「每 10 份分红」与折算后的净值差不再同一口径，
+ * 分红对账的恒等式不成立；识别出来后由对账侧跳过（不是删数据）。
+ */
+internal fun detectFundShareSplit(doc: org.jsoup.nodes.Document): Boolean =
+    doc.select("table").any { table ->
+        val text = table.text()
+        val looksLikeSplitTable = text.contains("拆分折算比例") ||
+            text.contains("拆分类型") ||
+            text.contains("拆分折算日")
+        looksLikeSplitTable && !text.contains("暂无拆分信息")
+    }
+
+/** 字符串入口，便于 JVM 单测直接喂 HTML。 */
+internal fun hasFundShareSplit(html: String): Boolean =
+    runCatching { detectFundShareSplit(Jsoup.parse(html)) }.getOrDefault(false)
 
 /**
  * 分红页 + 解析结果的三态判定（R1：区分「确实无分红」与「解析可疑的 0 条」）。

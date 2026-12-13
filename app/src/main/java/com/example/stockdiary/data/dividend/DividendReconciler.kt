@@ -60,6 +60,8 @@ internal fun dividendReconcileTolerance(ljjz: Double): Double =
  *
  * 跳过（返回 null）的情况：
  * - 货币基金（单位净值恒 1.0，`LJJZ - DWJZ` 无分红含义）；
+ * - **有拆分/份额折算**：折算前的名义每 10 份分红不能与折算后的净值差直接相加
+ *   （如 260101 的 2007 年 1:2.1307 折算），恒等式不成立；
  * - 缺单位净值 / 累计净值，或数值非有限、非正；
  * - 净值日期缺失、不可解析或已过期（超过 [DIVIDEND_RECONCILE_MAX_NAV_AGE_DAYS] 天）；
  * - 没有任何分红记录（没有可对账对象）。
@@ -71,9 +73,11 @@ internal fun reconcileDividendRecords(
     navDate: String?,
     isMoneyFund: Boolean,
     records: List<DividendRecord>,
-    today: LocalDate
+    today: LocalDate,
+    hasSplit: Boolean = false
 ): DividendReconciliation? {
     if (isMoneyFund) return null
+    if (hasSplit) return null
     if (dwjz == null || ljjz == null) return null
     if (!dwjz.isFinite() || !ljjz.isFinite() || dwjz <= 0.0 || ljjz <= 0.0) return null
     if (records.isEmpty()) return null

@@ -103,6 +103,16 @@ class DividendReconcilerTest {
     }
 
     @Test
+    fun `有拆分折算的基金跳过对账_恒等式不适用`() {
+        assertNull(
+            reconcileDividendRecords(
+                "sz260101", 4.2475, 6.9441, "2026-12-05", isMoneyFund = false,
+                records = listOf(record("5.0")), today = today, hasSplit = true
+            )
+        )
+    }
+
+    @Test
     fun `货币基金与缺累计净值、缺记录一律跳过`() {
         assertNull(
             reconcileDividendRecords(

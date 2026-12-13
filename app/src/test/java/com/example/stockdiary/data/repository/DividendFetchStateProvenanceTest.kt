@@ -6,6 +6,7 @@ import com.example.stockdiary.data.dividend.DividendRecord
 import io.mockk.every
 import io.mockk.mockk
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -105,6 +106,17 @@ class DividendFetchStateProvenanceTest {
 
         assertNull(store.provenance("sz161226"))
         assertTrue(store.allProvenance().isEmpty())
+    }
+
+    @Test
+    fun `拆分标记只写不清_可跨实例读取`() {
+        assertFalse(store.hasSplit("sz260101"))
+
+        store.markHasSplit("sz260101")
+
+        assertTrue(store.hasSplit("sz260101"))
+        // 另起一个实例（模拟下次启动）仍能读到；没有把 true 洗回 false 的入口
+        assertTrue(DividendFetchStateStore(context).hasSplit("sz260101"))
     }
 
     /** 仅实现本测试用到的最小 SharedPreferences 语义。 */

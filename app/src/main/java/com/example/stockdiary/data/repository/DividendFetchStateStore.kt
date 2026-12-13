@@ -227,6 +227,20 @@ internal class DividendFetchStateStore(
         writeAuxTimestamp(symbol, MISS_AT_PREFIX, pendingMissAt)
     }
 
+    /**
+     * 记录该基金页面出现过拆分/份额折算。
+     *
+     * **只置 true、不清除**：拆分是历史事实，某次页面残缺没渲染出拆分表时，
+     * 不能把标记洗回 false，否则对账会重新开始误报。
+     */
+    fun markHasSplit(symbol: String) {
+        runCatching { prefs.edit().putBoolean(SPLIT_KEY_PREFIX + symbol, true).apply() }
+    }
+
+    /** 该基金是否曾出现拆分/份额折算（对账据此跳过净值恒等式）。 */
+    fun hasSplit(symbol: String): Boolean =
+        runCatching { prefs.getBoolean(SPLIT_KEY_PREFIX + symbol, false) }.getOrDefault(false)
+
     private fun writeAuxTimestamp(symbol: String, prefix: String, pending: MutableMap<String, Long>) {
         val now = clock()
         synchronized(lock) {
@@ -517,6 +531,9 @@ internal class DividendFetchStateStore(
 
         /** 侧车溯源键前缀：symbol → 抓取来源 / 页面指纹 / 当次记录（JSON） */
         const val PROVENANCE_KEY_PREFIX = "prov_"
+
+        /** 拆分/份额折算标记：symbol → true（只写 true，永不回退） */
+        const val SPLIT_KEY_PREFIX = "split_"
     }
 }
 

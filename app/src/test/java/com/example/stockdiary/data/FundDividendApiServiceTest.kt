@@ -111,6 +111,49 @@ class FundDividendApiServiceTest {
         assertEquals("2023-06-06", records[0].exDividendDate)
     }
 
+    @Test
+    fun `解析到拆分详情时标记hasSplit`() {
+        val html = """
+            <html><head><title>测试基金(260101)基金分红送配</title></head>
+            <body>
+            <table>
+              <tr><th>年份</th><th>权益登记日</th><th>除息日</th><th>每10份分红</th><th>分红发放日</th></tr>
+              <tr><td>2026</td><td>2026-01-09</td><td>2026-01-12</td><td>0.1000</td><td>2026-01-13</td></tr>
+            </table>
+            <table>
+              <tr><th>年份</th><th>拆分折算日</th><th>拆分类型</th><th>拆分折算比例</th></tr>
+              <tr><td>2007</td><td>2007-03-19</td><td>份额折算</td><td>1:2.1307</td></tr>
+            </table>
+            </body></html>
+        """.trimIndent()
+
+        val parsed = service.parseDividendHtmlDetailed(html, "260101")
+
+        assertTrue(parsed.hasSplit)
+        assertEquals(1, parsed.records.size)
+        assertTrue(com.example.stockdiary.network.hasFundShareSplit(html))
+    }
+
+    @Test
+    fun `暂无拆分信息的页面不标记hasSplit`() {
+        val html = """
+            <html><head><title>测试基金(110011)基金分红送配</title></head>
+            <body>
+            <table>
+              <tr><th>年份</th><th>权益登记日</th><th>除息日</th><th>每10份分红</th><th>分红发放日</th></tr>
+              <tr><td>2023</td><td>2023-06-05</td><td>2023-06-06</td><td>1.20</td><td>2023-06-09</td></tr>
+            </table>
+            <table>
+              <tr><th>年份</th><th>拆分折算日</th><th>拆分类型</th><th>拆分折算比例</th></tr>
+              <tr><td colspan="4">暂无拆分信息!</td></tr>
+            </table>
+            </body></html>
+        """.trimIndent()
+
+        assertFalse(service.parseDividendHtmlDetailed(html, "110011").hasSplit)
+        assertFalse(com.example.stockdiary.network.hasFundShareSplit(html))
+    }
+
     // ---------- 单位换算 ----------
 
     @Test

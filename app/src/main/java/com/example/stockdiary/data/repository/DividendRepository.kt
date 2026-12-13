@@ -415,6 +415,9 @@ class DividendRepository private constructor(
             // 侧车溯源：只在场外基金页面真的被问到（带页面指纹）时记录，
             // 记的是「当前这批自动记录最近来自哪一页」，供同指纹批量纠错使用。
             fundOutcome.get()?.let { outcome ->
+                // 拆分/份额折算一旦出现就是永久事实：置位后对账会跳过这只基金的
+                // 净值恒等式（折算前后「每 10 份分红」与净值差不同口径），但记录本身照常保存。
+                if (outcome.hasSplit) fetchStateStore.markHasSplit(normalizedSymbol)
                 outcome.pageFingerprint?.let { fingerprint ->
                     fetchStateStore.recordProvenance(
                         DividendProvenance(

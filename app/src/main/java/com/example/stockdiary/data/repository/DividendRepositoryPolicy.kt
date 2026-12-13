@@ -44,13 +44,19 @@ private const val FAILURE_BACKOFF_MAX_MS_NEVER = 1L * 60 * 60 * 1000   // 从未
  * @param symbols 已规范化去重、且已判定本轮需要逐条抓取的标的（调用方只传待抓集合）
  * @param lastFetchedAt 每个 symbol 上次成功抓取的时间戳（markFetched 写入）；
  *        null / 0 表示从未成功抓过 → 排最前
+ * @param lastAttemptAt 每个 symbol 最近一次**尝试**的时间戳（成功或失败都算）。
+ *        排序取它与 [lastFetchedAt] 的较大值：刚失败过的标的会排到队尾，让本轮
+ *        还没轮到过的标的先跑。否则「从未成功 + 反复失败」的标的永远停在队首，
+ *        每轮都先消耗时间预算，队尾标的会被长期截断（2026-12-12 的 139 次预算跳过
+ *        里就混着这种回退）。失败退避窗仍由 `markFailed` 控制，这里只改顺序、不加请求。
  */
 internal fun prioritizeDividendSymbols(
     symbols: List<String>,
-    lastFetchedAt: Map<String, Long?>
+    lastFetchedAt: Map<String, Long?>,
+    lastAttemptAt: Map<String, Long?> = emptyMap()
 ): List<String> = symbols.sortedWith { a, b ->
-    val timeA = lastFetchedAt[a] ?: 0L
-    val timeB = lastFetchedAt[b] ?: 0L
+    val timeA = maxOf(lastFetchedAt[a] ?: 0L, lastAttemptAt[a] ?: 0L)
+    val timeB = maxOf(lastFetchedAt[b] ?: 0L, lastAttemptAt[b] ?: 0L)
     val byTime = timeA.compareTo(timeB)
     if (byTime != 0) byTime else a.compareTo(b)
 }

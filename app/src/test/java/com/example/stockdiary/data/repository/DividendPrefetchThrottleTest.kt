@@ -112,6 +112,33 @@ class DividendPrefetchThrottleTest {
     }
 
     @Test
+    fun `刚失败的排到队尾_未尝试过的先跑`() {
+        // a、b 上轮已尝试（a 成功清理后时间 900，b 失败时间 950），c、d 从未尝试
+        val symbols = listOf("a", "b", "c", "d")
+        val fetched = mapOf<String, Long?>("a" to 900L)
+        val failed = mapOf<String, Long?>("b" to 950L)
+        assertEquals(
+            listOf("c", "d", "a", "b"),
+            prioritizeDividendSymbols(symbols, fetched, failed)
+        )
+    }
+
+    @Test
+    fun `失败时间也在推进_反复失败不会钉死队首`() {
+        // 第 1 轮：a 失败（时间 100），b/c/d 未尝试 → b/c/d 先跑
+        val symbols = listOf("a", "b", "c", "d")
+        assertEquals(
+            listOf("b", "c", "d", "a"),
+            prioritizeDividendSymbols(symbols, emptyMap(), mapOf("a" to 100L))
+        )
+        // 第 2 轮：b 失败（时间 200），a 的最晚尝试仍是 100 → a 排到 b 前面
+        assertEquals(
+            listOf("c", "d", "a", "b"),
+            prioritizeDividendSymbols(symbols, emptyMap(), mapOf("a" to 100L, "b" to 200L))
+        )
+    }
+
+    @Test
     fun `空列表与单元素_不抛且原样返回`() {
         assertTrue(prioritizeDividendSymbols(emptyList(), emptyMap()).isEmpty())
         assertEquals(listOf("a"), prioritizeDividendSymbols(listOf("a"), emptyMap()))

@@ -122,12 +122,17 @@ internal class DividendPrefetchScheduler(
 
             val batchResults = prefetchBatch(normalizedSymbols, forceRefresh)
 
-            // 逐条阶段按「最久没成功抓过」重排（批量阶段保持调用方原顺序，不受影响）。
+            // 逐条阶段按「最久没发生过（成功或失败）」重排（批量阶段保持调用方原顺序，不受影响）。
             // 时间预算会自然截断一轮的抓取量，排序保证每轮推进的是**不同的一批**：
-            // 上轮被 514/退避短路的仍留队首，本轮刚成功的因 markFetched 时间戳排到队尾。
+            // 上轮被 514/退避短路的仍留队首，本轮刚成功/刚失败的因时间戳排到队尾。
+            // 只按 lastFetchedAt 排不够——反复失败的标的 lastFetchedAt 永远是 null，
+            // 会一直钉在队首、每轮先吃预算，后面的标的被时间预算长期截断（饿死）。
+            // 把失败时间也算进「最后一次尝试」，失败者让位给还没轮到过的标的；
+            // 退避窗仍由 markFailed 负责，这里只改顺序、不新增任何请求。
             val orderedSymbols = prioritizeDividendSymbols(
                 symbols = normalizedSymbols,
-                lastFetchedAt = normalizedSymbols.associateWith { fetchStateStore.lastFetchedAt(it) }
+                lastFetchedAt = normalizedSymbols.associateWith { fetchStateStore.lastFetchedAt(it) },
+                lastAttemptAt = normalizedSymbols.associateWith { fetchStateStore.lastFailedAt(it) }
             )
 
             // 预算截止时刻：超时后不再启动新代码的逐条抓取

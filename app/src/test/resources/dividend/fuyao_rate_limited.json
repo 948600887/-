@@ -1,0 +1,6 @@
+{
+  "code": 4001,
+  "message": "rate limit exceeded",
+  "request_id": "fuyao-rate-limited-fixture",
+  "data": null
+}

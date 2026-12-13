@@ -1,12 +1,16 @@
 package com.example.stockdiary.data.repository
 
+import android.content.Context
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.dividend.DividendService
+import com.example.stockdiary.data.dividend.FuyaoCredentialsManager
 import com.example.stockdiary.network.AnnualDividendLookup
 import com.example.stockdiary.network.EastmoneyDividendApiService
 import com.example.stockdiary.network.EastmoneyFundDividendAnnualApiService
 import com.example.stockdiary.network.FundDividendApiService
 import com.example.stockdiary.network.FundDividendFetchOutcome
+import com.example.stockdiary.network.FuyaoDividendApiService
+import com.example.stockdiary.network.FuyaoFetchOutcome
 import com.example.stockdiary.network.SinaFundDividendApiService
 import com.example.stockdiary.network.SinaFundDividendResult
 import com.example.stockdiary.utils.AppLogger
@@ -32,12 +36,31 @@ internal class DividendSourceUnavailableException(message: String) : IOException
  * 所有失败一律转成 [DividendSourceUnavailableException]，语义与改造前一致。
  */
 internal class DividendSourceFetcher(
-    private val eastmoneyApi: EastmoneyDividendApiService
+    private val eastmoneyApi: EastmoneyDividendApiService,
+    private val context: Context
 ) {
     private val sinaService = DividendService()
     private val fundDividendApi = FundDividendApiService()
     private val sinaFundDividendApi = SinaFundDividendApiService()
     private val annualDividendApi = EastmoneyFundDividendAnnualApiService()
+    private val fuyaoDividendApi = FuyaoDividendApiService {
+        FuyaoCredentialsManager.getInstance(context).loadApiKey()
+    }
+
+    /** 扶摇只有用户自己配置了 Key 才参与分红链；未配置时调用方必须完全跳过。 */
+    fun isFuyaoConfigured(): Boolean =
+        FuyaoCredentialsManager.getInstance(context).hasApiKey()
+
+    /**
+     * 扶摇分红（第三顺位，仅分红）。
+     *
+     * 返回的是三态结局：有记录 / 限流或退避 / 失败。**空记录也绝不能被上层当成
+     * 「确实没分红」**（已知 110011 整只缺失），只能继续回落 fhsp。
+     */
+    suspend fun fetchFromFuyao(
+        fundCode: String,
+        onExchange: Boolean
+    ): FuyaoFetchOutcome = fuyaoDividendApi.fetchDividendHistory(fundCode, onExchange)
 
     /**
      * 新浪基金分红 JSON（基金分红链第一顺位）。

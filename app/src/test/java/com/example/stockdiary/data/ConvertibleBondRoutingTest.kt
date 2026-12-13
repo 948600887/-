@@ -7,11 +7,13 @@ import com.example.stockdiary.data.repository.DividendSourceUnavailableException
 import com.example.stockdiary.network.AnnualDividendLookup
 import com.example.stockdiary.network.FundDividendFetchOutcome
 import com.example.stockdiary.network.FundDividendPageVerdict
+import com.example.stockdiary.network.FuyaoFetchOutcome
 import com.example.stockdiary.network.SinaFundDividendResult
 import com.example.stockdiary.network.SourceIdentity
 import java.util.concurrent.atomic.AtomicReference
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.every
 import io.mockk.mockk
 import io.mockk.spyk
 import io.mockk.unmockkAll
@@ -107,6 +109,8 @@ class ConvertibleBondRoutingTest {
         }
         coVerify(exactly = 0) { repository.fetchFromSina(any(), any()) }
         coVerify(exactly = 0) { repository.fetchFromFundApi(any()) }
+        // 未配置扶摇时这一顺位必须完全不存在：零调用。
+        coVerify(exactly = 0) { repository.fetchFromFuyao(any(), any()) }
     }
 
     @Test
@@ -140,6 +144,56 @@ class ConvertibleBondRoutingTest {
         assertEquals(emptyList<DividendRecord>(), result)
         assertEquals(true, outcomeRef.get()?.isTrustworthyEmpty)
         coVerify(exactly = 0) { repository.fetchFromFundApi(any()) }
+    }
+
+    @Test
+    fun `配置扶摇且有记录_优先于fhsp`() = runBlocking {
+        every { repository.isFuyaoConfigured() } returns true
+        coEvery { repository.fetchFromSinaFund("110011", false) } returns
+            SinaFundDividendResult(emptyList(), hasSplit = true)
+        coEvery { repository.fetchFromEastmoneyAnnual("110011") } returns
+            AnnualDividendLookup(emptyList(), codeFound = true)
+        coEvery { repository.fetchFromFuyao("110011", false) } returns
+            FuyaoFetchOutcome.Success(listOf(record()))
+
+        val outcomeRef = AtomicReference<FundDividendFetchOutcome?>(null)
+        val result = repository.fetchDividendData("fund_110011", null, outcomeRef)
+
+        assertEquals(listOf(record()), result)
+        assertEquals(true, outcomeRef.get()?.hasSplit)
+        coVerify(exactly = 0) { repository.fetchFromFundApi(any()) }
+    }
+
+    @Test
+    fun `扶摇空记录不能当可信空_继续落fhsp`() = runBlocking {
+        every { repository.isFuyaoConfigured() } returns true
+        coEvery { repository.fetchFromSinaFund("110011", false) } returns
+            SinaFundDividendResult(emptyList(), hasSplit = false)
+        coEvery { repository.fetchFromEastmoneyAnnual("110011") } returns
+            AnnualDividendLookup(emptyList(), codeFound = true)
+        coEvery { repository.fetchFromFuyao("110011", false) } returns
+            FuyaoFetchOutcome.Success(emptyList())
+        coEvery { repository.fetchFromFundApi("110011") } returns outcome(listOf(record()))
+
+        val result = repository.fetchDividendData("fund_110011", null)
+
+        assertEquals(listOf(record()), result)
+        coVerify(exactly = 1) { repository.fetchFromFundApi("110011") }
+    }
+
+    @Test
+    fun `扶摇未配置_零调用零提示`() = runBlocking {
+        every { repository.isFuyaoConfigured() } returns false
+        coEvery { repository.fetchFromSinaFund("110011", false) } returns
+            SinaFundDividendResult(emptyList(), hasSplit = false)
+        coEvery { repository.fetchFromEastmoneyAnnual("110011") } returns
+            AnnualDividendLookup(emptyList(), codeFound = true)
+        coEvery { repository.fetchFromFundApi("110011") } returns outcome(listOf(record()))
+
+        val result = repository.fetchDividendData("fund_110011", null)
+
+        assertEquals(listOf(record()), result)
+        coVerify(exactly = 0) { repository.fetchFromFuyao(any(), any()) }
     }
 
     @Test

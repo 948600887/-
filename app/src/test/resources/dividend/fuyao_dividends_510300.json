@@ -1,0 +1,24 @@
+{
+  "code": 0,
+  "message": "success",
+  "request_id": "40ca837351bd497f99348b04ffc5c9af",
+  "data": {
+    "timestamp": 1786690800000,
+    "dividend_count": 1,
+    "dividend_total": 0.8,
+    "item": [
+      {
+        "per_ten_cash_before_tax": 0.8,
+        "per_ten_cash_after_tax": 0.8,
+        "progress": "实施",
+        "publish_date_ms": 1764547200000,
+        "registration_date_ms": 1765152000000,
+        "ex_dividend_date_ms": 1765238400000,
+        "payment_date_ms": 1765324800000,
+        "reinvestment_date_ms": 1765324800000,
+        "profit_base_date_ms": 1764460800000,
+        "in_dividend_date_ms": 1765324800000
+      }
+    ]
+  }
+}

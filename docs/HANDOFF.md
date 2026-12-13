@@ -10,7 +10,7 @@
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
 | 小伍 | 12-13 13:38 | `PortfolioScreen.kt`、`AssetCards.kt`、`PortfolioGroupingTest.kt` | 持仓页「抵押」行并入同币种普通行（只改展示），代码已提交 `7dcfb193`；交接记录见下方 13:38 条，无后续改动则 4 小时后自动过期 |
-| 小伍 | 12-13 14:18 | `DividendCleanupRunner.kt`、`DividendFetchStateStore.kt`、`DividendRepository.kt`、`FundDividendApiService.kt`、`DividendSourceFetcher.kt`、`SinaFundDividendApiService.kt`、`EastmoneyFundDividendAnnualApiService.kt`、`StockDataManager.kt`、`PriceSourceCatalog.kt`、`UnifiedPriceService.kt`、`DataSourceHealthChecker.kt`、`AssetSyncManager.kt`、`APIConfig.kt`、`NetworkClient.kt`、`SnapshotRepository.kt` | 用户授权的五步分红/取价链路改造（清理白名单、新浪基金主源、候选链收口、扶摇补充源、收尾）；按步提交，动手期间勿改这些文件 |
+| 小伍 | 12-13 14:18 | `DividendCleanupRunner.kt`、`DividendFetchStateStore.kt`、`DividendRepository.kt`、`FundDividendApiService.kt`、`DividendSourceFetcher.kt`、`SinaFundDividendApiService.kt`、`EastmoneyFundDividendAnnualApiService.kt`、`FuyaoDividendApiService.kt`、`FuyaoCredentialsManager.kt`、`StockDataManager.kt`、`PriceSourceCatalog.kt`、`UnifiedPriceService.kt`、`DataSourceHealthChecker.kt`、`AssetSyncManager.kt`、`APIConfig.kt`、`NetworkClient.kt`、`SnapshotRepository.kt`、`AppContainer.kt` | 用户授权的五步分红/取价链路改造（清理白名单、新浪基金主源、候选链收口、扶摇补充源、收尾）；按步提交，动手期间勿改这些文件 |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
@@ -156,6 +156,14 @@
   - 处置：本轮**不修**，单独立项。**不要**用「重跑到绿」当成已修；谁改了它要在提交正文写清是「修时序」还是「放宽断言」。
 
 ## 最近交接
+
+### 2026-12-13 15:50 · 小伍（本机）— 同花顺扶摇作为分红补充源（第三顺位，可选）
+
+- **为什么**：新浪基金 JSON 与东财年度库仍有覆盖缺口（老封基、部分 ETF/REIT），fhsp 又受 HTML 页面影响；扶摇提供结构化分红记录，适合做「有则用、无则回落」的补充。它没有累计净值，不能接净值对账，所以**只做分红**。
+- **改法**：新增 `FuyaoCredentialsManager`（EncryptedSharedPreferences，Keystore 不可用回退明文；形状照币安，密钥绝不进日志）与 `FuyaoDividendApiService`（`thscode` 带后缀：场外 `.OF`、场内按交易所 `.SH/.SZ`）。基金分红链变为：新浪 → 年度库 → **扶摇（仅配置 Key 时）** → 可信空判定 → fhsp。未配置 Key 时仓库层在进入该顺位前直接跳过：零请求、零统计、零熔断、零提示。
+- **坑**：① 已知 110011 整只基金在扶摇返回 0 条，所以它的空记录**绝不能**当可信空依据，只能继续落 fhsp；② 无数据时 `dividend_count=0` 但 `item` 仍可能有一条全 null 记录，必须 `dividend_count` + null 过滤双判；③ `per_ten_cash_before_tax` 是元/10 份，`dividend_total` 是元/份，只取前者；④ 限流响应头不可信，只对 HTTP 429 / `code=4001` 做固定 10 分钟被动退避，不递增、不重试。
+- **配置入口（未加 UI）**：本步只加后端与 DI 入口 `AppContainer.fuyaoCredentialsManager`，可用 `saveApiKey(...)` 配置。**没有加设置页输入框**——用户未要求 UI，且仓库内绝不落 Key；需要 UI 时再单独授权。
+- **验证边界**：`FuyaoDividendContractTest` 6 例（有分红、count=0+全 null、4001 限流、金额不混用、thscode、未配置零触网）；路由单测补「扶摇有记录优先于 fhsp」「扶摇空记录继续落 fhsp」「未配置零调用」。`bash tools/check_gate.sh` 全绿：**2493 例 / 0 失败 / 0 错误 / 0 跳过 / 223 XML**。**真机未验收**（需要真实 Key 才能验 429/4001 与 110011 缺失形态）。
 
 ### 2026-12-13 15:05 · 小伍（本机）— 候选链收成一份配置表 + 去掉假血缘字段
 

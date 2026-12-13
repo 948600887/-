@@ -11,6 +11,7 @@ import com.example.stockdiary.network.EastmoneyDividendApiService
 import com.example.stockdiary.network.FundDividendApiService
 import com.example.stockdiary.network.FundDividendFetchOutcome
 import com.example.stockdiary.network.FundDividendPageVerdict
+import com.example.stockdiary.network.FuyaoFetchOutcome
 import com.example.stockdiary.network.OtcBackoffStore
 import com.example.stockdiary.network.SinaFundDividendResult
 import com.example.stockdiary.network.SourceIdentity
@@ -51,7 +52,7 @@ class DividendRepository private constructor(
     private val cacheReader by lazy { DividendCacheReader(memoryCache, fetchStateStore, dividendDao) }
 
     /** 数据源适配（东财 / 新浪 / 天天基金） */
-    private val sourceFetcher by lazy { DividendSourceFetcher(eastmoneyApi) }
+    private val sourceFetcher by lazy { DividendSourceFetcher(eastmoneyApi, context) }
 
     /** 批量预取（东财合并请求） */
     private val batchPrefetcher by lazy { DividendBatchPrefetcher(eastmoneyApi, cacheReader) }
@@ -198,6 +199,9 @@ class DividendRepository private constructor(
 
         /** 东财年度分红库的溯源标识。 */
         private const val SOURCE_ANNUAL = "eastmoney_annual_dividend"
+
+        /** 同花顺扶摇分红（可选补充源）的溯源标识。 */
+        private const val SOURCE_FUYAO = "fuyao_dividend"
 
         @SuppressLint("StaticFieldLeak")
         @Volatile
@@ -705,7 +709,36 @@ class DividendRepository private constructor(
             AppLogger.w("东财年度分红库未应答[$fundCode]: ${e.message}", "DividendRepository")
         }
 
-        // 3. 可信空：三条同时成立
+        // 3. 扶摇（第三顺位，仅在用户配置了 Key 时参与；未配置时零请求、零日志）
+        //
+        // 已知整只基金缺失（110011 返回 0 条），所以空记录**不能**作为可信空依据，
+        // 只允许「有则用、无则继续落 fhsp」。
+        if (isFuyaoConfigured()) {
+            when (val fuyao = fetchFromFuyao(fundCode, onExchange)) {
+                is FuyaoFetchOutcome.Success -> {
+                    if (fuyao.records.isNotEmpty()) {
+                        fundOutcomeOut?.set(
+                            FundDividendFetchOutcome(
+                                records = fuyao.records,
+                                verdict = FundDividendPageVerdict.HAS_RECORDS,
+                                identity = SourceIdentity.MATCH,
+                                observedCode = fundCode,
+                                source = SOURCE_FUYAO,
+                                hasSplit = sinaHasSplit
+                            )
+                        )
+                        return fuyao.records
+                    }
+                }
+                FuyaoFetchOutcome.RateLimited -> Unit  // 已进入被动退避，本轮静默回落
+                FuyaoFetchOutcome.Backoff -> Unit
+                FuyaoFetchOutcome.Unconfigured -> Unit  // 双重保险：外层已判过 Key
+                is FuyaoFetchOutcome.Failed ->
+                    AppLogger.w("扶摇分红未应答[$fundCode]: ${fuyao.reason}", "DividendRepository")
+            }
+        }
+
+        // 4. 可信空：三条同时成立
         var profileExists: Boolean? = null
         if (sinaAnsweredEmpty && annualAnswered && annualNoRecord) {
             profileExists = try {
@@ -738,7 +771,7 @@ class DividendRepository private constructor(
             )
         }
 
-        // 4. 最后一道：保留现有 fhsp HTML 链路（含熔断/退避/身份校验）
+        // 5. 最后一道：保留现有 fhsp HTML 链路（含熔断/退避/身份校验）
         try {
             val outcome = if (onExchange) {
                 fetchFromFundApiForETF(fundCode)
@@ -780,6 +813,13 @@ class DividendRepository private constructor(
 
     internal suspend fun fundProfileExists(fundCode: String): Boolean? =
         sourceFetcher.fundProfileExists(fundCode)
+
+    internal fun isFuyaoConfigured(): Boolean = sourceFetcher.isFuyaoConfigured()
+
+    internal suspend fun fetchFromFuyao(
+        fundCode: String,
+        onExchange: Boolean
+    ): FuyaoFetchOutcome = sourceFetcher.fetchFromFuyao(fundCode, onExchange)
 
     internal suspend fun fetchFromFundApiForETF(fundCode: String): FundDividendFetchOutcome =
         sourceFetcher.fetchFromFundApiForETF(fundCode)

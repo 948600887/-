@@ -1,0 +1,24 @@
+{
+  "code": 0,
+  "message": "success",
+  "request_id": "fuyao-empty-fixture",
+  "data": {
+    "timestamp": 1786690800000,
+    "dividend_count": 0,
+    "dividend_total": 0,
+    "item": [
+      {
+        "per_ten_cash_before_tax": null,
+        "per_ten_cash_after_tax": null,
+        "progress": null,
+        "publish_date_ms": null,
+        "registration_date_ms": null,
+        "ex_dividend_date_ms": null,
+        "payment_date_ms": null,
+        "reinvestment_date_ms": null,
+        "profit_base_date_ms": null,
+        "in_dividend_date_ms": null
+      }
+    ]
+  }
+}

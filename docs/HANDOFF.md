@@ -35,7 +35,15 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-12 21:05）
+## 当前状态（2026-12-13 20:55）
+
+- **出包基线 `e4ed751`**（2026-12-13 20:55）：`releases/GoldVault-1.0.0-release-arm64-v8a-e4ed751.apk`，**26,935,706 B**，SHA-256 `dd37281a238597d0bb961adbb4541595df37de707258aaf7ce5180c34626e2f5`。含 `3000ce5` 之后另一个 AI 的 **18 笔**（69 文件 +3617/−295，分红源改造为主：新浪 JSON → 东财年度库 → fhsp 三顺位、同花顺扶摇作第三顺位补充、妙想/扶摇 Key 入口、持仓页抵押合并、对账启动追赶、快照写入口互斥、协作检查改进）。
+- 门禁 **2504 例 / 0 失败 / 0 错误 / 0 跳过 / 226 XML**（20:42 本轮实跑；比 12-12 的 2442 多 62 例，是该批新增测试）。
+- 校验：v3 签名 / `zipalign -c -P 4` / 仅 arm64-v8a / dex DEFLATED / `resources.arsc` STORED 全过。**内容特征**：`扶摇`、`妙想`、`2027-09-15` 在 dex 中均命中（确认含新批）。
+- **本批代码由另一个 AI 实施**，本机只做门禁 + 出包，未逐笔 review；行为验证边界以该 AI 的交接记录为准。
+- `releases/` 只留此包，旧 `4b4b6df` 与 `*.idsig` 已删（已授权）。远端 main 已同步（push 由对方完成）。
+
+## 历史状态（2026-12-12 21:05）
 
 - **出包基线 `4b4b6df`**（2026-12-12 21:05）：`releases/GoldVault-1.0.0-release-arm64-v8a-4b4b6df.apk`，**26,902,938 B**，SHA-256 `bc7da1676cb99a3d7391fc6f3d3595873468d7f90934c15161e4a2fbbe444c93`。含 `5084bfa` 之后全部（三轮结构重构 + 死代码清理 + 日历地雷修复）。
 - **⚠️ 体积第三次与上一包完全相同（26,902,938 B）**，别据此判定没重打。区分靠 SHA（`776a4f01…` → `bc7da167…`）与内容特征：新包 `StockBasicInfo`/`DividendMetrics`/`DividendApiResponse`/`measureTimeSuspend` **全部 MISSING**，`AddAssetFormState`/`StartupOrchestrator`/`2027-09-15` **FOUND**（均已实测）。

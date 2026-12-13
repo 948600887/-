@@ -16,7 +16,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.example.stockdiary.data.importer.isLoanCollateralSymbol
 import com.example.stockdiary.data.importer.isLoanDebtSymbol
 import com.example.stockdiary.data.importer.stripLoanSuffix
 import com.example.stockdiary.database.Asset
@@ -330,14 +329,13 @@ fun StockAssetItem(
                     // 理财/锁仓不再单独打标签：活期与现货本就是同一底层资产、已合并成一行，
                     // 仅借币/抵押（下方）保留标签，避免误导。
 
-                    // 借币负债 / 抵押资产以 #loan / #collateral 后缀独立成行（2026-10-30 起不再并入
-                    // 同币种现货），否则用户会对着一条负数孤单的 USDT 不知道它是什么。
+                    // 借币负债以 #loan 后缀独立成行（2026-10-30 起不再并入同币种现货），
+                    // 否则用户会对着一条负数孤单的 USDT 不知道它是什么。
+                    // 抵押行（#collateral）不再打「抵押」标：它已经在展示层并回同币种的
+                    // 普通持仓行（见 PortfolioScreen.mergeLoanCollateralHoldings），
+                    // 那个标签以前挤在副标题里、紧挨着单价，看着像「抵押 ¥24778」的额度。
                     val loanLabel = asset.symbol?.let {
-                        when {
-                            isLoanDebtSymbol(it) -> "借币"
-                            isLoanCollateralSymbol(it) -> "抵押"
-                            else -> null
-                        }
+                        if (isLoanDebtSymbol(it)) "借币" else null
                     }
                     if (loanLabel != null) {
                         Text("•", style = MaterialTheme.typography.bodySmall, color = AppTheme.colors.onSurfaceVariant)

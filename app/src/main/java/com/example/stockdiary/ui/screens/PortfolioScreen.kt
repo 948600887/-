@@ -23,6 +23,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
 import com.example.stockdiary.data.dividend.dividendInputFingerprint
+import com.example.stockdiary.data.importer.isLoanCollateralSymbol
+import com.example.stockdiary.data.importer.stripLoanSuffix
 import com.example.stockdiary.data.prefs.SortOrder
 import com.example.stockdiary.data.prefs.lowValueThreshold
 import com.example.stockdiary.database.Asset
@@ -109,6 +111,114 @@ internal fun groupAssets(assets: List<Asset>, sortOrder: SortOrder): List<Market
         // 按类型 / 按名称时保持既有展示顺序；组内资产已按各自规则排序
         SortOrder.BY_TYPE, SortOrder.BY_NAME -> groups
     }
+}
+
+/**
+ * 展示层的「抵押行合并」结果。
+ *
+ * [assets] 是合并后的行；[sourceIds] 只记录**被合并过**的行：展示行 id → 该行实际代表的
+ * 库内资产 id（含自身）。没合并的行不在表里，[idsOf] 退回自身 id。
+ */
+internal data class DisplayHoldings(
+    val assets: List<Asset>,
+    val sourceIds: Map<Long, List<Long>> = emptyMap()
+) {
+    /**
+     * 某个展示行实际对应的库内资产 id。
+     *
+     * 勾选 / 删除必须按它展开：合并行背后是两条记录，只删掉其中一条，另一条会立刻
+     * 以新的一行冒出来（用户看到的就是「删了没删掉」）。
+     */
+    fun idsOf(displayId: Long): List<Long> = sourceIds[displayId] ?: listOf(displayId)
+}
+
+/** 抵押持仓（symbol 带 `#collateral`、余额为正的加密行）——可并回同币种的普通持仓行 */
+private fun Asset.isLoanCollateralHolding(): Boolean =
+    type == AssetType.CRYPTO && !isDebt && symbol?.let { isLoanCollateralSymbol(it) } == true
+
+/** 能承接抵押行的普通持仓行归组键：账户 + 交易对 + 币种，三者一致才可能是同一枚币 */
+private fun Asset.holdingMergeKey(): Triple<String, String, String>? {
+    val symbol = symbol ?: return null
+    if (type != AssetType.CRYPTO || isDebt || isLoanCollateralSymbol(symbol)) return null
+    return Triple(account, symbol, currency)
+}
+
+/**
+ * 把币安借币的「抵押」持仓并回同币种的普通持仓行——**只改展示**。
+ *
+ * ## 背景（2026-12-13）
+ *
+ * 币安导入时，抵押资产是用户自己的钱（正余额、只是被锁定），为了让重复导入命中同一行，
+ * 它在库里的 symbol 带 `#collateral` 后缀，与同币种现货是两条记录。列表上于是出现
+ * 「USDT 4.28」和「USDT 322.55 · 抵押」两行，用户要求合成一行、并且不再显示「抵押」字样。
+ *
+ * 截图里紧跟「抵押」的那串 ¥24778.409565 不是抵押额度、也不是负债，而是**这枚币的单价**
+ * （PAXG 单价 × 汇率，与 USDT ¥6.6815、BNB ¥3029.59 各自单价完全吻合），原本该由副标题
+ * 正常显示，只是被「抵押」标签挤在同一行里看着像额度。所以合并不会掩盖任何负债：
+ * 负债只认 [Asset.isDebt]（`#loan` 负余额 / 负债类型），抵押行是正资产，两侧口径都不动。
+ *
+ * ## 规则
+ *
+ * - 同账户、同交易对、同币种：抵押行数量并入普通行（市值 = 合并后数量 × 单价，同价所以等价于两行市值相加）；
+ * - 库里只有抵押行（现货已卖出 / 被全部借出）：独立成行，但剥掉 `#collateral` 后缀，
+ *   不再出现「抵押」字样；
+ * - 账户 / 交易对 / 币种任一不同不合并（不同账户的同一枚币是两笔持仓，不能相加）。
+ *
+ * 库内 symbol、负债与净资产口径一律不动（[totalValueCny] 之和不变），所以首页、快照、
+ * 导出的数字与合并前完全一致。
+ */
+internal fun mergeLoanCollateralHoldings(assets: List<Asset>): DisplayHoldings {
+    // 第一遍：登记可承接的普通行（同账户 + 同交易对 + 同币种，取第一条）
+    val targets = HashMap<Triple<String, String, String>, Int>()
+    assets.forEachIndexed { index, asset ->
+        asset.holdingMergeKey()?.let { key -> targets.getOrPut(key) { index } }
+    }
+
+    val foldedIds = HashSet<Long>()
+    val addedBalance = HashMap<Int, Double>()
+    val addedIds = HashMap<Int, MutableList<Long>>()
+    val fallbackPrice = HashMap<Int, Double>()
+
+    // 第二遍：把抵押行折进目标行。必须先建好索引——库里行序不保证现货一定在前，
+    // 单遍扫描会让「抵押行在前」时又拆成两行。
+    assets.forEach { asset ->
+        if (!asset.isLoanCollateralHolding()) return@forEach
+        val key = Triple(asset.account, stripLoanSuffix(asset.symbol!!), asset.currency)
+        val target = targets[key] ?: return@forEach
+        foldedIds.add(asset.id)
+        addedBalance[target] = (addedBalance[target] ?: 0.0) + asset.balance
+        addedIds.getOrPut(target) { mutableListOf(assets[target].id) }.add(asset.id)
+        // 普通行没有价、抵押行有价时补上，否则合并后整行会按兜底价计价、市值凭空变小
+        if (assets[target].currentPrice == null && !fallbackPrice.containsKey(target)) {
+            asset.currentPrice?.let { fallbackPrice[target] = it }
+        }
+    }
+    val mergedAssets = buildList {
+        assets.forEachIndexed { index, asset ->
+            if (asset.id in foldedIds) return@forEachIndexed
+            val extra = addedBalance[index]
+            if (extra != null) {
+                add(
+                    asset.copy(
+                        balance = asset.balance + extra,
+                        currentPrice = asset.currentPrice ?: fallbackPrice[index]
+                    )
+                )
+                return@forEachIndexed
+            }
+            // 没有可并入的普通行：保留这条抵押持仓，但剥掉后缀，让它按普通行展示
+            add(
+                if (asset.isLoanCollateralHolding()) {
+                    asset.copy(symbol = stripLoanSuffix(asset.symbol!!))
+                } else {
+                    asset
+                }
+            )
+        }
+    }
+    val sourceIds = addedIds.mapKeys { (target, _) -> assets[target].id }
+        .mapValues { (_, ids) -> ids.toList() }
+    return DisplayHoldings(mergedAssets, sourceIds)
 }
 
 /**
@@ -288,6 +398,11 @@ fun PortfolioScreen(
     val assetsOnly = remember(displayAssets) { displayAssets.excludingDebts() }
     val liabilities = remember(displayAssets) { displayAssets.debts() }
 
+    // 抵押持仓（库里 symbol 带 #collateral 的另一条记录）在这里并回同币种的普通行，
+    // 数量与市值相加、副标题正常显示单价。**只影响列表展示**：库内 symbol 与负数/负债
+    // 口径都不动，所以顶部总资产、净资产、快照与导出数字与合并前完全一致。
+    val displayHoldings = remember(assetsOnly) { mergeLoanCollateralHoldings(assetsOnly) }
+
     // 总资产 / 负债 / 净资产一律按**全部资产**算，与首页、导出、每日快照同源
     // （统一走 PortfolioTotals）。从前这里用按显示开关过滤后的可见资产，
     // 于是用户在设置里关掉某一类（比如虚拟货币）后，持仓页「总资产」少一块、
@@ -304,12 +419,13 @@ fun PortfolioScreen(
     val totalLiabilities = totals.totalLiabilities
     val netAssets = totals.netAssets
 
-    val sortedAssets = remember(assetsOnly, preferences.sortOrder, rateRevision) {
+    val sortedAssets = remember(displayHoldings, preferences.sortOrder, rateRevision) {
+        val holdings = displayHoldings.assets
         when (preferences.sortOrder) {
-            SortOrder.BY_TYPE -> assetsOnly.sortedBy { it.type.ordinal }
-            SortOrder.BY_VALUE_DESC -> assetsOnly.sortedByDescending { it.totalValueCny }
-            SortOrder.BY_VALUE_ASC -> assetsOnly.sortedBy { it.totalValueCny }
-            SortOrder.BY_NAME -> assetsOnly.sortedBy { it.name }
+            SortOrder.BY_TYPE -> holdings.sortedBy { it.type.ordinal }
+            SortOrder.BY_VALUE_DESC -> holdings.sortedByDescending { it.totalValueCny }
+            SortOrder.BY_VALUE_ASC -> holdings.sortedBy { it.totalValueCny }
+            SortOrder.BY_NAME -> holdings.sortedBy { it.name }
         }
     }
 
@@ -484,12 +600,13 @@ fun PortfolioScreen(
      * 成员取自 [sortedAssets] / [liabilities]（即应用「隐藏低价值加密」等显示开关
      * 之后的集合）：被显示开关藏起来的资产本来也不在列表里，不该被整组勾选选中。
      */
-    val groupMembers = remember(marketGroups, liabilities) {
+    val groupMembers = remember(marketGroups, liabilities, displayHoldings) {
         val map = LinkedHashMap<String, List<Long>>()
         marketGroups.forEach { group ->
-            map["market:${group.market.name}"] = group.assets.map { it.id }
+            // 合并行代表两条库内记录：整组勾选必须把它们都算进来，否则删除后会剩半条
+            map["market:${group.market.name}"] = group.assets.flatMap { displayHoldings.idsOf(it.id) }
             group.assets.groupBy { it.account }.forEach { (account, list) ->
-                map["account:${group.market.name}:$account"] = list.map { it.id }
+                map["account:${group.market.name}:$account"] = list.flatMap { displayHoldings.idsOf(it.id) }
             }
         }
         if (liabilities.isNotEmpty()) {
@@ -646,10 +763,23 @@ fun PortfolioScreen(
             viewModel.toggleGroup(key)
         }
     }
+    // 合并行背后是两条库内记录（普通行 + 抵押行）：勾选/取消都按整行处理，
+    // 否则批量删除只会删掉其中一条，另一条立刻以新的一行冒出来。
+    // displayHoldings 每次重组都是新实例，必须走 rememberUpdatedState 才能让
+    // 下面几个 remember 缓存住的 lambda 读到当前值。
+    val latestDisplayHoldings by rememberUpdatedState(displayHoldings)
+    val toggleHoldingSelection: (Long) -> Unit = { id ->
+        val ids = latestDisplayHoldings.idsOf(id)
+        selectedIds = if (ids.all { it in selectedIds }) {
+            selectedIds - ids.toSet()
+        } else {
+            selectedIds + ids
+        }
+    }
     val onAssetClick: (Long) -> Unit = remember {
         { id: Long ->
             if (selectionMode) {
-                selectedIds = if (selectedIds.contains(id)) selectedIds - id else selectedIds + id
+                toggleHoldingSelection(id)
             } else {
                 onNavigateToAssetDetail(id)
             }
@@ -663,9 +793,7 @@ fun PortfolioScreen(
         { id: Long -> selectedDividendAsset = assets.firstOrNull { it.id == id } }
     }
     val onAssetToggleSelection: (Long) -> Unit = remember {
-        { id: Long ->
-            selectedIds = if (selectedIds.contains(id)) selectedIds - id else selectedIds + id
-        }
+        { id: Long -> toggleHoldingSelection(id) }
     }
 
     Scaffold(
@@ -922,7 +1050,8 @@ fun PortfolioScreen(
                                 onClick = onAssetClick,
                                 onDividendClick = onAssetDividendClick,
                                 selectionMode = selectionMode,
-                                isSelected = selectedIds.contains(asset.id),
+                                // 合并行勾选看「它代表的那几条记录是否都在选集中」
+                                isSelected = displayHoldings.idsOf(asset.id).any { it in selectedIds },
                                 onToggleSelection = onAssetToggleSelection
                             )
                         }
@@ -954,7 +1083,9 @@ fun PortfolioScreen(
 
     if (showSearchDialog) {
         PortfolioSearchDialog(
-            assets = visibleAssets,
+            // 搜索结果与列表同口径：同一个币的抵押与未抵押只出现一行，
+            // 否则用户搜「USDT」又会看到两条、其中一条还带「抵押」
+            assets = remember(visibleAssets) { mergeLoanCollateralHoldings(visibleAssets).assets },
             onDismiss = { showSearchDialog = false },
             onAssetSelected = { asset ->
                 showSearchDialog = false

@@ -4,9 +4,12 @@ import com.example.stockdiary.data.prefs.SortOrder
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.utils.ExchangeRateManager
+import com.example.stockdiary.utils.PortfolioTotals
 import com.example.stockdiary.utils.totalValueCny
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 
 /**
@@ -19,6 +22,17 @@ import org.junit.Test
  * 这里只测纯函数（不渲染 Compose），钉死「存款按类型归组」与「组间按本币总额排序」。
  */
 class PortfolioGroupingTest {
+
+    @Before
+    fun setUp() {
+        // 汇率钉成默认表（USD=7.25），跨机器断言可算
+        ExchangeRateManager.resetForTesting()
+    }
+
+    @After
+    fun tearDown() {
+        ExchangeRateManager.resetForTesting()
+    }
 
     private fun asset(
         id: Long,
@@ -37,6 +51,26 @@ class PortfolioGroupingTest {
         account = account,
         balance = balance,
         purchasePrice = purchasePrice,
+        currency = currency
+    )
+
+    /** 币安加密持仓：symbol 是交易对形态，抵押/借币行带 `#collateral` / `#loan` 后缀 */
+    private fun crypto(
+        id: Long,
+        symbol: String,
+        balance: Double,
+        price: Double? = 1.0,
+        account: String = "币安",
+        currency: String = "USD"
+    ) = Asset(
+        id = id,
+        name = symbol.substringBefore('#').removeSuffix("USDT"),
+        type = AssetType.CRYPTO,
+        symbol = symbol,
+        account = account,
+        balance = balance,
+        purchasePrice = price ?: 1.0,
+        currentPrice = price,
         currency = currency
     )
 
@@ -151,5 +185,88 @@ class PortfolioGroupingTest {
             listOf(HoldingsMarket.DEPOSIT, HoldingsMarket.CRYPTO),
             groupAssets(assets, SortOrder.BY_VALUE_ASC).map { it.market }
         )
+    }
+
+    // ---- 抵押行合并（2026-12-13）：同一枚币的「抵押」与「未抵押」在列表上合成一行 ----
+
+    @Test
+    fun `同币种抵押行并入普通行_数量相加且只留一行`() {
+        val spot = crypto(1, "USDT", balance = 4.28)
+        val collateral = crypto(2, "USDT#collateral", balance = 322.55)
+
+        val merged = mergeLoanCollateralHoldings(listOf(spot, collateral))
+
+        assertEquals(1, merged.assets.size)
+        val row = merged.assets.single()
+        // 保留普通行（id 不变，点进详情仍是同一条持仓），数量取两行之和
+        assertEquals(1L, row.id)
+        assertEquals("USDT", row.symbol)
+        assertEquals(326.83, row.balance, 1e-9)
+        // 勾选/删除要能展开回两条库内记录
+        assertEquals(listOf(1L, 2L), merged.idsOf(1L))
+    }
+
+    @Test
+    fun `抵押行排在普通行之前也合并成一行`() {
+        val collateral = crypto(2, "PAXGUSDT#collateral", balance = 0.0001)
+        val spot = crypto(1, "PAXGUSDT", balance = 0.0025)
+
+        val merged = mergeLoanCollateralHoldings(listOf(collateral, spot))
+
+        assertEquals(1, merged.assets.size)
+        assertEquals(1L, merged.assets.single().id)
+        assertEquals(0.0026, merged.assets.single().balance, 1e-12)
+    }
+
+    @Test
+    fun `合并后市值等于两行之和_总资产与净资产口径不变`() {
+        val spot = crypto(1, "PAXGUSDT", balance = 0.00247, price = 24778.409565)
+        val collateral = crypto(2, "PAXGUSDT#collateral", balance = 0.0001, price = 24778.409565)
+        val raw = listOf(spot, collateral)
+
+        val mergedAssets = mergeLoanCollateralHoldings(raw).assets
+        val rawTotals = PortfolioTotals.of(raw)
+        val mergedTotals = PortfolioTotals.of(mergedAssets)
+
+        assertEquals(raw.sumOf { it.totalValueCny }, mergedAssets.sumOf { it.totalValueCny }, 1e-6)
+        assertEquals(rawTotals.totalAssets, mergedTotals.totalAssets, 1e-6)
+        assertEquals(rawTotals.totalLiabilities, mergedTotals.totalLiabilities, 1e-9)
+        assertEquals(rawTotals.netAssets, mergedTotals.netAssets, 1e-6)
+    }
+
+    @Test
+    fun `库里只有抵押行时独立成行且剥掉后缀`() {
+        val merged = mergeLoanCollateralHoldings(
+            listOf(crypto(3, "XAUTUSDT#collateral", balance = 0.01, price = 24784.89062))
+        )
+
+        assertEquals(1, merged.assets.size)
+        // 后缀剥掉后不再触发「抵押」标签；数量与市值不变
+        assertEquals("XAUTUSDT", merged.assets.single().symbol)
+        assertEquals(0.01, merged.assets.single().balance, 1e-12)
+        assertEquals(listOf(3L), merged.idsOf(3L))
+    }
+
+    @Test
+    fun `不同账户的同一交易对不合并`() {
+        val spot = crypto(1, "USDT", balance = 1.0, account = "币安")
+        val collateral = crypto(2, "USDT#collateral", balance = 2.0, account = "另一个平台")
+
+        assertEquals(2, mergeLoanCollateralHoldings(listOf(spot, collateral)).assets.size)
+    }
+
+    @Test
+    fun `借币负债行不参与抵押合并_仍按负债口径`() {
+        val spot = crypto(1, "USDT", balance = 4.28)
+        val debt = crypto(2, "USDT#loan", balance = -50.80033811)
+        val collateral = crypto(3, "USDT#collateral", balance = 322.55)
+
+        val merged = mergeLoanCollateralHoldings(listOf(spot, debt, collateral))
+
+        assertEquals(listOf("USDT", "USDT#loan"), merged.assets.map { it.symbol })
+        assertEquals(326.83, merged.assets.first().balance, 1e-9)
+        // 负债符号与负债数额都原样保留，净资产仍按「资产 − 欠币」算
+        assertTrue(merged.assets[1].isDebt)
+        assertEquals(-50.80033811, merged.assets[1].balance, 1e-9)
     }
 }

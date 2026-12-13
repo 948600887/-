@@ -5,6 +5,8 @@ import android.content.Context
 import android.net.Uri
 import com.example.stockdiary.data.backup.BackupCodec
 import com.example.stockdiary.data.backup.BackupManager
+import com.example.stockdiary.data.dividend.FuyaoCredentialsManager
+import com.example.stockdiary.data.price.SkillCredentialsManager
 import com.example.stockdiary.data.backup.BackupPayload
 import com.example.stockdiary.data.export.DataExporter
 import com.example.stockdiary.data.prefs.DashboardPreferences
@@ -94,6 +96,8 @@ class SettingsViewModelTest {
     private val priceCacheMaintenance = mockk<PriceCacheMaintenance>(relaxed = true)
     // 备份/恢复在本文件不测（由 BackupCodecTest 覆盖数据层契约），这里只需让 VM 能构造
     private val backupManager = mockk<BackupManager>(relaxed = true)
+    private val fuyaoCredentialsManager = mockk<FuyaoCredentialsManager>(relaxed = true)
+    private val skillCredentialsManager = mockk<SkillCredentialsManager>(relaxed = true)
 
     /** Manager 持有的全应用唯一偏好流；VM 直接暴露它，不再自建副本 */
     private lateinit var prefsFlow: MutableStateFlow<DashboardPreferences>
@@ -134,7 +138,9 @@ class SettingsViewModelTest {
             dataSourceHealthChecker = dataSourceHealthChecker,
             priceSyncPreferencesManager = priceSyncPreferencesManager,
             priceCacheMaintenance = priceCacheMaintenance,
-            backupManager = backupManager
+            backupManager = backupManager,
+            fuyaoCredentialsManager = fuyaoCredentialsManager,
+            skillCredentialsManager = skillCredentialsManager
         )
     }
 
@@ -330,7 +336,9 @@ class SettingsViewModelTest {
             dataSourceHealthChecker = dataSourceHealthChecker,
             priceSyncPreferencesManager = priceSyncPreferencesManager,
             priceCacheMaintenance = priceCacheMaintenance,
-            backupManager = backupManager
+            backupManager = backupManager,
+            fuyaoCredentialsManager = fuyaoCredentialsManager,
+            skillCredentialsManager = skillCredentialsManager
         )
     }
 

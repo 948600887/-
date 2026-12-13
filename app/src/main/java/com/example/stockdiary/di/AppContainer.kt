@@ -14,6 +14,7 @@ import com.example.stockdiary.data.dividend.DividendIncomeCache
 import com.example.stockdiary.data.dividend.DividendIncomeLoader
 import com.example.stockdiary.data.dividend.DividendIncomeUseCase
 import com.example.stockdiary.data.dividend.FuyaoCredentialsManager
+import com.example.stockdiary.data.price.SkillCredentialsManager
 import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.data.repository.TransactionRepository
 import com.example.stockdiary.data.importer.HoldingSnapshotService
@@ -104,6 +105,10 @@ class AppContainer(private val context: Context) {
     /** 同花顺扶摇 API Key（可选分红补充源；未配置时该源完全不参与） */
     val fuyaoCredentialsManager: FuyaoCredentialsManager by lazy {
         FuyaoCredentialsManager.getInstance(context)
+    }
+    /** 妙想 Skill 用户覆盖 Key（为空时回落到 BuildConfig 注入值） */
+    val skillCredentialsManager: SkillCredentialsManager by lazy {
+        SkillCredentialsManager.getInstance(context)
     }
     /** 币安现货持仓导入：拉余额 → 按交易对合并 → 落库（按需触发，不后台自动） */
     val binanceImportService: BinanceImportService by lazy { BinanceImportService(assetRepository) }

@@ -25,7 +25,9 @@ fun createSettingsViewModelFactory(container: AppContainer): ViewModelProvider.F
             dataSourceHealthChecker = DataSourceHealthChecker,
             priceSyncPreferencesManager = container.priceSyncPreferencesManager,
             priceCacheMaintenance = container.priceCacheMaintenance,
-            backupManager = container.backupManager
+            backupManager = container.backupManager,
+            fuyaoCredentialsManager = container.fuyaoCredentialsManager,
+            skillCredentialsManager = container.skillCredentialsManager
         )
     }
 }

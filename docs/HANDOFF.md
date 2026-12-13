@@ -10,7 +10,7 @@
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
 | 小伍 | 12-13 13:38 | `PortfolioScreen.kt`、`AssetCards.kt`、`PortfolioGroupingTest.kt` | 持仓页「抵押」行并入同币种普通行（只改展示），代码已提交 `7dcfb193`；交接记录见下方 13:38 条，无后续改动则 4 小时后自动过期 |
-| 小伍 | 12-13 14:18 | `DividendCleanupRunner.kt`、`DividendFetchStateStore.kt`、`DividendRepository.kt`、`FundDividendApiService.kt`、`DividendSourceFetcher.kt`、`SinaFundDividendApiService.kt`、`EastmoneyFundDividendAnnualApiService.kt`、`FuyaoDividendApiService.kt`、`FuyaoCredentialsManager.kt`、`StockDataManager.kt`、`PriceSourceCatalog.kt`、`UnifiedPriceService.kt`、`DataSourceHealthChecker.kt`、`AssetSyncManager.kt`、`APIConfig.kt`、`NetworkClient.kt`、`SnapshotRepository.kt`、`AppContainer.kt` | 用户授权的五步分红/取价链路改造（清理白名单、新浪基金主源、候选链收口、扶摇补充源、收尾）；按步提交，动手期间勿改这些文件 |
+| 小伍 | 12-13 17:35 | `SettingsScreen.kt`、`SettingsViewModel.kt`、`SettingsUiState.kt`、`SettingsViewModelFactory.kt`、`settings/components/DataSourceKeyDialog.kt`、`SkillCredentialsManager.kt`、`ApiKeyMask.kt`、`EastmoneySkillApi.kt`、`StockDiaryApplication.kt`、`AppContainer.kt` | 设置页「数据源」分组：扶摇/妙想 Key 输入、掩码、清除；妙想用户 Key 优先、空则回落 BuildConfig |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
@@ -156,6 +156,13 @@
   - 处置：本轮**不修**，单独立项。**不要**用「重跑到绿」当成已修；谁改了它要在提交正文写清是「修时序」还是「放宽断言」。
 
 ## 最近交接
+
+### 2026-12-13 17:35 · 小伍（本机）— 设置页数据源 Key 入口（扶摇 / 妙想覆盖）
+
+- **为什么**：扶摇 Key 只能改代码或调 Manager，设置页没有入口；妙想内置 Key 用户也无法覆盖。现在加「数据源」独立分组（原「数据源状态」是只读体检入口，不塞输入框）。
+- **改法**：新增 `SkillCredentialsManager`（妙想用户覆盖 Key，加密存储，形状同扶摇）与 `SkillCredentialsManager.createForTest`。`EastmoneySkillApi` 增加 `userApiKey` / `effectiveApiKey()`：用户 Key 优先，空则回落 `BuildConfig`，未配置用户行为不变；`StockDiaryApplication` 启动时读回。设置页两行：扶摇（未配置时空状态「可选，不配也能正常用其余数据源」）、妙想（内置/自定义/未配置三态）；弹窗保存/清除，列表只显示 `maskApiKey` 掩码（如 `sk-fuyao…WXb`），完整 Key 不进 UiState。妙想弹窗允许空保存，语义是清除覆盖、回落内置。
+- **坑**：① 掩码短 Key ≤6 位全掩，避免前缀+后缀拼出接近完整的 Key；② 保存/清除必须同时更新磁盘与 `EastmoneySkillApi.userApiKey` 进程内镜像，否则候选链/体检要等重启才生效；③ 启动加载放在 `AppContainer` 之后、首次取价之前；④ 加密存储不可用时回退明文，绝不让设置页或取价崩掉。
+- **验证边界**：`ApiKeyMaskTest` 5 例、`SkillKeyPriorityTest` 4 例（用户优先/清除回落/双空、存取清除）、`SettingsViewModelTest` 24 例、`PriceSourceCatalogTest` 3 例、`StockDataManagerTest` 11 例全绿。`bash tools/check_gate.sh` 全绿：**2504 例 / 0 失败 / 0 错误 / 0 跳过 / 226 XML**。**真机 UI 未验收**（弹窗布局/键盘遮挡需真机看一眼）。
 
 ### 2026-12-13 16:40 · 小伍（本机）— 收尾：快照写入口互斥、删零引用常量、合并重复 client
 

@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Schedule
@@ -64,6 +65,7 @@ import com.example.stockdiary.ui.screens.settings.components.AboutDialog
 import com.example.stockdiary.ui.screens.settings.components.BinanceImportDialog
 import com.example.stockdiary.ui.screens.settings.components.ClearDataDialog
 import com.example.stockdiary.ui.screens.settings.components.DashboardConfigSheet
+import com.example.stockdiary.ui.screens.settings.components.DataSourceKeyDialog
 import com.example.stockdiary.ui.screens.settings.components.DataSourceStatusDialog
 import com.example.stockdiary.ui.screens.settings.components.ExportDataDialog
 import com.example.stockdiary.ui.screens.settings.components.ImportBrokerageDialog
@@ -134,6 +136,8 @@ fun SettingsScreen(
     var showAboutDialog by remember { mutableStateOf(false) }
     var showDashboardConfigSheet by remember { mutableStateOf(false) }
     var showDataSourceDialog by remember { mutableStateOf(false) }
+    /** 正在编辑 Key 的数据源；null 表示没有弹窗 */
+    var keyDialogFor by remember { mutableStateOf<DataSourceKeyKind?>(null) }
     var showExportDialog by remember { mutableStateOf(false) }
     var showImportDialog by remember { mutableStateOf(false) }
     /** 「导入持仓与资产」合并入口：4 种导入方式收敛到一个列表对话框 */
@@ -264,6 +268,11 @@ fun SettingsScreen(
         isRefreshingRate,
         notificationsGranted,
         uiState.dataSourceHealthSummary,
+        uiState.fuyaoKeyConfigured,
+        uiState.fuyaoKeyMasked,
+        uiState.skillKeyUsingOverride,
+        uiState.skillKeyMasked,
+        uiState.skillKeyBuiltInConfigured,
         assetCount,
         snapshotCount,
         transactionCount,
@@ -286,6 +295,33 @@ fun SettingsScreen(
                     title = "自定义仪表盘",
                     subtitle = "选择显示的组件和排序方式",
                     onClick = { showDashboardConfigSheet = true }
+                )
+            )),
+            // 「数据源」独立分组：体检列表是只读的，把输入框塞进「数据源状态」会破坏
+            // 「点开看状态」的语义，所以按用户给的备选方案另起一组，扶摇与妙想都在这里。
+            SettingsSectionData("数据源", listOf(
+                SettingsItemData(
+                    icon = Icons.Default.Lock,
+                    title = "同花顺扶摇",
+                    subtitle = if (uiState.fuyaoKeyConfigured) {
+                        "已配置 ${uiState.fuyaoKeyMasked} · 可选分红补充源"
+                    } else {
+                        "未配置 · 可选，不配也能正常用其余数据源"
+                    },
+                    onClick = { keyDialogFor = DataSourceKeyKind.FUYAO }
+                ),
+                SettingsItemData(
+                    icon = Icons.Default.Lock,
+                    title = "妙想 Skill",
+                    subtitle = when {
+                        uiState.skillKeyUsingOverride ->
+                            "自定义 ${uiState.skillKeyMasked} · 优先于内置 Key"
+                        uiState.skillKeyBuiltInConfigured ->
+                            "使用内置 Key · 可自定义覆盖"
+                        else ->
+                            "未配置 · 可自定义 Key 启用，不配也能用其余数据源"
+                    },
+                    onClick = { keyDialogFor = DataSourceKeyKind.SKILL }
                 )
             )),
             // 「数据」分区：两个自动同步子开关收纳进主开关——
@@ -666,7 +702,43 @@ fun SettingsScreen(
             onRefresh = { viewModel.checkDataSourceHealth() }
         )
     }
+
+    when (keyDialogFor) {
+        DataSourceKeyKind.FUYAO -> DataSourceKeyDialog(
+            title = "同花顺扶摇 API Key",
+            description = "可选的分红补充源，只用于分红，不参与净值。未配置时这一顺位完全跳过，不影响其余数据源。",
+            configuredMask = uiState.fuyaoKeyMasked.takeIf { uiState.fuyaoKeyConfigured },
+            emptySaveHint = null,
+            onSave = { viewModel.saveFuyaoKey(it) },
+            onClear = if (uiState.fuyaoKeyConfigured) {
+                { viewModel.clearFuyaoKey() }
+            } else {
+                null
+            },
+            onDismiss = { keyDialogFor = null }
+        )
+        DataSourceKeyKind.SKILL -> DataSourceKeyDialog(
+            title = "妙想 Skill API Key",
+            description = "自定义 Key 会优先于编译内置 Key 使用；不配置时行情会自动跳过妙想，其余数据源照常工作。",
+            configuredMask = uiState.skillKeyMasked.takeIf { uiState.skillKeyUsingOverride },
+            emptySaveHint = if (uiState.skillKeyBuiltInConfigured) {
+                "留空保存 = 清除自定义 Key，回落到内置 Key"
+            } else {
+                "留空保存 = 清除自定义 Key；内置 Key 也为空时妙想不参与"
+            },
+            onSave = { viewModel.saveSkillKey(it) },
+            onClear = if (uiState.skillKeyUsingOverride) {
+                { viewModel.clearSkillKey() }
+            } else {
+                null
+            },
+            onDismiss = { keyDialogFor = null }
+        )
+        null -> Unit
+    }
 }
+
+private enum class DataSourceKeyKind { FUYAO, SKILL }
 
 private data class SettingsSectionData(
     val title: String,

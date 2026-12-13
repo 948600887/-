@@ -51,6 +51,17 @@ data class SettingsUiState(
     val dataSourceHealth: List<DataSourceHealth>? = null,
     /** 体检结果摘要（列表行 subtitle 用）；未体检时为 null */
     val dataSourceHealthSummary: String? = null,
+    // ---- 数据源 Key（只存掩码与是否配置，绝不把完整 Key 放进 UI 状态） ----
+    /** 扶摇 API Key 是否已配置（可选分红补充源） */
+    val fuyaoKeyConfigured: Boolean = false,
+    /** 扶摇 Key 掩码，如 `sk-fuyao…WXb`；未配置为空串 */
+    val fuyaoKeyMasked: String = "",
+    /** 妙想是否在用用户覆盖 Key（false 时回落到 BuildConfig 内置 Key） */
+    val skillKeyUsingOverride: Boolean = false,
+    /** 妙想用户覆盖 Key 的掩码；未覆盖为空串 */
+    val skillKeyMasked: String = "",
+    /** BuildConfig 是否注入了内置妙想 Key（未注入且无覆盖时妙想会自动跳过） */
+    val skillKeyBuiltInConfigured: Boolean = false,
     /** 汇率快照：放大后的可观察状态，刷新后界面才会重组（原先直接读单例，刷新不反映） */
     val usdRate: Double = 0.0,
     val usdRateUpdatedAt: Long = 0L,

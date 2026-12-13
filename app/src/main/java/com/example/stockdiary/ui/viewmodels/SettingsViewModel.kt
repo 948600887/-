@@ -24,11 +24,15 @@ import com.example.stockdiary.data.sync.PriceSyncScheduler
 import com.example.stockdiary.data.sync.SnapshotScheduler
 import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.data.repository.TransactionRepository
+import com.example.stockdiary.data.dividend.FuyaoCredentialsManager
+import com.example.stockdiary.data.price.SkillCredentialsManager
+import com.example.stockdiary.network.EastmoneySkillApi
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.DataSourceHealth
 import com.example.stockdiary.utils.DataSourceHealthChecker
 import com.example.stockdiary.utils.LogDiagnostics
 import com.example.stockdiary.utils.ExchangeRateManager
+import com.example.stockdiary.utils.maskApiKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -111,7 +115,9 @@ class SettingsViewModel(
     private val dataSourceHealthChecker: DataSourceHealthChecker,
     private val priceSyncPreferencesManager: PriceSyncPreferencesManager,
     private val priceCacheMaintenance: PriceCacheMaintenance,
-    private val backupManager: BackupManager
+    private val backupManager: BackupManager,
+    private val fuyaoCredentialsManager: FuyaoCredentialsManager,
+    private val skillCredentialsManager: SkillCredentialsManager
 ) : ViewModel() {
 
 
@@ -135,6 +141,8 @@ class SettingsViewModel(
         dashboardPreferencesManager.preferences
 
     init {
+        // 数据源 Key 的磁盘镜像：先同步读一次，避免首帧显示「未配置」再跳变。
+        refreshDataSourceKeys()
         // Room Flow 在数据库异常时会向收集者抛错，不兜住会让 viewModelScope 崩溃
         // 只收集计数，不把整表塞进 SettingsUiState（见 SettingsUiState.assetCount 的 KDoc）。
         // Room 仍会发全量列表，但 map 成 Int 后立刻丢弃，不跨重组持有。
@@ -1011,6 +1019,73 @@ class SettingsViewModel(
                 usdRateUpdatedAt = rateAt
             )
         }
+        refreshDataSourceKeys()
+    }
+
+    /** 重新读取两类 Key 的配置状态；只把掩码放进 UI 状态，完整 Key 永不落 UiState。 */
+    private fun refreshDataSourceKeys() {
+        val fuyaoKey = fuyaoCredentialsManager.loadApiKey()
+        val skillKey = skillCredentialsManager.loadApiKey()
+        _uiState.update { state ->
+            state.copy(
+                fuyaoKeyConfigured = fuyaoKey != null,
+                fuyaoKeyMasked = maskApiKey(fuyaoKey.orEmpty()),
+                skillKeyUsingOverride = skillKey != null,
+                skillKeyMasked = maskApiKey(skillKey.orEmpty()),
+                skillKeyBuiltInConfigured = EastmoneySkillApi.apiKey.isNotEmpty()
+            )
+        }
+    }
+
+    /** 保存扶摇 Key；返回 false 时 UI 留在弹窗并提示。 */
+    fun saveFuyaoKey(apiKey: String): Boolean {
+        val ok = fuyaoCredentialsManager.saveApiKey(apiKey)
+        if (!ok) {
+            _uiState.update { it.copy(errorMessage = "保存扶摇 API Key 失败") }
+            return false
+        }
+        refreshDataSourceKeys()
+        return true
+    }
+
+    /** 清除扶摇 Key（该源随即完全跳过）。 */
+    fun clearFuyaoKey(): Boolean {
+        val ok = fuyaoCredentialsManager.clearApiKey()
+        if (!ok) {
+            _uiState.update { it.copy(errorMessage = "清除扶摇 API Key 失败") }
+            return false
+        }
+        refreshDataSourceKeys()
+        return true
+    }
+
+    /**
+     * 保存妙想覆盖 Key。
+     *
+     * 空白保存等价于清除 → 立刻回落到 `BuildConfig` 注入值；[EastmoneySkillApi] 的进程内
+     * 镜像与磁盘同时更新，下一次候选链/体检马上按「用户优先、否则内置」取 Key。
+     */
+    fun saveSkillKey(apiKey: String): Boolean {
+        val ok = skillCredentialsManager.saveApiKey(apiKey)
+        if (!ok) {
+            _uiState.update { it.copy(errorMessage = "保存妙想 API Key 失败") }
+            return false
+        }
+        EastmoneySkillApi.applyUserApiKey(skillCredentialsManager.loadApiKey())
+        refreshDataSourceKeys()
+        return true
+    }
+
+    /** 清除妙想覆盖 Key → 回落到 BuildConfig 内置 Key。 */
+    fun clearSkillKey(): Boolean {
+        val ok = skillCredentialsManager.clearApiKey()
+        if (!ok) {
+            _uiState.update { it.copy(errorMessage = "清除妙想 API Key 失败") }
+            return false
+        }
+        EastmoneySkillApi.applyUserApiKey(skillCredentialsManager.loadApiKey())
+        refreshDataSourceKeys()
+        return true
     }
 
     /**

@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Application
 import android.os.Bundle
 import com.example.stockdiary.di.AppContainer
+import com.example.stockdiary.network.EastmoneySkillApi
 import com.example.stockdiary.network.FundAPI
 import com.example.stockdiary.network.UnifiedPriceService
 import com.example.stockdiary.utils.AppLogger
@@ -58,6 +59,12 @@ class StockDiaryApplication : Application() {
         // 幂等操作，旧版残留清完后后续启动为空转。
         NotificationHelper.cleanupRemovedDailyReminder(this)
         container = AppContainer(this)
+        // 妙想 Skill 的用户覆盖 Key 必须在第一次取价前加载：候选链/体检都直接读
+        // EastmoneySkillApi.isApiKeyConfigured()。为空时 effectiveApiKey() 回落 BuildConfig，
+        // 未配置用户的既有行为不变。
+        EastmoneySkillApi.applyUserApiKey(
+            container.skillCredentialsManager.loadApiKey()
+        )
         // 行情门面初始化：STOCK/场内基金分支委托 data/price/StockDataManager
         // （多源容错策略），必须在第一次取价之前注入，否则该分支返回失败
         UnifiedPriceService.init(this)

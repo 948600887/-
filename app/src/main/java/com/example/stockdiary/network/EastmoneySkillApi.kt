@@ -27,6 +27,24 @@ object EastmoneySkillApi {
     // 这里保留运行时可覆盖（var），便于后续接入远端配置下发；当前为空时 [isApiKeyConfigured] 自动移出候选源。
     internal var apiKey: String = BuildConfig.EASTMONEY_SKILL_API_KEY
 
+    /**
+     * 用户在设置页填写的覆盖 Key（进程内镜像）。
+     *
+     * 为空时 [effectiveApiKey] 回落到 [apiKey]（BuildConfig 注入值），所以**未配置用户的
+     * 行为一字不变**；配置后优先使用用户 Key。启动时由 `StockDiaryApplication` 从
+     * [com.example.stockdiary.data.price.SkillCredentialsManager] 读回。
+     */
+    @Volatile
+    internal var userApiKey: String = ""
+
+    /** 实际用于请求的 Key：用户覆盖优先，空则回落 BuildConfig。 */
+    fun effectiveApiKey(): String = userApiKey.ifEmpty { apiKey }
+
+    /** 设置页保存/清除后同步进程内镜像；传 null 或空串即回落 BuildConfig。 */
+    fun applyUserApiKey(apiKey: String?) {
+        userApiKey = apiKey?.trim().orEmpty()
+    }
+
     internal var client: OkHttpClient = NetworkClient.defaultClient.newBuilder()
         .connectTimeout(Timeouts.CONNECT_MS.toLong(), TimeUnit.MILLISECONDS)
         .readTimeout(Timeouts.READ_MS.toLong(), TimeUnit.MILLISECONDS)
@@ -80,7 +98,7 @@ object EastmoneySkillApi {
      * 移出候选链，避免每次刷新都白试一遍、还计入源级禁用计数（[executeApi] 对空 Key 直接返回
      * 「未配置东方财富 Skill API Key」）。用户**显式**选中妙想时不静默移除，由调用方另行处理。
      */
-    fun isApiKeyConfigured(): Boolean = apiKey.isNotEmpty()
+    fun isApiKeyConfigured(): Boolean = effectiveApiKey().isNotEmpty()
 
     /** 标记主机进入退避：置退避窗口结束时间戳 */
     private fun markSkillHostBlocked() {
@@ -90,7 +108,8 @@ object EastmoneySkillApi {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     
     private suspend fun executeApi(endpoint: String, query: String): AppResult<String> = withContext(Dispatchers.IO) {
-        if (apiKey.isEmpty()) {
+        val key = effectiveApiKey()
+        if (key.isEmpty()) {
             return@withContext AppResult.Error(Exception("未配置东方财富 Skill API Key"))
         }
         try {
@@ -99,7 +118,7 @@ object EastmoneySkillApi {
                 .url("${BASE_URL}$endpoint")
                 .post(json.toRequestBody(jsonMediaType))
                 .addHeader("Content-Type", "application/json")
-                .addHeader("apikey", apiKey)
+                .addHeader("apikey", key)
                 .build()
             client.newCall(request).execute().use { response ->
                 if (response.isSuccessful) {

@@ -13,11 +13,11 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
-import org.junit.After
+import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Before
+import org.junit.BeforeClass
 import org.junit.Test
 
 /**
@@ -32,8 +32,10 @@ import org.junit.Test
  * 断言底层只被调用一次：若占位仍在协程内，第二次点击会再起一个协程，计数变成 2。
  *
  * ## 调度
- * Main 用 [UnconfinedTestDispatcher]（与 ImportWizardCancellationTest 一致）；业务体在
- * `Dispatchers.IO` 真实线程上，用计数 + 有限轮询等待它落地。
+ * Main 用 [UnconfinedTestDispatcher]，**在 companion 的 @BeforeClass 设一次、@AfterClass 才撤**
+ * （与 CalendarViewModelTest / ImportWizardCancellationTest 一致，理由见 companion 里的注释：
+ * 每例撤一次 Main 会把在途 IO 续体变成 uncaught exception 污染下一个用例）；
+ * 业务体在 `Dispatchers.IO` 真实线程上，用计数 + 有限轮询等待它落地。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class BinanceImportReentrancyTest {
@@ -59,14 +61,36 @@ class BinanceImportReentrancyTest {
         }
     }
 
-    @Before
-    fun setUp() {
-        Dispatchers.setMain(UnconfinedTestDispatcher())
-    }
+    companion object {
+        /**
+         * Main 在**类级**设一次、类级才撤（与 CalendarViewModelTest / ImportWizardCancellationTest 同形）。
+         *
+         * **这里曾经用 `@Before` / `@After`（每例设一次、每例撤一次），是错的**：
+         * `resetMain()` 撤掉的是整个 JVM 的 Main。本类构造的 VM 其 `init` 与 `fetch` 都挂在
+         * `viewModelScope`（`Dispatchers.Main.immediate`）上，业务体又在真实 `Dispatchers.IO`
+         * 线程里跑——**续体在 `resetMain()` 之后才回主线程 dispatch** 时就会抛
+         * `IllegalStateException: Module with the Main dispatcher had failed to initialize`。
+         * 那是 **uncaught exception**，JUnit 把它算到**下一个跑到的用例**头上
+         * （`UncaughtExceptionsBeforeTest`），于是隔壁类的用例背锅、单跑必绿、全量偶发红。
+         *
+         * 实测（2026-12-14）：把 ImportWizardCancellationTest 临时改成每例 setMain/resetMain，
+         * 它自己 2 例**3 轮 3 次全红**，报的正是上面那句 IllegalStateException —— 机理成立；
+         * 而全仓 14 个用 `resetMain()` 的类里，**只有本类**是 `@Before/@After`，其余 13 个都是
+         * `@BeforeClass/@AfterClass`。改成类级后定序 5 轮 + 整包 2 次未再复现（≠ 已证明修好）。
+         */
+        private val mainDispatcher = UnconfinedTestDispatcher()
 
-    @After
-    fun tearDown() {
-        Dispatchers.resetMain()
+        @BeforeClass
+        @JvmStatic
+        fun setUp() {
+            Dispatchers.setMain(mainDispatcher)
+        }
+
+        @AfterClass
+        @JvmStatic
+        fun tearDown() {
+            Dispatchers.resetMain()
+        }
     }
 
     private fun newVm(

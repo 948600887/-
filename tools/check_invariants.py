@@ -4,7 +4,7 @@
 【源码不变量静态校验 · 毫秒级 · 零依赖】
 
 只用标准库（re / os / pathlib / argparse / sys）从源码正则读取，不依赖 gradle、
-不需要设备、不编译 Kotlin。十组断言把架构评审报告 §9.1 R1 里「全靠人记」的隐性
+不需要设备、不编译 Kotlin。十一组断言把架构评审报告 §9.1 R1 里「全靠人记」的隐性
 不变量钉成机器可判的防线：
 
   A1 阈值 > 并发：FAIL_THRESHOLD 严格大于 MAX_CONCURRENT_SYNC；并发度**从源码读**，
@@ -25,6 +25,9 @@
      startupAfterRepairsPlan()（且恰好一条），起它的那个 scope.launch 块内必须先有可执行的
      repairJob.join()（注释里的提及不算）——歧义符号探测读的是修复后的形态，与修复并发会按旧
      symbol 判撞键。（2026-12-11 启动编排从 StockDiaryApplication.kt 外提到 StartupSteps.kt。）
+  A11 fillMissingSnapshots 单调用点：main 源码里 `fillMissingSnapshots(` 的**调用点**恰好 1 个
+     （声明行不算、注释/KDoc 中的提及不算）。多一条调用点就会「旧价先落成点、后续修正写不进」，
+     少一条说明冷启动补刷接线被摘掉；两侧都判 FAIL。
 
 ## 为什么行号必须精确、为什么注释要「抹成空格」而不是删掉
 每条规则都要输出 `PASS/FAIL: 规则名 — 文件:行号 — 期望 X，实际 Y`，人排障时直接跳到那一行。
@@ -166,6 +169,23 @@ AFTER_PLAN_CALL = "startupAfterRepairsPlan()"
 REPAIR_PLAN_DECL = "fun startupRepairPlan(): List<StartupStep>"
 AFTER_PLAN_DECL = "fun startupAfterRepairsPlan(): List<StartupStep>"
 PROBE_STEP = 'StartupStep("probe_ambiguous_symbols")'
+
+# A11：fillMissingSnapshots 只允许有一个**调用点**（冷启动补刷链）。
+#
+# 判据必须是「调用点」，不是「文件级出现次数」——旧版投影把声明行也算进去，恒为 2，
+# 于是「恰好 1 次」这条约束根本落不了地。所以调用与声明分开匹配，且**逐行**统计：
+#   - 声明行 `fun fillMissingSnapshots(` 不算调用点；
+#   - KDoc / 注释里的提及由 strip_comments 抹成空格后自动失效（先例：`repairJob.join()`
+#     只写在 KDoc 里曾被当成真调用）；
+#   - 一条 `fillMissingSnapshots` 出现但既不是声明也不是调用（例如 `::fillMissingSnapshots`
+#     函数引用）会被 CALL 匹配到并算作调用点 —— 那种写法同样能起第二个补刷入口，宁可多算。
+FILL_CALL = re.compile(r"\bfillMissingSnapshots\s*\(")
+FILL_DECL = re.compile(r"\bfun\s+fillMissingSnapshots\s*\(")
+FILL_EXPECTED_SITES = 1
+FILL_REASON = (
+    "fillMissingSnapshots 只允许有一个调用点（冷启动补刷链）。"
+    "新增调用会让旧价落点后无法覆盖，见 HANDOFF 2026-12-11 23:20"
+)
 
 
 class RuleResult:
@@ -836,6 +856,71 @@ def check_a10(root: str, result: RuleResult) -> None:
     )
 
 
+def check_a11(root: str, result: RuleResult) -> None:
+    """A11 fillMissingSnapshots 在 main 源码里只允许恰好一个调用点。
+
+    为什么这条约束值得静态守卫：冷启动补刷链只有一条（StartupOrchestrator 把补快照本体
+    作为 `fill` 传给调度器，由调度器按本轮结局决定要不要补）。多出第二个调用点，就会出现
+    「旧价先落成点、后来的修正写不进去」的静默数据错（HANDOFF 2026-12-11 23:20 记录过
+    真实事故）。先前判定「只能正则数出现次数，是弱断言，不补」——但静态不变量是**约束**
+    而不是测试里的文本扫描：它跑在门禁里、且判据是「调用点恰好 1 个」而不是「出现过」。
+
+    判据（逐行、调用与声明分开）：
+    1. `strip_comments` 抹掉 `//`、`/* */`、KDoc，注释与 KDoc 里的提及不算；
+    2. `fun fillMissingSnapshots(` 是声明，跳过；
+    3. 其余命中 `fillMissingSnapshots(` 的行都算调用点（`::fillMissingSnapshots` 之类的
+       引用形态若带括号同样计入 —— 它一样能起第二个补刷入口）；
+    4. 调用点数量必须**恰好**等于 [FILL_EXPECTED_SITES]：0 个说明接线被摘掉（假绿方向），
+       >1 个说明多了一条补刷入口（真事故方向），两侧都必须 FAIL。
+    """
+    main_root = os.path.join(root, MAIN_SRC)
+    sites: list[tuple[str, int, str]] = []
+    decls: list[tuple[str, int]] = []
+    for path in sorted(Path(main_root).rglob("*.kt")):
+        rel = os.path.relpath(str(path), root).replace(os.sep, "/")
+        clean = strip_comments(path.read_text(encoding="utf-8"))
+        for number, line in enumerate(clean.splitlines(), start=1):
+            if FILL_DECL.search(line):
+                decls.append((rel, number))
+                continue  # 声明本身不是调用点
+            if FILL_CALL.search(line):
+                sites.append((rel, number, line.strip()[:90]))
+
+    if not decls:
+        # 声明都找不到：函数被改名/删了，这条规则的判据载体失效，必须 FAIL 而不是装作通过。
+        result.bad(
+            "app/src/main", 1,
+            "存在 fun fillMissingSnapshots(...) 声明（A11 的判据载体）",
+            "未找到声明：函数被改名或删除，规则已失效",
+        )
+        return
+
+    if len(sites) == FILL_EXPECTED_SITES:
+        rel, number, _ = sites[0]
+        result.ok(
+            rel, number,
+            f"fillMissingSnapshots( 调用点恰好 {FILL_EXPECTED_SITES} 个（冷启动补刷链）",
+            "1 处调用（扫描 main .kt，已排除声明与注释）",
+        )
+        return
+
+    if not sites:
+        decl_rel, decl_line = decls[0]
+        result.bad(
+            decl_rel, decl_line,
+            f"fillMissingSnapshots( 调用点恰好 {FILL_EXPECTED_SITES} 个（冷启动补刷链）",
+            "0 处调用：补快照接线被摘掉，冷启动补刷已不再生效",
+        )
+        return
+
+    for rel, number, snippet in sites:
+        result.bad(
+            rel, number,
+            f"fillMissingSnapshots( 调用点恰好 {FILL_EXPECTED_SITES} 个。{FILL_REASON}",
+            f"实到 {len(sites)} 处，越界调用点：{snippet}",
+        )
+
+
 CHECKS = (
     ("A1 阈值>并发", check_a1),
     ("A2 DB版本链", check_a2),
@@ -847,6 +932,7 @@ CHECKS = (
     ("A8 同步入口收口Coordinator", check_a8),
     ("A9 血缘零持久化+源标识唯一", check_a9),
     ("A10 启动探测必须晚于修复任务", check_a10),
+    ("A11 fillMissingSnapshots单调用点", check_a11),
 )
 
 

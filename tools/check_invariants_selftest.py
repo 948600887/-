@@ -8,12 +8,12 @@ VALIDATION PASSED —— 一个会假绿的防线比没有防线更危险。本�
 `validate_migration_selftest.py` 的路子做**负向反证**：在 tempfile 临时目录里复制一份
 未改动的源码副本，逐项只改坏一个点，用 subprocess 调用校验器真实入口，断言：
 
-  0. 未改坏的副本：10/10 全绿、退出码 0；
-  1~12. 十组各改坏一处（A1 两处、A2 两处）-> 必须 FAIL 且只点名对应规则；
+  0. 未改坏的副本：11/11 全绿、退出码 0；
+  1~13. 十一组各改坏一处（A1 两处、A2 两处）-> 必须 FAIL 且只点名对应规则；
   12. **只在注释里**写一句 addHeader("Accept-Encoding", ...) -> 必须仍全绿
       （证明 A5 靠「剔除注释」而非「恰好没这行」过关，注释里的词不得误报）。
 
-合计 14 条断言：未改坏副本 + 12 个坏样本 + 纯注释注入。
+合计 15 条断言：未改坏副本 + 13 个坏样本 + 纯注释注入。
 
 「只点名对应规则」是刻意的：一次只改一个不变量，其余九组必须仍 PASS。
 若改了一处阈值就九组全红，说明校验器的解析互相串味，同样是不可接受的假象。
@@ -53,7 +53,7 @@ STARTUP_PLAN = "app/src/main/java/com/example/stockdiary/data/sync/StartupSteps.
 SCHEMA_18 = "app/schemas/com.example.stockdiary.database.StockDatabase/18.json"
 SCHEMA_19 = "app/schemas/com.example.stockdiary.database.StockDatabase/19.json"
 
-RULES = ("A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10")
+RULES = ("A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10", "A11")
 
 
 def make_root(destination: str) -> None:
@@ -153,6 +153,15 @@ BAD_CASES = [
      "mutations": [(PRICE_CACHE_MANAGER,
                     'jsonObject.optString("source", SourceIds.SINA)',
                     'jsonObject.optString("source", "sina")')]},
+    # A11 的负向反证：多一个调用点（哪怕包在新函数里，形状也像真代码）。
+    # 没有这条，「恰好 1 个调用点」的约束就只是「目前恰好 1 个」的巧合 —— 明天有人加第 2 个
+    # 调用点，校验器照样打印 11/11 PASSED，等于没检查。
+    {"rule": "A11", "label": "在 PortfolioViewModel 里插入第二个 fillMissingSnapshots( 调用点",
+     "mutations": [(PORTFOLIO_VM,
+                    "    private val repository = container.assetRepository",
+                    "    private val repository = container.assetRepository\n"
+                    "    private suspend fun _a11Probe() = fillMissingSnapshots("
+                    "ColdStartRefreshOutcome.Fresh)")]},
 ]
 
 
@@ -176,8 +185,8 @@ def main() -> None:
         make_root(baseline)
         code, output = run_checker(baseline)
         expect(
-            "未改坏的源码副本 10/10 全绿、退出码 0",
-            code == 0 and "INVARIANTS PASSED (10/10)" in output,
+            "未改坏的源码副本 11/11 全绿、退出码 0",
+            code == 0 and "INVARIANTS PASSED (11/11)" in output,
             f"rc={code}, 输出尾部={output[-500:]!r}",
         )
 
@@ -219,7 +228,7 @@ def main() -> None:
         code, output = run_checker(comment_root)
         expect(
             "只在 // 注释里出现 addHeader(\"Accept-Encoding\") 时仍全绿（注释不得误报）",
-            code == 0 and "INVARIANTS PASSED (10/10)" in output,
+            code == 0 and "INVARIANTS PASSED (11/11)" in output,
             f"rc={code}, 输出尾部={output[-500:]!r}",
         )
 
@@ -230,7 +239,7 @@ def main() -> None:
             print("  -", item)
         sys.exit(1)
     print(
-        "SELFTEST PASSED: 14 条断言全部成立（12 处写坏的源码副本各点名对应规则 FAIL，"
+        "SELFTEST PASSED: 15 条断言全部成立（13 处写坏的源码副本各点名对应规则 FAIL，"
         "未改坏副本与纯注释注入均全绿）"
     )
 

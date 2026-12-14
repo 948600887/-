@@ -18,6 +18,7 @@ fun createSettingsViewModelFactory(container: AppContainer): ViewModelProvider.F
         SettingsViewModel(
             appContext = container.applicationContext,
             assetRepository = container.assetRepository,
+            snapshotRepository = container.snapshotRepository,
             dividendRepository = container.dividendRepository,
             transactionRepository = container.transactionRepository,
             dataExporter = container.dataExporter,

@@ -14,6 +14,10 @@
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
+- **2026-12-14 18:05** 依据 `docs/reviews/2026-12-10-App构造全面体检.md` 第 7 条**前半**（快照纯委托收口）+ 体检报告剩余 8 条遗留，用户已授权（原话「全部修复」，经主理人转达本机实施）。涉及 AI-B 单主清单内的 `data/repository/AssetRepository.kt`（`tools/check_collab.py` CHAIN_AI_B 按整文件判定）。
+  **范围**：只删 `AssetRepository.kt` 里那批「方法体只有一行 `snapshotRepository.xxx(...)`」的纯委托（17 条里下线 15 条，剩 `replaceSnapshotForDate` / `isSnapshotManuallyAdjusted` 待下一轮），并把调用方（Dashboard / History / Settings / Calendar 四个 VM、StartupOrchestrator、SnapshotWorker）改成直连 `SnapshotRepository`。
+  **约束**：**不碰** AI-B 的修复段（`repairLdDirtySymbols` / `applyLdSymbolRename` / `renameSymbolMerging` 及其执行器）、不碰并发常量、OkHttp 头与 AGP 构建脚本；纯委托删除不改变任何判定/级联口径，对象图也不变（`SnapshotRepository` 两条取法拿到的是同一进程内单例）。实施后请 AI-B 复审，**保留回滚权**。
+
 - **2026-12-11 20:30** 依据 `docs/reviews/2026-12-10-App构造全面体检.md` 第 8 条 + `docs/reviews/2026-12-11-结构性重构设计.md`，用户已授权（原话「全部处理」，回应体检第 3/2/8 条清单）。涉及 AI-B 单主清单内的 `AddAssetDialog*.kt`（`tools/check_collab.py` CHAIN_AI_B）。由**本机**实施，与 12-04/12-05/12-07 三次先例同形；实施后请 AI-B 复审，**保留回滚权**，未动 AI-B 负责的其它修复段。
   **约束**：只搬状态与判定规则，不改任何校验/归一判定本身；`EditAssetDialog*` 与 `AssetInputValidation*` **不碰**（同属 AI-B 链路，且会放大回归面）；`errors` / `duplicateWarning` / `isSaving` / `touched` 留在 Composable，不进状态类。
 

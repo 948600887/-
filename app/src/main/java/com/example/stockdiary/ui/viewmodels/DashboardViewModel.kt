@@ -66,6 +66,9 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     private val repository = container.assetRepository
+
+    /** 快照读写的真实入口：不再绕 [AssetRepository] 上那条一行转发（体检第 7 条） */
+    private val snapshotRepository = container.snapshotRepository
     private val preferencesManager = container.dashboardPreferencesManager
     private val incomeUseCase = container.dividendIncomeUseCase
     private val dividendRepository = container.dividendRepository
@@ -207,7 +210,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
     // 快照表每次写入（尤其"同日覆盖"会换新 id/timestamp，但 date+netAssets 不变）
     // 都会让 Room 重发整表；而卡片只消费 date 与 netAssets 两列，按显示相关字段去重，
     // 避免与价格/汇率无关的写库触发多余重算与重组。
-    private val snapshotsFlow: StateFlow<List<AssetSnapshot>> = repository.getAllSnapshots()
+    private val snapshotsFlow: StateFlow<List<AssetSnapshot>> = snapshotRepository.getAllSnapshots()
         .map { it.sortedBy { snapshot -> snapshot.date } }
         .distinctUntilChanged { old, new ->
             old.size == new.size && old.zip(new).all { (a, b) ->

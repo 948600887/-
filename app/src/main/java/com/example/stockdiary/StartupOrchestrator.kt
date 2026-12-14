@@ -341,6 +341,8 @@ class StartupOrchestrator(
         now: LocalDateTime
     ) {
         val repository = container.assetRepository
+        // 快照读走快照仓库本身（体检第 7 条：不再经 AssetRepository 的一行转发）
+        val snapshotRepository = container.snapshotRepository
         val assets = repository.getAllAssets().first()
         // 与 AssetRepository 同口径：用 isDebt（含负余额加密借币），不能用 type.isLiability
         if (assets.none { !it.isDebt }) {
@@ -349,7 +351,7 @@ class StartupOrchestrator(
         }
         // 只读最新一条快照（按 timestamp DESC LIMIT 1），而不是把整张快照表都 load 进内存
         // —— 冷启动时这张表可能已有数百行，只为拿「最后一条日期」而全表读取纯属浪费。
-        val latestSnapshot = repository.getLatestSnapshot()
+        val latestSnapshot = snapshotRepository.getLatestSnapshot()
         // 与 SnapshotWorker 完全同一口径：只有「今天 15:00 之后落下的点」才算今日已有收盘点；
         // 午休价落下的旧点不算，允许收盘后被真正的收盘价覆盖。
         val today = now.toLocalDate()
@@ -409,7 +411,7 @@ class StartupOrchestrator(
             // 今日已有快照就绝不动它：createSnapshot 是「同日覆盖」语义，会删掉当日旧行
             // 并清掉「手动修正」标记——用户刚改过的金额会被机器重算值顶掉。
             // 脏日期只影响「最后一条是哪天」的判断，不该成为覆盖用户修正的理由。
-            if (repository.getSnapshotByDate(todayKey) != null) {
+            if (snapshotRepository.getSnapshotByDate(todayKey) != null) {
                 AppLogger.w(
                     "最新快照日期不可解析（${latestSnapshot.date}），但今日已有快照，跳过重建以保留手动修正",
                     "StockDiaryApplication"

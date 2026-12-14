@@ -16,6 +16,7 @@ import com.example.stockdiary.data.dividend.DividendIncomeUseCase
 import com.example.stockdiary.data.dividend.FuyaoCredentialsManager
 import com.example.stockdiary.data.price.SkillCredentialsManager
 import com.example.stockdiary.data.repository.DividendRepository
+import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.data.repository.TransactionRepository
 import com.example.stockdiary.data.importer.HoldingSnapshotService
 import com.example.stockdiary.data.importer.ImageTextRecognizer
@@ -47,6 +48,16 @@ class AppContainer(private val context: Context) {
     val applicationContext: Context = context.applicationContext
 
     val assetRepository: AssetRepository by lazy { AssetRepository.getInstance(context) }
+
+    /**
+     * 快照读写的真实入口（体检第 7 条）。
+     *
+     * 12-09 把快照读写拆成独立仓库时只完成了一半：文件拆了，调用图没变——VM/Worker 仍走
+     * [assetRepository] 上那 17 个一行转发。纯委托没有任何附加语义，却让「改快照写入」
+     * 的人必须同时读两个文件，也让「谁在写快照」只能靠 grep 两层。新增/迁移的调用方
+     * 直接用本单例；旧委托按调用方逐组下线（见 HANDOFF 的收口清单）。
+     */
+    val snapshotRepository: SnapshotRepository by lazy { SnapshotRepository.getInstance(context) }
     val dividendRepository: DividendRepository by lazy { DividendRepository.getInstance(context) }
     /** 交易流水的唯一访问入口，收口对 TransactionDao 的直接访问（与 AssetRepository/DividendRepository 同一架构边界） */
     val transactionRepository: TransactionRepository by lazy { TransactionRepository.getInstance(context) }

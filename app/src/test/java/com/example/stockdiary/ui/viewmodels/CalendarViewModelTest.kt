@@ -7,6 +7,7 @@ import com.example.stockdiary.data.dividend.DividendIncomeLoader
 import com.example.stockdiary.data.dividend.DividendIncomeUseCase
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.repository.DividendRepository
+import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetSnapshot
 import com.example.stockdiary.database.AssetType
@@ -70,6 +71,8 @@ class CalendarViewModelTest {
     }
 
     private val assetRepo = mockk<AssetRepository>(relaxed = true)
+    /** 快照读写的真实入口（体检第 7 条：getSnapshotsSinceSync 不再经 assetRepo 转发） */
+    private val snapshotRepo = mockk<SnapshotRepository>(relaxed = true)
     private val divRepo = mockk<DividendRepository>(relaxed = true)
     private val prefsMgr = mockk<DashboardPreferencesManager>(relaxed = true)
 
@@ -141,14 +144,14 @@ class CalendarViewModelTest {
         }
         every { assetRepo.getAssetsByTypesFlow(any()) } returns (assetsFlow ?: flowOf(assets))
         // E3：日历改用按月查询 getSnapshotsSinceSync，不再整表读取 asset_snapshots
-        coEvery { assetRepo.getSnapshotsSinceSync(any()) } coAnswers {
+        coEvery { snapshotRepo.getSnapshotsSinceSync(any()) } coAnswers {
             if (snapshotDelayMs > 0) delay(snapshotDelayMs)
             snapshots
         }
         // 两个日历生成路径都会先调 prefetchDividends，必须显式打桩：
         // 只依赖 relaxed 会让它落到未初始化字段的真实实现上抛异常，日历生成整体失败
         coEvery { divRepo.prefetchDividends(any(), any(), any()) } returns Unit
-        return CalendarViewModel(assetRepo, divRepo, prefsMgr, incomeUseCase)
+        return CalendarViewModel(assetRepo, snapshotRepo, divRepo, prefsMgr, incomeUseCase)
     }
 
     @Test
@@ -372,7 +375,7 @@ class CalendarViewModelTest {
 
         val vm = buildVm(assetsFlow = assetsFlow)
         // 桩必须在 buildVm 之后打：buildVm 内部会把 getSnapshotsSinceSync 重置成空快照
-        coEvery { assetRepo.getSnapshotsSinceSync(any()) } coAnswers {
+        coEvery { snapshotRepo.getSnapshotsSinceSync(any()) } coAnswers {
             regenCount.incrementAndGet()
             emptyList()
         }
@@ -495,7 +498,7 @@ class CalendarViewModelTest {
 
         // E3 回归锁：翻月触发的日历生成必须走按月查询 getSnapshotsSinceSync，
         // 而不是把整张 asset_snapshots 表都拉进来（老用户几百天快照时纯属浪费）
-        coVerify { assetRepo.getSnapshotsSinceSync(any()) }
+        coVerify { snapshotRepo.getSnapshotsSinceSync(any()) }
         // 翻旧月：即使今天恰好也有快照，也不能把实时值写进上个月
         assertEquals(7777.77, vm.uiState.value.calendarData[dayInLastMonth] ?: 0.0, 1e-9)
         // 当月其余日子无快照 → 0（无数据）
@@ -635,7 +638,7 @@ class CalendarViewModelTest {
         val vm = buildVm()
         waitUntil(timeoutMs = 6000) { !vm.uiState.value.isLoading }
         // 打桩必须放在 buildVm 之后：buildVm 内部会重置 getSnapshotsSinceSync 的桩
-        coEvery { assetRepo.getSnapshotsSinceSync(any()) } coAnswers {
+        coEvery { snapshotRepo.getSnapshotsSinceSync(any()) } coAnswers {
             if (firstArg<Long>() == slowStart) delay(200)
             emptyList()
         }
@@ -662,7 +665,7 @@ class CalendarViewModelTest {
         val vm = buildVm()
         waitUntil(timeoutMs = 6000) { !vm.uiState.value.isLoading }
         // 刷新时让快照查询变慢，确保「切月」发生在刷新还没结束时（桩要在 buildVm 之后打）
-        coEvery { assetRepo.getSnapshotsSinceSync(any()) } coAnswers {
+        coEvery { snapshotRepo.getSnapshotsSinceSync(any()) } coAnswers {
             delay(200)
             emptyList()
         }
@@ -771,7 +774,7 @@ class CalendarViewModelTest {
         )
         assertEquals(10000.0, vm.uiState.value.calendarData[tomorrow] ?: 0.0, 0.001)
         // 「强制失效」的可观测判据：跨天回前台必须重新查快照（缓存命中则不会发起第二次查询）
-        coVerify(exactly = 2) { assetRepo.getSnapshotsSinceSync(any()) }
+        coVerify(exactly = 2) { snapshotRepo.getSnapshotsSinceSync(any()) }
     }
 
     @Test

@@ -557,50 +557,28 @@ class AssetRepository private constructor(
     fun isSnapshotManuallyAdjusted(date: String): Boolean =
         snapshotRepository.isManualAdjustment(date)
 
-    suspend fun getLatestSnapshot(): AssetSnapshot? = snapshotRepository.getLatestSnapshot()
+    // ==================== 快照读取 / 删除：不再经本类转发（体检第 7 条）====================
+    //
+    // 12-09 拆出 SnapshotRepository 时，这里有 **17 条**一行转发到它的纯委托；本次下线 15 条，
+    // 只留 2 条（原因见末段）。下线的 15 条是：getAllSnapshots /
+    // getSnapshotsInDateRange / getSnapshotBeforeDate / getInvalidDateSnapshots /
+    // getSnapshotCountFlow / getSnapshotMaxTimestampFlow / getSnapshotsPage / getAllSnapshotsSync /
+    // getSnapshotsSinceSync / deleteSnapshotsByDate（以上 10 条按调用方迁移）、
+    // getLatestSnapshot / getSnapshotByDate（这 2 条随 StartupOrchestrator / SnapshotWorker 一起迁移），
+    // 以及 getSnapshotsSince / getRecentSnapshots / deleteSnapshot（这 3 条全仓零调用方，直接删除）。
+    //
+    // 为什么必须收口：纯委托没有任何附加语义，却让「改快照写入/读取」的人必须同时读两个文件，
+    // 也让「谁在读快照」只能靠两层 grep（12-09 只拆了文件、调用图没变）。
+    // 现在的调用方：DashboardViewModel / HistoryViewModel / SettingsViewModel / CalendarViewModel
+    // 直接持有 `container.snapshotRepository`；StartupOrchestrator 用 `container.snapshotRepository`，
+    // SnapshotWorker 用 `SnapshotRepository.getInstance(context)`（同一条单例链路）。
+    //
+    // **仍未下线的 2 条**（replaceSnapshotForDate / isSnapshotManuallyAdjusted）都有真实调用方，
+    // 但都经 SyncSnapshotPolicy 的 `repository: AssetRepository` 形参（该形参由
+    // saveTodaySnapshotIfEligible / refreshTodaySnapshotAfterImport 的 5 个生产调用点传入）。
+    // 收掉它们要连带改这两个签名 + PriceSyncWorker / StartupOrchestrator / 两个导入 VM /
+    // TwoPhaseRefreshRunner + 3 个测试类，属下一轮，见 HANDOFF 的余项清单。
 
-    suspend fun getSnapshotByDate(date: String): AssetSnapshot? = snapshotRepository.getSnapshotByDate(date)
-
-    fun getAllSnapshots(): Flow<List<AssetSnapshot>> = snapshotRepository.getAllSnapshots()
-
-    /** 历史页按所选周期查询窗口内的快照（date 范围，含今天） */
-    fun getSnapshotsInDateRange(startDate: String, endDate: String): Flow<List<AssetSnapshot>> =
-        snapshotRepository.getSnapshotsInDateRange(startDate, endDate)
-
-    /** 周期窗口前最近的一条基准点 */
-    fun getSnapshotBeforeDate(startDate: String): Flow<AssetSnapshot?> =
-        snapshotRepository.getSnapshotBeforeDate(startDate)
-
-    /** date 非法的历史脏行，供窗口过滤时按 timestamp 兜底 */
-    fun getInvalidDateSnapshots(): Flow<List<AssetSnapshot>> =
-        snapshotRepository.getInvalidDateSnapshots()
-
-    /** 「全部」周期分页读取的失效信号 */
-    fun getSnapshotCountFlow(): Flow<Int> = snapshotRepository.getSnapshotCountFlow()
-
-    fun getSnapshotMaxTimestampFlow(): Flow<Long?> = snapshotRepository.getSnapshotMaxTimestampFlow()
-
-    /** 「全部」周期分批读取的一页（按 timestamp 升序） */
-    suspend fun getSnapshotsPage(limit: Int, offset: Int): List<AssetSnapshot> =
-        snapshotRepository.getSnapshotsPage(limit, offset)
-
-    fun getSnapshotsSince(startTime: Long): Flow<List<AssetSnapshot>> =
-        snapshotRepository.getSnapshotsSince(startTime)
-
-    /** 导出用：同步取全部快照（避免 ViewModel 直连 DAO） */
-    suspend fun getAllSnapshotsSync(): List<AssetSnapshot> = snapshotRepository.getAllSnapshotsSync()
-
-    /** 日历用：取某时刻之后的快照（挂起版，避免 ViewModel 直连 DAO） */
-    suspend fun getSnapshotsSinceSync(startTime: Long): List<AssetSnapshot> =
-        snapshotRepository.getSnapshotsSinceSync(startTime)
-
-    fun getRecentSnapshots(limit: Int): Flow<List<AssetSnapshot>> =
-        snapshotRepository.getRecentSnapshots(limit)
-
-    suspend fun deleteSnapshot(snapshot: AssetSnapshot) = snapshotRepository.deleteSnapshot(snapshot)
-
-    /** 快照管理用：删掉某一天的全部快照行（同日多行一并清掉） */
-    suspend fun deleteSnapshotsByDate(date: String) = snapshotRepository.deleteSnapshotsByDate(date)
     /**
      * 添加或合并股票/基金资产（替代旧 Portfolio 逻辑）
      * 如果已存在同 symbol 且同 account 的资产，则合并数量并重新计算加权成本价；

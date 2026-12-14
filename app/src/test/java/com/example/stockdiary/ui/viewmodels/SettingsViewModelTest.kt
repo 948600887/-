@@ -21,6 +21,7 @@ import com.example.stockdiary.data.sync.PriceSyncScheduler
 import com.example.stockdiary.data.sync.SnapshotScheduler
 import com.example.stockdiary.common.Result
 import com.example.stockdiary.data.repository.DividendRepository
+import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.data.repository.TransactionRepository
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.DataSourceHealth
@@ -87,6 +88,8 @@ class SettingsViewModelTest {
 
     private val appContext = mockk<Context>(relaxed = true)
     private val assetRepository = mockk<AssetRepository>(relaxed = true)
+    /** 快照读写改由快照仓库本身提供（体检第 7 条：不再经 AssetRepository 的一行转发） */
+    private val snapshotRepository = mockk<SnapshotRepository>(relaxed = true)
     private val dividendRepository = mockk<DividendRepository>(relaxed = true)
     private val transactionRepository = mockk<TransactionRepository>(relaxed = true)
     private val dataExporter = mockk<DataExporter>(relaxed = true)
@@ -120,7 +123,7 @@ class SettingsViewModelTest {
 
         // init 里的三个 Flow 收集必须给确定性数据源，否则会挂住或落到未初始化实现上抛异常
         every { assetRepository.getAllAssets() } returns flowOf(emptyList())
-        every { assetRepository.getAllSnapshots() } returns flowOf(emptyList())
+        every { snapshotRepository.getAllSnapshots() } returns flowOf(emptyList())
         every { transactionRepository.getAllFlow() } returns flowOf(emptyList())
         every { dividendRepository.getAllDividendsFlow() } returns flowOf(emptyList())
         coEvery { dividendRepository.getAllDividendsSync() } returns emptyList()
@@ -131,6 +134,7 @@ class SettingsViewModelTest {
         vm = SettingsViewModel(
             appContext = appContext,
             assetRepository = assetRepository,
+            snapshotRepository = snapshotRepository,
             dividendRepository = dividendRepository,
             transactionRepository = transactionRepository,
             dataExporter = dataExporter,
@@ -329,6 +333,7 @@ class SettingsViewModelTest {
         return SettingsViewModel(
             appContext = appContext,
             assetRepository = assetRepository,
+            snapshotRepository = snapshotRepository,
             dividendRepository = dividendRepository,
             transactionRepository = transactionRepository,
             dataExporter = dataExporter,

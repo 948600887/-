@@ -14,6 +14,7 @@ import com.example.stockdiary.data.calculator.SnapshotStats
 import com.example.stockdiary.data.prefs.DashboardPreferencesManager
 import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
 import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetSnapshot
@@ -49,6 +50,8 @@ import java.time.LocalDate
 @OptIn(ExperimentalCoroutinesApi::class)
 class HistoryViewModel(
     private val assetRepository: AssetRepository,
+    /** 快照读写全部走本仓库：不再经 [AssetRepository] 的一行转发（体检第 7 条） */
+    private val snapshotRepository: SnapshotRepository,
     private val dashboardPreferencesManager: DashboardPreferencesManager,
     private val snapshotManualAdjustmentStore: SnapshotManualAdjustmentStore
 ) : ViewModel() {
@@ -67,6 +70,7 @@ class HistoryViewModel(
             initializer {
                 HistoryViewModel(
                     assetRepository = container.assetRepository,
+                    snapshotRepository = container.snapshotRepository,
                     dashboardPreferencesManager = container.dashboardPreferencesManager,
                     snapshotManualAdjustmentStore = container.snapshotManualAdjustmentStore
                 )
@@ -138,7 +142,7 @@ class HistoryViewModel(
             if (!visible) {
                 flowOf(emptyList())
             } else {
-                assetRepository.getAllSnapshots().map { SnapshotAnalyzer.normalizeForDisplay(it) }
+                snapshotRepository.getAllSnapshots().map { SnapshotAnalyzer.normalizeForDisplay(it) }
             }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -314,10 +318,10 @@ class HistoryViewModel(
         val start = startDate.toString()
         val todayText = today.toString()
         return combine(
-            assetRepository.getSnapshotsInDateRange(start, todayText),
-            assetRepository.getInvalidDateSnapshots(),
-            assetRepository.getSnapshotBeforeDate(start),
-            assetRepository.getSnapshotCountFlow()
+            snapshotRepository.getSnapshotsInDateRange(start, todayText),
+            snapshotRepository.getInvalidDateSnapshots(),
+            snapshotRepository.getSnapshotBeforeDate(start),
+            snapshotRepository.getSnapshotCountFlow()
         ) { inRange, invalidDate, baseline, totalCount ->
             val dirtyInWindow = invalidDate.filter { isSnapshotInWindow(it, period, today) }
             SnapshotWindow(
@@ -340,15 +344,15 @@ class HistoryViewModel(
     @OptIn(ExperimentalCoroutinesApi::class)
     private fun allSnapshotsPagedFlow(): Flow<SnapshotWindow> =
         combine(
-            assetRepository.getSnapshotCountFlow(),
-            assetRepository.getSnapshotMaxTimestampFlow()
+            snapshotRepository.getSnapshotCountFlow(),
+            snapshotRepository.getSnapshotMaxTimestampFlow()
         ) { count, maxTimestamp -> count to maxTimestamp }
             .flatMapLatest { (count, _) ->
                 flow {
                     val accumulated = mutableListOf<AssetSnapshot>()
                     var offset = 0
                     while (true) {
-                        val page = assetRepository.getSnapshotsPage(ALL_PAGE_SIZE, offset)
+                        val page = snapshotRepository.getSnapshotsPage(ALL_PAGE_SIZE, offset)
                         if (page.isEmpty()) break
                         accumulated += page
                         val visible = accumulated.filter { isSnapshotInWindow(it, "ALL") }
@@ -427,7 +431,7 @@ class HistoryViewModel(
     /** 快照管理：删除某一天（同日多行一并清掉），由 UI 二次确认后调用 */
     fun deleteManagedSnapshot(date: String) {
         viewModelScope.launch {
-            val result = runCatching { assetRepository.deleteSnapshotsByDate(date) }
+            val result = runCatching { snapshotRepository.deleteSnapshotsByDate(date) }
             result.onFailure { e ->
                 if (e is CancellationException) throw e
                 AppLogger.e("删除快照失败: ${e.message}", e, "HistoryVM")

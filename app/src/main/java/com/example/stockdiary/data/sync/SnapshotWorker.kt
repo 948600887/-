@@ -2,6 +2,7 @@ package com.example.stockdiary.data.sync
 
 import com.example.stockdiary.common.DateFormats
 import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.data.repository.SnapshotRepository
 import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
@@ -39,6 +40,8 @@ class SnapshotWorker(
             val today = todayDate.format(DateFormats.ISO_DATE_FORMATTER)
 
             val repository = AssetRepository.getInstance(applicationContext)
+            // 快照读走快照仓库本身（体检第 7 条：不再经 AssetRepository 的一行转发）
+            val snapshotRepository = SnapshotRepository.getInstance(applicationContext)
             val prefs = PriceSyncPreferencesManager.getInstance(applicationContext)
             val assets = repository.getAllAssets().first()
             // 与 createSnapshot 的判空口径完全一致：Asset.isDebt = 负债类型 或 负余额借币。
@@ -104,7 +107,7 @@ class SnapshotWorker(
                 }
             }
 
-            val latestSnapshot = repository.getLatestSnapshot()
+            val latestSnapshot = snapshotRepository.getLatestSnapshot()
             // 「今天已有收盘点」而不是「今天已有任意快照」：旧版午休价落下的点
             // （timestamp 早于 15:00）必须允许被今天收盘后的值覆盖。
             val closeSnapshotExistsToday = latestSnapshot != null &&

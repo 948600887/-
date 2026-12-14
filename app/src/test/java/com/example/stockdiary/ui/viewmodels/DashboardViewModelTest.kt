@@ -1,6 +1,7 @@
 package com.example.stockdiary.ui.viewmodels
 
 import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.data.sync.AssetSyncManager
 import com.example.stockdiary.data.prefs.DashboardPreferences
 import com.example.stockdiary.data.prefs.DashboardPreferencesManager
@@ -70,6 +71,8 @@ class DashboardViewModelTest {
     }
 
     private val assetRepo = mockk<AssetRepository>(relaxed = true)
+    /** 快照读写的真实入口：VM 已改为直连它，不再经 assetRepo 的一行转发（体检第 7 条） */
+    private val snapshotRepo = mockk<SnapshotRepository>(relaxed = true)
     private val prefsMgr = mockk<DashboardPreferencesManager>(relaxed = true)
     private val useCase = mockk<DividendIncomeUseCase>(relaxed = true)
     private val container = mockk<AppContainer>(relaxed = true)
@@ -97,6 +100,7 @@ class DashboardViewModelTest {
 
     private fun buildVm(initialAssets: List<Asset> = emptyList()): DashboardViewModel {
         every { container.assetRepository } returns assetRepo
+        every { container.snapshotRepository } returns snapshotRepo
         every { container.dividendIncomeUseCase } returns useCase
         every { container.dashboardPreferencesManager } returns prefsMgr
         every { container.applicationContext } returns mockk(relaxed = true)
@@ -138,7 +142,7 @@ class DashboardViewModelTest {
             }
         }
         every { assetRepo.getAllAssets() } returns flowOf(initialAssets)
-        every { assetRepo.getAllSnapshots() } returns flowOf(emptyList())
+        every { snapshotRepo.getAllSnapshots() } returns flowOf(emptyList())
         coEvery { assetRepo.getAllAccounts() } returns emptyList()
         coEvery { useCase.load(any(), any(), any(), any()) } returns DividendIncomeLoader.IncomeResult(
             dividendsBySymbol = emptyMap(),

@@ -12,6 +12,7 @@ import com.example.stockdiary.data.dividend.DividendIncomeUseCase
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.dividend.cashDateOrNull
 import com.example.stockdiary.data.repository.DividendRepository
+import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.data.repository.batchFailedSymbols
 import com.example.stockdiary.data.repository.dividendCoverageHint
 import com.example.stockdiary.common.MarketClock
@@ -47,6 +48,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 class CalendarViewModel(
     private val assetRepository: AssetRepository,
+    /** 快照读写的真实入口（体检第 7 条：不再绕 AssetRepository 的一行转发） */
+    private val snapshotRepository: SnapshotRepository,
     private val dividendRepository: DividendRepository,
     private val dashboardPreferencesManager: DashboardPreferencesManager,
     private val dividendIncomeUseCase: DividendIncomeUseCase
@@ -668,7 +671,7 @@ class CalendarViewModel(
                 .atStartOfDay(MarketClock.zone)
                 .toInstant()
                 .toEpochMilli()
-            val monthSnapshots = assetRepository.getSnapshotsSinceSync(monthStartMillis).mapNotNull { snapshot ->
+            val monthSnapshots = snapshotRepository.getSnapshotsSinceSync(monthStartMillis).mapNotNull { snapshot ->
                 val date = try {
                     LocalDate.parse(snapshot.date)
                 } catch (e: CancellationException) {
@@ -855,6 +858,7 @@ class CalendarViewModel(
             initializer {
                 CalendarViewModel(
                     assetRepository = container.assetRepository,
+                    snapshotRepository = container.snapshotRepository,
                     dividendRepository = container.dividendRepository,
                     dashboardPreferencesManager = container.dashboardPreferencesManager,
                     dividendIncomeUseCase = container.dividendIncomeUseCase

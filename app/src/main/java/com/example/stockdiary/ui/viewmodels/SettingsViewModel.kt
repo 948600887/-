@@ -23,6 +23,7 @@ import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
 import com.example.stockdiary.data.sync.PriceSyncScheduler
 import com.example.stockdiary.data.sync.SnapshotScheduler
 import com.example.stockdiary.data.repository.DividendRepository
+import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.data.repository.TransactionRepository
 import com.example.stockdiary.data.dividend.FuyaoCredentialsManager
 import com.example.stockdiary.data.price.SkillCredentialsManager
@@ -108,6 +109,8 @@ private const val DELETE_LOG_PENDING_NOTICE =
 class SettingsViewModel(
     private val appContext: Context,
     private val assetRepository: AssetRepository,
+    /** 快照读写走快照仓库本身（体检第 7 条：不再经 AssetRepository 的一行转发） */
+    private val snapshotRepository: SnapshotRepository,
     private val dividendRepository: DividendRepository,
     private val transactionRepository: TransactionRepository,
     private val dataExporter: DataExporter,
@@ -160,7 +163,7 @@ class SettingsViewModel(
         }
         viewModelScope.launch {
             try {
-                assetRepository.getAllSnapshots()
+                snapshotRepository.getAllSnapshots()
                     .map { it.size }
                     .distinctUntilChanged()
                     .collect { count -> _uiState.update { state -> state.copy(snapshotCount = count) } }
@@ -257,7 +260,7 @@ class SettingsViewModel(
                     ExportType.TEXT -> dataExporter.exportToText(assetRepository.getAllAssets().first())
                     ExportType.CSV_ASSETS -> dataExporter.exportAssetsToCSV(assetRepository.getAllAssets().first())
                     ExportType.CSV_SNAPSHOTS ->
-                        dataExporter.exportSnapshotsToCSV(assetRepository.getAllSnapshotsSync())
+                        dataExporter.exportSnapshotsToCSV(snapshotRepository.getAllSnapshotsSync())
                     ExportType.CSV_TRANSACTIONS -> dataExporter.exportTransactionsToCSV(
                         assetRepository.getAllAssets().first(),
                         transactionRepository.getAllFlow().first()
@@ -265,7 +268,7 @@ class SettingsViewModel(
                     ExportType.CSV_STATEMENT -> dataExporter.exportStatementCSV(
                         assetRepository.getAllAssets().first(),
                         transactionRepository.getAllFlow().first(),
-                        assetRepository.getAllSnapshotsSync(),
+                        snapshotRepository.getAllSnapshotsSync(),
                         dividendRepository.getAllDividendsSync()
                     )
                     ExportType.CSV_DIVIDENDS -> dataExporter.exportDividendsToCSV(

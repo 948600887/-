@@ -5,6 +5,7 @@ import com.example.stockdiary.data.prefs.DashboardPreferences
 import com.example.stockdiary.data.prefs.DashboardPreferencesManager
 import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
 import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import io.mockk.coEvery
@@ -56,6 +57,8 @@ class HistoryViewModelTest {
     }
 
     private val assetRepository = mockk<AssetRepository>(relaxed = true)
+    /** 快照读写改由快照仓库本身提供（体检第 7 条：不再经 AssetRepository 的一行转发） */
+    private val snapshotRepository = mockk<SnapshotRepository>(relaxed = true)
     private val preferencesManager = mockk<DashboardPreferencesManager>(relaxed = true)
     private val manualAdjustmentStore = mockk<SnapshotManualAdjustmentStore>(relaxed = true)
 
@@ -72,13 +75,13 @@ class HistoryViewModelTest {
     fun `快照读取流异常时进入错误态而不是空数据`() = runBlocking {
         stubPreferences()
         every { assetRepository.getAllAssets() } returns flowOf(listOf(asset))
-        every { assetRepository.getSnapshotsInDateRange(any(), any()) } returns
+        every { snapshotRepository.getSnapshotsInDateRange(any(), any()) } returns
             flow { throw RuntimeException("database is locked") }
-        every { assetRepository.getInvalidDateSnapshots() } returns flowOf(emptyList())
-        every { assetRepository.getSnapshotBeforeDate(any()) } returns flowOf(null)
-        every { assetRepository.getSnapshotCountFlow() } returns flowOf(1)
+        every { snapshotRepository.getInvalidDateSnapshots() } returns flowOf(emptyList())
+        every { snapshotRepository.getSnapshotBeforeDate(any()) } returns flowOf(null)
+        every { snapshotRepository.getSnapshotCountFlow() } returns flowOf(1)
 
-        val vm = HistoryViewModel(assetRepository, preferencesManager, manualAdjustmentStore)
+        val vm = HistoryViewModel(assetRepository, snapshotRepository, preferencesManager, manualAdjustmentStore)
 
         val state = withTimeout(5_000) {
             vm.uiState.first { it.snapshotsFrameReady }
@@ -93,13 +96,13 @@ class HistoryViewModelTest {
     fun `保存快照的真实异常不会被误报成当天没有持仓`() = runBlocking {
         stubPreferences()
         every { assetRepository.getAllAssets() } returns flowOf(listOf(asset))
-        every { assetRepository.getSnapshotsInDateRange(any(), any()) } returns flowOf(emptyList())
-        every { assetRepository.getInvalidDateSnapshots() } returns flowOf(emptyList())
-        every { assetRepository.getSnapshotBeforeDate(any()) } returns flowOf(null)
-        every { assetRepository.getSnapshotCountFlow() } returns flowOf(1)
+        every { snapshotRepository.getSnapshotsInDateRange(any(), any()) } returns flowOf(emptyList())
+        every { snapshotRepository.getInvalidDateSnapshots() } returns flowOf(emptyList())
+        every { snapshotRepository.getSnapshotBeforeDate(any()) } returns flowOf(null)
+        every { snapshotRepository.getSnapshotCountFlow() } returns flowOf(1)
         coEvery { assetRepository.createSnapshot(any()) } throws RuntimeException("disk full")
 
-        val vm = HistoryViewModel(assetRepository, preferencesManager, manualAdjustmentStore)
+        val vm = HistoryViewModel(assetRepository, snapshotRepository, preferencesManager, manualAdjustmentStore)
         vm.saveSnapshot()
 
         val state = withTimeout(5_000) {
@@ -118,12 +121,12 @@ class HistoryViewModelTest {
     fun `五项资产全为 0 时拒绝保存并提示`() = runBlocking {
         stubPreferences()
         every { assetRepository.getAllAssets() } returns flowOf(listOf(asset))
-        every { assetRepository.getSnapshotsInDateRange(any(), any()) } returns flowOf(emptyList())
-        every { assetRepository.getInvalidDateSnapshots() } returns flowOf(emptyList())
-        every { assetRepository.getSnapshotBeforeDate(any()) } returns flowOf(null)
-        every { assetRepository.getSnapshotCountFlow() } returns flowOf(1)
+        every { snapshotRepository.getSnapshotsInDateRange(any(), any()) } returns flowOf(emptyList())
+        every { snapshotRepository.getInvalidDateSnapshots() } returns flowOf(emptyList())
+        every { snapshotRepository.getSnapshotBeforeDate(any()) } returns flowOf(null)
+        every { snapshotRepository.getSnapshotCountFlow() } returns flowOf(1)
 
-        val vm = HistoryViewModel(assetRepository, preferencesManager, manualAdjustmentStore)
+        val vm = HistoryViewModel(assetRepository, snapshotRepository, preferencesManager, manualAdjustmentStore)
         vm.updateManagedSnapshot("2026-11-01", SnapshotAmountInput())
 
         val state = withTimeout(5_000) {

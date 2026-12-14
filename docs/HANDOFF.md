@@ -39,7 +39,16 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-13 20:55）
+## 当前状态（2026-12-14 21:27）
+
+- **出包基线 `cdaf52d`**（2026-12-14 21:27）：`releases/GoldVault-1.0.0-release-arm64-v8a-cdaf52d.apk`，**26,919,322 B**，SHA-256 `fd0e1f08fc816834fce16d408099cf500340c1c4961d6b3c1a1ecdebeae0ac73`。含 `e4ed751` 之后 **15 笔**（12-13 出包交接 1 笔 + 12-14 的 14 笔）：交易日历守卫入收盘锚点 / 持久化净值「上一交易日」/ 交易时段判定，15:00 收口到 `MarketClock.marketCloseTime`，`SnapshotRepository` 日志 tag 修正，`AssetRepository` 15 条快照纯委托下线改直连，另测试加固与日历维护文档。
+- 门禁 **2527 例 / 0 失败 / 0 错误 / 0 跳过 / 228 XML**（21:18 本轮实跑，228 个 XML 全部本轮生成；比 12-13 的 2504 多 23 例）。工具侧状态误报 `failed` 但 `GATE_EXIT=0` 且日志打印 `GATE PASSED`，以日志与 XML 时间为准。
+- 校验：v3 签名 / `zipalign -c -P 4` / 仅 arm64-v8a / 两个 dex 均 DEFLATED / `resources.arsc` STORED 全过。**进包硬证据**：`classes2.dex` 相对旧包 file_size +824 B、strings 63992→63994、types 18319→18320、methods 61693→61696、classes 16100→16101（`classes.dex` 结构完全相同，符合本批只动少部分类）。SHA-256 与包大小均与旧包不同。
+- **进包判据坑**：本批生产代码新增文案 `无持仓，跳过创建快照` / `SnapshotRepository` 在旧包 `e4ed751` 中**也已命中**，不可用作新旧区分；改用上面的 dex 结构计数。
+- **推送口径**：出包前经梦瑶明确授权（回应「先推送再出包」），已把 15 笔 push 到 `origin/main`；`git status -sb` 无 ahead，`git ls-remote origin refs/heads/main` 与本地 HEAD 同为 `cdaf52d` —— 包 / 远端 / 本地三方一致，满足 AGENTS.md「无 ahead 才出包」。
+- `releases/` 只留此包，旧 `e4ed751` 与 `*.idsig` 已删（已授权）。
+
+## 历史状态（2026-12-13 20:55）
 
 - **出包基线 `e4ed751`**（2026-12-13 20:55）：`releases/GoldVault-1.0.0-release-arm64-v8a-e4ed751.apk`，**26,935,706 B**，SHA-256 `dd37281a238597d0bb961adbb4541595df37de707258aaf7ce5180c34626e2f5`。含 `3000ce5` 之后另一个 AI 的 **18 笔**（69 文件 +3617/−295，分红源改造为主：新浪 JSON → 东财年度库 → fhsp 三顺位、同花顺扶摇作第三顺位补充、妙想/扶摇 Key 入口、持仓页抵押合并、对账启动追赶、快照写入口互斥、协作检查改进）。
 - 门禁 **2504 例 / 0 失败 / 0 错误 / 0 跳过 / 226 XML**（20:42 本轮实跑；比 12-12 的 2442 多 62 例，是该批新增测试）。

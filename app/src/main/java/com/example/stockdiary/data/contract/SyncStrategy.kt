@@ -38,7 +38,10 @@ object SyncStrategy {
     private val MORNING_START = LocalTime.of(9, 30)
     private val MORNING_END = LocalTime.of(11, 30)
     private val AFTERNOON_START = LocalTime.of(13, 0)
-    private val AFTERNOON_END = LocalTime.of(15, 0)
+
+    // 收盘时点引用 [MarketClock.marketCloseTime]，不再自建一份 15:00：收盘时刻只允许有
+    // 一处定义（体检第 5 条）。将来改收盘（如科创板盘后固定价格交易）只改 MarketClock。
+    private val AFTERNOON_END = MarketClock.marketCloseTime
 
     // 与 MarketClock.zone 是同一个时区对象：时区口径只允许有一处定义（体检第 16 条）。
     // 从前这里自己写了一遍 ZoneId.of("Asia/Shanghai")，是「交易时段判定」里唯一的重复源。

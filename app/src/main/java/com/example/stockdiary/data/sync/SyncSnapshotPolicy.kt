@@ -1,12 +1,12 @@
 package com.example.stockdiary.data.sync
 
 import com.example.stockdiary.common.DateFormats
+import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.common.TradingCalendar
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.CancellationException
 import java.time.LocalDateTime
-import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 
 /**
@@ -37,7 +37,7 @@ private val SNAPSHOT_DATE_FORMATTER: DateTimeFormatter = DateFormats.ISO_DATE_FO
  * 纯函数，[now] 由调用方注入，JVM 单测可直接钉住 14:59 / 15:00 与周末边界。
  */
 internal fun isSnapshotGateOpen(now: LocalDateTime = nowShanghai()): Boolean =
-    !now.toLocalTime().isBefore(LocalTime.of(15, 0))
+    !now.toLocalTime().isBefore(MarketClock.marketCloseTime)
 
 /**
  * 历史页手动保存快照前是否需要提示「当前价可能不是今日收盘价」。
@@ -48,7 +48,7 @@ internal fun isSnapshotGateOpen(now: LocalDateTime = nowShanghai()): Boolean =
  * 也不计算「几分钟前」这类相对时间。
  */
 internal fun shouldWarnIntradaySnapshot(now: LocalDateTime = nowShanghai()): Boolean =
-    now.toLocalTime().isBefore(LocalTime.of(15, 0))
+    now.toLocalTime().isBefore(MarketClock.marketCloseTime)
 
 /**
  * 纯判定：这次同步成功后该不该覆盖当日快照。

@@ -12,8 +12,13 @@ import java.time.ZoneId
 /** 开盘时点：之前按盘前 TTL，之后按交易时段口径。 */
 private val MARKET_OPEN_TIME: LocalTime = LocalTime.of(9, 0)
 
-/** 收盘时点：15:00 起即收盘后，不再按 5 分钟过期。 */
-private val MARKET_CLOSE_TIME: LocalTime = LocalTime.of(15, 0)
+/**
+ * 收盘时点：15:00 起即收盘后，不再按 5 分钟过期。
+ *
+ * 值来自 [MarketClock.marketCloseTime]（收盘时刻的唯一真相源，体检第 5 条）：
+ * 本文件保留常量名只是为了不把散落各处的 `MARKET_CLOSE_TIME` 引用全改一遍。
+ */
+private val MARKET_CLOSE_TIME: LocalTime = MarketClock.marketCloseTime
 
 /** 行情时间口径统一北京时间，不跟随设备时区。 */
 private val MARKET_ZONE: ZoneId = MarketClock.zone

@@ -7,8 +7,9 @@ import com.example.stockdiary.network.model.FundData
  *
  * ## 为什么不能落库
  *
- * 场外基金净值 T+1，当日净值约 20:00 才公布。`FundAPI` 在 20:00 前会直接复用
- * 持久化里的上一交易日净值（`shouldReusePersistentNav` 的 T2，返回 `isFromCache = true`）。
+ * 场外基金净值 T+1，当日净值约 20:00 才公布。`FundAPI` 会直接复用持久化里的
+ * 上一交易日净值（`shouldReusePersistentNav` 的 T3「交易日未到公布时点」与
+ * T2「非交易日」，两者都返回 `isFromCache = true`）。
  * 这份净值本身没有变化，若照常写库会把 `Asset.lastSyncTime` 刷成「今天 15:00 后」，
  * 于是 15:10 兜底 / 冷启动补快照会把昨日净值当成今日收盘价固化进历史曲线。
  *

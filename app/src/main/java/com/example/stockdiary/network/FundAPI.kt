@@ -360,7 +360,7 @@ object FundAPI {
                 return@withContext Result.success(reused)
             }
 
-            // ---- T3：工作日 + 库里不是今日净值，只有重下才可能拿到新净值 ----
+            // ---- T5：交易日 + 库里不是今日净值，只有重下才可能拿到新净值 ----
             //
             // 这里**不做复用**（复用 = 认定「库里就是最新的，不用下」），
             // 只做**下载节流**：同一自然日 16:00 之前，同一只基金 30 分钟最多下
@@ -993,7 +993,7 @@ private const val NAV_THROTTLE_END_HOUR = 16
  * 当日净值公布时点（约 20:00，场外基金 T+1、收盘后才出数）。
  *
  * 在此时点**之前**，「上一个交易日」的那份净值就是当前客观能拿到的**最新**值——
- * 今天的新净值还没产生，下载也只会拿回一模一样的东西。见 [shouldReusePersistentNav] 的 T2。
+ * 今天的新净值还没产生，下载也只会拿回一模一样的东西。见 [shouldReusePersistentNav] 的 T3。
  */
 private const val NAV_PUBLISH_HOUR = 20
 
@@ -1200,7 +1200,7 @@ internal class ConsecutiveFailureWindow(
  * 交易日历现在在 `common/TradingCalendar`（两层都能依赖的中立位置），没有引入成本。
  *
  * 后果是真实的：国庆 10-01~10-07 期间旧算法给出的「上一交易日」是 10-06 这种休市日，
- * 而库里最新净值实际停在 09-30，于是 [shouldReusePersistentNav] 的 T2 永远不命中，
+ * 而库里最新净值实际停在 09-30，于是 [shouldReusePersistentNav] 的 T2/T3 永远不命中，
  * 长假里每一轮都把 106 只基金 × 0.5~2MB 的历史净值文件重下一遍。
  *
  * ## 为什么是 common 而不是 data.sync
@@ -1215,7 +1215,7 @@ internal class ConsecutiveFailureWindow(
  * （2024 春节 02-09~02-18，含夹在中间与两侧的周末），30 天有 3 倍余量，长假一定找得到。
  * 表外年份（2028 起）只按周末判断，最多回退 3 天，也远不会触顶。
  *
- * 真触顶（返回 null，只有日历表本身出错才可能）时 T2 不成立，判定退化为「下载」——
+ * 真触顶（返回 null，只有日历表本身出错才可能）时 T2/T3 都不成立，判定退化为「下载」——
  * 宁可多下一次，也不拿一个猜出来的日期把错净值当成最新值复用。
  */
 private fun latestTradingDayBefore(day: LocalDate): LocalDate? =

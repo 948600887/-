@@ -96,8 +96,9 @@ data class MarketStatus(
 ) {
     companion object {
         fun current(): MarketStatus {
-            // 交易时段判断统一收敛到 SyncStrategy.isInTradingHours()（含工作日 + 9:30-11:30/13:00-15:00，
-            // 且正确排除午间休市 11:30-13:00）。删除此处重复的本地副本，避免两处口径漂移。
+            // 交易时段判断统一收敛到 SyncStrategy.isInTradingHours()（交易日 + 9:30-11:30 /
+            // 13:00-15:00；周末与法定节假日由 TradingCalendar 排除，午间休市也不算）。
+            // 删除此处重复的本地副本，避免两处口径漂移。
             val isDuringHours = SyncStrategy.isInTradingHours()
             
             return MarketStatus(

@@ -22,7 +22,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * `AddAssetFormState` 的迁移规则逐条守护（13 条规则 → 22 例）。
+ * `AddAssetFormState` 的迁移规则逐条守护（30 例）。
+ *
+ * ## 驱动方式：一律按生产真实序列（体检第 8 条收敛）
+ *
+ * 全类只有**一处**允许手工调 [AddAssetFormState.startSymbolLookup]：`代码变化后自动发一次查询`
+ * 那例开头的「模拟 Composable 首次组合」。其余 29 例只靠 [AddAssetFormState.onSymbolChanged] /
+ * [AddAssetFormState.onTypeSelected] 驱动 —— 重启查询的责任在生产代码里（见
+ * [AddAssetFormState.startSymbolLookup] 的 KDoc）。
+ *
+ * 为什么必须这样：本文件原有 17 处手工 `state.startSymbolLookup()`（8b 之前「外部触发」的
+ * 写法）。手工补一次，测试驱动的是「类 API 的某个子集」而不是生产的真实序列，于是
+ * 「`onSymbolChanged` 里的自动重启被删掉」这种**整条链是死的**的回归只有 4 例能发现 ——
+ * 其余十几例自己把查询点着了，照样绿。实测（2026-12-14 变异「删掉 onSymbolChanged /
+ * onTypeSelected 里的 startSymbolLookup()」）：收敛前 4 例红，收敛后 15 例红。
+ * 所以**不要**为了修一个红用例再把手工触发加回来 —— 那等于把盲区补回去。
  *
  * ## 这批测试换掉了什么
  *
@@ -111,7 +125,6 @@ class AddAssetFormStateTest {
         state.onTypeSelected(AssetType.STOCK)
         // 512880 是 ETF，自动识别会判成 FUND —— 但用户已经手选了股票
         state.onSymbolChanged("512880")
-        state.startSymbolLookup()
         advanceUntilIdle()
 
         assertEquals(
@@ -128,7 +141,6 @@ class AddAssetFormStateTest {
         val state = newState(quotes = quotes)
         state.onTypeSelected(AssetType.FUND)
         state.onSymbolChanged("127110")
-        state.startSymbolLookup()
         advanceUntilIdle()
 
         assertNull(
@@ -153,7 +165,6 @@ class AddAssetFormStateTest {
     fun `未手选类型时按代码自动定类型`() = runTest {
         val state = newState()
         state.onSymbolChanged("512880")   // ETF
-        state.startSymbolLookup()
         advanceUntilIdle()
 
         assertEquals(
@@ -191,7 +202,6 @@ class AddAssetFormStateTest {
         val quotes = FakeQuotes()
         val state = newState(quotes = quotes, debounceMs = 500L)
         state.onSymbolChanged("usSPY")
-        state.startSymbolLookup()
 
         // 只前进 100ms：还在 delay(500) 里，一次查询都没发
         advanceTimeBy(100)
@@ -239,7 +249,6 @@ class AddAssetFormStateTest {
         val state = newState(quotes = quotes)
 
         state.onSymbolChanged("600519")
-        state.startSymbolLookup()
         advanceUntilIdle()
         assertEquals("行情应自动带出名称", "贵州茅台", state.ui.value.name)
         assertEquals("行情应自动带出单价", "1500.0", state.ui.value.purchasePrice)
@@ -251,7 +260,6 @@ class AddAssetFormStateTest {
         // 不会被下一轮行情重新填回来（否则测的是「被覆盖」而不是「被清掉」）
         quotes.stockResult = Result.failure(StockCodeNotFoundException("000001"))
         state.onSymbolChanged("000001")
-        state.startSymbolLookup()
         advanceUntilIdle()
 
         assertEquals(
@@ -272,13 +280,11 @@ class AddAssetFormStateTest {
         val state = newState(quotes = quotes)
 
         state.onSymbolChanged("600519")
-        state.startSymbolLookup()
         advanceUntilIdle()
         state.onNameChanged("我的茅台")
 
         quotes.stockResult = Result.success(quote("平安银行", 11.0))
         state.onSymbolChanged("000001")
-        state.startSymbolLookup()
         advanceUntilIdle()
 
         assertEquals("用户手填的名称不得被新行情覆盖", "我的茅台", state.ui.value.name)
@@ -294,7 +300,6 @@ class AddAssetFormStateTest {
         val state = newState(quotes = quotes)
         state.onTypeSelected(AssetType.STOCK)
         state.onSymbolChanged("fund_127110")
-        state.startSymbolLookup()
         advanceUntilIdle()
 
         assertEquals(
@@ -326,7 +331,6 @@ class AddAssetFormStateTest {
         val state = newState(quotes = quotes, prefs = prefs)
 
         state.onSymbolChanged("127110")
-        state.startSymbolLookup()
         advanceUntilIdle()
 
         assertNotNull("两个源都命中时必须弹二选一，不能替用户猜", state.ui.value.ambiguousChoice)
@@ -353,7 +357,6 @@ class AddAssetFormStateTest {
         val state = newState(quotes = quotes, prefs = prefs)
 
         state.onSymbolChanged("127110")
-        state.startSymbolLookup()
         advanceUntilIdle()
 
         assertNull("记过就直接用，不再弹窗", state.ui.value.ambiguousChoice)
@@ -375,7 +378,6 @@ class AddAssetFormStateTest {
         }
         val state = newState(quotes = quotes)
         state.onSymbolChanged("600519")
-        state.startSymbolLookup()
         advanceUntilIdle()
 
         assertTrue(
@@ -391,7 +393,6 @@ class AddAssetFormStateTest {
         }
         val state = newState(quotes = quotes)
         state.onSymbolChanged("600519")
-        state.startSymbolLookup()
         advanceUntilIdle()
 
         assertTrue(
@@ -416,7 +417,6 @@ class AddAssetFormStateTest {
         }
         val state = newState(quotes = quotes)
         state.onSymbolChanged("600519")
-        state.startSymbolLookup()
         advanceUntilIdle()
 
         assertNull(
@@ -433,7 +433,6 @@ class AddAssetFormStateTest {
         val quotes = FakeQuotes()
         val state = newState(quotes = quotes, debounceMs = 500L)
         state.onSymbolChanged("600519")
-        state.startSymbolLookup()
 
         advanceTimeBy(499)
         runCurrent()
@@ -452,12 +451,10 @@ class AddAssetFormStateTest {
         val state = newState(quotes = quotes, debounceMs = 500L)
 
         state.onSymbolChanged("600519")
-        state.startSymbolLookup()
         advanceUntilIdle()
         assertNotNull("先让卡片有值", state.ui.value.stockInfo)
 
         state.onSymbolChanged("000001")
-        state.startSymbolLookup()
         advanceTimeBy(1)   // 还在防抖窗口内
 
         assertNull(

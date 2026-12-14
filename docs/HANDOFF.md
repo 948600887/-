@@ -169,6 +169,15 @@
 
 ## 最近交接
 
+### 2026-12-14 20:23 · 小伍（本机）— 补体检第 6 条 **b** 子项（首修漏项）
+
+- **为什么**：体检第 6 条是 **a / b / c 三个子项**，本轮首修只做了 a（`SyncStrategy.isInTradingHours`）与 c（`FundAPI.latestTradingDayBefore`），**b 漏了**。漏的原因是主理人把待办清单从我上一轮的汇报里抄了一遍，而我的汇报是按「已修的条目」组织的，没有回 `docs/reviews/2026-12-10-App构造全面体检.md` 逐条对。**教训：待办清单必须回原始审查文档逐条对，不能从自己的上一轮汇报里抄** —— 汇报是「做过的」，不是「该做的」，两者的差集就是漏项。
+- **b 是什么**：`common/PriceFreshnessPolicy.kt` 的 `shouldInvalidateForCloseAnchor` 用裸 `now.dayOfWeek` 判周末，而同文件 `stockPriceTtl` 早已走 `TradingCalendar`。同一文件里两份「今天算不算交易日」互相矛盾：节假日（如 10-01 周四）15:00 后，TTL 说 `STOCK_WEEKEND_TTL_MS` 永久有效、收盘锚点却返回 true 作废，`PriceCacheManager.isCacheValid`（锚点先判）于是每轮回源一次。
+- **改法**：把对象内的 `private fun isTradingDay` 提成**文件级** private 函数（含表外年份只认周末的兜底不变），`stockPriceTtl` 与 `shouldInvalidateForCloseAnchor` 共用它 —— 文件内只剩一处交易日口径；`shouldInvalidateForCloseAnchor` 的周末裸判换成 `if (!isTradingDay(now.toLocalDate())) return false`。`java.time.DayOfWeek` import **保留**（兜底分支仍在用它，不是无用 import）。
+- **测试**：`PriceCacheCloseAnchorTest` 6 → 10 例（国庆 10-01 周四 21:00 + 长假中段 10-05 周一 21:00 不作废；交易日 12-04 21:00 仍作废；周六 12-05 21:00 不作废；交易日 12-04 14:00 边界不变）。
+- **变异**：改回裸判周六日 → `国庆长假里的周四晚_不作废` **红**（10 例中 1 例红，其余 9 例仍绿说明只钉住了 b 的差异），恢复后 10/10 绿。
+- **验证**：`compileDebugKotlin` 绿；`common.*` + `data.price.*` 19 个 XML / **120 例 / 0 失败**；全量门禁见本轮报告。
+
 ### 2026-12-14 20:10 · 小伍（本机）— 体检遗留 8 条全修（9 笔）
 
 - **为什么**：用户 2026-12-14 说「全部修复」，针对我列出的 8 条遗留（4 条生产口径 + 4 条测试债）。该 8 条来自 `docs/reviews/2026-12-10-App构造全面体检.md` 尚未闭环的条目。

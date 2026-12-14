@@ -62,23 +62,6 @@ object PriceFreshnessPolicy {
     const val FUND_NAV_TTL_MS = 5 * 60 * 1000L
 
     /**
-     * 该自然日是否 A 股交易日（**唯一口径**来自 [TradingCalendar]，这里不再自己数星期几）。
-     *
-     * 早先这里写的是 `dayOfWeek != 周六 && != 周日`：法定节假日的白天会被当成交易时段，
-     * 于是 10-01 这样的日子每 5 分钟白请求一次（违反 AGENTS.md「同一意图只此一处判定」）。
-     *
-     * **兜底是刻意的**：真交易日被误判成非交易日 → 走 MAX TTL 永久不刷新，比多刷几次严重。
-     * 所以表外年份（[TradingCalendar.coversYear] 为 false）回落到「只认周末」的原逻辑，
-     * 不让内置表缺失变成「整个年份都不刷新」。
-     */
-    private fun isTradingDay(date: LocalDate): Boolean =
-        if (TradingCalendar.coversYear(date.year)) {
-            TradingCalendar.isTradingDay(date)
-        } else {
-            date.dayOfWeek != DayOfWeek.SATURDAY && date.dayOfWeek != DayOfWeek.SUNDAY
-        }
-
-    /**
      * 股票持久价的动态 TTL。
      *
      * 顺序即优先级：非交易日（周末/法定节假日）→ 收盘后 → 开盘后（交易时段）→ 开盘前。
@@ -98,6 +81,28 @@ object PriceFreshnessPolicy {
 }
 
 /**
+ * 该自然日是否 A 股交易日（**唯一口径**来自 [TradingCalendar]，本文件不再自己数星期几）。
+ *
+ * 早先 [PriceFreshnessPolicy.stockPriceTtl] 里写的是 `dayOfWeek != 周六 && != 周日`：
+ * 法定节假日的白天会被当成交易时段，于是 10-01 这样的日子每 5 分钟白请求一次
+ * （违反 AGENTS.md「同一意图只此一处判定」）。2026-12-10 收口到 [TradingCalendar]。
+ *
+ * **兜底是刻意的**：真交易日被误判成非交易日 → 走 MAX TTL 永久不刷新，比多刷几次严重。
+ * 所以表外年份（[TradingCalendar.coversYear] 为 false）回落到「只认周末」的原逻辑，
+ * 不让内置表缺失变成「整个年份都不刷新」。
+ *
+ * 2026-12-14（体检第 6b 条）：[shouldInvalidateForCloseAnchor] 原先自己裸判周末，与
+ * [PriceFreshnessPolicy.stockPriceTtl] 的口径在同一个文件里打架（节假日 TTL=MAX 却仍按收盘锚
+ * 作废，每轮回源一次）。现在两处都走这一个函数 —— 文件内**只有一个**「今天算不算交易日」。
+ */
+private fun isTradingDay(date: LocalDate): Boolean =
+    if (TradingCalendar.coversYear(date.year)) {
+        TradingCalendar.isTradingDay(date)
+    } else {
+        date.dayOfWeek != DayOfWeek.SATURDAY && date.dayOfWeek != DayOfWeek.SUNDAY
+    }
+
+/**
  * 缓存是否因「收盘后锚点」必须作废。
  *
  * 旧逻辑只比自然日：14:59 抓的午间价也算「今天已经抓过」，16:00 之后 TTL=MAX
@@ -106,14 +111,19 @@ object PriceFreshnessPolicy {
  * - 15:00 之后，只有**今天 15:00 及以后**抓到的价才算收盘价并锁定；
  *   更早（含昨天、今天午间）的一律作废，让 16:00 那轮重新抓。
  *
- * 周末不判定（没有新行情，缓存本就该复用）。
+ * **非交易日不判定**（周末 / 法定节假日都没有新行情，缓存本就该复用）。
+ *
+ * 2026-12-14（体检第 6b 条）：这里从前只判周六日，节假日白天会与同文件的
+ * [PriceFreshnessPolicy.stockPriceTtl] 互相矛盾 —— 10-01（周四）15:00 后，
+ * TTL 走 TradingCalendar 得 `STOCK_WEEKEND_TTL_MS`（永久有效），本函数却因为「不是周末」返回
+ * true 把缓存作废，[PriceCacheManager.isCacheValid]（锚点先判）于是每轮回源一次。
+ * 现在两处共用文件级的 [isTradingDay]（口径 = [TradingCalendar]），不可能再分叉。
  */
 internal fun shouldInvalidateForCloseAnchor(
     cachedTimestampMillis: Long,
     now: LocalDateTime
 ): Boolean {
-    val day = now.dayOfWeek
-    if (day == DayOfWeek.SATURDAY || day == DayOfWeek.SUNDAY) return false
+    if (!isTradingDay(now.toLocalDate())) return false
     if (now.toLocalTime().isBefore(MARKET_CLOSE_TIME)) return false
     val cached = Instant.ofEpochMilli(cachedTimestampMillis)
         .atZone(MARKET_ZONE)

@@ -61,4 +61,36 @@ class PriceCacheCloseAnchorTest {
         val exactlyClose = millisAt("2026-11-30", 15, 0)
         assertFalse(shouldInvalidateForCloseAnchor(exactlyClose, at("2026-11-30", 15, 0)))
     }
+
+    // ==================== 体检第 6b 条：非交易日（法定节假日）不按收盘锚作废 ====================
+
+    @Test
+    fun `国庆长假里的周四晚_不作废`() {
+        // 2026-10-01 是周四（不是周末）且落在国庆休市区间内。缓存是节前最后一个交易日
+        // 09-30 15:30 的收盘价 —— 长假里不会有更新行情，按收盘锚作废只会每轮回源一次。
+        // 修复前这里裸判周末 → 返回 true，与同文件 stockPriceTtl（非交易日 TTL=MAX）自相矛盾。
+        val preHolidayClose = millisAt("2026-09-30", 15, 30)
+        assertFalse(shouldInvalidateForCloseAnchor(preHolidayClose, at("2026-10-01", 21, 0)))
+        // 长假中段（10-05 周一）同理：同样是「工作日形态的休市日」
+        assertFalse(shouldInvalidateForCloseAnchor(preHolidayClose, at("2026-10-05", 21, 0)))
+    }
+
+    @Test
+    fun `交易日已过收盘_昨天或更早的缓存仍必须作废`() {
+        // 2026-12-04 是周五交易日：日历守卫不能把真实交易日的作废口径一起放掉
+        val preHolidayClose = millisAt("2026-09-30", 15, 30)
+        assertTrue(shouldInvalidateForCloseAnchor(preHolidayClose, at("2026-12-04", 21, 0)))
+    }
+
+    @Test
+    fun `周六晚仍不作废`() {
+        val fridayClose = millisAt("2026-12-04", 15, 30)
+        assertFalse(shouldInvalidateForCloseAnchor(fridayClose, at("2026-12-05", 21, 0)))
+    }
+
+    @Test
+    fun `交易日未到收盘_不作废（边界与修复前一致）`() {
+        val preHolidayClose = millisAt("2026-09-30", 15, 30)
+        assertFalse(shouldInvalidateForCloseAnchor(preHolidayClose, at("2026-12-04", 14, 0)))
+    }
 }

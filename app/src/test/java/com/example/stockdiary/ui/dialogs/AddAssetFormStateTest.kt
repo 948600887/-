@@ -35,7 +35,8 @@ import org.junit.Test
  * 写法）。手工补一次，测试驱动的是「类 API 的某个子集」而不是生产的真实序列，于是
  * 「`onSymbolChanged` 里的自动重启被删掉」这种**整条链是死的**的回归只有 4 例能发现 ——
  * 其余十几例自己把查询点着了，照样绿。实测（2026-12-14 变异「删掉 onSymbolChanged /
- * onTypeSelected 里的 startSymbolLookup()」）：收敛前 4 例红，收敛后 15 例红。
+ * onTypeSelected 里的 startSymbolLookup()」）：收敛前 4 例红 → 收敛后 15 例红
+ * → 补上「查询确实发生过」的两条断言后 **17 例红**。
  * 所以**不要**为了修一个红用例再把手工触发加回来 —— 那等于把盲区补回去。
  *
  * ## 这批测试换掉了什么
@@ -121,12 +122,20 @@ class AddAssetFormStateTest {
 
     @Test
     fun `手选类型不被代码自动识别覆盖`() = runTest {
-        val state = newState()
+        val quotes = FakeQuotes()
+        val state = newState(quotes = quotes)
         state.onTypeSelected(AssetType.STOCK)
         // 512880 是 ETF，自动识别会判成 FUND —— 但用户已经手选了股票
         state.onSymbolChanged("512880")
         advanceUntilIdle()
 
+        // 先证明查询**真的跑过**：否则下面那条「类型没被改」在「整条链根本没发查询」时也成立
+        // （删掉 onSymbolChanged 里的自动重启，本用例曾照样绿 —— 盲区，见类 KDoc 的驱动方式一节）。
+        assertEquals(
+            "ETF 代码必须真的查过一次（行情源按股票口径查，命中与否不影响类型仲裁）",
+            1,
+            quotes.stockCalls.size
+        )
         assertEquals(
             "用户手选过 STOCK，输入 ETF 代码不得被自动改回 FUND（#21 原症状）",
             AssetType.STOCK,
@@ -287,6 +296,13 @@ class AddAssetFormStateTest {
         state.onSymbolChanged("000001")
         advanceUntilIdle()
 
+        // 先证明「新行情确实回来了」：两次查询都发过、第二次查的就是 000001。
+        // 少了这条，「名称没被覆盖」在「根本没发第二次查询」时也成立（同一个盲区）。
+        assertEquals(
+            "两次输入代码都必须真的发过查询，第二次查的是新代码",
+            listOf("600519", "000001"),
+            quotes.stockCalls
+        )
         assertEquals("用户手填的名称不得被新行情覆盖", "我的茅台", state.ui.value.name)
     }
 

@@ -3,8 +3,8 @@ package com.example.stockdiary.data.contract
 import com.example.stockdiary.common.FailureClassifier
 import com.example.stockdiary.common.FailureKind
 import com.example.stockdiary.common.MarketClock
+import com.example.stockdiary.common.TradingCalendar
 import com.example.stockdiary.database.AssetType
-import java.time.DayOfWeek
 import java.time.LocalDateTime
 import java.time.LocalTime
 import kotlin.math.min
@@ -45,11 +45,20 @@ object SyncStrategy {
     private val ZONE_SHANGHAI = MarketClock.zone
 
     /**
-     * 判断当前是否处于 A 股交易时段（工作日 9:30-11:30、13:00-15:00）
+     * 判断当前是否处于 A 股交易时段（**交易日**的 9:30-11:30、13:00-15:00）。
+     *
+     * 「今天是不是交易日」一律交给 [TradingCalendar]：从前这里只判周六日，法定节假日白天
+     * （如国庆 10-01 周四）会被当成交易时段，[com.example.stockdiary.data.sync.PriceSyncWorker]
+     * 于是按 15 分钟档空转一整天——那一轮轮里 A 股根本没有行情可刷。
+     *
+     * 表外年份（2028 起）[TradingCalendar.isTradingDay] 的 fallback 是「只认周末」，
+     * 与本函数修复前的行为完全一致：不会在未知年份误挡真实交易日。
+     *
+     * 这是热路径（Worker 每次调度、每次排期都调），但 [TradingCalendar.isTradingDay] 只是
+     * 一次 `HashSet` 查找 + 一次枚举比较，无 I/O、无分配，量级与原来的 `dayOfWeek ==` 相当。
      */
     fun isInTradingHours(dateTime: LocalDateTime = LocalDateTime.now(ZONE_SHANGHAI)): Boolean {
-        val dayOfWeek = dateTime.dayOfWeek
-        if (dayOfWeek == DayOfWeek.SATURDAY || dayOfWeek == DayOfWeek.SUNDAY) return false
+        if (!TradingCalendar.isTradingDay(dateTime.toLocalDate())) return false
 
         val time = dateTime.toLocalTime()
         val inMorning = !time.isBefore(MORNING_START) && !time.isAfter(MORNING_END)

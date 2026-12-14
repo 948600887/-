@@ -142,6 +142,37 @@ object TradingCalendar {
         extraClosedDates: Set<LocalDate> = emptySet()
     ): Boolean = isTradingDay(dateTime.toLocalDate(), extraClosedDates)
 
+    /**
+     * [date] 之前最近的一个交易日（**严格早于** [date]）：周一 → 上周五、周二~周五 → 昨天、
+     * 长假期间 → 节前最后一个交易日。
+     *
+     * 从 `date - 1` 起往回找，最多检查 [maxLookbackDays] 天；找不到（日历异常）返回 null，
+     * 由调用方决定放宽还是收紧——**不要在这里猜一个日期**。
+     *
+     * 为什么放在 common 而不是各层自己写一份：「上一交易日」有两处消费方——快照口径
+     * [com.example.stockdiary.data.sync.hasPriceAfterMarketClose]（`data.sync`）与基金净值复用
+     * `FundAPI.shouldReusePersistentNav`（`network`）。而 `data.sync` 依赖 `network`
+     * （AssetSyncManager / FundPriceWritePolicy 等），network 反向 import data.sync 会成环，
+     * 所以唯一实现只能落在两层都能依赖的 common。
+     *
+     * @param maxLookbackDays 最多回退多少天；默认 [DEFAULT_PREVIOUS_LOOKBACK_DAYS]。
+     *   内置休市表里最长的连续休市是 10 天（2024 春节 02-09~02-18），默认值留了 3 倍余量。
+     */
+    fun previousTradingDay(
+        date: LocalDate,
+        maxLookbackDays: Int = DEFAULT_PREVIOUS_LOOKBACK_DAYS
+    ): LocalDate? {
+        var candidate = date.minusDays(1)
+        repeat(maxLookbackDays) {
+            if (isTradingDay(candidate)) return candidate
+            candidate = candidate.minusDays(1)
+        }
+        return null
+    }
+
+    /** [previousTradingDay] 的默认回退上限：内置表最长连续休市 10 天，30 天有 3 倍余量。 */
+    const val DEFAULT_PREVIOUS_LOOKBACK_DAYS: Int = 30
+
     private fun datesBetween(start: String, end: String): List<LocalDate> {
         val from = LocalDate.parse(start)
         val to = LocalDate.parse(end)

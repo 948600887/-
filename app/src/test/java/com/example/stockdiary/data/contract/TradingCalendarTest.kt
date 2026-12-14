@@ -2,7 +2,9 @@ package com.example.stockdiary.data.contract
 
 import com.example.stockdiary.common.TradingCalendar
 import java.time.LocalDate
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -112,5 +114,61 @@ class TradingCalendarTest {
             )
         )
         assertFalse(TradingCalendar.isTradingDay(day("2026-10-01")))
+    }
+
+    // ==================== previousTradingDay（严格早于，认节假日） ====================
+
+    @Test
+    fun `上一交易日_周一回退到上周五`() {
+        // 2026-10-19 周一 → 2026-10-16 周五
+        assertEquals(day("2026-10-16"), TradingCalendar.previousTradingDay(day("2026-10-19")))
+    }
+
+    @Test
+    fun `上一交易日_长假期间回退到节前最后一个交易日`() {
+        // 国庆 2026-10-01~10-07 休市，节前最后一个交易日是 09-30（周三）
+        assertEquals(day("2026-09-30"), TradingCalendar.previousTradingDay(day("2026-10-01")))
+        assertEquals(day("2026-09-30"), TradingCalendar.previousTradingDay(day("2026-10-05")))
+        assertEquals(day("2026-09-30"), TradingCalendar.previousTradingDay(day("2026-10-07")))
+        // 节后首日问「上一交易日」也是节前那天
+        assertEquals(day("2026-09-30"), TradingCalendar.previousTradingDay(day("2026-10-08")))
+    }
+
+    @Test
+    fun `上一交易日_春节长假连周末一起跨过`() {
+        // 2026 春节 02-15~02-23，节前最后一个交易日 02-13（周五）；02-24 是节后首日
+        assertEquals(day("2026-02-13"), TradingCalendar.previousTradingDay(day("2026-02-15")))
+        assertEquals(day("2026-02-13"), TradingCalendar.previousTradingDay(day("2026-02-23")))
+        assertEquals(day("2026-02-13"), TradingCalendar.previousTradingDay(day("2026-02-24")))
+    }
+
+    @Test
+    fun `上一交易日_严格早于传入日_交易日传入时不返回它自己`() {
+        assertEquals(day("2026-10-13"), TradingCalendar.previousTradingDay(day("2026-10-14")))
+    }
+
+    @Test
+    fun `上一交易日_表外年份按周末回退`() {
+        // 2030-01-01 周二、表外年份按工作日 → 2030-01-02 的上一交易日就是 01-01
+        assertEquals(day("2030-01-01"), TradingCalendar.previousTradingDay(day("2030-01-02")))
+        // 2030-01-07 周一 → 上一个交易日跳过周末回到 01-04（周五）
+        assertEquals(day("2030-01-04"), TradingCalendar.previousTradingDay(day("2030-01-07")))
+    }
+
+    @Test
+    fun `上一交易日_回退上限用完返回 null_不猜日期`() {
+        // 长假中段 + 上限给 0/太小 → 找不到就 null，调用方自己决定放宽还是收紧
+        assertNull(TradingCalendar.previousTradingDay(day("2026-10-05"), maxLookbackDays = 0))
+        assertNull(TradingCalendar.previousTradingDay(day("2026-10-05"), maxLookbackDays = 3))
+        // 上限给到 4 刚好够到 09-30（10-04/10-03/10-02/10-01 都不是交易日）
+        assertEquals(
+            day("2026-09-30"),
+            TradingCalendar.previousTradingDay(day("2026-10-05"), maxLookbackDays = 5)
+        )
+        // 默认上限 30 对内置表里最长连续休市 10 天有 3 倍余量
+        assertEquals(
+            day("2026-09-30"),
+            TradingCalendar.previousTradingDay(day("2026-10-05"))
+        )
     }
 }

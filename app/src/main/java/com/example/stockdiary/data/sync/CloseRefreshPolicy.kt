@@ -54,15 +54,15 @@ internal fun closeTimeMillis(date: LocalDate): Long = MarketClock.closeTimeMilli
  * 用于把非交易日的「刷过价」收紧成「至少是最近交易日的价」：长假/长期不打开 App 时，
  * 只要求 `lastSyncTime > 0` 会让几个月前的旧价每天造一个等值快照点。
  * 找不到（日历异常）返回 null，调用方回落到旧的宽松口径。
+ *
+ * 实现已上移到 [TradingCalendar.previousTradingDay]：network 层（`FundAPI` 的持久化净值复用）
+ * 也要同一份「上一交易日」口径，而 `data.sync` 依赖 `network`，反向 import 会成环。
+ * 这里只做转发，签名与语义保持不变，既有调用方零改动。
  */
-internal fun previousTradingDay(date: LocalDate, maxLookbackDays: Int = 30): LocalDate? {
-    var candidate = date.minusDays(1)
-    repeat(maxLookbackDays) {
-        if (TradingCalendar.isTradingDay(candidate)) return candidate
-        candidate = candidate.minusDays(1)
-    }
-    return null
-}
+internal fun previousTradingDay(
+    date: LocalDate,
+    maxLookbackDays: Int = TradingCalendar.DEFAULT_PREVIOUS_LOOKBACK_DAYS
+): LocalDate? = TradingCalendar.previousTradingDay(date, maxLookbackDays)
 
 /**
  * 这一轮该不该做收盘后补偿。

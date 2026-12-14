@@ -7,6 +7,7 @@ import com.example.stockdiary.common.PriceCacheClearRegistry
 import com.example.stockdiary.common.PriceFreshnessPolicy
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.common.RoundSourceFailureScope
+import com.example.stockdiary.common.TradingCalendar
 import com.example.stockdiary.data.price.SourceStats
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.FailureLogFormat
@@ -971,6 +972,14 @@ internal fun isTodaysNav(navDate: String?, today: String): Boolean {
 /** 周末复用窗口：净值在周末不可能变新，往回多少天内都认。 */
 private const val WEEKEND_REUSE_MAX_AGE_DAYS = 4L
 
+/**
+ * 找「上一交易日」时最多往回退多少天（见 [latestTradingDayBefore]）。
+ *
+ * 内置休市表最长连续休市 10 天（2024 春节），30 天留 3 倍余量；定成上限是为了
+ * 日历表万一损坏时循环不会变成无限（找不到就返回 null，判定退化为「下载」）。
+ */
+private const val NAV_REUSE_LOOKBACK_DAYS = TradingCalendar.DEFAULT_PREVIOUS_LOOKBACK_DAYS
+
 /** 净值相关的时间判定统一北京时间，不跟随设备时区。 */
 private val NAV_SHANGHAI_ZONE: ZoneId = MarketClock.zone
 
@@ -994,15 +1003,18 @@ private const val NAV_PUBLISH_HOUR = 20
  * 纯函数：`today` 与 `dayOfWeek` 都是入参，内部不读时钟、不碰 Context，
  * 所以三个分支都能被单测钉死。
  *
- * 三条规则（顺序即优先级）：
+ * 规则（顺序即优先级，T2/T3 里的「上一交易日」一律走 [TradingCalendar.previousTradingDay]）：
  *
  * - **T1 同日**：`navDate == today` → 复用。场外基金每个交易日只公布一次净值，
  *   当天已经拿到过就再下那份 0.5~2MB 的历史文件也拿不到更新的数。
  *   这是「进程被杀后重启」的主力分支。
- * - **T2 周末**：今天是周六 / 周日 → 净值不可能变新，4 天内的一律复用。
+ * - **T2 非交易日**（周末 / 法定节假日）：今天客观不可能有新净值，**任何时刻**只要库里是
+ *   「最近一个交易日的净值」就复用。长假里净值停更 7~10 天，靠这条才能零下载。
+ * - **T3 交易日但未到公布时点**（20:00 前）：今天的新净值还没产生，最近交易日那份即最新。
+ * - **T4 周末宽松窗口**：净值不可能变新，4 天内的一律认。
  *   依据同 [com.example.stockdiary.data.price.PriceCacheManager] 的
  *   `WEEKEND_TTL = Long.MAX_VALUE`：周末没有新行情，缓存等于永久有效。
- * - **T3 工作日且不是今天的净值** → **必须下载**（只有重下才可能拿到新净值）。
+ * - **T5 交易日、已过公布时点、且不是今天的净值** → **必须下载**（只有重下才可能拿到新净值）。
  *   这里绝不复用；要控制下载次数是 [shouldThrottleNavDownload] 的事。
  *
  * 空值 / 空白 / 非 `yyyy-MM-dd` / 未来日期一律返回 false：宁可重下，
@@ -1020,6 +1032,10 @@ internal fun shouldReusePersistentNav(
 ): Boolean {
     val navDay = parseNavDateOrNull(navDate) ?: return false
     val todayDay = parseNavDateOrNull(today) ?: return false
+    // 「今天有没有行情」与「上一交易日是哪天」共用 TradingCalendar 这一份日历：
+    // 只按周末判断的话，长假里 T2/T3 永远不命中（见 [latestTradingDayBefore] 的说明）。
+    val isTradingDayToday = TradingCalendar.isTradingDay(todayDay)
+    val latestTradingDay = latestTradingDayBefore(todayDay)
 
     // T1：同日即复用，但必须过了净值公布时点（20:00）。
     //
@@ -1030,28 +1046,36 @@ internal fun shouldReusePersistentNav(
     // 未来日期：解析出来的脏数据，不认
     if (navDay.isAfter(todayDay)) return false
 
-    // T2：工作日但还没到净值公布时点 —— 今天的新净值客观上还没产生。
+    // T2：今天不是交易日（周末 / 法定节假日）—— 今天根本不会有新净值公布，
+    // 「最近一个交易日那份」在任何时刻（含 20:00 后）都是当前我能拿到的最新值。
+    // 这一条是体检第 6c 条补的：从前只认周末，长假中的工作日 20:00 之后每轮都重下。
+    if (!isTradingDayToday && latestTradingDay != null && navDay == latestTradingDay) {
+        return true
+    }
+
+    // T3：交易日但还没到净值公布时点 —— 今天的新净值客观上还没产生。
     //
     // 场外基金净值是 T+1：当日净值要等收盘后（约 [NAV_PUBLISH_HOUR]）才公布。所以在
     // 公布时点之前，「上一个交易日」那份就是当前能拿到的**最新**值，此时下载只会拿回
     // 一模一样的东西。
     //
     // 实测（诊断 20261026_230142）：周一 10:32 那轮把 93 只基金全部重下了一遍，拿回的
-    // 仍是周五的 navDate；而同样「无新净值可拿」的周末却因为下面的 T3 分支被复用了 ——
+    // 仍是周五的 navDate；而同样「无新净值可拿」的周末却因为下面的 T4 分支被复用了 ——
     // **工作日上午反而成了唯一的重灾区**，这正是这条规则要补的洞。
-    if (!isWeekend(dayOfWeek) &&
+    if (isTradingDayToday &&
         hourOfDay < NAV_PUBLISH_HOUR &&
-        navDay == latestTradingDayBefore(todayDay)
+        latestTradingDay != null &&
+        navDay == latestTradingDay
     ) {
         return true
     }
 
-    // T3：周末净值不变新，4 天内都认
+    // T4：周末宽松窗口：净值不变新，4 天内都认
     if (isWeekend(dayOfWeek)) {
         return ChronoUnit.DAYS.between(navDay, todayDay) <= WEEKEND_REUSE_MAX_AGE_DAYS
     }
 
-    // T4：工作日、已过公布时点、且不是今天的净值 → 可能有新净值，该下就下
+    // T5：交易日、已过公布时点、且不是今天的净值 → 可能有新净值，该下就下
     return false
 }
 
@@ -1166,17 +1190,36 @@ internal class ConsecutiveFailureWindow(
 }
 
 /**
- * 今天之前最近的**交易日**（不含节假日）：周一 → 上周五，周二~周五 → 昨天。
+ * [day] 之前最近的**交易日**（严格早于 [day]）：周一 → 上周五，周二~周五 → 昨天，
+ * 长假期间 → 节前最后一个交易日。
  *
- * 只按周末回退，**不认法定节假日**：长假期间实际最新净值可能停更一周以上，此时本函数
- * 算出的日期会偏新，[shouldReusePersistentNav] 的 T2 因此不命中、退化成「每轮下载一次」
- * —— 这与修复前的行为一致，不引入新问题；真要覆盖节假日需要引入交易日历，收益不划算。
+ * ## 为什么不再只按周末回退（体检第 6c 条）
+ *
+ * 从前这里 `while (isWeekend(...)) d = d.minusDays(1)`，理由写在旧 KDoc 里：
+ * 「真要覆盖节假日需要引入交易日历，收益不划算」。**这条理由已经过期**——
+ * 交易日历现在在 `common/TradingCalendar`（两层都能依赖的中立位置），没有引入成本。
+ *
+ * 后果是真实的：国庆 10-01~10-07 期间旧算法给出的「上一交易日」是 10-06 这种休市日，
+ * 而库里最新净值实际停在 09-30，于是 [shouldReusePersistentNav] 的 T2 永远不命中，
+ * 长假里每一轮都把 106 只基金 × 0.5~2MB 的历史净值文件重下一遍。
+ *
+ * ## 为什么是 common 而不是 data.sync
+ *
+ * 本文件在 `network/`，而 `data.sync` 依赖 `network`（AssetSyncManager / FundPriceWritePolicy
+ * 等），从这里 import `data.sync.previousTradingDay` 会形成反向依赖环。
+ * 所以唯一实现放在 [TradingCalendar.previousTradingDay]，`data.sync` 那份改为转发。
+ *
+ * ## 回退上限（本次改动最大的风险点，结论：够用）
+ *
+ * [NAV_REUSE_LOOKBACK_DAYS] = 30：内置休市表里**最长的连续休市是 10 天**
+ * （2024 春节 02-09~02-18，含夹在中间与两侧的周末），30 天有 3 倍余量，长假一定找得到。
+ * 表外年份（2028 起）只按周末判断，最多回退 3 天，也远不会触顶。
+ *
+ * 真触顶（返回 null，只有日历表本身出错才可能）时 T2 不成立，判定退化为「下载」——
+ * 宁可多下一次，也不拿一个猜出来的日期把错净值当成最新值复用。
  */
-private fun latestTradingDayBefore(day: LocalDate): LocalDate {
-    var d = day.minusDays(1)
-    while (isWeekend(d.dayOfWeek)) d = d.minusDays(1)
-    return d
-}
+private fun latestTradingDayBefore(day: LocalDate): LocalDate? =
+    TradingCalendar.previousTradingDay(day, NAV_REUSE_LOOKBACK_DAYS)
 
 /**
  * 这次刷新要不要**跳过下载**（节流，不是复用）。

@@ -169,6 +169,37 @@
 
 ## 最近交接
 
+### 2026-12-14 20:10 · 小伍（本机）— 体检遗留 8 条全修（9 笔）
+
+- **为什么**：用户 2026-12-14 说「全部修复」，针对我列出的 8 条遗留（4 条生产口径 + 4 条测试债）。该 8 条来自 `docs/reviews/2026-12-10-App构造全面体检.md` 尚未闭环的条目。
+- **9 笔提交**（HEAD `d6c13f2`，未 push）：
+
+| 条 | 提交 | 内容 |
+|---|---|---|
+| 节假日盘中空转 | `b0655bb` | `SyncStrategy.isInTradingHours` 加 `TradingCalendar.isTradingDay` 守卫；法定节假日白天不再按 15 分钟档空转。消费点三个逐个核过（Worker 分频 / Scheduler / DataModels `isOpen`） |
+| 长假重复下载 | `df13a75` | `latestTradingDayBefore` 改用 `TradingCalendar.previousTradingDay`；**并补 T2「非交易日任何时刻复用」**——只改前者不够，原 T2 带 `hourOfDay < NAV_PUBLISH_HOUR`，节假日工作日 20:00–23:59 仍每轮重下 |
+| 15:00 常量 5 份 | `04279ac` | 4 处收口到 `MarketClock.marketCloseTime`，`grep "LocalTime.of(15"` 全 main 只剩权威源一处 |
+| 快照日志 tag | `2f32c22` | `SnapshotRepository` 6 处 tag 从 `"AssetRepository"` 改回本类名（查 `git log -S` 确认是 `4ff0117` 拆分时的迁移遗漏，非刻意兼容） |
+| Known Issue 1 | `633a43c` | 新增 `A11`：`fillMissingSnapshots` 调用点必须 ==1（判「调用点」而非文件出现次数），**两侧都 FAIL**（>1 真事故 / 0 接线被摘）/ 连声明都找不到；selftest 含负向反证 |
+| 17 处手工触发 | `2ae056a` | `AddAssetFormStateTest` 收敛成生产真实序列，例数仍 30；**同一变异红灯 4 → 15** |
+| 17 条纯委托 | `94c7070` | `AssetRepository` 快照纯委托 17 → 2；`AppContainer` 暴露 `snapshotRepository`，调用方直连 |
+| flaky 污染源 | `47e0a78` | `BinanceImportReentrancyTest` 的 `setMain/resetMain` 从 `@Before/@After` 提到 `@BeforeClass/@AfterClass` |
+| 两例空跑断言 | `d6c13f2` | `手选类型不被代码自动识别覆盖`、`手改过的名称不被新行情覆盖` 各补 `stockCalls` 断言；**变异红灯 15 → 17** |
+
+- **坑（给下一个人）**：
+  1. **`network` 不能直接 import `data.sync`**：实测 `data/sync` 反向引 `network` 有 5 个文件，直接引会造环。`previousTradingDay` 因此上移到 `common/TradingCalendar`，`CloseRefreshPolicy` 留一行转发（45 例既有测试零改动）。
+  2. **`maxLookbackDays` 上限安全**：内置休市表 2024–2027 逐日扫过，**最长连续休市 10 天**（2024 春节 02-09~02-18），默认上限 30 = 3 倍余量。表外年份 fallback 只认周末，最多回退 3 天。
+  3. **flaky 的机理是构造出来的，不是推的**：受害类临时改成每例 `resetMain` → 3/3 全红，报 `Module with the Main dispatcher had failed to initialize`。**静态普查：全仓 14 个类用 `resetMain()`，只有 `BinanceImportReentrancyTest` 用 `@Before/@After`**，其余 13 个都是类级。改法是对齐那 13 个，不是给受害类打补丁。
+  4. **「改完未再复现」不等于「已修」**：flaky 原始症状本机从未复现，最终表述是"污染源已消除 + 18 次相关运行未再出现"，**不是**"已证明修好"。
+  5. **静态不变量必须判「调用点」**：旧版数文件出现次数会把声明行算进去（恒为 2）。`strip_comments` 抹掉 KDoc/注释后再数。
+  6. `AssetRepository.kt` 命中 AI-B 链路，C2 会拦。授权记录见下方「跨链路授权记录」2026-12-14 18:05 条（范围只到快照纯委托、不碰 AI-B 修复段、保留回滚权、请 AI-B 复审）。
+- **遗留（本轮不做，如实记录）**：
+  1. `AssetRepository` 余 **2 条**（`replaceSnapshotForDate` / `isSnapshotManuallyAdjusted`）：调用方经 `SyncSnapshotPolicy` 形参传入，收要改 2 个签名 + 5 个生产调用点 + 3 个测试类，代价大于收益。
+  2. **2028 年后该修复会退化**：`TradingCalendar` 内置表只到 2027，表外年份只认周末。#1/#2 会退回修复前行为；`needsRenewalNotice` 会在 2027-11 起 WARN 提醒补表。代码层面无法替代。
+  3. `FundAPI.shouldThrottleNavDownload` 仍只判周末（复用命中时走不到它，不冲突）。
+  4. `MarketStatus.nextOpen` 恒为 `"09:30:00"`、不区分节假日（修复前如此，属另一条体检项）。
+- **验证边界**：全量门禁 **GATE PASSED 2523 例 / 0 失败 / 0 错误 / 0 跳过 / 228 XML**（XML mtime 与本轮对齐，独立汇总与脚本输出一致）。两处硬数字：同一变异下 `AddAssetFormStateTest` 红灯 **4 → 15 → 17**。**真机未验**（本轮无界面改动，均为后台口径/日志/测试基建）。
+
 ### 2026-12-13 17:35 · 小伍（本机）— 设置页数据源 Key 入口（扶摇 / 妙想覆盖）
 
 - **为什么**：扶摇 Key 只能改代码或调 Manager，设置页没有入口；妙想内置 Key 用户也无法覆盖。现在加「数据源」独立分组（原「数据源状态」是只读体检入口，不塞输入框）。

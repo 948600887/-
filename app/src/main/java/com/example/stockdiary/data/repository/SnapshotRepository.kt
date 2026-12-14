@@ -28,6 +28,17 @@ import java.time.format.DateTimeFormatter
  * 未知币种拒绝、手动修正标记清理都有独立语义，混在资产仓库里改一处要通读全文。
  *
  * [AssetRepository] 保留同名方法作为门面，调用点（ViewModel / Worker）无需改动。
+ *
+ * ## 日志 tag（体检第 7 条）
+ *
+ * 本类所有 [AppLogger] 调用的 tag 都是 `SnapshotRepository`。拆分时（4ff0117）6 处 tag
+ * 被原样拷成资产仓库的名字，属于迁移遗漏：查过 git 历史，没有任何一笔提交说过
+ * 「刻意沿用旧 tag 以兼容历史日志」，也没有单测依赖它。tag 错位的代价是排查手段失效——
+ * `HANDOFF` 强调诊断靠 grep 日志，改动快照写入时 grep 资产仓库的 tag 会把快照仓库与
+ * 资产仓库（持仓 CRUD / 导入 / 分红）的日志混在一起，下一次「为什么今天没有快照」就会读错类。
+ *
+ * 因此**按类名打 tag**，不要再改回旧名；4ff0117 之前的老日志里出现 `AssetRepository`
+ * 是快照日志，读历史日志时注意这条时间分界。
  */
 class SnapshotRepository private constructor(
     private val context: Context
@@ -113,7 +124,7 @@ class SnapshotRepository private constructor(
                 AppLogger.i(
                     "最近一轮全量同步不完整（截断/失败率过半/20:00 后基金仍 T-1），" +
                         "资产变更后不重写当日快照: $today",
-                    "AssetRepository"
+                    "SnapshotRepository"
                 )
                 return
             }
@@ -122,7 +133,7 @@ class SnapshotRepository private constructor(
                 AppLogger.i(
                     "今日快照已反映最新持仓（快照 ${existing.timestamp} >= 变更 $modifiedAtMillis），" +
                         "不重复保存: $today",
-                    "AssetRepository"
+                    "SnapshotRepository"
                 )
                 return
             }
@@ -132,14 +143,14 @@ class SnapshotRepository private constructor(
             if (manuallyAdjusted) {
                 AppLogger.i(
                     "按用户口径用最新持仓/价格覆盖手动修正点，并清除「手动修正」标记: $today",
-                    "AssetRepository"
+                    "SnapshotRepository"
                 )
             }
             createSnapshot(today)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            AppLogger.e("刷新当日快照失败（不影响资产变更）: ${e.message}", e, "AssetRepository")
+            AppLogger.e("刷新当日快照失败（不影响资产变更）: ${e.message}", e, "SnapshotRepository")
         }
     }
 
@@ -164,7 +175,7 @@ class SnapshotRepository private constructor(
                 // 守卫仍认为「有资产」→ 落一条 totalAssets=0 / netAssets<0 的假快照，
                 // 而快照汇总本身用的是 isDebt —— 两套口径会让最大回撤被打成 100%。
                 if (assets.none { !it.isDebt }) {
-                    AppLogger.i("无持仓，跳过创建快照（不删当天已有行）: $date", "AssetRepository")
+                    AppLogger.i("无持仓，跳过创建快照（不删当天已有行）: $date", "SnapshotRepository")
                     return@withTransaction null
                 }
                 // 未知币种一旦落库，历史里就会固化一份按 1:1 猜出来的假账。
@@ -228,7 +239,7 @@ class SnapshotRepository private constructor(
         SnapshotManualAdjustmentStore.getInstance(context).mark(date)
         AppLogger.i(
             "Snapshot edited: $date, totalAssets=${updated.totalAssets}, netAssets=${updated.netAssets}",
-            "AssetRepository"
+            "SnapshotRepository"
         )
         return true
     }

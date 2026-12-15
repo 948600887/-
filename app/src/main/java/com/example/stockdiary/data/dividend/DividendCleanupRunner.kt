@@ -37,6 +37,42 @@ import java.io.File
  * 这两个**精确 symbol**，不扩大到号段或前缀：名单本身无法证明库里的行一定是污染，
  * 只能处理已经由诊断确认过的标的。
  *
+ * ## 2026-12-15 追加 6 只：**对账确认的多记**，不是串页污染
+ *
+ * [RECONCILE_EXCESS_TARGETS] 这 6 只的成因与上面两批**不同类**，别混成一句「污染」：
+ * 它们是净值恒等式对账确认的「库里多记」——`LJJZ - DWJZ` 与天天基金 fhsp 页面、
+ * 新浪 `getJJFHAll` 两源**全历史之和**精确吻合到 4 位小数，而库里比它多出 43 条
+ * （007460 1 条 / 008395 6 条 / 007467 5 条 / 006998 5 条 / 016038 2 条 /
+ * 006985 24 条），这些行在两个权威源里都不存在。诊断日志证据：
+ *
+ * | symbol | 净值差 | 库里记录之和 | 条数 | 上游两源之和 |
+ * |---|---|---|---|---|
+ * | fund_007460 | 0.0000 | 0.0530 | 1 | 0.0000（页面「暂无分红信息」） |
+ * | fund_008395 | 0.1323 | 0.6643 | 14 | 0.1323（8 行） |
+ * | fund_007467 | 0.3550 | 0.3905 | 44 | 0.3550（39 行） |
+ * | fund_006998 | 0.1928 | 0.2818 | 35 | 0.1928（30 行） |
+ * | fund_016038 | 0.0550 | 0.2650 | 6 | 0.0550（4 行） |
+ * | fund_006985 | 0.0660 | 0.3640 | 29 | 0.0660（5 行） |
+ *
+ * 五只（007460 之外的）拆分表都是「暂无拆分信息!」、新浪 `cf:[]` 为空，故**不是**
+ * 拆分/折算口径；007460 确有 2021-10-22 的 1:2.0000 份额分拆，但它的 raw 拆分表
+ * 写「暂无拆分信息!」（拆分行只在报告期分页里），因此从来没被 `hasSplit` 标记过。
+ *
+ * **这些行为什么一直清不掉**：天天基金页面返回的条数永远少于库里，仓库层
+ * （`DividendRepository` 的 cache-bust 重抓 + `DividendWriter` 的残缺解析保护，
+ * 见 [com.example.stockdiary.data.repository.shouldReplaceRecordsOnFullRefresh]）
+ * 把「页面少于库」一律当成「页面残缺」，于是选择**保留旧值**，这 43 条每天
+ * 复现 WARN、永不自愈。也就是说这里的删除不属于「页面自证污染」，而是**人工确认过的
+ * 对账结论**，名单因此只列这 6 个精确 symbol。
+ *
+ * **清完能重建**（已核实，不是猜）：删后库里该 symbol 的自动记录为 0 →
+ * `existingAutoCount = 0` → `shouldReplaceRecordsOnFullRefresh(0, N)` 返回 true
+ * （N ≥ 0 恒成立，见 `DividendRepositoryCachePolicyTest` 的 `(0, 10) → true` 用例）
+ * → 下一次全量刷新走「删旧插新」，把上游那 N 条原样写回来（8/39/30/4/5）；
+ * 007460 上游就是 0 条，写不回来也没关系——对账在 `records.isEmpty()` 时直接返回 null，
+ * 不会再报。同时 `DividendRepository.kt` 里「`data.size < existingAutoCount` 才 cache-bust
+ * 重抓」的前提也随 existingAutoCount=0 消失，不必再为它多发一次 fhsp 请求。
+ *
  * ## 清完必须把抓取簿记一起清掉
  *
  * 只删 Room 行不够：[DividendFetchStateStore] 里还留着「今天抓过」的时间戳，
@@ -142,7 +178,7 @@ internal class DividendCleanupRunner(
         return JSONObject()
             .put("createdAt", now())
             .put("symbol", symbol)
-            .put("reason", "$symbol contaminated dividend cleanup")
+            .put("reason", cleanupReason(symbol))
             .put("count", rows.size)
             .put("rows", array)
             .toString(2)
@@ -169,6 +205,25 @@ internal class DividendCleanupRunner(
 
         internal fun symbolKey(symbol: String): String = SYMBOL_KEY_PREFIX + symbol
 
+        /**
+         * 2026-12-15 追加：净值恒等式对账确认的「库里多记」6 只（第二批，性质**不是**串页污染）。
+         *
+         * 判定依据、每只的净值差/库里之和/上游两源之和对照表，以及「清完为什么能重建」，
+         * 都写在类 KDoc 的「2026-12-15 追加 6 只」一节里。
+         *
+         * 单独抽成一个常量是为了让备份 JSON 的 `reason` 按批次写清成因
+         * （[cleanupReason]），也为了只钉这 6 个**精确 symbol**：对账只能证明
+         * 「库里比净值差多」，证明不了别的标的也这样。
+         */
+        internal val RECONCILE_EXCESS_TARGETS = listOf(
+            "fund_007460",
+            "fund_008395",
+            "fund_007467",
+            "fund_006998",
+            "fund_016038",
+            "fund_006985"
+        )
+
         internal val DEFAULT_TARGETS = listOf(
             "sz161226",
             "fund_161226",
@@ -177,7 +232,20 @@ internal class DividendCleanupRunner(
             // 2026-12-13 追加：同样确认过来源页属于别的基金
             "fund_163415",
             "fund_002301"
-        )
+        ) + RECONCILE_EXCESS_TARGETS
+
+        /**
+         * 备份 JSON 的 `reason`：**按成因分开写**，两种批次不能共用一句「污染」。
+         *
+         * 串页污染 = 抓到的行来自别的基金的页面；多记 = 行在库里但两个权威源都没有
+         * （净值差对不上）。事后翻备份只能靠这一行区分，混写等于把结论抹平。
+         */
+        internal fun cleanupReason(symbol: String): String =
+            if (symbol in RECONCILE_EXCESS_TARGETS) {
+                "$symbol reconcile excess dividend cleanup"
+            } else {
+                "$symbol contaminated dividend cleanup"
+            }
 
         fun getInstance(context: Context): DividendCleanupRunner {
             val appContext = context.applicationContext

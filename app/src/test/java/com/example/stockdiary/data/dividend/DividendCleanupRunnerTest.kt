@@ -68,13 +68,7 @@ class DividendCleanupRunnerTest {
         assertEquals(1, rows.size)
         assertEquals("2025-05-29", rows[0].date)
         assertTrue(rows[0].isManual)
-        assertEquals(
-            setOf(
-                "sz161226", "fund_161226", "sz160719", "fund_160719",
-                "fund_163415", "fund_002301"
-            ),
-            done
-        )
+        assertEquals(DividendCleanupRunner.DEFAULT_TARGETS.toSet(), done)
 
         val backup161226 = File(tmp.root, "dividend_cleanup_sz161226_123456789.json")
         val backup160719 = File(tmp.root, "dividend_cleanup_sz160719_123456789.json")
@@ -110,13 +104,7 @@ class DividendCleanupRunnerTest {
         runner.runIfNeeded()
 
         assertTrue(rows.isEmpty())
-        assertEquals(
-            setOf(
-                "sz161226", "fund_161226", "sz160719", "fund_160719",
-                "fund_163415", "fund_002301"
-            ),
-            done
-        )
+        assertEquals(DividendCleanupRunner.DEFAULT_TARGETS.toSet(), done)
         assertTrue(store.deletedSymbols.containsAll(listOf("sz161226", "sz160719")))
     }
 
@@ -169,13 +157,7 @@ class DividendCleanupRunnerTest {
         )
         runner.runIfNeeded()
 
-        assertEquals(
-            setOf(
-                "sz161226", "fund_161226", "sz160719", "fund_160719",
-                "fund_163415", "fund_002301"
-            ),
-            done
-        )
+        assertEquals(DividendCleanupRunner.DEFAULT_TARGETS.toSet(), done)
         assertEquals(1, rows.size)
         assertFalse(File(tmp.root, "dividend_cleanup_sz161226_42.json").exists())
     }
@@ -271,6 +253,131 @@ class DividendCleanupRunnerTest {
                 .getInt("count")
         )
         assertTrue(File(tmp.root, "dividend_cleanup_fund_002301_2026.json").exists())
+    }
+
+    /**
+     * 2026-12-15 两批性质的护栏：名单必须同时含「串页污染」6 个与「对账确认多记」6 个，
+     * 且一个都不多——名单无法自证，多写一个就是强删。
+     */
+    @Test
+    fun `默认名单是两批共12个精确symbol_不含015598`() {
+        assertEquals(
+            listOf(
+                // 第一批 2026-12-10：串页污染（页面属于别的基金）
+                "sz161226", "fund_161226", "sz160719", "fund_160719",
+                // 第二批 2026-12-13：同上的串页污染
+                "fund_163415", "fund_002301",
+                // 第三批 2026-12-15：净值恒等式对账确认的库里多记（不是串页）
+                "fund_007460", "fund_008395", "fund_007467",
+                "fund_006998", "fund_016038", "fund_006985"
+            ),
+            DividendCleanupRunner.DEFAULT_TARGETS
+        )
+        assertEquals(6, DividendCleanupRunner.RECONCILE_EXCESS_TARGETS.size)
+        assertTrue(DividendCleanupRunner.DEFAULT_TARGETS.containsAll(
+            DividendCleanupRunner.RECONCILE_EXCESS_TARGETS
+        ))
+        assertFalse(
+            "015598 只能走「可信空结论」规则，不能被写死名单强删",
+            "fund_015598" in DividendCleanupRunner.DEFAULT_TARGETS
+        )
+    }
+
+    /**
+     * 2026-12-15 的 6 只多记：条数按诊断日志（1/6/5/5/2/24，共 43 条）造，
+     * 各自删干净、各自写备份、各自回调清簿记，备份 reason 与串页污染分开写。
+     */
+    @Test
+    fun `对账确认的6只多记各写备份并回调清簿记`() = runBlocking {
+        val counts = mapOf(
+            "fund_007460" to 1,
+            "fund_008395" to 6,
+            "fund_007467" to 5,
+            "fund_006998" to 5,
+            "fund_016038" to 2,
+            "fund_006985" to 24
+        )
+        val rows = mutableListOf<Dividend>()
+        counts.forEach { (symbol, count) ->
+            repeat(count) { index ->
+                rows.add(dividend(symbol, "2025-01-${(index + 1).toString().padStart(2, '0')}", 0.05))
+            }
+        }
+        // 其中一只带一条手动记录：手动记录必须留着
+        rows.add(dividend("fund_006985", "2025-12-01", 0.30, manual = true))
+        val store = FakeStore(rows)
+        val done = mutableSetOf<String>()
+        val cleaned = mutableListOf<String>()
+
+        val runner = DividendCleanupRunner(
+            store = store,
+            backupDir = tmp.root,
+            isDone = { it in done },
+            markDone = { done.add(it) },
+            onCleaned = { cleaned.add(it) },
+            now = { 20261215L }
+        )
+        runner.runIfNeeded()
+
+        assertEquals(counts.keys.toList(), cleaned)
+        assertEquals(1, rows.size)
+        assertTrue("手动记录必须保留", rows[0].isManual)
+        assertEquals("fund_006985", rows[0].symbol)
+        counts.forEach { (symbol, count) ->
+            val json = JSONObject(
+                File(tmp.root, "dividend_cleanup_${symbol}_20261215.json").readText()
+            )
+            assertEquals(count, json.getInt("count"))
+            assertEquals(symbol, json.getString("symbol"))
+            assertEquals(
+                "备份 reason 必须与串页污染区分开",
+                DividendCleanupRunner.cleanupReason(symbol),
+                json.getString("reason")
+            )
+            assertTrue(
+                "对账多记的 reason 不得写成污染: ${json.getString("reason")}",
+                json.getString("reason").contains("reconcile excess")
+            )
+        }
+        // 串页那批的 reason 保持原样，两类不混
+        assertEquals(
+            "sz161226 contaminated dividend cleanup",
+            DividendCleanupRunner.cleanupReason("sz161226")
+        )
+        assertTrue(done.containsAll(DividendCleanupRunner.RECONCILE_EXCESS_TARGETS))
+    }
+
+    /** 幂等：第二轮 runIfNeeded 不得对已清过的 symbol 再删一次、也不再写新备份。 */
+    @Test
+    fun `多记清理幂等_第二轮不重复删也不写新备份`() = runBlocking {
+        val rows = mutableListOf(
+            dividend("fund_008395", "2025-01-01", 0.1),
+            dividend("fund_006998", "2025-01-02", 0.2)
+        )
+        val store = FakeStore(rows)
+        val done = mutableSetOf<String>()
+        var clock = 1L
+
+        val runner = DividendCleanupRunner(
+            store = store,
+            backupDir = tmp.root,
+            isDone = { it in done },
+            markDone = { done.add(it) },
+            now = { clock }
+        )
+        runner.runIfNeeded()
+        val firstPassBackups = tmp.root.listFiles { file -> file.name.startsWith("dividend_cleanup_fund_00") }
+            ?.map { it.name }?.sorted().orEmpty()
+        assertTrue(rows.isEmpty())
+        assertEquals(listOf("fund_008395", "fund_006998"), store.deletedSymbols)
+
+        clock = 2L
+        runner.runIfNeeded()
+
+        assertEquals("第二轮不得再删任何 symbol", listOf("fund_008395", "fund_006998"), store.deletedSymbols)
+        val secondPassBackups = tmp.root.listFiles { file -> file.name.startsWith("dividend_cleanup_fund_00") }
+            ?.map { it.name }?.sorted().orEmpty()
+        assertEquals("第二轮不得写新备份", firstPassBackups, secondPassBackups)
     }
 
     /**

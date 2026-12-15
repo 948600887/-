@@ -1,5 +1,7 @@
 package com.example.stockdiary.data.repository
 
+import com.example.stockdiary.network.SOURCE_EASTMONEY_FHSP
+
 /**
  * 分红抓取策略的纯函数与常量（退避窗 / 空结果复用 / 批量切块），从 [DividendRepository]
  * 抽出独立成文件，仍位于 data.repository 包，调用方 import 路径不变。
@@ -177,10 +179,57 @@ internal fun shouldReplaceRecordsOnFullRefresh(
 }
 
 /**
+ * 空结论 / 残缺页时，要不要**再发一次 fhsp 请求**（cache-bust 重抓）来做补救。
+ *
+ * ## 为什么要有这个判断（2026-12-15，窄改法）
+ *
+ * 老条件是 `data.isEmpty() || data.size < existingAutoCount`（只看条数）。真机日志
+ * 12-15 21:20 那轮里「确实没有分红」的 8 只场外基金**每只都多打了 1 次 fhsp**
+ * （日志原样：`分红页记录(0)少于库里自动记录(0)，cache-bust 重抓一次` —— 0 并不小于 0，
+ * 那次重抓纯粹由 `data.isEmpty()` 触发），而且 007460 那条**幻影记录**就是这条路补回来的：
+ * 同一张页面 40 秒前刚被判「页面明确无分红且确属本基金」，重抓又「补回 1 条」，
+ * 让对账天天报不一致（该基金净值差 0.0000、上游两源都是 0 条）。
+ *
+ * ## 为什么**不是** `existingAutoCount > 0`（一刀切会永久漏分红）
+ *
+ * 空结论不能只看「是不是空」，要看**是谁说的**：
+ * - 空结论出自 **fhsp 自己**（[SOURCE_EASTMONEY_FHSP]）→ 再问同一个源一遍没有新信息，
+ *   直接接受空结论（这就是砍掉的那 8 次白重抓 + 幻影行路径）；
+ * - 空结论出自 **新浪 / 东财年度库**的可信空（`SOURCE_SINA_FUND` / `SOURCE_ANNUAL`）→
+ *   **一次 fhsp 都还没问过**，而这两源自己也承认有覆盖缺口（新浪空 + 年度库无记录 +
+ *   档案存在就直接 `return emptyList()`，压根不走 fhsp）。若这里也按「库里 0 条就不重抓」
+ *   一刀切，这类基金会写下「今天抓过」的时间戳（[DividendFetchStateStore.markFetched]，TTL 24h），
+ *   明天再判还是可信空、**永远问不到 fhsp** → 永久漏分红。相比之下多打一次 fhsp 只是 1 个请求。
+ *
+ * 所以取舍是：**空库也不砍这条异源救回，只砍同源（fhsp→fhsp）的自问自答**。
+ *
+ * @param isOtcFund 只有场外基金才有 fhsp 页面这条补救路径
+ * @param fetchedCount 本次抓到的记录数
+ * @param existingAutoCount 库里已有的自动记录数（不含手动）
+ * @param emptyConclusionSource 本次空结论的溯源标识（[com.example.stockdiary.network.FundDividendFetchOutcome.source]）；
+ *        非空结论或没有结论对象时传 null —— null 一律按「不是 fhsp」处理，保留补救（宁保守）
+ */
+internal fun shouldCacheBustRefetch(
+    isOtcFund: Boolean,
+    fetchedCount: Int,
+    existingAutoCount: Int,
+    emptyConclusionSource: String?
+): Boolean {
+    if (!isOtcFund) return false
+    if (fetchedCount < 0 || existingAutoCount < 0) return false
+    // 1) 页面比库里少（含「页面空、库里有」）：CDN 缓存了残缺页 / 只返回前几行。
+    //    重抓一次，拿到更多就用新的，仍少则交给 writer 保留旧值（原有行为，一字不改）。
+    if (fetchedCount < existingAutoCount) return true
+    if (fetchedCount > 0) return false
+    // 2) 走到这里：页面空 **且** 库里本来就 0 条。只有「空结论不是 fhsp 自己给的」
+    //    才值得再问一次 fhsp（异源救回覆盖缺口）；同源自问自答直接接受空结论。
+    return emptyConclusionSource != SOURCE_EASTMONEY_FHSP
+}
+
+/**
  * 落库后是否允许把本次解析结果写进内存缓存。
  *
  * **纯函数**，不碰 Context / Room / 网络，便于单测。
- *
  * A16 的第二半：残缺解析时 [shouldReplaceRecordsOnFullRefresh] 已让 DB 保留旧记录，
  * 若内存缓存仍无条件写入本次的残缺集合，[DividendRepository] 的 `tryGetFromCache`
  * 会在 24h 内优先命中这份残缺数据 —— DB 与缓存口径不一致，年化收入照样缩水。

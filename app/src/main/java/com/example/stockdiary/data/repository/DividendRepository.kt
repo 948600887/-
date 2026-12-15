@@ -344,13 +344,26 @@ class DividendRepository private constructor(
             // 诊断暴露的「有效记录(5) 远少于库里(38)」「空结果但库里有 10 条」：
             // 页面可能只返回了前几行，或 CDN 把残缺页缓存住了。此处按库里自动记录数
             // 做一次 cache-bust 重抓；拿到更多记录就用新结果，仍少则交给 writer 保留旧值。
+            //
+            // 但「库里本来就 0 条 + 页面空」**不能**一律重抓（2026-12-15 窄改法，判据见
+            // [shouldCacheBustRefetch]）：空结论出自 fhsp 自己时再问同一个源没有新信息，
+            // 只白花 1 个请求（12-15 那轮 8 只空基金 = 8 次），而且 007460 那条幻影记录
+            // 正是「fhsp 说无分红 → 立刻再用 fhsp 重抓 → 补回 1 条」补进来的，让对账天天报；
+            // 空结论出自新浪/年度库时必须保留这次重抓 —— 它们有覆盖缺口，且可信空分支
+            // 压根不问 fhsp，砍掉就等于永久漏分红（见 [shouldCacheBustRefetch] 的 KDoc）。
             val isOtcFund = StockCodeManager.isOTCFund(normalizedSymbol)
             val existingAutoCount = if (isOtcFund) {
                 dividendDao.getBySymbol(normalizedSymbol).count { !it.isManual }
             } else {
                 0
             }
-            if (isOtcFund && (data.isEmpty() || data.size < existingAutoCount)) {
+            if (shouldCacheBustRefetch(
+                    isOtcFund = isOtcFund,
+                    fetchedCount = data.size,
+                    existingAutoCount = existingAutoCount,
+                    emptyConclusionSource = fundOutcome.get()?.source
+                )
+            ) {
                 val pureCode = StockCodeManager.extractPureCode(
                     StockCodeManager.stripFundPrefix(normalizedSymbol)
                 )

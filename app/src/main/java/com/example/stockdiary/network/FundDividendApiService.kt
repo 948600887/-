@@ -692,7 +692,7 @@ class FundDividendApiService {
         if (parsed.identity == SourceIdentity.MATCH) return null
         if (parsed.identity == SourceIdentity.UNVERIFIABLE) {
             SourceIdentityGuard.record(
-                source = "eastmoney_fhsp",
+                source = SOURCE_EASTMONEY_FHSP,
                 requestedCode = fundCode,
                 observedCode = parsed.observedCode,
                 status = parsed.identity,
@@ -724,7 +724,7 @@ class FundDividendApiService {
         val identityCheck = SourceIdentityGuard.checkFundPage(html, fundCode)
         if (identityCheck.status == SourceIdentity.MISMATCH) {
             SourceIdentityGuard.record(
-                source = "eastmoney_fhsp",
+                source = SOURCE_EASTMONEY_FHSP,
                 requestedCode = fundCode,
                 observedCode = identityCheck.observedCode,
                 status = identityCheck.status,
@@ -737,7 +737,7 @@ class FundDividendApiService {
                 observedCode = identityCheck.observedCode,
                 pageTitle = identityCheck.pageTitle,
                 pageFingerprint = SourceIdentityGuard.fingerprint(
-                    source = "eastmoney_fhsp",
+                    source = SOURCE_EASTMONEY_FHSP,
                     requestedCode = fundCode,
                     observedCode = identityCheck.observedCode,
                     title = identityCheck.pageTitle,
@@ -881,7 +881,7 @@ class FundDividendApiService {
 
         val sorted = records.sortedByDescending { it.exDividendDate }
         val fingerprint = SourceIdentityGuard.fingerprint(
-            source = "eastmoney_fhsp",
+            source = SOURCE_EASTMONEY_FHSP,
             requestedCode = fundCode,
             observedCode = identityCheck.observedCode,
             title = identityCheck.pageTitle,
@@ -994,6 +994,16 @@ internal data class FundDividendParseResult(
 )
 
 /**
+ * 天天基金 fhsp 页面这一**源**的溯源标识（[FundDividendFetchOutcome.source] 的默认值）。
+ *
+ * 收成具名常量是因为它不只是日志/溯源用的标签：`DividendRepository` 判「要不要为
+ * 空结论再做一次 cache-bust 重抓」时要拿它比对 —— 空结论**本来就是 fhsp 自己给的**
+ * 就没必要再问同一个源一次（详见 [DividendRepository] 里那段 cache-bust 的注释）。
+ * 散字符串一旦拼错就会静默退化成「每次都重抓」，所以只有这一份。
+ */
+internal const val SOURCE_EASTMONEY_FHSP = "eastmoney_fhsp"
+
+/**
  * 一次场外基金分红抓取的完整结论：记录 + 页面结论 + 页面归属。
  *
  * 仓库层只在 [isTrustworthyEmpty] 为真时清空旧自动记录；其余空结果一律保留旧值，
@@ -1006,7 +1016,7 @@ internal data class FundDividendFetchOutcome(
     val observedCode: String? = null,
     val pageTitle: String? = null,
     val pageFingerprint: String? = null,
-    val source: String = "eastmoney_fhsp",
+    val source: String = SOURCE_EASTMONEY_FHSP,
     val hasSplit: Boolean = false
 ) {
     /**

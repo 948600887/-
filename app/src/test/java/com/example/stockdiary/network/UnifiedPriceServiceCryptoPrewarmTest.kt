@@ -2,6 +2,8 @@ package com.example.stockdiary.network
 
 import com.example.stockdiary.network.model.AssetPrice
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -346,6 +348,97 @@ class UnifiedPriceServiceCryptoPrewarmTest {
             "请求数必须收敛在「1 + 子片数」以内，不得递归爆炸：实际 $actual > $upperBound",
             withinBudget
         )
+    }
+
+    // ---------- 5b. 整片超时：同样切小重试一层（附代价闸门） ----------
+
+    /**
+     * 真机依据（2026-12-13 12:15 一轮）：145 个加密标的切成 60/60/25 三片，
+     * 两个 60 片各自 `InterruptedIOException: timeout`（20s），25 片正常返回，
+     * 最终靠回落逐标的拿满 145 个价、耗时 40.5s —— 病根是**片大**而不是主机不可达。
+     *
+     * 钉死：整片超时也按 [UnifiedPriceService.CRYPTO_BATCH_RETRY_SYMBOLS] 切小重试一层，
+     * 子片拿到价就进 map（不必再回落 60 次逐标的请求）。
+     */
+    @Test
+    fun `整片超时_按10个一片切小重试_子片拿到的价照常进map`() = runBlocking {
+        val codes = (1..60).map { "TOK$it" }
+        val retrySize = UnifiedPriceService.CRYPTO_BATCH_RETRY_SYMBOLS
+        val client = recordingClient { req ->
+            val asked = symbolsOf(req.url.toString())
+            if (asked.size > retrySize) {
+                // 整片（60 个交易对）超时：与真机 InterruptedIOException("timeout") 同形
+                throw InterruptedIOException("timeout")
+            }
+            respond(200, tickers(*asked.map { it to "100" }.toTypedArray()), req)
+        }
+
+        val map = UnifiedPriceService.prewarmCryptoPrices(
+            codes,
+            forceRefresh = true,
+            client = client
+        ).getOrNull()!!
+
+        assertEquals("切小重试后 60 个标的都应拿到价", 60, map.size)
+        assertEquals("请求数应为 1 次整片 + 6 个子片", 1 + 60 / retrySize, requestCount.get())
+        val stat = UnifiedPriceService.cryptoSourceStatsSnapshot().single()
+        assertEquals("子片回填的 60 个都算成功", 60, stat.success)
+        assertEquals("切小重试救回来就不该再记源级失败", 0, stat.sourceLevelFailure)
+        assertEquals("整片超时，已切小重试", stat.degradedReason)
+        assertEquals("最终取到价，整片不算失败分片", 0, stat.batchFailedShards)
+    }
+
+    /**
+     * 代价闸门：子片**也**超时 → 主机此刻真的慢，立刻收手。
+     *
+     * 若照 400 的写法继续切完，一次预取要烧 1 次整片 + 6 个子片 = 7 × callTimeout(20s)
+     * ≈ 140s，把整轮同步推过 70s 手动预算线。这里钉死「只多花 1 次」。
+     */
+    @Test
+    fun `整片超时后子片也超时_立即收手不烧完剩余子片`() = runBlocking {
+        val codes = (1..60).map { "TOK$it" }
+        val client = recordingClient { _ -> throw InterruptedIOException("timeout") }
+
+        val map = UnifiedPriceService.prewarmCryptoPrices(
+            codes,
+            forceRefresh = true,
+            client = client
+        ).getOrNull()!!
+
+        assertTrue("全部超时时这些 code 应回落逐标的，不进 map", map.isEmpty())
+        assertEquals("1 次整片 + 1 个子片即收手（不得烧完 6 个子片）", 2, requestCount.get())
+        assertEquals("一次预取仍只记 1 次网络失败", 1, BinanceHostGate.consecutiveFailuresForTesting())
+        assertEquals(Phase.CLOSED, BinanceHostGate.phaseForTesting())
+    }
+
+    /**
+     * 代价闸门：剩余预算连一次调用（callTimeout）都凑不出时，**不**为超时切小。
+     *
+     * 超时型的切小是投机的——拿 20s 去赌会把整轮推过时间预算线（真机 70s 手动预算，
+     * 越过 ~83s 会被系统 LMK 静默击毙）。预算不够就直接回落逐标的，那里有逐标的预算闸门。
+     */
+    @Test
+    fun `剩余预算不足一次调用时_整片超时不再切小`() = runBlocking {
+        val codes = (1..60).map { "TOK$it" }
+        val client = recordingClient { _ -> throw InterruptedIOException("timeout") }
+
+        UnifiedPriceService.prewarmCryptoPrices(
+            codes,
+            forceRefresh = true,
+            client = client,
+            deadlineMs = System.currentTimeMillis() + 1000
+        ).getOrNull()!!
+
+        assertEquals("预算不够切小：只发整片 1 次，直接回落逐标的", 1, requestCount.get())
+    }
+
+    @Test
+    fun `只有超时值得切小重试_连接失败与其它异常都不切`() {
+        assertTrue(isBatchTimeoutWorthSplitting(InterruptedIOException("timeout")))
+        // SocketTimeoutException 是 InterruptedIOException 的子类
+        assertTrue(isBatchTimeoutWorthSplitting(SocketTimeoutException("timeout")))
+        assertFalse(isBatchTimeoutWorthSplitting(IOException("failed to connect to /1.2.3.4")))
+        assertFalse(isBatchTimeoutWorthSplitting(IllegalStateException("boom")))
     }
 
     // ---------- 6. 不可交易黑名单：首轮脏、次轮整片不再被坏码拖累 ----------

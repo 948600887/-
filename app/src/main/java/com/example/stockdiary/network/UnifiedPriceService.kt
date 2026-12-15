@@ -11,6 +11,7 @@ import com.example.stockdiary.common.PriceLineage
 import com.example.stockdiary.common.PriceLineageRecorder
 import com.example.stockdiary.common.RoundSourceFailureScope
 import com.example.stockdiary.common.SourceIds
+import com.example.stockdiary.common.Timeouts
 import com.example.stockdiary.data.price.PriceSourceCatalog
 import com.example.stockdiary.data.price.SourceStats
 import com.example.stockdiary.data.price.StockDataManager
@@ -24,6 +25,7 @@ import kotlinx.coroutines.*
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -400,13 +402,19 @@ object UnifiedPriceService {
     internal const val CRYPTO_BATCH_SYMBOLS = 60
 
     /**
-     * 整片返回 400 时的**切小重试**子片大小。
+     * 整片失败时的**切小重试**子片大小。
      *
-     * 400 = 非法符号，且币安对「含任一非法 symbol」的整批直接 400——于是用户组合里
-     * 长期存在的填错 symbol（LDSHIB2 / LD1MBBDOGE…）会让它所在的整片（最多 60 个）
-     * **每轮**都被打回逐标的，批量预取的收益被长期吃掉一块。
+     * 有两类整片失败值得切一层（见 [prewarmCryptoPrices] 的分支）：
      *
-     * 故整片 400 时按本常量切成子片重试**一层**：把「一个坏码拖累 60 个」降级成
+     * 1. **400 非法符号**：币安对「含任一非法 symbol」的整批直接 400——于是用户组合里
+     *    长期存在的填错 symbol（LDSHIB2 / LD1MBBDOGE…）会让它所在的整片（最多 60 个）
+     *    **每轮**都被打回逐标的，批量预取的收益被长期吃掉一块。
+     * 2. **片太大导致的超时**：`/ticker/24hr` 的响应体随 symbols 数量线性膨胀，60 个交易对
+     *    要算 60 份 24 小时统计；真机 12-13 12:15 一轮三片（60/60/25）里两个 60 片各
+     *    timeout 20s、25 片正常返回——病根是片大，不是主机不可达。不切小就要回落
+     *    60 次逐标的请求，比 6 个子片贵得多。
+     *
+     * 故按本常量切成子片重试**一层**：把「一个坏码 / 一整片超时拖累 60 个」降级成
      * 「只拖累它所在子片（最多 10 个）」。取 10 是请求数与连带损失的折中——
      * 再小（如 1）请求数会退回逐标的数量级，失去批量意义。
      *
@@ -443,12 +451,17 @@ object UnifiedPriceService {
      * 某片失败 / 非 2xx / 解析为空时，该片对应的 code **不进 map**，让它们回落逐标的
      * [getCryptoPrice] 原路径；整体仍返回成功（partial 也算成功）。
      *
-     * **唯一例外是 HTTP 400**：币安对「含任一非法 symbol」的整批直接 400，而用户组合里
-     * 填错的 symbol（LDSHIB2 / LD1MBBDOGE…）是长期存在的，会让它所在的整片（最多
-     * [CRYPTO_BATCH_SYMBOLS] 个）**每轮**都被打回逐标的、长期吃掉批量收益。故整片 400 时
-     * 按 [CRYPTO_BATCH_RETRY_SYMBOLS] 个一片**切小重试一层**，把「一个坏码拖累 60 个」
-     * 降级成「只拖累它所在子片（最多 10 个）」。子片再失败就回落，**不递归**。
-     * 5xx / 451 / 429 / 网络异常一律不重试——那是源或网络层面的问题，重试只会放大请求量。
+     * **切小重试一层**只给两类整片失败（其余一律直接回落，见 [CRYPTO_BATCH_RETRY_SYMBOLS]）：
+     * - HTTP 400：币安对「含任一非法 symbol」的整批直接 400，用户组合里填错的 symbol
+     *   （LDSHIB2 / LD1MBBDOGE…）长期存在，会让它所在的整片（最多 [CRYPTO_BATCH_SYMBOLS] 个）
+     *   **每轮**都被打回逐标的、长期吃掉批量收益；
+     * - **超时**（[isBatchTimeoutWorthSplitting]）：一片 60 个交易对的 24hr 统计本身就重，
+     *   真机形态是「60 的两片 timeout 20s、25 的那片成功」。切小重试同时受两条闸门约束：
+     *   剩余预算不足一次 [Timeouts.CALL_MS] 时不切（不拿 20s 去赌），
+     *   子片也超时时**立即收手**（主机真慢时不再把剩下 5 个子片各烧 20s）。
+     *
+     * 5xx / 451 / 429 / 解析为空 / 非超时网络异常一律不重试——那是源或网络层面的问题，
+     * 切小救不回来，重试只会把 1 次 20s 放大成 6 次 20s。
      *
      * ## 熔断口径（照抄 [getCryptoPrice]）：一次预取只记一次
      *
@@ -648,16 +661,32 @@ object UnifiedPriceService {
                     continue
                 }
 
-                // 整片失败。只有 **400（非法符号）** 值得切小重试——5xx/451/429/网络异常
-                // 是源或网络层面的问题，重试只会放大请求量，一律不重试。
-                if (fetched.httpCode == 400) {
+                // 整片失败。只有两类值得切小重试一层：
+                // - **400（非法符号）**：币安对「含任一非法 symbol」的整批直接 400；
+                // - **超时**（[isBatchTimeoutWorthSplitting]）：`/ticker/24hr` 的响应随 symbols
+                //   数量线性膨胀，真机 12-13 12:15 三片 60/60/25 里两个 60 片各 timeout 20s、
+                //   25 片正常——病根是片大而不是主机不可达，切小后大概率能拿到价。
+                // 5xx/451/429/解析为空/非超时网络异常不重试：切小救不回来，只会放大请求量。
+                //
+                // 超时型的切小是**投机**的：剩余预算连一次调用（callTimeout）都凑不出时就
+                // 干脆别切（拿 20s 去赌会把整轮推过时间预算线），直接回落逐标的——那里有
+                // 逐标的的预算闸门兜着。400 那种是确定性拆雷（坏码必然被隔离），不受此闸。
+                val timeoutSplitAffordable = System.currentTimeMillis() + Timeouts.CALL_MS <= deadlineMs
+                val splitReason = when {
+                    fetched.httpCode == 400 -> "整片 400（无效交易对），已切小重试"
+                    fetched.timedOut && timeoutSplitAffordable -> "整片超时，已切小重试"
+                    else -> null
+                }
+                if (splitReason != null) {
                     AppLogger.w(
-                        "加密货币批量行情整片 400（${shard.size} 个交易对），" +
+                        "加密货币批量行情${if (fetched.httpCode == 400) "整片 400" else "整片超时"}" +
+                            "（${shard.size} 个交易对），" +
                             "按 $CRYPTO_BATCH_RETRY_SYMBOLS 个一片切小重试一次",
                         TAG
                     )
-                    // 降级事实：整片 400 不是一个「源故障」，而是片内混了无效交易对
-                    cryptoStats.markDegraded(roundId, "整片 400（无效交易对），已切小重试")
+                    // 降级事实：整片 400 不是「源故障」而是片内混了无效交易对；整片超时是
+                    // 「片太大」而不是主机不可达。两者都已在切小重试，如实留痕。
+                    cryptoStats.markDegraded(roundId, splitReason)
                     for (subShard in shard.chunked(CRYPTO_BATCH_RETRY_SYMBOLS)) {
                         // 切小重试同样受取消与预算约束：一个超时片再切 6 个子片，
                         // 不拦的话单轮可再烧掉 6 × callTimeout
@@ -681,6 +710,9 @@ object UnifiedPriceService {
                                 )
                             }
                             noteFailure(subFetched.failureType)
+                            // 子片也超时 → 链路此刻慢到连 10 个交易对都答不完，
+                            // 再切剩下 5 个子片只是把 20s × 5 烧光：立即收手，交回落逐标的的预算兜底。
+                            if (subFetched.timedOut) break
                         }
                     }
                     // 切小重试后仍一个都没取到：这一片算最终失败
@@ -688,7 +720,7 @@ object UnifiedPriceService {
                     continue
                 }
 
-                // 非 400 的整片失败：对应 code 不进 map，回落逐标的，不重试
+                // 非切小类的整片失败：对应 code 不进 map，回落逐标的，不重试
                 failedShards++
                 cryptoStats.recordSourceFailure(roundId, shardFailureReason(fetched), shard.size)
                 noteFailure(fetched.failureType)
@@ -808,12 +840,14 @@ object UnifiedPriceService {
      * @param failureType 失败时要喂给 [BinanceHostGate] 的类型；null = 不喂
      *   （400 / 5xx / 解析为空，与 [getCryptoPrice] 同口径：只有地区封锁与网络异常才记账）
      * @param httpCode 失败时的 HTTP 状态码；null = 网络异常或解析为空。
-     *   **只有 400 才值得切小重试**（见 [prewarmCryptoPrices]），故单独带出来。
+     * @param timedOut 失败是**超时**收尾（不是连不上/解析为空）：这类整片失败值得切小重试
+     *   （见 [isBatchTimeoutWorthSplitting] 与 [prewarmCryptoPrices]）。
      */
     private data class ShardFetch(
         val quotes: Map<String, CryptoQuote>?,
         val failureType: FailureType?,
-        val httpCode: Int? = null
+        val httpCode: Int? = null,
+        val timedOut: Boolean = false
     )
 
     /**
@@ -861,7 +895,9 @@ object UnifiedPriceService {
             throw e
         } catch (e: Exception) {
             AppLogger.e("加密货币批量行情请求失败（${shard.size} 个交易对）", e, TAG)
-            ShardFetch(null, FailureType.TRANSIENT)
+            // 超时（callTimeout/read/connect 超时）单独标出来：这类整片失败值得切小重试，
+            // 其余（连不上/域名解析不了）切小救不回来，直接回落逐标的。
+            ShardFetch(null, FailureType.TRANSIENT, timedOut = isBatchTimeoutWorthSplitting(e))
         }
     }
 
@@ -1445,6 +1481,23 @@ internal fun isCancellationArtifact(e: Throwable): Boolean {
     if (e is IOException && e.message?.equals("canceled", ignoreCase = true) == true) return true
     return false
 }
+
+/**
+ * 判断「整片批量行情失败」是不是**片太大导致的超时**——只有这类才值得切小重试一层。
+ *
+ * 真机依据（2026-12-13 12:15 一轮）：145 个加密标的切成三片 60/60/25，
+ * 两个 60 片各自 `InterruptedIOException: timeout`（20s），25 片正常返回、整个预取
+ * 仍拿满 145 个价、耗时 40.5s —— 病根是**片太大**（`/ticker/24hr` 的响应体随 symbols
+ * 数量线性膨胀），不是主机不可达。切小后单片 payload 与 24 小时统计量都小得多。
+ *
+ * 只认超时（[InterruptedIOException]，[java.net.SocketTimeoutException] 是它的子类；
+ * OkHttp 的 callTimeout 也是以它收尾）：
+ * - 普通 [IOException]（连不上 / 域名解析失败）：主机不可达，切成 6 片也只是 6 次失败；
+ * - 解析为空 / 5xx / 451 / 429：源层面问题，切小救不回来，重试只会放大请求量。
+ *
+ * 放文件级是为了能直接 JVM 单测（与 isCancellationArtifact / isInvalidSymbolError 同惯例）。
+ */
+internal fun isBatchTimeoutWorthSplitting(e: Throwable): Boolean = e is InterruptedIOException
 
 /**
  * 判断异常是不是币安「非法符号」（-1121 Invalid symbol）。

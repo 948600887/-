@@ -39,7 +39,16 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-14 21:27）
+## 当前状态（2026-12-15 23:26）
+
+- **出包基线 `eb8e8c5`**（2026-12-15 23:26）：`releases/GoldVault-1.0.0-release-arm64-v8a-eb8e8c5.apk`，**26,935,706 B**，SHA-256 `387965649ea9d0c4935c56464187c756661e321d1d6457ec99ff3889b15d4aef`。含 `cdaf52d` 之后 **5 笔**（4 笔 12-15 诊断修复 + 1 笔 12-14 交接）：分红对账 6 只多记清理（43 条）、币安批量整片超时切小重试、东财年度库分页跨标的缓存、空结论重抓只砍同源自问自答。
+- 门禁 **2545 例 / 0 失败 / 0 错误 / 0 跳过 / 229 XML**（23:19 本轮实跑，229 个 XML 全部本轮生成；比 12-14 的 2527 多 18 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` 且日志打印 `GATE PASSED`（第十三次误报）。
+- 校验：v3 签名 / `zipalign -c -P 4` / 仅 arm64-v8a / 两 dex 均 DEFLATED / `resources.arsc` STORED 全过。**进包硬证据**：新包 classes2.dex 独有 `整片超时，已切小重试` / `fund_006985` / `reconcile excess dividend cleanup`（旧包全 MISSING）；结构计数 methods 61696→61707、classes 16100→16106、strings 63994→64015、file_size +3552 B。
+- **进包判据坑（续）**：`eastmoney_fhsp` 新旧包都有（本批只把字面量收成常量，非新增），不可当区分特征；本批改用上面三个独有文案。
+- **推送口径**：出包前经梦瑶明确授权（选「先推送再出包（同上次）」），已把 5 笔 push 到 `origin/main`；`git status -sb` 无 ahead，`git ls-remote origin refs/heads/main` 与本地 HEAD 同为 `eb8e8c5` —— 包 / 远端 / 本地三方一致，满足 AGENTS.md「无 ahead 才出包」。
+- `releases/` 只留此包，旧 `cdaf52d` 与 `*.idsig` 已删（已授权）。
+
+## 历史状态（2026-12-14 21:27）
 
 - **出包基线 `cdaf52d`**（2026-12-14 21:27）：`releases/GoldVault-1.0.0-release-arm64-v8a-cdaf52d.apk`，**26,919,322 B**，SHA-256 `fd0e1f08fc816834fce16d408099cf500340c1c4961d6b3c1a1ecdebeae0ac73`。含 `e4ed751` 之后 **15 笔**（12-13 出包交接 1 笔 + 12-14 的 14 笔）：交易日历守卫入收盘锚点 / 持久化净值「上一交易日」/ 交易时段判定，15:00 收口到 `MarketClock.marketCloseTime`，`SnapshotRepository` 日志 tag 修正，`AssetRepository` 15 条快照纯委托下线改直连，另测试加固与日历维护文档。
 - 门禁 **2527 例 / 0 失败 / 0 错误 / 0 跳过 / 228 XML**（21:18 本轮实跑，228 个 XML 全部本轮生成；比 12-13 的 2504 多 23 例）。工具侧状态误报 `failed` 但 `GATE_EXIT=0` 且日志打印 `GATE PASSED`，以日志与 XML 时间为准。

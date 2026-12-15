@@ -10,7 +10,68 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.util.concurrent.ConcurrentHashMap
 import org.json.JSONArray
+
+/**
+ * 年度库分页的**跨标的复用**快照。
+ *
+ * 一次二分查找的每一页都经由 [page] 取：命中就零请求，未命中才去拉。
+ * 快照由 [EastmoneyFundDividendAnnualApiService] 持有，过了 [TTL_MS] 整体丢弃重建。
+ *
+ * @param createdAt 快照建立时刻（epoch ms，由调用方时钟给出，便于单测注入）
+ */
+internal class AnnualDividendPageCache(val createdAt: Long) {
+
+    /**
+     * 页码 → 该页内容。
+     *
+     * 键只用页码：本类请求 URL 的其余维度（`dt=8&rank=BZDM&sort=asc&year=`）都是编译期
+     * 常量（见 [EastmoneyFundDividendAnnualApiService] 的 `fetchPage`），没有第二个维度。
+     * 哪天要按年份分表查，必须把年份并进键里，否则会拿到别的年份的页。
+     */
+    private val pages = ConcurrentHashMap<Int, AnnualDividendPage>()
+
+    fun isExpired(now: Long): Boolean = now - createdAt > TTL_MS
+
+    /**
+     * 取第 [number] 页。
+     *
+     * **未应答不写进快照**：`fetchPage` 返回 null 代表这次没问到（网络/HTTP 非 2xx/解析失败），
+     * 绝不缓存成一张空页——否则一次抖动会被固化成「这只基金在年度库里没有记录」，
+     * 进而让上层误判成「可信空结论」（那是会清库的分支）。下次照常重试。
+     *
+     * @param fetchPage 真正发请求的入口；只有未命中时才被调用
+     * @return 该页内容；null = 这次没问到
+     */
+    suspend fun page(number: Int, fetchPage: suspend (Int) -> AnnualDividendPage?): AnnualDividendPage? {
+        pages[number]?.let { return it }
+        val fetched = fetchPage(number) ?: return null
+        // 并发时两个协程可能同时抓同一页：putIfAbsent 让先到者胜出，
+        // 后到者丢弃自己那份（内容等价，丢哪份都不影响正确性）。
+        return pages.putIfAbsent(number, fetched) ?: fetched
+    }
+
+    /** 测试专用：当前快照里已缓存几页。 */
+    internal fun cachedPageCountForTesting(): Int = pages.size
+
+    companion object {
+        /**
+         * 快照存活期：10 分钟。
+         *
+         * 取值依据：
+         * - 一轮预取最多 4 分钟（后台 Worker 240s）、前台一轮 28s，10 分钟能保证
+         *   **一整轮**（含紧接着的下一轮）都吃同一份页集合，二分的前提「页按代码升序、
+         *   totalPages 固定」始终成立；
+         * - 不设永不过期：进程常驻时页内容会越来越旧，而年度库是「按年累计的整市场快照」，
+         *   新的一年/新一期分红进来后 totalPages 与页边界都会漂，二分定位会错页；
+         * - 也不设更短（如 1 分钟）：二分要 ~7 页、单页 100 行，太短等于每轮重拉，
+         *   白丢掉复用收益。年度库一个月只增几条，10 分钟的陈旧最坏是「本轮晚 10 分钟看到」，
+         *   下一次抓取自然补上。
+         */
+        internal const val TTL_MS = 10 * 60_000L
+    }
+}
 
 /**
  * 东财基金分红年度库（`funddataIndex_Interface.aspx?dt=8`）。
@@ -24,10 +85,42 @@ import org.json.JSONArray
  *
  * 行结构：`[代码, 简称, 登记日, 除息日, 分红元/份, 发放日, 类型]`；
  * `dt=9` 是拆分（本类不读——拆分以新浪 `cf[]` 为准，避免两套口径）。
+ *
+ * ## 分页快照必须**跨标的**复用（2026-12-15）
+ *
+ * 真机 12-15 21:20 一轮预取：28s 里只抓到 8 只场外基金，却发了 **104 个请求** ——
+ * 其中 80 个是这个年度库（每只基金各跑一遍二分，10 页/只）。病根是
+ * [lookupAnnualDividendByCode] 里的 `cache` 是**方法内局部** HashMap：只让「同一次查找」
+ * 不重复问同一页，跨标的完全复用不到，8 只基金把同十几个页反复拉了 8 遍。
+ *
+ * 现在按 [AnnualDividendPageCache] 复用：一次预取轮次（乃至整个进程内
+ * [AnnualDividendPageCache.TTL_MS] 窗口）里，同一页只拉一次 → 那一轮的 80 个请求收敛到十几个。
+ *
+ * ### 为什么用 ConcurrentHashMap 而不是给 cache 加 Mutex
+ *
+ * 预取并发是 2（`DividendPrefetchScheduler.maxConcurrentFetch`，本类不改它），
+ * 两个协程会同时查不同标的、也可能同时查同一页：
+ * - Mutex 包住 HTTP → 把 2 并发压成 1，等于废掉并发常量，不可接受；
+ * - Mutex 只包缓存读写（「先查、再锁着写」）→ 两个协程都会 miss、都会发请求，
+ *   既没省请求、还要自己处理「谁的结果作废」；
+ * - `ConcurrentHashMap.putIfAbsent` → 无锁、无竞态，最坏是同一页被抓两次（多 1 个请求），
+ *   先到者的页内容胜出，页内容不可变（[AnnualDividendPage] 是只读数据类），不存在半写脏读。
+ *
+ * 「当前快照」本身是 `@Volatile` + 整体替换引用，而不是修改同一个 map 的内容：
+ * 一次查找拿到 [AnnualDividendPageCache] 引用后会一直用它，即使别的协程换了新快照，
+ * 本次查找的二分仍建立在一份**自洽**的页集合上（不会出现「前半用旧页、后半用新页」
+ * 导致 totalPages 与页内容不同代的撕裂）。
  */
 class EastmoneyFundDividendAnnualApiService {
 
     internal var client: OkHttpClient = NetworkClient.defaultClient
+
+    /** 时钟：只用于页快照的 TTL 判定；做成可替换以便 JVM 单测推进时间而不真等。 */
+    internal var clock: () -> Long = { System.currentTimeMillis() }
+
+    /** 当前分页快照（整体替换引用，见类 KDoc「为什么用 ConcurrentHashMap」）。 */
+    @Volatile
+    private var pageCache: AnnualDividendPageCache? = null
 
     /**
      * 查一只基金在年度库里的全部分红记录。
@@ -38,10 +131,13 @@ class EastmoneyFundDividendAnnualApiService {
     internal suspend fun findDividendHistory(fundCode: String): Result<AnnualDividendLookup> =
         withContext(Dispatchers.IO) {
             try {
-                val lookup = lookupAnnualDividendByCode(fundCode) { page -> fetchPage(page) }
-                    ?: return@withContext Result.failure(
-                        IOException("东财年度分红库无法定位[$fundCode]")
-                    )
+                val now = clock()
+                val snapshot = snapshotAt(now)
+                val lookup = lookupAnnualDividendByCode(fundCode) { page ->
+                    snapshot.page(page) { number -> fetchPage(number) }
+                } ?: return@withContext Result.failure(
+                    IOException("东财年度分红库无法定位[$fundCode]")
+                )
                 Result.success(lookup)
             } catch (e: CancellationException) {
                 throw e
@@ -50,6 +146,25 @@ class EastmoneyFundDividendAnnualApiService {
                 Result.failure(e)
             }
         }
+
+    /**
+     * 取当前页快照：没建过或已过 [AnnualDividendPageCache.TTL_MS] 就换一份新的。
+     *
+     * 并发下两个协程可能各建一份，最后写入者生效；两者各自用自己的快照都不影响正确性
+     * （各自的二分都在自洽的页集合上跑），最坏只是多拉几页。
+     */
+    private fun snapshotAt(now: Long): AnnualDividendPageCache {
+        val current = pageCache
+        if (current != null && !current.isExpired(now)) return current
+        val fresh = AnnualDividendPageCache(now)
+        pageCache = fresh
+        return fresh
+    }
+
+    /** 测试专用：清掉页快照（单例实例跨用例共享时必须复位）。 */
+    internal fun clearPageCacheForTesting() {
+        pageCache = null
+    }
 
     private suspend fun fetchPage(page: Int): AnnualDividendPage? {
         val url = "$BASE_URL?dt=8&page=$page&rank=BZDM&sort=asc&gs=&ftype=&year="
@@ -103,6 +218,11 @@ internal data class AnnualDividendLookup(
 
 /**
  * 按代码在年度库里二分查页。
+ *
+ * 这里的局部 `cache` **只服务「同一次查找」**：二分会在几轮里反复问同一页（越界防御、
+ * 相邻页补扫），局部表保证一次查找内不重复请求。**跨标的/跨轮复用**靠调用方传入的
+ * [AnnualDividendPageCache]（见 [EastmoneyFundDividendAnnualApiService] 的类 KDoc）——
+ * 只把它当「每页最多问一次」的包装，别指望它跨标的省请求。
  *
  * @param fetchPage 页号（1 起）→ 页面；返回 null 表示该页没问到（本方法整体返回 null）。
  * @return 结构不可用（首页都拿不到）返回 null；否则给出记录与 codeFound。

@@ -39,7 +39,16 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-15 23:26）
+## 当前状态（2026-12-16 21:35）
+
+- **出包基线 `23576c7`**（2026-12-16 21:35）：`releases/GoldVault-1.0.0-release-arm64-v8a-23576c7.apk`，**26,935,706 B**，SHA-256 `0c9bdbb278388b1c59a3e9eba005c28df6aabf18f41e7c81a4547903b25c5d1d`。含 `eb8e8c5` 之后 **1 笔**（`23576c7`，12-16 用户拍板）：去掉「20:00 后基金仍 T-1」的落点拦截，改 `SnapshotRepository` / `ColdStartRefreshPolicy` / `PriceSyncWorker` / `SnapshotWorker` / `SyncSnapshotPolicy` 五个生产文件 + 4 个测试类。
+- 门禁 **2547 例 / 0 失败 / 0 错误 / 0 跳过 / 229 XML**（21:26 本轮实跑，229 个 XML 全部本轮生成；比 12-15 的 2545 多 2 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` 且日志 `GATE PASSED`（第十四次误报）。
+- 校验：v3 签名 / `zipalign -c -P 4` / 仅 arm64-v8a / 两 dex DEFLATED / `resources.arsc` STORED 全过。
+- **⚠️ 体积与上一包 `eb8e8c5` 完全相同（26,935,706 B）**，别据此判定没重打。区分靠：SHA（`38796564…` → `0c9bdbb2…`）；classes2.dex 独有文案 `导入后同步不完整（截断/全跳过/失败率过半），跳过当日快照` / `重试是为了把当日净值补进快照`（旧包 MISSING）；结构计数 strings 64015→64014、file_size −60 B（本批是删拦截，符合预期）。`不记今晚完成并安排重试` 新旧包都有，不可当判据。
+- **推送口径**：出包前经梦瑶明确授权（选「先推送再出包」），已把 1 笔 push 到 `origin/main`；push 后 `git status -sb` 无 ahead，`git ls-remote origin refs/heads/main` 与本地 HEAD 同为 `23576c7` —— 包 / 远端 / 本地三方一致。
+- `releases/` 只留此包，旧 `eb8e8c5` 与 `*.idsig` 已删（已授权）。
+
+## 历史状态（2026-12-15 23:26）
 
 - **出包基线 `eb8e8c5`**（2026-12-15 23:26）：`releases/GoldVault-1.0.0-release-arm64-v8a-eb8e8c5.apk`，**26,935,706 B**，SHA-256 `387965649ea9d0c4935c56464187c756661e321d1d6457ec99ff3889b15d4aef`。含 `cdaf52d` 之后 **5 笔**（4 笔 12-15 诊断修复 + 1 笔 12-14 交接）：分红对账 6 只多记清理（43 条）、币安批量整片超时切小重试、东财年度库分页跨标的缓存、空结论重抓只砍同源自问自答。
 - 门禁 **2545 例 / 0 失败 / 0 错误 / 0 跳过 / 229 XML**（23:19 本轮实跑，229 个 XML 全部本轮生成；比 12-14 的 2527 多 18 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` 且日志打印 `GATE PASSED`（第十三次误报）。

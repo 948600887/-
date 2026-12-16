@@ -189,13 +189,14 @@ internal const val FUND_NAV_PUBLISH_HOUR = 20
  *
  * ## 为什么不能直接改成 `return isSyncResultCompleteForSnapshot(result, now)`
  *
- * 两个函数的**意图不同**，合并会改行为。分叉**有两处**，两处都是刻意的，都有单测钉住
- * （`ColdStartRefreshPolicyTest` 的「与快照判据刻意不同义」两例）：
+ * 两个函数的**意图不同**，合并会改行为。分叉**有三处**，三处都是刻意的，都有单测钉住
+ * （`ColdStartRefreshPolicyTest` 的「与快照判据刻意不同义」两例 + 12-16 的基金时效反转例）：
  *
  * | 情形 | 本条（推进时间戳） | [isSyncResultCompleteForSnapshot]（能否落快照） |
  * |---|---|---|
  * | 1 成 3 败（失败率过半） | **true**（拿到了 1 份有效价，时间戳该推进） | **false**（不足一半，会固化假尖峰） |
  * | 全 0 空轮（success=0 / failed=0 / skipped=0） | **false**（一份价都没拿到） | **true**（无害覆盖：本来就是同一批价） |
+ * | 交易日 20:00 后基金仍 T-1 | **false**（当日净值还没拿到，今晚还要再试） | **true**（12-16 起用户拍板照落快照，接受混合日期点） |
  *
  * - **失败率过半**：本条只管「这一轮有没有真的把该拿的价拿到」。若也否决失败率过半，
  *   一次 1 成 3 败的补刷就永远不推进时间戳 → 变成「每次开 App 都全量」。
@@ -203,12 +204,17 @@ internal const val FUND_NAV_PUBLISH_HOUR = 20
  * - **全 0 空轮**：本条要求至少一份有效价（`successCount <= 0` → 不推进，否则空轮也会
  *   把 2 小时节流推掉、当晚不再重试）；快照侧按既有「无害覆盖」语义放行（全退市组合
  *   一个都没同步、但也没失败，覆盖一次同日快照无害）。
+ * - **20:00 后基金 T-1**：本条要它 `false`——「今晚基金还没拿到当日净值」正是要保留重试
+ *   的理由（21:33 补到隔夜净值那一轮若推进了时间戳，2 小时内的下一次打开就被压掉）；
+ *   快照侧 2026-12-16 起不再看它（用户拍板：刷新有变动就落点，混合日期点可接受）。
+ *   所以 [isFundNavStaleForSnapshot] 现在只剩本条一个消费者，**别删**。
  *
- * 所以只收口**双方确实同义的那一条子判据**（基金净值时效 [isFundNavStaleForSnapshot]），
- * 其余各自保留。**看到这两处「重复」不要去合并**：合并任一处都会静默改行为，而
- * 上面的表格就是防止这件事发生的护栏——把本条改成 `return isSyncResultCompleteForSnapshot(...)`
- * 会让「1 成 3 败」那一格从 true 变 false、让「全 0 空轮」那一格从 false 变 true，
- * 对应两个用例会立刻红。
+ * 所以 [isFundNavStaleForSnapshot] 这条子判据从前两边共用（体检第 1 条收口），12-16 起
+ * 快照侧退出、只剩本条，其余各自保留。**看到这两处「重复」不要去合并**：合并任一处都会
+ * 静默改行为，而上面的表格就是防止这件事发生的护栏——把本条改成
+ * `return isSyncResultCompleteForSnapshot(...)` 会让「1 成 3 败」那一格从 true 变 false、
+ * 让「全 0 空轮」那一格从 false 变 true、让「20:00 后基金 T-1」那一格从 false 变 true，
+ * 三个用例会立刻红。
  */
 internal fun shouldAdvanceLastSyncTimeAfterColdStart(
     result: SyncResult,
@@ -217,7 +223,7 @@ internal fun shouldAdvanceLastSyncTimeAfterColdStart(
     if (result.successCount <= 0) return false
     if (result.truncatedByTimeLimit) return false
     // 20:00 后（且是交易日）仍有基金停在 T-1 → 这一轮不算把该拿的价拿到。
-    // 判据本身与快照链路共用 [isFundNavStaleForSnapshot]，别再在这里重写一遍。
+    // 判据是 [isFundNavStaleForSnapshot]（12-16 起快照侧已不用它，本条是唯一消费者）。
     if (isFundNavStaleForSnapshot(result, now)) return false
     return true
 }

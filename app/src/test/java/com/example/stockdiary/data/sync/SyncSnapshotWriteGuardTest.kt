@@ -166,8 +166,11 @@ class SyncSnapshotWriteGuardTest {
     }
 
     @Test
-    fun `20点后补偿仍有基金T1_不写混合快照`() = runBlocking {
-        // P2-2：股票成功但基金仍是 T-1，21:30 补偿不许落「混合日期点」。
+    fun `20点后补偿仍有基金T1_12-16起照写快照_混合日期点已接受`() = runBlocking {
+        // 反转用例（旧名 `20点后补偿仍有基金T1_不写混合快照`，P2-2）：
+        // 用户 12-16 拍板「只要刷新有变动就写快照，不管基金净值是不是 T-1」
+        // ——现场 20:00:58 手动刷新成功 239 / 21 只基金 T-1，旧规则把快照拦在 20:00:45 的旧值。
+        // 现在这一轮（成功 10、失败 0、未截断）照样落点，落下来是混合日期点（已知代价）。
         val repository = mockk<AssetRepository>(relaxed = true)
         every { repository.isSnapshotManuallyAdjusted(any()) } returns false
 
@@ -182,8 +185,8 @@ class SyncSnapshotWriteGuardTest {
             now = LocalDateTime.of(2026, 11, 30, 21, 30)
         )
 
-        assertFalse(saved)
-        coVerify(exactly = 0) { repository.replaceSnapshotForDate(any()) }
+        assertTrue(saved)
+        coVerify(exactly = 1) { repository.replaceSnapshotForDate("2026-11-30") }
     }
 
     @Test

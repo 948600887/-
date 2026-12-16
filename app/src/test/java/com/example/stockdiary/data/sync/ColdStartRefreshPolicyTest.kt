@@ -308,8 +308,12 @@ class ColdStartRefreshPolicyTest {
     }
 
     @Test
-    fun `补刷成功但20点后基金仍T1_不补快照`() {
-        assertFalse(
+    fun `补刷成功但20点后基金仍T1_12-16起仍补快照`() {
+        // 反转用例（旧名 `补刷成功但20点后基金仍T1_不补快照`）：
+        // 用户 12-16 拍板「只要刷新有变动就写快照，不管基金净值是不是 T-1」
+        // （现场：20:00:59 轮次 #17993731 成功 239 / 21 只基金 T-1 被拦，历史页停在旧数）。
+        // 这一轮 20 个标的拿到价、没截断、没过半失败 → 快照照落（混合日期点，已接受的代价）。
+        assertTrue(
             shouldWriteSnapshotAfterColdStartRefresh(
                 ColdStartRefreshOutcome.Completed(
                     syncResult(success = 10, staleFunds = 2)
@@ -479,17 +483,19 @@ class ColdStartRefreshPolicyTest {
         )
     }
 
-    // ---------- 与快照判据「刻意不同义」的两处（不要合并） ----------
+    // ---------- 与快照判据「刻意不同义」的三处（不要合并） ----------
     //
     // QA 实测：把 shouldAdvanceLastSyncTimeAfterColdStart 整体改成
     // `return isSyncResultCompleteForSnapshot(result, now)`，sync 包 236 例**全绿、0 红**。
     // 也就是说「不合并」这个决定此前没有任何测试保护 —— 任何人按「消除重复」的直觉合并，
-    // 都会静默改掉行为且无红灯。下面两例就是那个缺口的钉子：
+    // 都会静默改掉行为且无红灯。下面三例就是那个缺口的钉子：
     //   ① 失败率过半：advance=true 而 complete=false（合并会让 1 成 3 败永不推进时间戳
     //      → 变成「每次开 App 都全量」）；
     //   ② 全 0 空轮：advance=false 而 complete=true（合并会让空轮也推进时间戳
-    //      → 当晚不再重试）。
-    // 两处方向**相反**，所以「哪个更宽松」这种直觉在这里不成立，只能逐条钉住。
+    //      → 当晚不再重试）；
+    //   ③ 20:00 后基金 T-1：advance=false 而 complete=true（12-16 起快照侧放行、节流器仍拦；
+    //      合并会让「21:33 补到隔夜净值」那一轮推进时间戳，把 2 小时内的重试压掉）。
+    // 三处方向各不相同，所以「哪个更宽松」这种直觉在这里不成立，只能逐条钉住。
 
     @Test
     fun `失败率过半_推进时间戳但不算完整快照_两函数刻意不同义`() {
@@ -523,6 +529,26 @@ class ColdStartRefreshPolicyTest {
         assertTrue(
             "全 0 空轮按既有口径仍可覆盖快照（无害覆盖）",
             isSyncResultCompleteForSnapshot(emptyRound, tradingEvening)
+        )
+    }
+
+    @Test
+    fun `20点后基金T1_不推进时间戳但照落快照_两函数刻意不同义`() {
+        // 12-16 用户拍板后新增的第三处分叉：交易日 21:30、股票有成功但还有 2 只基金停在 T-1。
+        // - 快照侧：照落（刷新有变动就落点，混合日期点是她接受的代价）；
+        // - 节流器侧：不推进时间戳（当日净值还没抓到 → 留着重试机会，否则 2 小时内
+        //   再打开 App 就被压掉，今晚的净值永远补不进来）。
+        // 合并两函数会让 21:33 那轮补刷推进时间戳，把这个重试窗口关掉。
+        val staleEvening = syncResult(success = 10, staleFunds = 2)
+        val tradingEvening = at("2026-12-04", 21, 33)
+
+        assertTrue(
+            "12-16 起 20:00 后基金 T-1 仍要落快照",
+            isSyncResultCompleteForSnapshot(staleEvening, tradingEvening)
+        )
+        assertFalse(
+            "基金还停在 T-1 就不能推进 2 小时节流器：今晚还要再抓一次当日净值",
+            shouldAdvanceLastSyncTimeAfterColdStart(staleEvening, tradingEvening)
         )
     }
 

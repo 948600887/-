@@ -89,8 +89,9 @@ class SnapshotRepository private constructor(
      * 用户刚确认过的持仓/金额，本身就是当前最准确的状态。
      *
      * 保留的保护（一个都不拆）：
-     * - 最近一轮**全量同步不完整**时不重写（P1-2c）：截断 / 失败率过半 / 20:00 后基金仍 T-1，
+     * - 最近一轮**全量同步不完整**时不重写（P1-2c）：截断 / 全跳过 / 失败率过半，
      *   不能用「部分新价 + 部分旧价」把已有金额（尤其用户手改过的）顶掉；
+     *   （2026-12-16 起「20:00 后基金仍 T-1」不再算不完整，见 [isSyncResultCompleteForSnapshot]。）
      * - **时间戳**判据（L3 口径）：没有当日快照，或快照 timestamp 早于 [modifiedAtMillis]
      *   → 保存一次（旧点没反映这次变更）；快照不早于本次修改 → 已是最新，不重复保存。
      *
@@ -122,7 +123,7 @@ class SnapshotRepository private constructor(
             }.getOrNull()
             if (lastFullSync != null && !isSyncResultCompleteForSnapshot(lastFullSync, now)) {
                 AppLogger.i(
-                    "最近一轮全量同步不完整（截断/失败率过半/20:00 后基金仍 T-1），" +
+                    "最近一轮全量同步不完整（截断/全跳过/失败率过半），" +
                         "资产变更后不重写当日快照: $today",
                     "SnapshotRepository"
                 )

@@ -98,14 +98,26 @@ internal fun snapshotSkipReason(result: SyncResult): SnapshotSkipReason {
 }
 
 /**
- * 「基金净值时效」这一条子判据的**唯一定义**：20:00 公布当日净值之后，只要还有基金停在
- * T-1，这一轮就不是完整的收盘口径。
+ * 「基金净值时效」子判据：**20:00 公布当日净值之后，只要还有基金停在 T-1，这一轮就不是
+ * 完整的收盘口径**。
  *
- * ## 为什么单独抽出来（这是体检第 1 条的根因）
+ * ## ⚠️ 2026-12-16 起：快照链路**不再用**它了，只服务冷启动推进时间戳
+ *
+ * 用户（梦瑶）12-16 拍板：**只要刷新有变动就写当日快照，不管基金净值是不是 T-1**。
+ * 快照判定 [isSyncResultCompleteForSnapshot] 因此去掉了这一条；本函数现在唯一的消费者是
+ * `ColdStartRefreshPolicy.shouldAdvanceLastSyncTimeAfterColdStart`（「这一轮该拿的价
+ * 拿到了没有 → 能不能推进 2 小时节流器」）。
+ *
+ * 别因为「快照侧不用了，这是个死函数」就删掉它——快照与节流器的**意图不同**：
+ * 快照要的是「用户点了刷新就看得见」（宁可是混合日期点），节流器要的是「今晚还有没有
+ * 必要再抓一次基金净值」（T-1 就还有必要，不能当成已完成）。删掉它会让 21:33 补到隔夜
+ * 净值的那一轮推进时间戳，把 2 小时内的重试压掉。
+ *
+ * ## 为什么曾经单独抽出来（体检第 1 条）
  *
  * 这条条件此前有三份字面量副本：
- * 1. [isSyncResultCompleteForSnapshot]（共享函数）；
- * 2. `saveTodaySnapshotIfEligible` 内联重写一遍；
+ * 1. [isSyncResultCompleteForSnapshot]（共享函数）——12-16 已拆掉；
+ * 2. `saveTodaySnapshotIfEligible` 内联重写一遍——12-16 已删（判定归共享函数）；
  * 3. `ColdStartRefreshPolicy.shouldAdvanceLastSyncTimeAfterColdStart` 里的一份
  *    —— 而**只有它漏了 [TradingCalendar.isTradingDay] 守卫**。
  *
@@ -115,7 +127,7 @@ internal fun snapshotSkipReason(result: SyncResult): SnapshotSkipReason {
  * 自述要避免的场景。三份副本里错一份，整套单测仍全绿，因为每份都被各自的用例
  * 「按自己的口径」钉住。收成一个函数后，改条件只改这里。
  *
- * 口径（三处必须一致，别再各写一遍）：
+ * 口径（此处是唯一定义，别再写第二遍）：
  * - **20:00 前** stale 属正常（当日净值本来就没出），不能据此否决白天临时点；
  * - **非交易日**（周末/长假）stale 也是正常——手里就是最近交易日的净值，照常放行。
  */
@@ -128,27 +140,59 @@ internal fun isFundNavStaleForSnapshot(
         result.staleFundNavCount > 0
 
 /**
- * 一轮同步结果是否足以支撑一张「准确」的当日快照。
+ * 一轮同步结果是否足以落一张当日快照。
  *
- * 在 [snapshotSkipReason]（截断 / 全跳过 / 失败率过半）之外补一条**基金净值时效**
- * （[isFundNavStaleForSnapshot]）。该判定是「这一轮能否支撑准确当日快照」的**唯一入口**，
- * 供三条没有本轮结果、或需要额外收紧的落点复用：
+ * 判据就是 [snapshotSkipReason] 的三条：**截断 / 全跳过 / 失败率过半**。本函数是
+ * 「这一轮能否写当日快照」的**唯一入口**，下列入口全部经它（不许各自重写条件）：
  * - 每日兜底 [SnapshotWorker]；
- * - 冷启动 LEGACY 分支（数据新鲜、未补刷，但上一轮可能是截断/半旧）；
- * - 21:30 补偿与普通轮共用的 [saveTodaySnapshotIfEligible]；
- * - 导入后落点 [refreshTodaySnapshotAfterImport]。
+ * - 冷启动 LEGACY 分支（[shouldWriteSnapshotAfterColdStartRefresh]）；
+ * - 21:30 补偿与普通轮、以及手动刷新共用的 [saveTodaySnapshotIfEligible]；
+ * - 导入后落点 [refreshTodaySnapshotAfterImport]；
+ * - 资产变更后刷新（`SnapshotRepository.refreshTodayAfterAssetChange`）。
  *
- * 失败率过半的**归因日志**不在这里发（纯函数不打日志），由调用方在拿到
- * [SnapshotSkipReason.FAILURE_RATE] 时自己补 WARN——判定收口了，排障信息不能跟着丢。
+ * ## 2026-12-16：取消了「20:00 后基金仍是 T-1 不落点」（用户梦瑶拍板）
+ *
+ * 旧口径在此处还有第四条 `if (isFundNavStaleForSnapshot(result, now)) return false`：
+ * 20:00 之后只要还有基金停在 T-1，就判这一轮不完整、不落快照，理由是「别把
+ * 股票收盘价 + 昨天净值写成一张混合日期点」。
+ *
+ * 现场（12-16 晚间，证据在 `diag_20261216.txt`）：
+ * - 20:00:45 后台轮先把当日快照写成 272520.76；
+ * - 20:00:58 用户手动点刷新 → 20:00:59 轮次 `#17993731` 完成：262 个资产、
+ *   成功 239 / 失败 0 / 跳过 23（其中 **21 只基金** `基金净值未更新`，即 T-1）；
+ * - 20:00:59.806 旧判据打出
+ *   `[WARN/DashboardVM] 20:00 后仍有 21 只基金净值未更新到当日，跳过当日快照`；
+ * - 结果：首页已显示新价 272518.79，历史页仍停在 20:00:45 的 272520.76——
+ *   「点了刷新，快照没更新，历史页还是旧数」，这就是她报的原始 bug。
+ *
+ * 她的新口径：**只要刷新有变动就落快照，不管基金净值是不是以前的价格（T-1）**。
+ * 于是这一条被删掉：基金时效不再参与快照判定（[isFundNavStaleForSnapshot] 保留，
+ * 只服务 `ColdStartRefreshPolicy.shouldAdvanceLastSyncTimeAfterColdStart` 的节流器推进）。
+ *
+ * ### 代价（已知并明确接受）
+ *
+ * 20:00 后落下来的当日点是**混合日期点**：股票/加密货币是今天的价，场外基金仍是最近一个
+ * 交易日的净值。净值公布前 T-1 是常态，公布后仍 T-1 说明这一轮没抓到当日净值，这个点会
+ * 偏低/偏高一点。补偿在后面：下一轮真拿到当日净值时会照常覆盖（同日先删后插、以最晚
+ * 为准），曲线当天的点也随之修正。用户要的是「刷新了就得看得见」，不是「宁可留缺口也不
+ * 写混合点」——这条取舍优先于旧理由。
+ *
+ * ### 保留的保护（一条都没拆）
+ *
+ * 截断 / 全跳过 / 失败率过半仍在 [snapshotSkipReason]：前者说的是「这一轮只同步了一部分
+ * 标的」，后者说「一个价都没更新」，失败率过半说「多数是旧价、少数是新价，会固化假尖峰」。
+ * 它们判的是**这一轮可不可信**，与「价格旧不旧」是两件事，用户否定的是后者。
+ *
+ * ### 关于 [now]
+ *
+ * 判定现在与时刻无关（基金时效已移出），[now] 不参与计算，保留只为不动 6 处调用点与
+ * 既有单测的签名。**不要**顺手往这里塞任何时间条件：需要「20:00 后」「交易日」这类判断的
+ * 只有 [isFundNavStaleForSnapshot]，那属于冷启动节流器。
  */
 internal fun isSyncResultCompleteForSnapshot(
     result: SyncResult,
-    now: LocalDateTime = nowShanghai()
-): Boolean {
-    if (snapshotSkipReason(result) != SnapshotSkipReason.NONE) return false
-    if (isFundNavStaleForSnapshot(result, now)) return false
-    return true
-}
+    @Suppress("UNUSED_PARAMETER") now: LocalDateTime = nowShanghai()
+): Boolean = snapshotSkipReason(result) == SnapshotSkipReason.NONE
 
 /**
  * 同步成功后按 [shouldSaveSnapshotAfterSync] 判定，合格则覆盖当日快照。
@@ -203,21 +247,17 @@ suspend fun saveTodaySnapshotIfEligible(
             tag
         )
     }
-    // 完整性判据收口：截断 / 全跳过 / 失败率过半 / 20:00 后基金仍是 T-1 一律不落点。
+    // 完整性判据收口：截断 / 全跳过 / 失败率过半一律不落点。
     // 与 [refreshTodaySnapshotAfterImport]、[SnapshotWorker]、冷启动 LEGACY 分支共用
     // 同一个 [isSyncResultCompleteForSnapshot]，不再在这里重写一遍条件。
+    //
+    // 2026-12-16 起「20:00 后基金仍是 T-1」不再是落点门槛（用户拍板，见
+    // [isSyncResultCompleteForSnapshot]）。它此前在这里还有一个 `skipReason == NONE` 的
+    // 冗余 WARN 分支（「20:00 后仍有 N 只基金净值未更新到当日，跳过当日快照（不写混合日期点）」）
+    // ——判据移除后那分支**永不成立**：`skipReason == NONE` 与 `isSyncResultCompleteForSnapshot`
+    // 现在是同一个条件，进了外层 `if` 就不可能再满足内层。故整段删除，而不是留一条打不出来的
+    // WARN 骗后来人「这里还有一道基金时效的闸」。仍在拦的只有上一条 FAILURE_RATE，排障信息未丢。
     if (!isSyncResultCompleteForSnapshot(result, now)) {
-        // 基金净值时效这一条（共享判据里的第二条）只有在此前没有任何 skipReason 时才成立，
-        // 此时补一条带计数的 WARN，与 FAILURE_RATE 那条互斥、不重复输出。
-        if (skipReason == SnapshotSkipReason.NONE) {
-            // 20:00 后基金仍是 T-1：写下去就是「股票收盘价 + 旧净值」的混合点。
-            // 无论补偿轮还是普通轮，都宁可留缺口等下一轮，也不固化一张假收盘点。
-            AppLogger.w(
-                "[轮次#${result.roundId}] 20:00 后仍有 ${result.staleFundNavCount} 只基金净值未更新到当日，" +
-                    "跳过当日快照（不写混合日期点）",
-                tag
-            )
-        }
         return false
     }
     return try {
@@ -245,9 +285,10 @@ suspend fun saveTodaySnapshotIfEligible(
  * 此刻库里的资产/价格与页面显示完全一致，是写快照最合适的时机。
  *
  * 与 [saveTodaySnapshotIfEligible] 共用同一套完整性判据（[isSyncResultCompleteForSnapshot]）：
- * 截断、全跳过、失败率过半、20:00 后基金仍是 T-1 一律不落点。导入后的同步虽然只覆盖
- * 导入的标的，但此时库里的价格就是整张快照要用的价格；用同一口径否决，比拿「有成功就写」
- * 把混合价固化更安全。
+ * 截断、全跳过、失败率过半一律不落点。导入后的同步虽然只覆盖导入的标的，但此时库里的价格
+ * 就是整张快照要用的价格；用同一口径否决，比拿「有成功就写」把混合价固化更安全。
+ * （2026-12-16 起「20:00 后基金仍是 T-1」也不再否决落点，见
+ * [isSyncResultCompleteForSnapshot] 的口径说明。）
  *
  * **这条 KDoc 此前是假的**：两处各自重写了一遍条件，谁也没调 [isSyncResultCompleteForSnapshot]。
  * 体检第 1 条把它收口成真正共用——本函数与 [saveTodaySnapshotIfEligible] 现在都直接调用它，
@@ -283,7 +324,7 @@ suspend fun refreshTodaySnapshotAfterImport(
     }
     if (!isSyncResultCompleteForSnapshot(result, now)) {
         AppLogger.w(
-            "导入后同步不完整（截断/全跳过/失败率过半/基金仍 T-1），跳过当日快照：" +
+            "导入后同步不完整（截断/全跳过/失败率过半），跳过当日快照：" +
                 "success=${result.successCount}, failed=${result.failedCount}, " +
                 "skipped=${result.skippedCount}, staleFundNav=${result.staleFundNavCount}",
             tag

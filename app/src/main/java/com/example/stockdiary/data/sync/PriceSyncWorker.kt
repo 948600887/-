@@ -235,9 +235,13 @@ class PriceSyncWorker(
                     rescheduleIfEnabled()
                 } else {
                     if (result.staleFundNavCount > 0) {
+                        // 12-16 起「基金仍 T-1」不再拦落点（快照照写，允许混合日期点），
+                        // 所以这里只说「不记今晚完成并重试」，别再写「本轮不写混合快照」——
+                        // 那句话现在是假的（snapshotSaved=true 时快照确实落了）。
                         AppLogger.w(
                             "收盘后补偿仍有 ${result.staleFundNavCount} 只基金净值未更新到今日，" +
-                                "本轮不写混合快照，不记今晚完成并安排重试",
+                                "不记今晚完成并安排重试（本轮快照已落=$snapshotSaved，" +
+                                "重试是为了把当日净值补进快照）",
                             "PriceSyncWorker"
                         )
                     }

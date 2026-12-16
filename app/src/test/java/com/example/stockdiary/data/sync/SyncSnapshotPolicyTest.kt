@@ -188,7 +188,7 @@ class SyncSnapshotPolicyTest {
     // 所以**改任一份都不会有测试红**——这正是三份副本能分叉出去的原因。
     //
     // 下面把「共享函数的判定」与「落盘入口的实际结果」逐条对齐：只要有人再把条件抄回去
-    // 并改歪（少一条、加一条、漏交易日守卫），两组断言立刻不一致。
+    // 并改歪（少一条、加一条、偷偷加回基金时效），两组断言立刻不一致。
 
     /** 落盘入口的真实结果：仓库用 relaxed mock，前置闸门全部放行，只隔离完整性判据本身。 */
     private fun entryVerdict(result: SyncResult, now: LocalDateTime): Boolean {
@@ -226,13 +226,21 @@ class SyncSnapshotPolicyTest {
                 false
             ),
             Triple(
-                "20点后基金仍T-1",
+                "全跳过",
+                SyncResult(successCount = 0, failedCount = 0, skippedByReason = mapOf("退市" to 1)),
+                false
+            ),
+            // 12-16 反转：20:00 后基金仍是 T-1 曾经判 false（「不写混合日期点」），
+            // 用户拍板的现场就是这条 —— 12-16 20:00:59 轮次 #17993731 成功 239 / 跳过 23
+            // （21 只基金 T-1），旧判据把它拦在快照之外，历史页停在 20:00:45 的旧数。
+            Triple(
+                "20点后基金仍T-1_12-16起照落点",
                 SyncResult(
                     successCount = 10,
                     failedCount = 0,
                     skippedByReason = mapOf(SKIP_REASON_FUND_NAV_STALE to 2)
                 ),
-                false
+                true
             ),
             Triple("完整轮", SyncResult(successCount = 10, failedCount = 0), true)
         )
@@ -251,22 +259,28 @@ class SyncSnapshotPolicyTest {
     }
 
     @Test
-    fun `周末20点后基金T1_共享判据与落盘入口都放行`() {
-        // 2026-12-05 是周六：基金停在最近交易日净值属正常，不该据此否决周末点。
-        // 交易日守卫若从共享判据里被删掉，这两条会一起变 false。
-        val saturdayEvening = LocalDateTime.of(2026, 12, 5, 21, 30)
-        val staleWeekend = SyncResult(
+    fun `20点后基金T1_交易日与周末都放行_时间已不参与快照判定`() {
+        // 12-16 起这条子判据退出快照链路：交易日 21:30 与周六 21:30 同一结果（都落点）。
+        // 此前「交易日 false / 周末 true」的差别来自 isFundNavStaleForSnapshot 的
+        // TradingCalendar.isTradingDay 守卫；现在两格都是 true，守卫只影响冷启动节流器。
+        val staleEvening = SyncResult(
             successCount = 10,
             failedCount = 0,
             skippedByReason = mapOf(SKIP_REASON_FUND_NAV_STALE to 2)
         )
-        assertTrue(isSyncResultCompleteForSnapshot(staleWeekend, saturdayEvening))
-        assertTrue(entryVerdict(staleWeekend, saturdayEvening))
+        val saturdayEvening = LocalDateTime.of(2026, 12, 5, 21, 30)
+        val tradingEvening = LocalDateTime.of(2026, 12, 4, 21, 30)
+        assertTrue(isSyncResultCompleteForSnapshot(staleEvening, saturdayEvening))
+        assertTrue(entryVerdict(staleEvening, saturdayEvening))
+        assertTrue(isSyncResultCompleteForSnapshot(staleEvening, tradingEvening))
+        assertTrue(entryVerdict(staleEvening, tradingEvening))
     }
 
     @Test
-    fun `20点前基金T1_两条路径都不受基金时效影响`() {
-        // 20:00 前当日净值本来就没出，stale 不能否决白天的临时点。
+    fun `20点前基金T1_两条路径照旧不受基金时效影响`() {
+        // 20:00 前基金 T-1 是常态（当日净值本来就没出）。12-16 前这条钉的是
+        // 「isFundNavStaleForSnapshot 的 hour 守卫别把白天的点也否决」；守卫仍在，
+        // 但只喂冷启动节流器，快照侧已与它无关——两格仍都是 true。
         val tradingAfternoon = LocalDateTime.of(2026, 12, 4, 16, 0)
         val staleBeforePublish = SyncResult(
             successCount = 10,
@@ -278,9 +292,12 @@ class SyncSnapshotPolicyTest {
     }
 
     @Test
-    fun `基金时效子判据单独可见_供冷启动推进判据共用`() {
-        // isFundNavStaleForSnapshot 是三份副本收口后的唯一定义：
-        // 交易日 + 20:00 后 + stale > 0 才算「不完整」，三个条件缺一不可。
+    fun `基金时效子判据单独可见_12-16起只供冷启动推进判据共用`() {
+        // isFundNavStaleForSnapshot 是三份副本收口后的唯一定义：交易日 + 20:00 后 +
+        // stale > 0 才算「不完整」，三个条件缺一不可。12-16 起快照链路退出，
+        // 它只被 ColdStartRefreshPolicy.shouldAdvanceLastSyncTimeAfterColdStart 消费
+        // （20:00 后基金还没拿到当日净值 → 不推进 2 小时节流器，今晚还要再试）。
+        // 别因为「快照侧不用了」把它删掉，这三行边界就是它没死透的证据。
         val stale = SyncResult(
             successCount = 10,
             failedCount = 0,

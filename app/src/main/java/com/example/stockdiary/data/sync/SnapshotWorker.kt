@@ -19,7 +19,9 @@ import kotlinx.coroutines.flow.first
  *   拿到「收盘价 + 当日净值」后再落点；这类用户不再依赖 15:10（那时基金只能是 T-1），
  *   也不会因为没有后台轮次而整日没有快照。
  * - **开启自动同步**的用户：不在这里补刷（21:30 补偿是主路径），只复用最近一轮全量同步的
- *   完整性结果；若那一轮截断/失败率过半/20:00 后基金仍 T-1，就不写混合点。
+ *   完整性结果；若那一轮截断 / 全跳过 / 失败率过半，就不写混合点。
+ *   （2026-12-16 起「20:00 后基金仍 T-1」不再拦落点，用户拍板：刷新有变动就写快照，
+ *   混合日期点可接受，见 [isSyncResultCompleteForSnapshot]。）
  *
  * 准入与冷启动共用 [shouldCreateColdStartSnapshot]，先过共享的 [isSnapshotGateOpen]，
  * 再看：今天已有 15:00 后的收盘点 → 跳过；组合里有行情资产但从未同步过价 → 跳过；
@@ -94,7 +96,7 @@ class SnapshotWorker(
                 }
             } else {
                 // 开启自动同步：不在这里补刷（21:30 补偿是主路径），只复用最近一轮全量结果。
-                // 截断 / 失败率过半 / 20:00 后基金仍 T-1 时，绝不写混合点。
+                // 截断 / 全跳过 / 失败率过半时，绝不写混合点（12-16 起基金 T-1 不再拦）。
                 val lastFullSync = prefs.getLastFullSyncResult()
                 if (lastFullSync != null && !isSyncResultCompleteForSnapshot(lastFullSync, now)) {
                     AppLogger.i(

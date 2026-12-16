@@ -41,7 +41,8 @@ import java.util.concurrent.Executor
  * **资产变更这条路径已去掉 15:00 收盘闸门**（用户拍板「盘中点留着，有新快照就覆盖」）：
  * 盘中一变就落点，当天只留一行，15:00 后的收盘点 / 补偿轮把它覆盖成最终值。
  * 其余保护一个都没拆：
- * - 最近一轮全量同步截断 / 失败率过半 / 20:00 后基金仍 T-1 → 不写（不能拿半旧数据覆盖）；
+ * - 最近一轮全量同步截断 / 全跳过 / 失败率过半 → 不写（不能拿半旧数据覆盖）；
+ *   （2026-12-16 起「20:00 后基金仍 T-1」不再算不完整，见 SyncSnapshotPolicy 的口径 KDoc。）
  * - 通过后再看**时间戳**：没有当日快照，或快照 timestamp 早于本次修改 → 保存一次；
  *   快照不早于本次修改 → 已经反映最新持仓，不重复保存。
  *
@@ -324,8 +325,12 @@ class SnapshotRepositoryAssetChangeGuardTest {
     }
 
     @Test
-    fun `20点后基金仍T1_资产变更不覆盖手改`() = runBlocking {
-        // 12-07 是周一（交易日）：20:00 后仍 T-1 才是「不完整」；周末 stale 是正常状态。
+    fun `20点后基金仍T1_12-16起资产变更照常覆盖手改`() = runBlocking {
+        // 反转用例（旧名 `20点后基金仍T1_资产变更不覆盖手改`）：
+        // 12-16 起「20:00 后基金仍是 T-1」不再算「本轮不完整」（用户拍板：刷新有变动就落点），
+        // 这条完整性闸门放行 → 后面的时间戳判据接管：快照 1_000 早于本次修改 2_000，
+        // 于是照常重算一次并清掉「手动修正」标记（12-07 口径）。
+        // 12-07 是周一（交易日）：20:00 后仍 T-1 曾是「不完整」；周末 stale 一直是正常状态。
         // 日期跟着注入的 now 走（today 由 now 推导），否则「今日手改」的桩会落不到当天。
         val tradingDay = "2026-12-07"
         every { MarketClock.now() } returns LocalDateTime.of(2026, 12, 7, 21, 0)
@@ -340,9 +345,27 @@ class SnapshotRepositoryAssetChangeGuardTest {
 
         repository().refreshTodayAfterAssetChange(modifiedAtMillis = 2_000L)
 
-        coVerify(exactly = 0) { snapshotDao.deleteSnapshotsByDate(any()) }
-        coVerify(exactly = 0) { snapshotDao.insertSnapshot(any()) }
-        verify(exactly = 0) { adjustmentStore.clear(any()) }
+        coVerify(exactly = 1) { snapshotDao.deleteSnapshotsByDate(tradingDay) }
+        coVerify(exactly = 1) { snapshotDao.insertSnapshot(any()) }
+        verify(exactly = 1) { adjustmentStore.clear(tradingDay) }
+    }
+
+    @Test
+    fun `20点后基金仍T1且不走时间戳路径_仍会重写`() = runBlocking {
+        // 同上反转的第二个方向：没有当日快照时，快照仍照落（旧规则会整条 return 掉）。
+        val tradingDay = "2026-12-07"
+        every { MarketClock.now() } returns LocalDateTime.of(2026, 12, 7, 21, 0)
+        every { prefs.getLastFullSyncResult() } returns SyncResult(
+            successCount = 20,
+            failedCount = 0,
+            skippedByReason = mapOf(SKIP_REASON_FUND_NAV_STALE to 2)
+        )
+        coEvery { snapshotDao.getSnapshotByDate(tradingDay) } returns null
+        every { adjustmentStore.dates } returns MutableStateFlow(emptySet())
+
+        repository().refreshTodayAfterAssetChange(modifiedAtMillis = 2_000L)
+
+        coVerify(exactly = 1) { snapshotDao.insertSnapshot(any()) }
     }
 
     @Test

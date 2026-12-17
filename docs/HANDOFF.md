@@ -196,6 +196,12 @@
 
 ## 最近交接
 
+### 2026-12-18 00:12 · 小伍（本机）— 基金前十大持仓穿透（**因 A7 护栏选纯内存缓存、未升 v19**）
+
+- **为什么：** 梦瑶 12-17 拍板做组合穿透 P0：前十大 + 只读 + 标的/行业聚合 + 入口在持仓页顶栏。拿到的实测接口（`FundMNInverstPosition`）纯 JSON 约 2KB/只，带报告期、代码、名称、占净值比、行业，足以算标的敞口；这是可重抓的派生数据，不该为此动用户资产库。
+- **取舍：** 原方案的 Room v18→v19 被 A7 门禁挡住（本机无 adb，v19 迁移无法真机端到端验证，写错老用户开库即崩），改选 **B 纯内存缓存**：`BoundedTtlCache<String, Snapshot>`（64 条、6h TTL、按基金码），进程重启即清空、进页面重抓，UI 无需提示。**不做**：`FundHolding` 表 / DAO / `FundHoldingsStore`、`StockDatabase` 改动与 migration、`check_invariants*` 任何改动（selftest 里的 v19 负向 case 原样保留）、backup、OkHttp 的 Accept/Accept-Encoding 头、主同步闸接入；AI-B 单主链路未碰。`JZBL` 只 /100，ratio 里不再乘汇率；自持按 `totalValueCny` 并入归一键；未穿透基金单列并显示市值，抓失败不静默记 0。
+- **验证：** `bash tools/check_gate.sh` 全绿——`GATE PASSED` / `GATE_EXIT=0`，**2561 例 / 失败 0 / 错误 0 / 跳过 0 / 231 XML**（全部 00:12:05 本轮生成，无 stale）。脚本内部三条 gradle 任务已自带 `--rerun`（直接传 `--rerun` 参数会被判未知参数）；工具侧任务状态再次误报 failed，按历史误报以 `GATE PASSED` + XML 复核为准。新增 3 笔代码/交接提交，**未 push**。遗留：门禁不含真机验证；前十大季报数据天然滞后约一季度，页面已写明免责声明。
+
 ### 2026-12-14 20:38 · 小伍（本机）— 表外年份 as-of 校正：**评估后决定不做**（不是漏做）
 
 - **这是决定，不是待办。** 2028 起内置休市表（到 2027）之外会退回「只认周末」，主理人提出过用行情 as-of 自证来兜底

@@ -27,6 +27,8 @@ import com.example.stockdiary.data.fund.FundNavCacheStoreImpl
 import com.example.stockdiary.common.DefaultPriceCacheMaintenance
 import com.example.stockdiary.common.PriceCacheMaintenance
 import com.example.stockdiary.database.StockDatabase
+import com.example.stockdiary.network.FundHoldingAPI
+import com.example.stockdiary.network.FundHoldingLoader
 import com.example.stockdiary.network.FundNavCacheStore
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.CrashRecoveryManager
@@ -104,6 +106,15 @@ class AppContainer(private val context: Context) {
             null
         }
     }
+    /**
+     * 基金前十大持仓的取数入口：**只有内存缓存，没有持久化 store 装配**。
+     *
+     * 持仓是可重抓的派生数据（纯 JSON 约 2KB/只），为它建表就要 v18→v19 migration，
+     * 而 A7 门禁锁死 v19（本机无 adb 做真机端到端验证）。进程重启后缓存清空、
+     * 进页面重抓即可。这里暴露接口类型，VM 只依赖契约，便于单测替换假源。
+     */
+    val fundHoldingLoader: FundHoldingLoader by lazy { FundHoldingAPI }
+
     val dataExporter: DataExporter by lazy { DataExporter.getInstance(context) }
     val brokerageImportService: BrokerageImportService by lazy { BrokerageImportService.getInstance(context) }
     /** 「图片→视觉行」的通用能力，持仓快照与基金E账户截图导入共用同一份实现 */

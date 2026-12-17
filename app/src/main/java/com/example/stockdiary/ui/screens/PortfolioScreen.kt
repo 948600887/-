@@ -9,6 +9,7 @@ import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sync
@@ -309,7 +310,9 @@ private data class HeaderGroup(
 fun PortfolioScreen(
     viewModel: PortfolioViewModel,
     modifier: Modifier = Modifier,
-    onNavigateToAssetDetail: (Long) -> Unit = {}
+    onNavigateToAssetDetail: (Long) -> Unit = {},
+    /** 顶栏「持仓穿透」入口：进入独立的只读派生页，不改本页任何资产口径。 */
+    onNavigateToLookthrough: () -> Unit = {}
 ) {
     // 刷新/分红加载整组状态合并进 uiState 一条流（见 PortfolioViewModel.PortfolioUiState）；
     // existingAccounts / preferences / expandedGroups 与刷新状态机无关，保持独立流
@@ -831,6 +834,9 @@ fun PortfolioScreen(
                         }
                         IconButton(onClick = { selectionMode = true }) {
                             Icon(Icons.Filled.Checklist, contentDescription = "批量编辑")
+                        }
+                        IconButton(onClick = onNavigateToLookthrough) {
+                            Icon(Icons.Filled.Layers, contentDescription = "持仓穿透")
                         }
                         IconButton(onClick = { viewModel.refresh() }, enabled = !isRefreshing) {
                             if (isRefreshing) {

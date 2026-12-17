@@ -27,6 +27,7 @@ import com.example.stockdiary.ui.theme.AppTheme
 import com.example.stockdiary.ui.screens.*
 import com.example.stockdiary.ui.viewmodels.DashboardViewModel
 import com.example.stockdiary.ui.viewmodels.PortfolioViewModel
+import com.example.stockdiary.ui.viewmodels.PortfolioLookthroughViewModel
 import com.example.stockdiary.ui.viewmodels.AssetDetailViewModel
 
 sealed class Screen(val route: String, val title: String, val icon: ImageVector) {
@@ -60,6 +61,9 @@ fun GoldVaultNavHost() {
 
     var selectedScreenRoute by rememberSaveable { mutableStateOf(Screen.Dashboard.route) }
     var currentDetailId by rememberSaveable { mutableStateOf<Long?>(null) }
+    // 持仓穿透是「持仓页 → 独立子页 → 返回」的手动状态机，不进底部 5 tab、
+    // 也不引入 Navigation 组件：与详情页同形，避免动摇现有底部导航结构。
+    var showPortfolioLookthrough by rememberSaveable { mutableStateOf(false) }
     val selectedScreen = screensByRoute[selectedScreenRoute] ?: Screen.Dashboard
 
     val dashboardViewModel: DashboardViewModel = viewModel(factory = DashboardViewModel.factory(container))
@@ -71,6 +75,15 @@ fun GoldVaultNavHost() {
             factory = AssetDetailViewModel.factory(container, id)
         )
     }
+    // 只在子页真正打开时创建 VM：进页面即抓（内存缓存随进程重启清空），返回即销毁。
+    val lookthroughViewModel = if (showPortfolioLookthrough) {
+        viewModel<PortfolioLookthroughViewModel>(
+            key = "portfolio_lookthrough",
+            factory = PortfolioLookthroughViewModel.factory(container)
+        )
+    } else {
+        null
+    }
 
     val bottomNavigationItems = listOf(
         Screen.Dashboard,
@@ -81,6 +94,7 @@ fun GoldVaultNavHost() {
     )
 
     val isDetailScreen = currentDetailId != null
+    val isSubScreen = isDetailScreen || showPortfolioLookthrough
 
     // 全应用唯一的 Snackbar 宿主：页面只负责「说什么」，不持有宿主。
     // 原先每个页面各自 remember { SnackbarHostState() } + Scaffold(snackbarHost=...)，
@@ -98,12 +112,16 @@ fun GoldVaultNavHost() {
     BackHandler(enabled = isDetailScreen) {
         currentDetailId = null
     }
+    // 穿透子页自己吃掉返回键，避免同一次返回又触发下面的「退回资产页」逻辑。
+    BackHandler(enabled = showPortfolioLookthrough) {
+        showPortfolioLookthrough = false
+    }
 
     // 一级页面：先退回「资产」页；已在首页则要求「再按一次」才退出，避免误触丢 App。
     // 子页面里注册的 BackHandler（如持仓批量选择态）优先级更高，会先于这里处理。
     val context = LocalContext.current
     var lastBackPressAt by remember { mutableLongStateOf(0L) }
-    BackHandler(enabled = !isDetailScreen) {
+    BackHandler(enabled = !isSubScreen) {
         if (selectedScreenRoute != Screen.Dashboard.route) {
             selectedScreenRoute = Screen.Dashboard.route
         } else {
@@ -150,7 +168,7 @@ fun GoldVaultNavHost() {
                 }
             },
             bottomBar = {
-                if (!isDetailScreen) {
+                if (!isSubScreen) {
                     NavigationBar {
                         bottomNavigationItems.forEach { screen ->
                             NavigationBarItem(
@@ -166,7 +184,14 @@ fun GoldVaultNavHost() {
         ) { padding ->
             val detailId = currentDetailId
             val detailVm = detailViewModel
-            if (detailId != null && detailVm != null) {
+            val lookthroughVm = lookthroughViewModel
+            if (showPortfolioLookthrough && lookthroughVm != null) {
+                PortfolioLookthroughScreen(
+                    viewModel = lookthroughVm,
+                    onNavigateBack = { showPortfolioLookthrough = false },
+                    modifier = Modifier.padding(padding)
+                )
+            } else if (detailId != null && detailVm != null) {
                 AssetDetailScreen(
                     assetId = detailId,
                     viewModel = detailVm,
@@ -183,6 +208,7 @@ fun GoldVaultNavHost() {
                     Screen.Portfolio -> PortfolioScreen(
                         viewModel = portfolioViewModel,
                         onNavigateToAssetDetail = { currentDetailId = it },
+                        onNavigateToLookthrough = { showPortfolioLookthrough = true },
                         modifier = Modifier.padding(padding)
                     )
                     Screen.Calendar -> CalendarScreen(

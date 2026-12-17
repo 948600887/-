@@ -1,0 +1,140 @@
+package com.example.stockdiary.ui.viewmodels
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.stockdiary.data.calculator.LookthroughSymbolNormalizer
+import com.example.stockdiary.data.calculator.PortfolioLookthroughCalculator
+import com.example.stockdiary.database.AssetType
+import com.example.stockdiary.di.AppContainer
+import com.example.stockdiary.network.FundHoldingLoader
+import com.example.stockdiary.network.FundHoldingParser
+import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.utils.AppLogger
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * 持仓穿透页的状态机：读资产 → 逐只抓持仓快照 → 纯计算 → 展示。
+ *
+ * 抓取失败**不吞**：失败的基金进「未穿透列表」并在页面上给出一行错误提示，
+ * 不把失败基金算成「已穿透、零持仓」。这是这页最容易静默出错的地方。
+ */
+class PortfolioLookthroughViewModel(
+    private val assetRepository: AssetRepository,
+    private val holdingLoader: FundHoldingLoader
+) : ViewModel() {
+
+    data class UiState(
+        val isLoading: Boolean = true,
+        val result: PortfolioLookthroughCalculator.Result = PortfolioLookthroughCalculator.Result.EMPTY,
+        /** 部分失败提示（非阻塞）；成功抓取的基金照常展示。 */
+        val error: String? = null,
+        val expandedKeys: Set<String> = emptySet()
+    )
+
+    /** 穿透页并发上限：纯 JSON 每只约 2KB，6 路足够，且完全独立于主同步闸。 */
+    private val fetchConcurrency = 6
+
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        AppLogger.e("持仓穿透加载失败: ${throwable.message}", throwable, "LookthroughVM")
+        _uiState.update {
+            it.copy(isLoading = false, error = "穿透加载失败：${throwable.message ?: "未知错误"}")
+        }
+    }
+
+    private val _uiState = MutableStateFlow(UiState())
+    val uiState: StateFlow<UiState> = _uiState.asStateFlow()
+
+    init {
+        // 纯内存缓存随进程重启清空：进页面第一次抓是预期行为，不需要 UI 特别提示。
+        refresh(forceRefresh = false)
+    }
+
+    /** 手动刷新按钮：绕过 TTL 重新回源。 */
+    fun refresh(forceRefresh: Boolean = false) {
+        viewModelScope.launch(exceptionHandler) {
+            _uiState.update { it.copy(isLoading = true, error = null) }
+            val assets = assetRepository.getAllAssets().first()
+            val funds = assets.filter { asset ->
+                asset.type == AssetType.FUND && !asset.symbol.isNullOrBlank()
+            }
+
+            // 批内并发写：必须用线程安全容器，LinkedHashMap 在这里会丢条目。
+            val snapshots = ConcurrentHashMap<String, FundHoldingParser.Snapshot>()
+            val failed = Collections.synchronizedSet(LinkedHashSet<String>())
+            val failedNames = Collections.synchronizedList(ArrayList<String>())
+
+            funds.chunked(fetchConcurrency).forEach { batch ->
+                coroutineScope {
+                    batch.map { fund ->
+                        async(Dispatchers.IO) {
+                            val key = LookthroughSymbolNormalizer.normalizeFund(fund.symbol)
+                            try {
+                                val outcome = holdingLoader.getHoldings(key, forceRefresh)
+                                val snapshot = outcome.getOrNull()
+                                if (snapshot != null) {
+                                    snapshots[key] = snapshot
+                                } else {
+                                    failed += key
+                                    failedNames += fund.name
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                failed += key
+                                failedNames += fund.name
+                                AppLogger.w("基金持仓抓取异常: $key ${e.message}", "LookthroughVM")
+                            }
+                        }
+                    }.awaitAll()
+                }
+            }
+
+            val result = PortfolioLookthroughCalculator.calculate(assets, snapshots, failed.toSet())
+            val error = if (failedNames.isEmpty()) {
+                null
+            } else {
+                val preview = failedNames.take(3).joinToString("、")
+                val more = if (failedNames.size > 3) " 等 ${failedNames.size} 只" else ""
+                "$preview$more 持仓抓取失败，已列入未穿透列表"
+            }
+            _uiState.update { it.copy(isLoading = false, result = result, error = error) }
+        }
+    }
+
+    /** 点开展开某标的的来源基金明细；再点收起。 */
+    fun toggleExpanded(key: String) {
+        _uiState.update { state ->
+            val next = if (key in state.expandedKeys) {
+                state.expandedKeys - key
+            } else {
+                state.expandedKeys + key
+            }
+            state.copy(expandedKeys = next)
+        }
+    }
+
+    companion object {
+        /** DI 工厂：依赖从容器取，不构造任何持久化 store（本功能是纯内存缓存）。 */
+        fun factory(container: AppContainer): ViewModelProvider.Factory = viewModelFactory {
+            initializer {
+                PortfolioLookthroughViewModel(container.assetRepository, container.fundHoldingLoader)
+            }
+        }
+    }
+}

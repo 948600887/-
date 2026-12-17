@@ -1,0 +1,179 @@
+package com.example.stockdiary.network
+
+import org.json.JSONObject
+
+/**
+ * 天天基金移动端持仓明细（`FundMNInverstPosition`）的**纯解析**。
+ *
+ * 数据源实测字段（探针 `fund_holding_probe.py`，2026-12-17）：
+ * - 顶层 `Expansion` = 报告期（`yyyy-MM-dd`），`Success` / `ErrCode` = 业务状态；
+ * - `Datas.fundStocks[]`：`GPDM`（代码）、`GPJC`（名称）、`JZBL`（占净值比，
+ *   **百分数值**：9.96 表示 9.96%）、`NEWTEXCH`（交易所）、
+ *   `INDEXCODE`（行业代码）、`INDEXNAME`（行业名称）；
+ * - `Datas.fundboods[]` 债券持仓、`Datas.fundfofs[]` FOF 持仓。
+ *
+ * ## 为什么失败必须抛异常，不能返回空列表
+ *
+ * 持仓是「看穿一层」的输入：解析失败若被静默当成「这只基金没有持仓」，
+ * 覆盖率卡会把失败基金算成「已穿透 0 只标的」，用户看到的是**假的完整结果**，
+ * 而不是「抓取失败、请重试」。所以业务失败 / 结构异常 / 单行占比非法一律
+ * 抛 [FundHoldingParseException]，由 [FundHoldingAPI] 转成明确的 Result.failure。
+ *
+ * `JZBL` 是百分数值，这里**原样保留**为 [StockHolding.ratioPercent]；
+ * 换算成倍数（/100）在 `PortfolioLookthroughCalculator` 做，且那里**不再乘汇率**
+ * ——汇率已由资产侧 `totalValueCny` 承担，重复乘会把敞口算小一个汇率倍数。
+ */
+object FundHoldingParser {
+
+    /** 一行股票持仓（`Datas.fundStocks[]`）。 */
+    data class StockHolding(
+        val code: String,
+        val name: String,
+        /** 占净值比的**百分数值**：9.96 = 9.96%，计算敞口时要 /100。 */
+        val ratioPercent: Double,
+        val exchange: String,
+        val indexCode: String,
+        val industry: String
+    )
+
+    /**
+     * 解析后的持仓快照。
+     *
+     * [fetchedAt] 是**抓取时刻**（不是报告期）：内存缓存复用时原样带着它，
+     * UI 可以显示「这份数据什么时候抓的」，不会把缓存误认成刚抓到的。
+     */
+    data class Snapshot(
+        val fundCode: String,
+        /** 报告期（`Expansion`，形如 `2026-06-30`）。 */
+        val reportDate: String,
+        val stocks: List<StockHolding>,
+        val bondCount: Int,
+        val fofCount: Int,
+        val fetchedAt: Long = System.currentTimeMillis(),
+        /** 由 [FundHoldingAPI] 在命中内存缓存时置 true，解析器本身恒为 false。 */
+        val isFromCache: Boolean = false
+    )
+
+    /** 明确的解析/业务失败；message 已含基金码与原因，可直接展示或记日志。 */
+    class FundHoldingParseException(message: String) : Exception(message)
+
+    /**
+     * 解析一份持仓响应。任何失败都抛 [FundHoldingParseException]，绝不返回半截数据。
+     *
+     * @param json HTTP 响应体
+     * @param fundCode 请求用的基金码，用于错误信息定位
+     */
+    fun parse(json: String, fundCode: String): Snapshot {
+        if (json.isBlank()) {
+            throw FundHoldingParseException("持仓响应为空: fundCode=$fundCode")
+        }
+
+        val root = try {
+            JSONObject(json)
+        } catch (e: Exception) {
+            throw FundHoldingParseException(
+                "持仓响应不是合法 JSON: fundCode=$fundCode（${e.message ?: e.javaClass.simpleName}）"
+            )
+        }
+
+        checkBusinessStatus(root, fundCode)
+
+        val reportDate = extractReportDate(root)
+        if (reportDate.isEmpty()) {
+            throw FundHoldingParseException("持仓响应缺少报告期 Expansion: fundCode=$fundCode")
+        }
+
+        val datas = root.optJSONObject("Datas")
+            ?: throw FundHoldingParseException("持仓响应 Datas 缺失或不是对象: fundCode=$fundCode")
+
+        val stocks = parseStocks(datas, fundCode)
+        val bondCount = datas.optJSONArray("fundboods")?.length() ?: 0
+        val fofCount = datas.optJSONArray("fundfofs")?.length() ?: 0
+
+        return Snapshot(
+            fundCode = fundCode,
+            reportDate = reportDate,
+            stocks = stocks,
+            bondCount = bondCount,
+            fofCount = fofCount
+        )
+    }
+
+    /**
+     * `Success=false` 或 `ErrCode!=0` 一律判失败；字段缺失也算失败。
+     *
+     * 不设「ErrCode 缺失就当 0」的默认值：那正是「静默丢数据」的入口。
+     */
+    private fun checkBusinessStatus(root: JSONObject, fundCode: String) {
+        val success = root.optBoolean("Success", false)
+        val errCodeValue = root.opt("ErrCode")
+        if (errCodeValue == null) {
+            throw FundHoldingParseException("持仓响应缺少 ErrCode: fundCode=$fundCode")
+        }
+        val errCode = errCodeValue.toString().trim()
+        val errMsg = root.optString("ErrMsg", "")
+            .ifBlank { root.optString("Message", "") }
+            .ifBlank { "无错误描述" }
+
+        if (!success || errCode != "0" && errCode != "0.0") {
+            throw FundHoldingParseException(
+                "持仓源业务失败: fundCode=$fundCode Success=$success ErrCode=$errCode ErrMsg=$errMsg"
+            )
+        }
+    }
+
+    /**
+     * 报告期：正常是字符串（`2026-06-30`）；个别版本会给单键对象，
+     * 取其中第一个非空字符串，避免整份数据因包装形态变化被判失败。
+     */
+    private fun extractReportDate(root: JSONObject): String {
+        return when (val raw = root.opt("Expansion")) {
+            is String -> raw.trim()
+            is JSONObject -> raw.keys().asSequence()
+                .map { key -> raw.optString(key, "") }
+                .firstOrNull { it.isNotBlank() }
+                ?.trim()
+                .orEmpty()
+            else -> ""
+        }
+    }
+
+    /**
+     * 逐行解析股票持仓。代码为空或占比非法都抛异常：
+     * 静默跳过一行 = 少算一份敞口，且没有任何提示，比整只基金失败更难发现。
+     */
+    private fun parseStocks(datas: JSONObject, fundCode: String): List<StockHolding> {
+        val array = datas.optJSONArray("fundStocks") ?: return emptyList()
+        val result = ArrayList<StockHolding>(array.length())
+        for (index in 0 until array.length()) {
+            val row = array.optJSONObject(index)
+                ?: throw FundHoldingParseException(
+                    "持仓股票第 ${index + 1} 行不是对象: fundCode=$fundCode"
+                )
+            val code = row.optString("GPDM", "").trim()
+            if (code.isEmpty()) {
+                throw FundHoldingParseException(
+                    "持仓股票第 ${index + 1} 行缺少 GPDM: fundCode=$fundCode"
+                )
+            }
+            val ratioText = row.optString("JZBL", "").trim()
+            val ratio = ratioText.toDoubleOrNull()
+            if (ratio == null || !ratio.isFinite() || ratio < 0.0) {
+                throw FundHoldingParseException(
+                    "持仓股票 ${code} 的 JZBL 非法（'$ratioText'）: fundCode=$fundCode"
+                )
+            }
+            result.add(
+                StockHolding(
+                    code = code,
+                    name = row.optString("GPJC", "").trim(),
+                    ratioPercent = ratio,
+                    exchange = row.optString("NEWTEXCH", "").trim(),
+                    indexCode = row.optString("INDEXCODE", "").trim(),
+                    industry = row.optString("INDEXNAME", "").trim()
+                )
+            )
+        }
+        return result
+    }
+}

@@ -14,6 +14,13 @@ object APIEndpoints {
     // ===== 东方财富 =====
     object Eastmoney {
         const val BASE_URL = "https://fundf10.eastmoney.com"
+        /**
+         * 天天基金移动端主机：基金前十大持仓明细走这里（纯 JSON、约 2KB/只）。
+         * 与 F10 页面主机分开：`FundMNInverstPosition` 只在移动端域名提供。
+         */
+        const val MOBILE_BASE_URL = "https://fundmobapi.eastmoney.com"
+        /** 基金持仓明细端点，拼在 [MOBILE_BASE_URL] 之后，FCODE=基金代码。 */
+        const val FUND_HOLDINGS_PATH = "/FundMNewApi/FundMNInverstPosition"
     }
 
     // ===== 币安 =====
@@ -76,6 +83,14 @@ object CacheConfig {
      * 靠它避免短时间内重复回源；离线时沿用当前汇率，不阻塞任何链路。
      */
     const val EXCHANGE_RATE_TTL_MS = 6 * 60 * 60 * 1000L
+
+    /**
+     * 基金前十大持仓的**内存缓存** TTL：6 小时。
+     *
+     * 前十大持仓来自季报，一个季度才更新一次；TTL 只需挡住「同一页面反复进出」
+     * 的无谓请求，没必要按净值那种分钟级口径走。App 重启即清空，重新抓即可。
+     */
+    const val FUND_HOLDING_TTL_MS = 6 * 60 * 60 * 1000L
 }
 
 object RequestLimits {

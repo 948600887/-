@@ -1,0 +1,142 @@
+package com.example.stockdiary.network
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+
+/**
+ * 持仓明细解析回归（样本取自 `fund_holding_probe.py` 实测字段，2026-12-17）。
+ *
+ * 重点钉住三件事：
+ * 1. `JZBL` 是**百分数值**（9.96 = 9.96%），解析器原样保留，换算 /100 在计算层；
+ * 2. 报告期来自顶层 `Expansion`，不是 Datas 里的任何字段；
+ * 3. `Success=false` / `ErrCode!=0` / 占比非法一律抛明确异常，**绝不静默返回空持仓**
+ *    ——那会把「抓失败」伪装成「这只基金没有前十大」，用户看到假的完整结果。
+ */
+class FundHoldingParserTest {
+
+    /** 实测报文结构：顶层 Success/ErrCode/Expansion + Datas 三类持仓数组。 */
+    private val successJson = """
+        {
+          "Datas": {
+            "fundStocks": [
+              {"GPDM":"600519","GPJC":"贵州茅台","JZBL":"9.96","NEWTEXCH":"1","INDEXCODE":"000807","INDEXNAME":"食品饮料"},
+              {"GPDM":"000858","GPJC":"五粮液","JZBL":"7.21","NEWTEXCH":"0","INDEXCODE":"000807","INDEXNAME":"食品饮料"}
+            ],
+            "fundboods": [
+              {"ZQDM":"240011","ZQJC":"24国债11","ZQBL":"1.35"}
+            ],
+            "fundfofs": [
+              {"JJDM":"110022","JJJC":"易方达消费行业股票","JJBL":"3.10"}
+            ]
+          },
+          "Expansion": "2026-06-30",
+          "ErrCode": 0,
+          "ErrMsg": null,
+          "Success": true,
+          "TotalCount": 2
+        }
+    """.trimIndent()
+
+    @Test
+    fun `成功解析 报告期 股票代码 名称 占比 行业 与债券FOF条数`() {
+        val snapshot = FundHoldingParser.parse(successJson, "110022")
+
+        assertEquals("110022", snapshot.fundCode)
+        assertEquals("2026-06-30", snapshot.reportDate)
+        assertEquals(2, snapshot.stocks.size)
+        assertEquals(1, snapshot.bondCount)
+        assertEquals(1, snapshot.fofCount)
+        assertTrue(!snapshot.isFromCache)
+
+        val first = snapshot.stocks[0]
+        assertEquals("600519", first.code)
+        assertEquals("贵州茅台", first.name)
+        // JZBL 原样保留百分数值；敞口计算时才 /100
+        assertEquals(9.96, first.ratioPercent, 1e-9)
+        assertEquals("1", first.exchange)
+        assertEquals("000807", first.indexCode)
+        assertEquals("食品饮料", first.industry)
+
+        assertEquals("000858", snapshot.stocks[1].code)
+        assertEquals(7.21, snapshot.stocks[1].ratioPercent, 1e-9)
+    }
+
+    @Test
+    fun `占比换算成敞口倍数时除以100`() {
+        val snapshot = FundHoldingParser.parse(successJson, "110022")
+        // 基金市值 200 元 × 前十大占比 9.96% = 19.92 元；ratio 里不再乘任何汇率。
+        val exposure = 200.0 * (snapshot.stocks[0].ratioPercent / 100.0)
+        assertEquals(19.92, exposure, 1e-9)
+    }
+
+    @Test
+    fun `Success为false抛明确错误而不是静默丢`() {
+        val json = """{"Success":false,"ErrCode":61136,"ErrMsg":"网络繁忙","Datas":null,"Expansion":"2026-06-30"}"""
+        val error = assertParseFails(json, "110022")
+        assertTrue(error.message!!.contains("61136"))
+        assertTrue(error.message!!.contains("网络繁忙"))
+    }
+
+    @Test
+    fun `ErrCode非0即使Success为true也判失败`() {
+        val json = """{"Success":true,"ErrCode":999,"ErrMsg":"限流","Datas":{},"Expansion":"2026-06-30"}"""
+        val error = assertParseFails(json, "110022")
+        assertTrue(error.message!!.contains("ErrCode=999"))
+    }
+
+    @Test
+    fun `缺少报告期抛明确错误`() {
+        val json = """{"Success":true,"ErrCode":0,"Datas":{"fundStocks":[]}}"""
+        val error = assertParseFails(json, "110022")
+        assertTrue(error.message!!.contains("Expansion"))
+    }
+
+    @Test
+    fun `占比非法抛明确错误不记0`() {
+        val json = """
+            {"Success":true,"ErrCode":0,"Expansion":"2026-06-30",
+             "Datas":{"fundStocks":[{"GPDM":"600519","GPJC":"贵州茅台","JZBL":"--"}]}}
+        """.trimIndent()
+        val error = assertParseFails(json, "110022")
+        assertTrue(error.message!!.contains("600519"))
+        assertTrue(error.message!!.contains("JZBL"))
+    }
+
+    @Test
+    fun `非JSON与Datas缺失都抛明确错误`() {
+        assertTrue(assertParseFails("not a json", "110022").message!!.contains("合法 JSON"))
+        assertTrue(
+            assertParseFails(
+                """{"Success":true,"ErrCode":0,"Expansion":"2026-06-30"}""",
+                "110022"
+            ).message!!.contains("Datas")
+        )
+    }
+
+    @Test
+    fun `没有股票持仓的债券基金返回空列表由计算层归入未穿透`() {
+        val json = """
+            {"Success":true,"ErrCode":0,"Expansion":"2026-06-30",
+             "Datas":{"fundStocks":[],"fundboods":[{"ZQDM":"240011"}]}}
+        """.trimIndent()
+        val snapshot = FundHoldingParser.parse(json, "004972")
+        assertTrue(snapshot.stocks.isEmpty())
+        assertEquals(1, snapshot.bondCount)
+        assertEquals("2026-06-30", snapshot.reportDate)
+    }
+
+    private fun assertParseFails(
+        json: String,
+        fundCode: String
+    ): FundHoldingParser.FundHoldingParseException {
+        try {
+            FundHoldingParser.parse(json, fundCode)
+        } catch (e: FundHoldingParser.FundHoldingParseException) {
+            return e
+        }
+        fail("应当抛 FundHoldingParseException，实际成功返回")
+        throw AssertionError("unreachable")
+    }
+}

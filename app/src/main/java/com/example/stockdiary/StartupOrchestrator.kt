@@ -283,8 +283,9 @@ class StartupOrchestrator(
      */
     private suspend fun fillMissingSnapshots(outcome: ColdStartRefreshOutcome) {
         try {
-            // 与同步快照共用同一道收盘闸门：15:00 之前不补今日点。
-            // 否则早上打开 App 就会把隔夜价/午间价固化成当日净值，历史页一整天都是假点。
+            // 冷启动 / 兜底链路自己的 15:00 收盘闸门（刷新 / 导入入口 12-18 起已全时段
+            // 落点，不再共用这道闸门）：15:00 之前不补今日点。否则早上打开 App 就会把
+            // 隔夜价 / 午间价固化成当日净值，历史页一整天都是假点。
             val now = nowShanghai()
             if (!isSnapshotGateOpen(now)) {
                 AppLogger.i(

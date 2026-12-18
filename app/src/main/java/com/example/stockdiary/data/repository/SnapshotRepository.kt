@@ -82,11 +82,14 @@ class SnapshotRepository private constructor(
      * `saveTodaySnapshotIfEligible` 的「手动修正优先」保护不会把盘中点当成用户手改，
      * 收盘点能正常覆盖它。
      *
-     * ⚠️ **只放开这一条路径**。`refreshTodaySnapshotAfterImport` /
-     * `saveTodaySnapshotIfEligible` / [com.example.stockdiary.data.sync.SnapshotWorker] /
-     * 冷启动（`shouldCreateColdStartSnapshot`）/ 21:30 补偿仍保留 15:00 闸门：
-     * 那些路径写下的是**同步价**，午间价或隔夜价冒充收盘点会污染历史曲线；而这里写下的是
-     * 用户刚确认过的持仓/金额，本身就是当前最准确的状态。
+     * ## 2026-12-18 起：刷新 / 导入也全时段落点，仍守 15:00 闸门的只剩冷启动 / 兜底
+     *
+     * 用户 12-18 拍板「资产或价格变动或点击刷新就保存快照」：`saveTodaySnapshotIfEligible` /
+     * `refreshTodaySnapshotAfterImport` 已与本路径一样拆掉 15:00 闸门（全时段落点，午间价
+     * 进当日快照、15:00 后再刷会覆盖为收盘价）。仍保留闸门的是
+     * [com.example.stockdiary.data.sync.SnapshotWorker] / 冷启动（`shouldCreateColdStartSnapshot`）/
+     * `StartupOrchestrator.fillMissingSnapshots` —— 它们不是用户主动触发，靠
+     * 「有价 as-of 达到收盘口径」防隔夜价冒充收盘点（`isSnapshotGateOpen` 因此保留）。
      *
      * 保留的保护（一个都不拆）：
      * - 最近一轮**全量同步不完整**时不重写（P1-2c）：截断 / 全跳过 / 失败率过半，

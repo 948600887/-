@@ -14,14 +14,18 @@ import org.junit.Test
 import java.time.LocalDateTime
 
 /**
- * 自动写当日快照的两道硬闸门。
+ * 自动写当日快照的硬护栏。
  *
  * 纯函数测试只能证明「闸门怎么判」，证明不了调用方有没有真的先问闸门；
- * 这里用 mock 仓库直接调落盘入口，钉住两条会不可逆丢数据的路径：
- * - 15:00 前（午间价）不得覆盖当日点（周末同样适用）；
- * - 用户手动修正过的今日点，任何自动重算都不得覆盖（覆盖会清标记且金额不可恢复）。
+ * 这里用 mock 仓库直接调落盘入口，钉住几条会不可逆丢数据 / 误写数据的路径：
+ * - **2026-12-18 用户拍板后刷新 / 导入入口全时段落点**：同一天 10:00 的刷新也落当日快照
+ *   （不再被 15:00 闸门跳过）；15:00 后行为不变；
+ * - 用户手动修正过的今日点，任何自动重算都不得覆盖（覆盖会清标记且金额不可恢复）；
+ * - 完整性门槛仍拦：截断 / 全跳过 / 失败率过半不落点（[snapshotSkipReason]）；
+ * - 用户 2026-12-04 拍板：周六 15:00 后正常落点，与工作日同一规则。
  *
- * 另钉住用户 2026-12-04 拍板的新口径：周六 15:00 后正常落点，与工作日同一规则。
+ * 冷启动 / 15:10 兜底自己的 15:00 闸门不在此入口（见 `isSnapshotGateOpen` KDoc），
+ * 由 `CloseRefreshPolicyTest` / `ColdStartRefreshPolicyTest` 覆盖。
  *
  * `now` 是入口的显式参数，不依赖测试机当前时间，午夜跑也稳定。
  */
@@ -30,18 +34,28 @@ class SyncSnapshotWriteGuardTest {
     private fun result() = SyncResult(successCount = 3, failedCount = 0)
 
     @Test
-    fun `14点59不落点_且不查手动标记`() = runBlocking {
+    fun `10点刷新_全时段落点_且会查手动修正标记`() = runBlocking {
+        // 2026-12-18 用户拍板「只要资产或价格变动或点击刷新就保存快照」：
+        // 15:00 闸门已从本入口拆掉，10:00 的刷新照落当日快照（此前会被跳过）。
         val repository = mockk<AssetRepository>(relaxed = true)
+        every { repository.isSnapshotManuallyAdjusted("2026-11-30") } returns false
+        coEvery { repository.replaceSnapshotForDate("2026-11-30") } returns AssetSnapshot(
+            date = "2026-11-30",
+            totalAssets = 100.0,
+            totalLiabilities = 0.0,
+            netAssets = 100.0
+        )
+
         val saved = saveTodaySnapshotIfEligible(
             repository = repository,
             result = result(),
             tag = "test",
-            now = LocalDateTime.of(2026, 11, 30, 14, 59)
+            now = LocalDateTime.of(2026, 11, 30, 10, 0)
         )
 
-        assertFalse(saved)
-        verify(exactly = 0) { repository.isSnapshotManuallyAdjusted(any()) }
-        coVerify(exactly = 0) { repository.replaceSnapshotForDate(any()) }
+        assertTrue(saved)
+        verify(exactly = 1) { repository.isSnapshotManuallyAdjusted("2026-11-30") }
+        coVerify(exactly = 1) { repository.replaceSnapshotForDate("2026-11-30") }
     }
 
     @Test
@@ -85,7 +99,7 @@ class SyncSnapshotWriteGuardTest {
     }
 
     @Test
-    fun `周末15点后导入刷新也落点_15点前仍不落`() = runBlocking {
+    fun `周末导入刷新_15点后与15点前都落点_全时段`() = runBlocking {
         val repository = mockk<AssetRepository>(relaxed = true)
 
         refreshTodaySnapshotAfterImport(
@@ -102,7 +116,8 @@ class SyncSnapshotWriteGuardTest {
             tag = "test",
             now = LocalDateTime.of(2026, 12, 5, 14, 59)
         )
-        coVerify(exactly = 1) { repository.replaceSnapshotForDate(any()) }
+        // 12-18 起 15:00 前导入刷新也落点（此前第二步会被闸门拦住）
+        coVerify(exactly = 2) { repository.replaceSnapshotForDate("2026-12-05") }
     }
 
     @Test
@@ -137,7 +152,8 @@ class SyncSnapshotWriteGuardTest {
     }
 
     @Test
-    fun `导入后刷新同样受15点闸门约束`() = runBlocking {
+    fun `导入后10点刷新也落点_不再受15点闸门约束`() = runBlocking {
+        // 2026-12-18 口径：导入后刷新与 saveTodaySnapshotIfEligible 一样全时段落点。
         val repository = mockk<AssetRepository>(relaxed = true)
 
         refreshTodaySnapshotAfterImport(
@@ -147,7 +163,7 @@ class SyncSnapshotWriteGuardTest {
             now = LocalDateTime.of(2026, 11, 30, 10, 0)
         )
 
-        coVerify(exactly = 0) { repository.replaceSnapshotForDate(any()) }
+        coVerify(exactly = 1) { repository.replaceSnapshotForDate("2026-11-30") }
     }
 
     @Test

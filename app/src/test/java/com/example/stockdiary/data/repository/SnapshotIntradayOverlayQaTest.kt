@@ -54,6 +54,7 @@ import java.util.concurrent.Executor
  *
  * 覆盖的怀疑点（对应任务第 2/3/5/6 条）：
  * - 覆盖链端到端：10:30 盘中点 → 16:00 `saveTodaySnapshotIfEligible` → normalizeForDisplay 只剩收盘点；
+ * - 12-18 后：10:00 刷新入口全时段落点，快照内容 = 当时市值（不再被 15:00 闸门跳过）；
  * - 自动路径**零** `SnapshotManualAdjustmentStore.mark`（否则收盘点被永久挡住）；
  * - 完整性 / 时间戳两道保护仍在；
  * - `date` 由注入的 now 推导（跨零点按北京时间，且不再读 `MarketClock.todayKey()`）。
@@ -89,7 +90,7 @@ class SnapshotIntradayOverlayQaTest {
         every { PriceSyncPreferencesManager.getInstance(any()) } returns prefs
         every { prefs.getLastFullSyncResult() } returns null
 
-        // 默认钉成周日 16:00（闸门已开）；时区/跨零点用例单独改 now。
+        // 默认钉成周日 16:00；时区 / 跨零点用例单独改 now。
         mockkObject(MarketClock)
         every { MarketClock.now() } returns LocalDateTime.of(2026, 12, 6, 16, 0)
         every { MarketClock.todayKey() } returns sunday
@@ -126,7 +127,8 @@ class SnapshotIntradayOverlayQaTest {
         // 自动路径绝不能打「手动修正」标记，否则收盘点会被 isSnapshotManuallyAdjusted 永久挡住
         verify(exactly = 0) { adjustmentStore.mark(any()) }
 
-        // ② 16:00 同步成功 → 走仍保留 15:00 闸门的另一条路径覆盖成收盘点
+        // ② 16:00 同步成功 → saveTodaySnapshotIfEligible 覆盖成收盘点
+        //    （12-18 起该入口全时段落点，不看 15:00 闸门）
         assets.value = listOf(deposit(2_000.0))
         val saved = saveTodaySnapshotIfEligible(
             repository = isolatedAssetRepository(),
@@ -134,7 +136,7 @@ class SnapshotIntradayOverlayQaTest {
             tag = "qa",
             now = LocalDateTime.of(2026, 12, 6, 16, 0)
         )
-        assertTrue("收盘点应当覆盖盘中点（闸门 16:00 已开）", saved)
+        assertTrue("收盘点应当覆盖盘中点（16:00 同步成功）", saved)
         verify(exactly = 0) { adjustmentStore.mark(any()) }
 
         // ③ 仓库层：同日只留一行（真·多行假件才能证伪）
@@ -152,6 +154,29 @@ class SnapshotIntradayOverlayQaTest {
         assertEquals("历史页只能看到一个点", 1, displayed.size)
         assertEquals(sunday, displayed.single().date)
         assertEquals("历史页必须看到收盘点而不是盘中点", 2_000.0, displayed.single().netAssets, 1e-6)
+    }
+
+    @Test
+    fun `上午10点刷新_全时段落点_快照内容等于当时市值`() = runBlocking {
+        // 2026-12-18 用户拍板「只要资产或价格变动或点击刷新就保存快照」：
+        // 刷新入口拆掉 15:00 闸门，10:00 也落当日快照。这里用能装多行的内存 DAO
+        // 跑真实落点，资产 = 10 股 @ 100 → 快照 netAssets 必须是 1_000（当时市值）。
+        val store = MultiRowSnapshotStore().also { it.install(snapshotDao) }
+        every { prefs.getLastFullSyncResult() } returns null
+        coEvery { assetDao.getAllAssets() } returns flowOf(listOf(stockAsset(10.0, 100.0)))
+
+        val saved = saveTodaySnapshotIfEligible(
+            repository = isolatedAssetRepository(),
+            result = SyncResult(successCount = 5, failedCount = 0),
+            tag = "qa",
+            now = LocalDateTime.of(2026, 12, 6, 10, 0)
+        )
+
+        assertTrue("10:00 刷新也必须落当日快照（12-18 起不再有 15:00 闸门）", saved)
+        assertEquals(1, store.rows.size)
+        val snapshot = store.rows.single()
+        assertEquals(sunday, snapshot.date)
+        assertEquals("快照内容必须是当时市值（10 股 × 100）", 1_000.0, snapshot.netAssets, 1e-6)
     }
 
     @Test
@@ -277,6 +302,17 @@ class SnapshotIntradayOverlayQaTest {
         type = AssetType.BANK_DEPOSIT,
         account = "测试账户",
         balance = balance
+    )
+
+    /** 有市价的持仓：股票按 `balance × currentPrice` 计价，用于验证快照内容 = 当时市值。 */
+    private fun stockAsset(balance: Double, price: Double): Asset = Asset(
+        name = "测试股票",
+        type = AssetType.STOCK,
+        symbol = "600000",
+        account = "测试账户",
+        balance = balance,
+        purchasePrice = price,
+        currentPrice = price
     )
 
     /** 绕开 getInstance 单例：AssetRepository 的 dao 在首次构造时被捕获，单例会跨用例串味。 */

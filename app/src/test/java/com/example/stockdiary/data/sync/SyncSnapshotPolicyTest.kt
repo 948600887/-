@@ -142,7 +142,7 @@ class SyncSnapshotPolicyTest {
         assertEquals(SnapshotSkipReason.NONE, snapshotSkipReason(result(success = 3, failed = 2)))
     }
 
-    // ---------- 收盘闸门：15:00 前不落当日快照 ----------
+    // ---------- 收盘闸门函数：12-18 起只服务冷启动 / 15:10 兜底，刷新入口已不看它 ----------
 
     @Test
     fun `14点59快照闸门关闭_15点整打开`() {
@@ -163,12 +163,25 @@ class SyncSnapshotPolicyTest {
     }
 
     @Test
-    fun `午休轮次即便同步成功也不该落点`() {
-        // 闸门判定与同步结果无关：11:40 这轮哪怕「成功 5 只、无失败」，
-        // 也不允许覆盖当日快照（否则午间价伪装成收盘价）。
+    fun `午休轮次_闸门函数仍关闭_但刷新入口已不看它_同步成功照落点`() {
+        // 12-18 前：午休 11:40 这轮哪怕「成功 5 只、无失败」也不准覆盖当日快照。
+        // 12-18 起刷新入口拆掉闸门：isSnapshotGateOpen(午休) 仍 false（冷启动 / 兜底用），
+        // 但 saveTodaySnapshotIfEligible 不再看它 → 落盘入口判 true。
         val lunch = LocalDateTime.of(2026, 11, 30, 11, 40)
         assertFalse(isSnapshotGateOpen(lunch))
         assertTrue(shouldSaveSnapshotAfterSync(result(success = 5, failed = 0)))
+        assertTrue(entryVerdict(result(success = 5, failed = 0), lunch))
+    }
+
+    @Test
+    fun `12-18_上午10点刷新照落点_完整性门槛仍拦`() {
+        // 同一天 10:00 走刷新入口（A 链路）：不再因 15:00 闸门跳过；
+        // 但截断 / 失败率过半 / 全跳过三条完整性门槛照旧拦（本轮数据不可信）。
+        val morning = LocalDateTime.of(2026, 11, 30, 10, 0)
+        assertTrue(entryVerdict(result(success = 5, failed = 0), morning))
+        assertFalse(entryVerdict(result(success = 2, failed = 0, truncated = true), morning))
+        assertFalse(entryVerdict(result(success = 1, failed = 3), morning))
+        assertFalse(entryVerdict(resultWithSkips(0, 0, mapOf("停牌" to 1)), morning))
     }
 
     @Test

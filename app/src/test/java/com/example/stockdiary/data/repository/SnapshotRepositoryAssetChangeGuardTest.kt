@@ -38,8 +38,9 @@ import java.util.concurrent.Executor
 /**
  * 资产变更后刷新当日快照的判据（2026-12-11 口径）。
  *
- * **资产变更这条路径已去掉 15:00 收盘闸门**（用户拍板「盘中点留着，有新快照就覆盖」）：
+ * **资产变更这条路径不看 15:00 收盘闸门**（2026-12-11 用户拍板「盘中点留着，有新快照就覆盖」）：
  * 盘中一变就落点，当天只留一行，15:00 后的收盘点 / 补偿轮把它覆盖成最终值。
+ * 2026-12-18 起刷新 / 导入入口也全时段落点（冷启动 / 兜底仍守闸门，见 `isSnapshotGateOpen`）。
  * 其余保护一个都没拆：
  * - 最近一轮全量同步截断 / 全跳过 / 失败率过半 → 不写（不能拿半旧数据覆盖）；
  *   （2026-12-16 起「20:00 后基金仍 T-1」不再算不完整，见 SyncSnapshotPolicy 的口径 KDoc。）
@@ -84,7 +85,7 @@ class SnapshotRepositoryAssetChangeGuardTest {
 
         mockkObject(MarketClock)
         every { MarketClock.todayKey() } returns today
-        // 默认 16:00（收盘闸门已开）；P1-1 的用例单独改到 14:59。
+        // 默认 16:00；盘中（10:30 / 14:59）边界用例单独改 now——资产变更路径本就不看 15:00 闸门。
         every { MarketClock.now() } returns LocalDateTime.of(2026, 12, 6, 16, 0)
 
         mockkObject(PriceSyncPreferencesManager)
@@ -274,7 +275,7 @@ class SnapshotRepositoryAssetChangeGuardTest {
         // isSnapshotManuallyAdjusted 会把收盘覆盖挡死，当天这条点就再也改不掉了。
         verify(exactly = 0) { adjustmentStore.mark(any()) }
 
-        // ② 收盘点覆盖（同步成功后走 15:00 后仍保留闸门的那条路径）
+        // ② 收盘点覆盖（同步成功后走 saveTodaySnapshotIfEligible；12-18 起该入口全时段落点，不看 15:00 闸门）
         assets.value = listOf(stockAsset(balance = 10.0, price = 120.0))
         val saved = saveTodaySnapshotIfEligible(
             repository = assetRepository(),

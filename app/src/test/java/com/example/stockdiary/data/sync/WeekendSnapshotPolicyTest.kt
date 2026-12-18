@@ -14,9 +14,11 @@ import java.time.ZoneId
  * 周末与工作日「同一套保存规则」的参数化回归（2026-12-04 用户拍板）。
  *
  * 用户原话：「周末进入也要保存一次，点刷新也要保存，就是保存的规则跟工作日的一样就行」。
- * 因此这里把两条落点链路的组合判定钉在同一张表上：
- * - 刷新/同步链路：`isSnapshotGateOpen` + `shouldSaveSnapshotAfterSync` + 手动修正保护；
- * - 进入/冷启动与 15:10 兜底链路：`shouldCreateColdStartSnapshot` + 手动修正/收盘点保护；
+ * 2026-12-18 用户再拍板「只要资产或价格变动或点击刷新就保存快照」后：
+ * - 刷新 / 同步链路：**不再有 15:00 闸门**（`saveTodaySnapshotIfEligible` 已拆），
+ *   只剩「本轮同步质量 + 手动修正优先」（15:00 前含 10:00 刷新也落点）；
+ * - 进入/冷启动与 15:10 兜底链路：仍守 `isSnapshotGateOpen`（15:00 前不落点），
+ *   外加 `shouldCreateColdStartSnapshot` + 手动修正/收盘点保护；
  * - 历史页手动保存提示：`shouldWarnIntradaySnapshot`（15:00 前一律提示，含周末）。
  *
  * 这些辅助函数只是把生产函数按调用点顺序组合起来；每条判定本身都是生产代码里的纯函数，
@@ -38,9 +40,9 @@ class WeekendSnapshotPolicyTest(
 
     @Test
     fun `周末和工作日共用同一套落点判定`() {
-        // 刷新链路：15:00 闸门 + 本轮同步质量 + 用户手动修正优先（仓库层判定用布尔注入）
-        val refreshSave = isSnapshotGateOpen(now) &&
-            !isManualAdjusted &&
+        // 刷新链路：本轮同步质量 + 用户手动修正优先（仓库层判定用布尔注入）。
+        // 12-18 起不再叠 isSnapshotGateOpen：15:00 前刷新也落点。
+        val refreshSave = !isManualAdjusted &&
             shouldSaveSnapshotAfterSync(result)
         assertEquals("刷新链路: $caseName", expectedRefreshSave, refreshSave)
 
@@ -120,18 +122,18 @@ class WeekendSnapshotPolicyTest(
                 true, true, false
             ),
             arrayOf<Any>(
-                "周六14点59_闸门关闭_与工作日同一门槛",
+                "周六14点59_刷新照落点_进入兜底仍守15点闸门",
                 LocalDateTime.of(2026, 12, 5, 14, 59), ok(),
                 listOf(stock()), mapOf("sh600519" to "2026-12-04"),
                 false, false,
-                false, false, true
+                true, false, true
             ),
             arrayOf<Any>(
-                "周六10点_不落点但仍提示隔夜价",
+                "周六10点_刷新照落点_进入兜底不落点_仍提示隔夜价",
                 LocalDateTime.of(2026, 12, 5, 10, 0), ok(),
                 listOf(stock()), mapOf("sh600519" to "2026-12-04"),
                 false, false,
-                false, false, true
+                true, false, true
             ),
             arrayOf<Any>(
                 "周日21点30_asOf周五_都落点",
@@ -149,11 +151,11 @@ class WeekendSnapshotPolicyTest(
                 true, true, false
             ),
             arrayOf<Any>(
-                "工作日14点59_不落点",
+                "工作日14点59_刷新照落点_进入兜底不落点",
                 LocalDateTime.of(2026, 12, 3, 14, 59), ok(),
                 listOf(stock(millis("2026-12-02", 15, 5))), mapOf("sh600519" to "2026-12-02"),
                 false, false,
-                false, false, true
+                true, false, true
             ),
             // ---- 原有保护条件周末同样保留 ----
             arrayOf<Any>(

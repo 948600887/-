@@ -4,9 +4,10 @@ import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.network.FundHoldingParser
 import com.example.stockdiary.utils.totalValueCny
+import java.util.Locale
 
 /**
- * 基金前十大持仓穿透的**纯计算**：资产列表 + 各基金持仓快照 → 标的敞开汇总。
+ * 基金前十大持仓穿透的**纯计算**：资产列表 + 各基金持仓快照 → 标的敞口汇总。
  *
  * ## 口径（钉死，别改）
  *
@@ -15,13 +16,78 @@ import com.example.stockdiary.utils.totalValueCny
  *   再按资产币种折算成人民币）——与首页 / 快照 / 分红 / 日历同源；
  * - 占比取 `JZBL / 100`（报文里是百分数值 9.96 = 9.96%），**不再乘汇率**——
  *   汇率只由资产侧的 `totalValueCny` 承担，在 ratio 里再乘一次会把敞口算小；
- * - 只接受 `(0, 100]` 的占比：0 不产生 ¥0.00 噪音行，>100 视为报文异常；
+ * - 只接受 `(0, 100]` 的占比：0 不产生 ¥0.00 噪音行，>100 视为报文异常
+ *   （规则单源在 [FundHoldingParser.MAX_RATIO_PERCENT] / `Snapshot.validStocks`）；
  * - 用户直接持有的股票按 [totalValueCny] 计入同一个归一键（直接 + 间接相加）；
  * - 按归一键归并求和、按总敞口降序输出；同一标的来自多只基金的来源逐条保留。
+ *
+ * ## 状态分型（2026-12-18）
+ *
+ * 「拿不到」与「还没披露」必须能分开：接口对不存在的代码也返回
+ * `Success=true / ErrCode=0 / 三类持仓全空 / Expansion 空`，与真未披露同形。
+ * 本地唯一可靠的信号是**代码形态**（不是 6 位数字 → 代码无效，见
+ * [LookthroughSymbolNormalizer.isValidFundCode]）；其余同形响应一律归
+ * [LookthroughStatus.UNKNOWN]（无法判断），不硬猜「代码失效」。
  *
  * 不改资产库、不回写 Asset、不参与总资产口径——这是只读派生视图。
  */
 object PortfolioLookthroughCalculator {
+
+    /**
+     * 一只基金在穿透页上的状态。
+     *
+     * [label] 直接给 UI 用，避免文案在 Screen 里再分一套。
+     */
+    enum class LookthroughStatus(val label: String) {
+        /** 正常按前十大穿透。 */
+        PENETRATED("已穿透"),
+
+        /** ETF 联接：用目标 ETF 的持仓穿透。 */
+        VIA_ETF("经目标 ETF 穿透"),
+
+        /** ETF 联接：目标 ETF 没取到，回落到本基金直接持股。 */
+        VIA_ETF_FALLBACK("目标 ETF 失败，已回落"),
+
+        /** 请求失败 / 拿不到（网络、网关、单只基金接口异常）。 */
+        FETCH_FAILED("抓取失败"),
+
+        /** 债券型（纯债）。 */
+        PURE_BOND("纯债基金"),
+
+        /** 二级债 / 偏债（有债券也有少量股票）。 */
+        SECONDARY_BOND("二级债/偏债"),
+
+        /** 可转债基金（名称含「转债」且有债券持仓）。 */
+        CONVERTIBLE_BOND("可转债基金"),
+
+        /** 基金中基金（FOF），持仓是别的基金。 */
+        FOF("FOF"),
+
+        /** 公募 REITs。 */
+        REIT("REITs"),
+
+        /** 商品类 QDII（黄金 / 原油 / 豆粕等）。 */
+        COMMODITY_QDII("商品类 QDII"),
+
+        /** 披露了（有报告期）但前十大为空。 */
+        NOT_DISCLOSED("尚未披露"),
+
+        /** 接口返回空且无报告期：与「代码失效」同形，无法判断。 */
+        UNKNOWN("无法判断"),
+
+        /** 代码形态就不是基金代码，未发起请求。 */
+        INVALID_CODE("代码无效")
+    }
+
+    /** 基金构成画像（按前十大 / 债券 / FOF 占比推断，只用于展示）。 */
+    enum class FundProfile(val label: String) {
+        EQUITY("股票/混合"),
+        PURE_BOND("纯债"),
+        SECONDARY_BOND("二级债/偏债"),
+        CONVERTIBLE_BOND("可转债"),
+        FOF("FOF"),
+        UNKNOWN("无法判断")
+    }
 
     /** 一条来源明细：某只基金的某只前十大持仓贡献了多少敞口。 */
     data class ExposureSource(
@@ -31,7 +97,9 @@ object PortfolioLookthroughCalculator {
         val fundMarketValue: Double,
         val ratioPercent: Double,
         val exposureCny: Double,
-        val reportDate: String
+        val reportDate: String,
+        /** 二次穿透说明：「经目标 ETF XXX 穿透」/「目标 ETF 失败，回落本基金前十大」。 */
+        val penetrationNote: String? = null
     )
 
     /** 归一键后的一行标的敞口。 */
@@ -49,13 +117,43 @@ object PortfolioLookthroughCalculator {
         val reportDate: String
     )
 
-    /** 没能穿透的基金（没有快照 / 没披露股票持仓 / 抓失败），单列并展示市值。 */
+    /** 没能穿透的基金（抓失败 / 未披露 / 债基 FOF / 代码无效），单列并展示市值。 */
     data class UnpenetratedFund(
         val fundSymbol: String,
         val fundName: String,
         val marketValueCny: Double,
-        val reason: String
+        /** 给用户看的一行原因（已含占比 / 报告期等细节）。 */
+        val reason: String,
+        /** 机器可读的状态分型，UI 用 `status.label` 做标签。 */
+        val status: LookthroughStatus = LookthroughStatus.UNKNOWN
     )
+
+    /** 基金构成：债券 / FOF 占比不再只数条数，而是给出占总净值的比例。 */
+    data class FundComposition(
+        val fundKey: String,
+        val fundName: String,
+        val profile: FundProfile,
+        val stockRatioPercent: Double,
+        val bondRatioPercent: Double,
+        val fofRatioPercent: Double,
+        val status: LookthroughStatus
+    ) {
+        /** 形如「债券 92% · 基金 3% · 股票 1%」，只列非零项。 */
+        val ratioText: String
+            get() {
+                val parts = ArrayList<String>(3)
+                if (bondRatioPercent > 0.0) {
+                    parts += "债券 ${formatPercent(bondRatioPercent)}"
+                }
+                if (fofRatioPercent > 0.0) {
+                    parts += "基金 ${formatPercent(fofRatioPercent)}"
+                }
+                if (stockRatioPercent > 0.0) {
+                    parts += "股票 ${formatPercent(stockRatioPercent)}"
+                }
+                return if (parts.isEmpty()) "未给出占比" else parts.joinToString(" · ")
+            }
+    }
 
     /** 页面一次性需要的全部派生结果。 */
     data class Result(
@@ -68,7 +166,13 @@ object PortfolioLookthroughCalculator {
         /** 全部基金前十大贡献的敞口合计（CNY，**不含**自持），用于与基金总市值对账。 */
         val indirectExposureCny: Double = 0.0,
         /** 全部基金市值合计（CNY，含未穿透），对账分母。 */
-        val fundMarketValueCny: Double = 0.0
+        val fundMarketValueCny: Double = 0.0,
+        /** 经目标 ETF 二次穿透成功的基金数（按去重归一键）。 */
+        val etfPenetratedFundCount: Int = 0,
+        /** 目标 ETF 没取到、已回落本基金直接持股的基金数。 */
+        val etfFallbackFundCount: Int = 0,
+        /** 债券 / FOF 等非股票型基金的构成（含占比），供「基金构成」卡展示。 */
+        val compositions: List<FundComposition> = emptyList()
     ) {
         /** 前十大敞口 ÷ 基金总市值；基金市值为 0 时返回 null（UI 不显示比例）。 */
         val coverageRatio: Double?
@@ -80,20 +184,26 @@ object PortfolioLookthroughCalculator {
                 unpenetrated = emptyList(),
                 penetratedFundCount = 0,
                 totalFundCount = 0,
-                reportDateRange = "—",
-                indirectExposureCny = 0.0,
-                fundMarketValueCny = 0.0
+                reportDateRange = "—"
             )
         }
     }
 
-    /**
-     * 单只标的上限：占净值比不可能超过 100%。
-     *
-     * 超过一律视为报文异常（不参与敞口），0 则视为无意义的空行——两者都会产出
-     * 「¥0.00 或比基金还大的标的」这种一眼假的数据。
-     */
-    private const val MAX_RATIO_PERCENT = 100.0
+    /** 债券占比达到这个值（%）才按债券型基金归因；低于它更像混合 / 股票型。 */
+    private const val BOND_PROFILE_MIN_PERCENT = 15.0
+
+    /** FOF 占比达到这个值（%）按 FOF 归因。 */
+    private const val FOF_PROFILE_MIN_PERCENT = 60.0
+
+    /** 股票占比达到这个值（%）先按股票 / 混合型，不再往债券型猜。 */
+    private const val STOCK_PROFILE_MIN_PERCENT = 40.0
+
+    /** 股票占比超过这个值（%）才把债券基金算「二级债 / 偏债」而不是纯债。 */
+    private const val SECONDARY_BOND_STOCK_MIN_PERCENT = 5.0
+
+    private val COMMODITY_NAME_KEYWORDS = listOf(
+        "黄金", "白银", "原油", "商品", "豆粕", "天然气", "能源化工"
+    )
 
     /** 归并中间态；只在本文件内使用。 */
     private class Accumulator {
@@ -122,14 +232,16 @@ object PortfolioLookthroughCalculator {
      *
      * @param assets 持仓页的完整资产列表（基金与直接持股都在里面）
      * @param snapshots key = [LookthroughSymbolNormalizer.normalizeFund] 后的基金代码，
-     *   value = 抓取成功的持仓快照；抓失败的基金**不要**放进这张表，会进未穿透列表
+     *   value = 抓取成功的持仓快照（联接基金已由 [LookthroughEtfResolver] 换成目标 ETF 的）
      * @param failureReasons key = 基金归一键，value = 抓取失败原因（写进未穿透列表）；
      *   只有失败的基金才放进来，成功但无持仓的基金由快照自身归因
+     * @param penetrationPaths key = 基金归一键，value = 二次穿透路径（成功或回落）
      */
     fun calculate(
         assets: List<Asset>,
         snapshots: Map<String, FundHoldingParser.Snapshot>,
-        failureReasons: Map<String, String> = emptyMap()
+        failureReasons: Map<String, String> = emptyMap(),
+        penetrationPaths: Map<String, LookthroughEtfResolver.Path> = emptyMap()
     ): Result {
         val funds = assets.filter { asset ->
             asset.type == AssetType.FUND && !asset.symbol.isNullOrBlank()
@@ -140,13 +252,14 @@ object PortfolioLookthroughCalculator {
         val unpenetrated = LinkedHashMap<String, UnpenetratedFund>()
         val penetratedKeys = HashSet<String>()
         val totalFundKeys = LinkedHashSet<String>()
+        val compositions = LinkedHashMap<String, FundComposition>()
         var fundMarketValueTotal = 0.0
         var indirectExposureTotal = 0.0
 
-        fun markUnpenetrated(key: String, name: String, value: Double, reason: String) {
+        fun markUnpenetrated(key: String, name: String, value: Double, reason: String, status: LookthroughStatus) {
             val existing = unpenetrated[key]
             unpenetrated[key] = if (existing == null) {
-                UnpenetratedFund(key, name, value, reason)
+                UnpenetratedFund(key, name, value, reason, status)
             } else {
                 existing.copy(marketValueCny = existing.marketValueCny + value)
             }
@@ -162,25 +275,27 @@ object PortfolioLookthroughCalculator {
             val marketValue = fund.totalValueCny
             fundMarketValueTotal += marketValue
             val snapshot = snapshots[fundKey]
-            // 只接受 (0, 100] 的占比：0 会产出 ¥0.00 噪音行，>100 是报文异常
-            // （单只股票不可能超过基金净值 100%），两者都不能当成真实敞口。
-            val validRows = snapshot?.stocks.orEmpty().filter {
-                it.ratioPercent > 0.0 && it.ratioPercent <= MAX_RATIO_PERCENT
+            val path = penetrationPaths[fundKey]
+            val validRows = snapshot?.validStocks.orEmpty()
+
+            if (snapshot != null) {
+                val (status, _) = describe(fund.name, fund.symbol, snapshot, null, path)
+                offerComposition(compositions, fundKey, fund.name, snapshot, status)
             }
 
             when {
                 snapshot == null -> {
-                    val reason = failureReasons[fundKey]
-                        ?.takeIf { it.isNotBlank() }
-                        ?.let { "持仓抓取失败：$it" }
-                        ?: "无持仓数据"
-                    markUnpenetrated(fundKey, fund.name, marketValue, reason)
+                    val (status, reason) = describe(fund.name, fund.symbol, null, failureReasons[fundKey], path)
+                    markUnpenetrated(fundKey, fund.name, marketValue, reason, status)
                 }
-                validRows.isEmpty() -> markUnpenetrated(
-                    fundKey, fund.name, marketValue, unpenetratedReason(snapshot)
-                )
                 marketValue <= 0.0 -> {
-                    markUnpenetrated(fundKey, fund.name, marketValue, "基金市值无效")
+                    markUnpenetrated(
+                        fundKey, fund.name, marketValue, "基金市值无效", LookthroughStatus.UNKNOWN
+                    )
+                }
+                validRows.isEmpty() -> {
+                    val (status, reason) = describe(fund.name, fund.symbol, snapshot, failureReasons[fundKey], path)
+                    markUnpenetrated(fundKey, fund.name, marketValue, reason, status)
                 }
                 else -> {
                     penetratedKeys += fundKey
@@ -203,7 +318,8 @@ object PortfolioLookthroughCalculator {
                             fundMarketValue = marketValue,
                             ratioPercent = stock.ratioPercent,
                             exposureCny = exposure,
-                            reportDate = snapshot.reportDate
+                            reportDate = snapshot.reportDate,
+                            penetrationNote = penetrationNote(path)
                         )
                     }
                 }
@@ -258,32 +374,189 @@ object PortfolioLookthroughCalculator {
             totalFundCount = totalFundKeys.size,
             reportDateRange = range,
             indirectExposureCny = indirectExposureTotal,
-            fundMarketValueCny = fundMarketValueTotal
+            fundMarketValueCny = fundMarketValueTotal,
+            etfPenetratedFundCount = penetrationPaths.count { (_, path) -> !path.isFallback },
+            etfFallbackFundCount = penetrationPaths.count { (_, path) -> path.isFallback },
+            compositions = compositions.values.toList()
         )
     }
 
     /**
-     * 快照覆盖不到股票敞口时的原因文案。
+     * 状态 + 文案的唯一出口。
      *
-     * 债券 / FOF 计数必须在这里消费：纯债基金与 FOF 的 `fundStocks` 为空，但它们**确实**
-     * 披露了持仓（债券 / 基金），归成「未披露」是错误归因，会让用户以为抓取失败。
+     * 顺序即优先级：先判「有没有可用股票行」，再按名称（REIT / 商品）与占比（债 / FOF）
+     * 归因，最后才在「有报告期 = 已披露但为空」与「无报告期 = 无法判断」之间二选一。
      */
-    private fun unpenetratedReason(snapshot: FundHoldingParser.Snapshot): String {
-        if (snapshot.stocks.isEmpty()) {
-            return when {
-                snapshot.bondCount > 0 && snapshot.fofCount > 0 ->
-                    "仅披露债券 ${snapshot.bondCount} 只 / FOF ${snapshot.fofCount} 只（无股票前十大）"
-                snapshot.bondCount > 0 ->
-                    "仅披露债券 ${snapshot.bondCount} 只（无股票前十大）"
-                snapshot.fofCount > 0 ->
-                    "仅披露 FOF ${snapshot.fofCount} 只（无股票前十大）"
-                else -> "未披露前十大股票持仓"
+    private fun describe(
+        fundName: String,
+        fundSymbol: String?,
+        snapshot: FundHoldingParser.Snapshot?,
+        failureReason: String?,
+        path: LookthroughEtfResolver.Path?
+    ): Pair<LookthroughStatus, String> {
+        if (snapshot == null) {
+            if (!LookthroughSymbolNormalizer.isValidFundCode(fundSymbol)) {
+                return LookthroughStatus.INVALID_CODE to "不是 6 位数字基金代码，未发起请求"
+            }
+            val detail = failureReason?.takeIf { it.isNotBlank() }
+            return if (detail == null) {
+                LookthroughStatus.UNKNOWN to "无持仓数据（尚未抓取）"
+            } else {
+                LookthroughStatus.FETCH_FAILED to detail
             }
         }
-        return if (snapshot.stocks.any { it.ratioPercent > MAX_RATIO_PERCENT }) {
-            "持仓占比异常（>100%）"
+
+        if (snapshot.validStocks.isNotEmpty()) {
+            if (path != null && path.isFallback) {
+                return LookthroughStatus.VIA_ETF_FALLBACK to
+                    "目标 ETF ${path.etfName.ifBlank { path.etfCode }} 抓取失败（${path.fallbackReason}），已回落本基金直接持股"
+            }
+            if (path != null) {
+                return LookthroughStatus.VIA_ETF to
+                    "经目标 ETF ${path.etfName.ifBlank { path.etfCode }} 穿透"
+            }
+            return LookthroughStatus.PENETRATED to ""
+        }
+
+        // 没有可用股票行：如果目标 ETF 也失败，仍归「拿不到」，不要伪装成未披露。
+        if (path != null && path.isFallback) {
+            return LookthroughStatus.FETCH_FAILED to
+                "目标 ETF ${path.etfName.ifBlank { path.etfCode }} 抓取失败（${path.fallbackReason}），且本基金无股票前十大"
+        }
+
+        val stockRatio = snapshot.stocks.sumOf {
+            it.ratioPercent.takeIf { r -> r > 0.0 && r <= FundHoldingParser.MAX_RATIO_PERCENT } ?: 0.0
+        }
+        val bondRatio = snapshot.bondRatioPercent
+        val fofRatio = snapshot.fofRatioPercent
+        val profile = profileOf(fundName, stockRatio, bondRatio, fofRatio)
+        val composition = compositionText(stockRatio, bondRatio, fofRatio)
+
+        if (isReit(fundName)) {
+            return LookthroughStatus.REIT to "无股票前十大"
+        }
+        if (isCommodity(fundName)) {
+            return LookthroughStatus.COMMODITY_QDII to "无股票前十大"
+        }
+        when (profile) {
+            FundProfile.CONVERTIBLE_BOND -> return LookthroughStatus.CONVERTIBLE_BOND to
+                "$composition（无股票前十大）"
+            FundProfile.PURE_BOND -> return LookthroughStatus.PURE_BOND to
+                "$composition（无股票前十大）"
+            FundProfile.SECONDARY_BOND -> return LookthroughStatus.SECONDARY_BOND to
+                "$composition（无股票前十大）"
+            FundProfile.FOF -> return LookthroughStatus.FOF to
+                "$composition，底层基金未穿透"
+            else -> Unit
+        }
+
+        // 报文没给 ZJZBL（字段变更 / 老版本缓存）时退回按条数归因：
+        // 有债券或 FOF 行就说明「披露了别的持仓」，不能冒充「未披露股票」。
+        if (snapshot.bondCount > 0 || snapshot.fofCount > 0) {
+            return when {
+                snapshot.bondCount > 0 && snapshot.fofCount > 0 -> LookthroughStatus.PURE_BOND to
+                    "披露债券 ${snapshot.bondCount} 只 / FOF ${snapshot.fofCount} 只（未给出占比）"
+                snapshot.bondCount > 0 -> LookthroughStatus.PURE_BOND to
+                    "披露债券 ${snapshot.bondCount} 只（未给出占比）"
+                else -> LookthroughStatus.FOF to
+                    "披露 FOF ${snapshot.fofCount} 只（未给出占比）"
+            }
+        }
+
+        // 快照有持仓行但占比全非法：仍是数据异常，不冒充「未披露」。
+        if (snapshot.stocks.isNotEmpty()) {
+            val reason = if (snapshot.stocks.any { it.ratioPercent > FundHoldingParser.MAX_RATIO_PERCENT }) {
+                "持仓占比异常（>100%）"
+            } else {
+                "持仓占比无效（0%）"
+            }
+            return LookthroughStatus.UNKNOWN to reason
+        }
+
+        return if (snapshot.reportDate.isNotEmpty()) {
+            LookthroughStatus.NOT_DISCLOSED to "报告期 ${snapshot.reportDate}"
         } else {
-            "持仓占比无效（0%）"
+            LookthroughStatus.UNKNOWN to "接口返回空，可能尚未披露或代码已失效"
         }
     }
+
+    /**
+     * 构成画像：全部是**启发式**，只用「位」不用「量」——宁可归到「股票/混合」或
+     * 「无法判断」，也不把一只混合基金硬标成纯债。
+     */
+    private fun profileOf(
+        fundName: String,
+        stockRatio: Double,
+        bondRatio: Double,
+        fofRatio: Double
+    ): FundProfile {
+        if (stockRatio >= STOCK_PROFILE_MIN_PERCENT) return FundProfile.EQUITY
+        if (fofRatio >= FOF_PROFILE_MIN_PERCENT) return FundProfile.FOF
+        if (bondRatio >= BOND_PROFILE_MIN_PERCENT) {
+            if (fundName.contains("转债")) return FundProfile.CONVERTIBLE_BOND
+            return if (stockRatio > SECONDARY_BOND_STOCK_MIN_PERCENT) {
+                FundProfile.SECONDARY_BOND
+            } else {
+                FundProfile.PURE_BOND
+            }
+        }
+        if (stockRatio > 0.0) return FundProfile.EQUITY
+        if (fofRatio > 0.0) return FundProfile.FOF
+        return FundProfile.UNKNOWN
+    }
+
+    /** 债券 / FOF 占比有值的基金才进「基金构成」卡，避免把全部未披露基金都塞进去。 */
+    private fun offerComposition(
+        into: MutableMap<String, FundComposition>,
+        fundKey: String,
+        fundName: String,
+        snapshot: FundHoldingParser.Snapshot,
+        status: LookthroughStatus
+    ) {
+        val stockRatio = snapshot.stocks.sumOf {
+            it.ratioPercent.takeIf { r -> r > 0.0 && r <= FundHoldingParser.MAX_RATIO_PERCENT } ?: 0.0
+        }
+        val bondRatio = snapshot.bondRatioPercent
+        val fofRatio = snapshot.fofRatioPercent
+        val profile = profileOf(fundName, stockRatio, bondRatio, fofRatio)
+        if (profile == FundProfile.EQUITY) return
+        val bondLike = status == LookthroughStatus.PURE_BOND ||
+            status == LookthroughStatus.SECONDARY_BOND ||
+            status == LookthroughStatus.CONVERTIBLE_BOND ||
+            status == LookthroughStatus.FOF
+        if (!bondLike && bondRatio <= 0.0 && fofRatio <= 0.0) return
+        into.getOrPut(fundKey) {
+            FundComposition(
+                fundKey = fundKey,
+                fundName = fundName,
+                profile = profile,
+                stockRatioPercent = stockRatio,
+                bondRatioPercent = bondRatio,
+                fofRatioPercent = fofRatio,
+                status = status
+            )
+        }
+    }
+
+    private fun penetrationNote(path: LookthroughEtfResolver.Path?): String? = when {
+        path == null -> null
+        path.isFallback -> "目标 ETF ${path.etfName.ifBlank { path.etfCode }} 未取到，回落本基金前十大"
+        else -> "经目标 ETF ${path.etfName.ifBlank { path.etfCode }} 穿透"
+    }
+
+    private fun isReit(fundName: String): Boolean = fundName.contains("REIT", ignoreCase = true)
+
+    private fun isCommodity(fundName: String): Boolean =
+        COMMODITY_NAME_KEYWORDS.any { fundName.contains(it) }
+
+    private fun compositionText(stock: Double, bond: Double, fof: Double): String {
+        val parts = ArrayList<String>(3)
+        if (bond > 0.0) parts += "债券 ${formatPercent(bond)}"
+        if (fof > 0.0) parts += "基金 ${formatPercent(fof)}"
+        if (stock > 0.0) parts += "股票 ${formatPercent(stock)}"
+        return if (parts.isEmpty()) "无持仓占比" else parts.joinToString(" · ")
+    }
+
+    private fun formatPercent(value: Double): String =
+        String.format(Locale.CHINA, "%.1f%%", value)
 }

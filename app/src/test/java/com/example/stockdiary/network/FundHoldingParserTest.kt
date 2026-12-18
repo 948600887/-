@@ -27,11 +27,14 @@ class FundHoldingParserTest {
               {"GPDM":"000858","GPJC":"五粮液","JZBL":"7.21","NEWTEXCH":"0","INDEXCODE":"000807","INDEXNAME":"食品饮料"}
             ],
             "fundboods": [
-              {"ZQDM":"240011","ZQJC":"24国债11","ZQBL":"1.35"}
+              {"ZQDM":"240011","ZQJC":"24国债11","ZJZBL":"1.35"},
+              {"ZQDM":"240012","ZQJC":"24国债12","ZQBL":"0.65"}
             ],
             "fundfofs": [
-              {"JJDM":"110022","JJJC":"易方达消费行业股票","JJBL":"3.10"}
-            ]
+              {"JJDM":"110022","JJJC":"易方达消费行业股票","ZJZBL":"3.10"}
+            ],
+            "ETFCODE":"515080",
+            "ETFSHORTNAME":"中证500ETF"
           },
           "Expansion": "2026-06-30",
           "ErrCode": 0,
@@ -48,8 +51,14 @@ class FundHoldingParserTest {
         assertEquals("110022", snapshot.fundCode)
         assertEquals("2026-06-30", snapshot.reportDate)
         assertEquals(2, snapshot.stocks.size)
-        assertEquals(1, snapshot.bondCount)
+        assertEquals(2, snapshot.bondCount)
         assertEquals(1, snapshot.fofCount)
+        // 债券占比：ZJZBL 1.35 + 老字段 ZQBL 0.65；FOF 占比：ZJZBL 3.10
+        assertEquals(2.0, snapshot.bondRatioPercent, 1e-9)
+        assertEquals(3.10, snapshot.fofRatioPercent, 1e-9)
+        // ETF 联接的目标 ETF 必须保留，二次穿透靠它
+        assertEquals("515080", snapshot.etfCode)
+        assertEquals("中证500ETF", snapshot.etfName)
         assertTrue(!snapshot.isFromCache)
 
         val first = snapshot.stocks[0]
@@ -100,6 +109,8 @@ class FundHoldingParserTest {
         assertEquals("", emptyStocks.reportDate)
         assertEquals(0, emptyStocks.bondCount)
         assertEquals(0, emptyStocks.fofCount)
+        assertEquals(0.0, emptyStocks.bondRatioPercent, 1e-9)
+        assertEquals("", emptyStocks.etfCode)
 
         // 真机实测形态（031567 创金合信全球芯片(QDII)T 份额）：Expansion=null、三类数组全 null
         val allNull = FundHoldingParser.parse(
@@ -154,7 +165,25 @@ class FundHoldingParserTest {
         val snapshot = FundHoldingParser.parse(json, "004972")
         assertTrue(snapshot.stocks.isEmpty())
         assertEquals(1, snapshot.bondCount)
+        // 该行没有 ZJZBL/ZQBL：占比为 0，计算层退回按条数归因（不冒充未披露）
+        assertEquals(0.0, snapshot.bondRatioPercent, 1e-9)
         assertEquals("2026-06-30", snapshot.reportDate)
+    }
+
+    @Test
+    fun `债券占比非法行跳过_合计封顶一百`() {
+        val json = """
+            {"Success":true,"ErrCode":0,"Expansion":"2026-06-30","Datas":{
+              "fundboods":[
+                {"ZQDM":"1","ZJZBL":"60"},
+                {"ZQDM":"2","ZJZBL":"--"},
+                {"ZQDM":"3","ZJZBL":"80"}
+              ]}}
+        """.trimIndent()
+        val snapshot = FundHoldingParser.parse(json, "004972")
+        assertEquals(3, snapshot.bondCount)
+        // 60 + 80 → 封顶 100；'--' 跳过；展示字段不能把整只基金打挂
+        assertEquals(100.0, snapshot.bondRatioPercent, 1e-9)
     }
 
     @Test

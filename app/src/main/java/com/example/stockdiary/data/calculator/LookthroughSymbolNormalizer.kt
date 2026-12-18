@@ -95,6 +95,18 @@ object LookthroughSymbolNormalizer {
     }
 
     /**
+     * 基金代码是否可请求：剥掉 `fund_` / 市场前缀后必须是 6 位纯数字。
+     *
+     * 这是「代码无效」唯一可靠的本地信号——接口对不存在的代码也返回
+     * `Success=true / ErrCode=0 / 三类持仓全空`，与「尚未披露」同形。
+     * 形态就不对的代码不再发请求，直接归 [PortfolioLookthroughCalculator.LookthroughStatus.INVALID_CODE]。
+     */
+    fun isValidFundCode(symbol: String?): Boolean {
+        val code = StockCodeManager.fundRequestCode(symbol)
+        return isSixDigits(code)
+    }
+
+    /**
      * 归一键对应的展示市场。
      *
      * 分类与文案统一交给 [StockCodeManager.marketLabel]（底层是 `classifyCode` /

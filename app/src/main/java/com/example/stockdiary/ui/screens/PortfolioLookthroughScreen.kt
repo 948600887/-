@@ -129,7 +129,9 @@ fun PortfolioLookthroughScreen(
                         fundMarketValue = result.fundMarketValueCny,
                         coverageRatio = result.coverageRatio,
                         fetchedAt = uiState.fetchedAt,
-                        cachedCount = uiState.cachedFundCount
+                        cachedCount = uiState.cachedFundCount,
+                        etfPenetratedCount = result.etfPenetratedFundCount,
+                        etfFallbackCount = result.etfFallbackFundCount
                     )
                 }
 
@@ -162,6 +164,12 @@ fun PortfolioLookthroughScreen(
                     )
                 }
 
+                if (result.compositions.isNotEmpty()) {
+                    item {
+                        FundCompositionCard(compositions = result.compositions)
+                    }
+                }
+
                 if (result.unpenetrated.isNotEmpty()) {
                     item {
                         UnpenetratedCard(funds = result.unpenetrated)
@@ -183,7 +191,9 @@ private fun CoverageCard(
     fundMarketValue: Double,
     coverageRatio: Double?,
     fetchedAt: Long?,
-    cachedCount: Int
+    cachedCount: Int,
+    etfPenetratedCount: Int,
+    etfFallbackCount: Int
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = AppTheme.colors.surfaceContainer)
@@ -192,6 +202,15 @@ private fun CoverageCard(
             Text("覆盖情况", style = MaterialTheme.typography.titleMedium, color = AppTheme.colors.onSurface)
             Text("已穿透 $penetrated / 共 $total 只基金", style = MaterialTheme.typography.bodyMedium)
             Text("报告期：$reportDateRange", style = MaterialTheme.typography.bodyMedium)
+            if (etfPenetratedCount > 0 || etfFallbackCount > 0) {
+                val viaEtf = if (etfPenetratedCount > 0) "$etfPenetratedCount 只经目标 ETF 二次穿透" else ""
+                val fallback = if (etfFallbackCount > 0) "$etfFallbackCount 只目标 ETF 未取到、已回落自身前十大" else ""
+                Text(
+                    listOf(viaEtf, fallback).filter { it.isNotEmpty() }.joinToString("；"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppTheme.colors.onSurfaceVariant
+                )
+            }
             if (fundMarketValue > 0.0 && coverageRatio != null) {
                 // 对账行：前十大只覆盖基金净值的一部分，单独给出分母，避免用户把
                 // 标的敞口合计误当成基金总市值（或反过来以为金额算丢了）。
@@ -276,7 +295,8 @@ private fun ExposureCard(
                 exposure.sources.forEach { source ->
                     Text(
                         "${source.fundName}（${source.fundSymbol}）占比 ${String.format(Locale.CHINA, "%.2f", source.ratioPercent)}%" +
-                            " · ¥${formatAmount(source.exposureCny)} · ${source.reportDate}",
+                            " · ¥${formatAmount(source.exposureCny)} · ${source.reportDate}" +
+                            (source.penetrationNote?.let { " · $it" } ?: ""),
                         style = MaterialTheme.typography.bodySmall,
                         color = AppTheme.colors.onSurfaceVariant
                     )
@@ -291,11 +311,47 @@ private fun ExposureCard(
     }
 }
 
+/** 债券 / FOF 基金的构成：占比不再只数条数，纯债、二级债、可转债、FOF 各有自己的画像。 */
+@Composable
+private fun FundCompositionCard(compositions: List<PortfolioLookthroughCalculator.FundComposition>) {
+    Card(colors = CardDefaults.cardColors(containerColor = AppTheme.colors.surfaceContainer)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                "基金构成（债券 / FOF）",
+                style = MaterialTheme.typography.titleMedium,
+                color = AppTheme.colors.onSurface
+            )
+            compositions.forEach { composition ->
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            composition.fundName.ifBlank { composition.fundKey },
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            "${composition.ratioText} · ${composition.status.label}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AppTheme.colors.onSurfaceVariant
+                        )
+                    }
+                    Text(
+                        composition.profile.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = AppTheme.colors.primary
+                    )
+                }
+            }
+        }
+    }
+}
+
 /** 未穿透列表：失败 / 未披露持仓的基金单列，市值照常显示，绝不当成 0 敞口。 */
 @Composable
 private fun UnpenetratedCard(funds: List<PortfolioLookthroughCalculator.UnpenetratedFund>) {
     Card(colors = CardDefaults.cardColors(containerColor = AppTheme.colors.surfaceContainer)) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
                 "未穿透基金（${funds.size}）",
                 style = MaterialTheme.typography.titleMedium,
@@ -311,7 +367,12 @@ private fun UnpenetratedCard(funds: List<PortfolioLookthroughCalculator.Unpenetr
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            "${fund.fundSymbol} · ${fund.reason}",
+                            "${fund.fundSymbol} · ${fund.status.label}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AppTheme.colors.primary
+                        )
+                        Text(
+                            fund.reason,
                             style = MaterialTheme.typography.labelSmall,
                             color = AppTheme.colors.onSurfaceVariant
                         )

@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.stockdiary.data.calculator.LookthroughEtfResolver
 import com.example.stockdiary.data.calculator.LookthroughSymbolNormalizer
 import com.example.stockdiary.data.calculator.PortfolioLookthroughCalculator
 import com.example.stockdiary.database.AssetType
@@ -13,6 +14,7 @@ import com.example.stockdiary.network.FundHoldingLoader
 import com.example.stockdiary.network.FundHoldingParser
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.utils.AppLogger
+import com.example.stockdiary.utils.StockCodeManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
@@ -87,6 +89,9 @@ class PortfolioLookthroughViewModel(
 
             // 批内并发写：必须用线程安全容器，LinkedHashMap 在这里会丢条目。
             val snapshots = ConcurrentHashMap<String, FundHoldingParser.Snapshot>()
+            // 请求码（6 位）→ 本轮已抓到的快照：二次穿透时若目标 ETF 用户自己也持有，
+            // 直接复用，不再回源（否则 fund_515080 与 515080 会各打一次）。
+            val knownByRequestCode = ConcurrentHashMap<String, FundHoldingParser.Snapshot>()
             // key = 归一键，value = 失败原因：既给未穿透列表写清原因，也用于页面提示。
             val failures = ConcurrentHashMap<String, String>()
             val failedNames = Collections.synchronizedList(ArrayList<String>())
@@ -96,11 +101,20 @@ class PortfolioLookthroughViewModel(
                     batch.map { fund ->
                         async(Dispatchers.IO) {
                             val key = LookthroughSymbolNormalizer.normalizeFund(fund.symbol)
+                            // 形态就不是 6 位基金代码：不发请求，计算层归「代码无效」。
+                            // 这类代码接口也会返回 Success=true + 全空，无法与未披露区分，
+                            // 本地形态检查是唯一可靠的信号。
+                            if (!LookthroughSymbolNormalizer.isValidFundCode(fund.symbol)) {
+                                return@async
+                            }
                             try {
                                 val outcome = holdingLoader.getHoldings(key, forceRefresh)
                                 val snapshot = outcome.getOrNull()
                                 if (snapshot != null) {
                                     snapshots[key] = snapshot
+                                    StockCodeManager.fundRequestCode(fund.symbol)
+                                        .takeIf { it.isNotEmpty() }
+                                        ?.let { knownByRequestCode[it] = snapshot }
                                 } else {
                                     failures[key] =
                                         outcome.exceptionOrNull()?.message ?: "未知错误"
@@ -118,7 +132,21 @@ class PortfolioLookthroughViewModel(
                 }
             }
 
-            val result = PortfolioLookthroughCalculator.calculate(assets, snapshots, failures)
+            // 二次穿透：ETF 联接基金换成目标 ETF 的持仓（只一层、按目标代码去重、失败回落）。
+            // 目标 ETF 的失败不算「这只联接基金抓取失败」，只在来源行上标注回落原因。
+            val resolution = LookthroughEtfResolver.resolve(
+                direct = LinkedHashMap(snapshots),
+                known = knownByRequestCode,
+                fetch = { code -> holdingLoader.getHoldings(code, forceRefresh) }
+            )
+            val mergedSnapshots = resolution.snapshots
+
+            val result = PortfolioLookthroughCalculator.calculate(
+                assets = assets,
+                snapshots = mergedSnapshots,
+                failureReasons = failures,
+                penetrationPaths = resolution.paths
+            )
             val error = if (failedNames.isEmpty()) {
                 null
             } else {
@@ -131,8 +159,8 @@ class PortfolioLookthroughViewModel(
                     isLoading = false,
                     result = result,
                     error = error,
-                    fetchedAt = snapshots.values.maxOfOrNull { snapshot -> snapshot.fetchedAt },
-                    cachedFundCount = snapshots.values.count { snapshot -> snapshot.isFromCache }
+                    fetchedAt = mergedSnapshots.values.maxOfOrNull { snapshot -> snapshot.fetchedAt },
+                    cachedFundCount = mergedSnapshots.values.count { snapshot -> snapshot.isFromCache }
                 )
             }
         }

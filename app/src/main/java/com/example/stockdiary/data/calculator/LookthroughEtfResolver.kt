@@ -1,0 +1,155 @@
+package com.example.stockdiary.data.calculator
+
+import com.example.stockdiary.common.Result
+import com.example.stockdiary.network.FundHoldingParser
+import com.example.stockdiary.utils.StockCodeManager
+
+/**
+ * ETF 联接基金的**二次穿透**：联接基金 → 目标 ETF → 底层股票，只穿一层。
+ *
+ * ## 为什么需要
+ *
+ * 联接基金 90%+ 的净值都投在目标 ETF 上，自己的股票前十大往往只有 0~5%，
+ * 直接按它的前十大算敞口，等于把这只基金当成「几乎空仓」——金额不会错，
+ * 但穿透结果没有意义。
+ *
+ * ## 判据（宁可漏穿，不可错穿）
+ *
+ * 同时满足两条才算联接：`Datas.ETFCODE` 非空 + 自己前十大合计 ≤ [FEEDER_TOP10_MAX_PERCENT]。
+ * 只看 ETFCODE 不够：少数 FOF 也会带 ETFCODE，但自己有完整前十大，这种不该被替换。
+ *
+ * ## 请求量护栏
+ *
+ * - 多个联接基金指向同一只 ETF 时**只请求一次**（按目标代码去重）；
+ * - 目标 ETF 用户自己也持有、本轮已抓到快照时直接复用（[known]），不再回源；
+ * - 目标数量超过 [MAX_ETF_TARGETS] 时不再新增请求，多出来的回落本基金直接持股并说明；
+ * - 目标请求串行执行：主批次已经并发过一轮，这里再并发会放大瞬时压力。
+ *
+ * ## 只穿一层
+ *
+ * 目标 ETF 自己的 `ETFCODE` 一律忽略——不递归、不再发起第三次请求。
+ */
+object LookthroughEtfResolver {
+
+    /** 前十大合计不超过该值（百分数值）才视为「几乎只持有目标 ETF」。 */
+    const val FEEDER_TOP10_MAX_PERCENT = 20.0
+
+    /** 单轮最多为多少只不同的目标 ETF 发起二次穿透；防止脏数据把请求量放大。 */
+    const val MAX_ETF_TARGETS = 32
+
+    /** 一只联接基金的二次穿透路径。 */
+    data class Path(
+        val etfCode: String,
+        val etfName: String,
+        /**
+         * 非空 = 没拿到目标 ETF 的可用持仓，已**回落**到本基金自己的前十大。
+         * 值为给用户看的原因（请求失败 / 代码无法识别 / 超出上限 / 目标也没披露）。
+         */
+        val fallbackReason: String? = null
+    ) {
+        val isFallback: Boolean get() = fallbackReason != null
+    }
+
+    /** 解析结果：快照换成目标 ETF 的，路径留给计算层标注来源。 */
+    data class Resolution(
+        /** 基金归一键 → 实际用于穿透的快照（联接基金已换成目标 ETF 的）。 */
+        val snapshots: Map<String, FundHoldingParser.Snapshot>,
+        /** 基金归一键 → 二次穿透路径；没走二次穿透的基金不在表里。 */
+        val paths: Map<String, Path>
+    )
+
+    /** 是否 ETF 联接：有目标 ETF 代码，且自己的股票前十大合计很低。 */
+    fun isFeeder(snapshot: FundHoldingParser.Snapshot): Boolean {
+        if (snapshot.etfCode.isBlank()) return false
+        val top10 = snapshot.stocks.sumOf { stock ->
+            stock.ratioPercent.takeIf {
+                it > 0.0 && it <= FundHoldingParser.MAX_RATIO_PERCENT
+            } ?: 0.0
+        }
+        return top10 <= FEEDER_TOP10_MAX_PERCENT
+    }
+
+    /**
+     * 为联接基金补抓目标 ETF 的持仓。
+     *
+     * @param direct 基金归一键 → 本基金自己的快照（含非联接基金，原样透传）
+     * @param known 请求码（6 位）→ 本轮已经抓到的快照，用于复用「用户也直接持有目标 ETF」的情况
+     * @param fetch 回源函数；单测注入假实现
+     */
+    suspend fun resolve(
+        direct: Map<String, FundHoldingParser.Snapshot>,
+        known: Map<String, FundHoldingParser.Snapshot> = emptyMap(),
+        fetch: suspend (String) -> Result<FundHoldingParser.Snapshot>
+    ): Resolution {
+        if (direct.isEmpty()) return Resolution(direct, emptyMap())
+
+        val paths = LinkedHashMap<String, Path>()
+        // 目标 ETF 请求码 → 复用它的联接基金归一键（去重的关键）
+        val byTarget = LinkedHashMap<String, MutableList<String>>()
+        direct.forEach { (key, snapshot) ->
+            if (!isFeeder(snapshot)) return@forEach
+            val code = StockCodeManager.fundRequestCode(snapshot.etfCode)
+            if (!LookthroughSymbolNormalizer.isValidFundCode(code)) {
+                paths[key] = Path(
+                    etfCode = snapshot.etfCode,
+                    etfName = snapshot.etfName,
+                    fallbackReason = "目标 ETF 代码无法识别"
+                )
+                return@forEach
+            }
+            byTarget.getOrPut(code) { mutableListOf() } += key
+        }
+        if (byTarget.isEmpty()) return Resolution(direct, paths)
+
+        val out = LinkedHashMap(direct)
+        var requested = 0
+        for ((code, keys) in byTarget) {
+            if (requested >= MAX_ETF_TARGETS) {
+                keys.forEach { key ->
+                    val own = direct.getValue(key)
+                    paths[key] = Path(
+                        etfCode = code,
+                        etfName = own.etfName,
+                        fallbackReason = "本轮目标 ETF 超过 $MAX_ETF_TARGETS 只，未发起二次穿透"
+                    )
+                }
+                continue
+            }
+            requested++
+
+            val outcome = known[code]?.let { Result.success(it) } ?: fetch(code)
+            val target = outcome.getOrNull()
+            keys.forEach { key ->
+                val own = direct.getValue(key)
+                when {
+                    target == null -> {
+                        paths[key] = Path(
+                            etfCode = code,
+                            etfName = own.etfName,
+                            fallbackReason = outcome.exceptionOrNull()?.message
+                                ?: "目标 ETF 持仓抓取失败"
+                        )
+                    }
+                    // 目标拿到了但没有可用股票行（例如它自己也没披露）：回落，
+                    // 否则会把这只联接基金算成「已穿透、零敞口」。
+                    target.validStocks.isEmpty() -> {
+                        paths[key] = Path(
+                            etfCode = code,
+                            etfName = own.etfName.ifBlank { target.etfName },
+                            fallbackReason = "目标 ETF 未披露股票持仓"
+                        )
+                    }
+                    else -> {
+                        out[key] = target
+                        paths[key] = Path(
+                            etfCode = code,
+                            etfName = own.etfName.ifBlank { target.etfName },
+                            fallbackReason = null
+                        )
+                    }
+                }
+            }
+        }
+        return Resolution(out, paths)
+    }
+}

@@ -1,5 +1,6 @@
 package com.example.stockdiary.network
 
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -10,7 +11,9 @@ import org.json.JSONObject
  * - `Datas.fundStocks[]`：`GPDM`（代码）、`GPJC`（名称）、`JZBL`（占净值比，
  *   **百分数值**：9.96 表示 9.96%）、`NEWTEXCH`（交易所）、
  *   `INDEXCODE`（行业代码）、`INDEXNAME`（行业名称）；
- * - `Datas.fundboods[]` 债券持仓、`Datas.fundfofs[]` FOF 持仓。
+ * - `Datas.fundboods[]` 债券持仓、`Datas.fundfofs[]` FOF 持仓：占比字段是 `ZJZBL`
+ *   （同样是百分数值），2026-12-18 起按行累加成债券 / FOF 总占比，不再只数条数；
+ * - `Datas.ETFCODE` / `Datas.ETFSHORTNAME`：ETF 联接基金的目标 ETF，供二次穿透
  *
  * ## 为什么失败必须抛异常，不能返回空列表
  *
@@ -24,8 +27,9 @@ import org.json.JSONObject
  * `Success=true` / `ErrCode=0`、`Expansion` 为空且 `fundStocks` / `fundboods` / `fundfofs`
  * 三类持仓都没有（null 或空数组）——实测 031567（创金合信全球芯片(QDII)T 份额）即此形态。
  * 这不是抓取失败，是基金还没披露季报前十大，因此返回空快照（`reportDate=""`、
- * `stocks=[]`、`bondCount=0`、`fofCount=0`），由 `PortfolioLookthroughCalculator` 的
- * `snapshot.stocks.isEmpty()` 分支归为「未披露前十大股票持仓」。
+ * `stocks=[]`、`bondCount=0`、`fofCount=0`）。这种形态与「代码不存在」完全同形，
+ * 计算层只能按报告期有无 / 债券 FOF 占比归为「尚未披露」或「无法判断」，
+ * 本地唯一可靠的区分信号是代码形态（见 `LookthroughSymbolNormalizer.isValidFundCode`）。
  * 若 `reportDate` 为空但**有**持仓（例如有股票行）→ 仍是结构异常，照旧抛异常；
  * `Datas` 缺失同样照旧抛异常。
  *
@@ -34,6 +38,14 @@ import org.json.JSONObject
  * ——汇率已由资产侧 `totalValueCny` 承担，重复乘会把敞口算小一个汇率倍数。
  */
 object FundHoldingParser {
+
+    /**
+     * 单只标的占净值比上限：超过 100% 不可能，0 则是无意义的空行。
+     *
+     * 计算层（敞口）与二次穿透（判断目标 ETF 有没有可用持仓）共用这一条，
+     * 避免两处各写一个 100.0 后漂移。
+     */
+    const val MAX_RATIO_PERCENT = 100.0
 
     /** 一行股票持仓（`Datas.fundStocks[]`）。 */
     data class StockHolding(
@@ -59,10 +71,24 @@ object FundHoldingParser {
         val stocks: List<StockHolding>,
         val bondCount: Int,
         val fofCount: Int,
+        /** 债券持仓 `ZJZBL` 合计（百分数值）；解析失败的行按 0 计，仅用于构成展示。 */
+        val bondRatioPercent: Double = 0.0,
+        /** FOF 持仓 `ZJZBL` 合计（百分数值）；同上。 */
+        val fofRatioPercent: Double = 0.0,
+        /** ETF 联接基金的目标 ETF 代码（`Datas.ETFCODE`），非联接为空串。 */
+        val etfCode: String = "",
+        /** 目标 ETF 简称（`Datas.ETFSHORTNAME`），UI 上标「经目标 ETF XXX 穿透」。 */
+        val etfName: String = "",
         val fetchedAt: Long = System.currentTimeMillis(),
         /** 由 [FundHoldingAPI] 在命中内存缓存时置 true，解析器本身恒为 false。 */
         val isFromCache: Boolean = false
-    )
+    ) {
+        /** 参与敞口计算的股票行：占比必须落在 `(0, 100]`。 */
+        val validStocks: List<StockHolding>
+            get() = stocks.filter {
+                it.ratioPercent > 0.0 && it.ratioPercent <= MAX_RATIO_PERCENT
+            }
+    }
 
     /**
      * 失败归属：决定这次失败要不要喂「整源熔断」。
@@ -117,8 +143,14 @@ object FundHoldingParser {
             )
 
         val stocks = parseStocks(datas, fundCode)
-        val bondCount = datas.optJSONArray("fundboods")?.length() ?: 0
-        val fofCount = datas.optJSONArray("fundfofs")?.length() ?: 0
+        val bonds = datas.optJSONArray("fundboods")
+        val fofs = datas.optJSONArray("fundfofs")
+        val bondCount = bonds?.length() ?: 0
+        val fofCount = fofs?.length() ?: 0
+        val bondRatio = sumRatioPercent(bonds, "ZJZBL", "ZQBL")
+        val fofRatio = sumRatioPercent(fofs, "ZJZBL", "JJBL")
+        val etfCode = datas.optString("ETFCODE", "").trim()
+        val etfName = datas.optString("ETFSHORTNAME", "").trim()
         val reportDate = extractReportDate(root)
 
         if (reportDate.isEmpty()) {
@@ -128,7 +160,11 @@ object FundHoldingParser {
                     reportDate = "",
                     stocks = emptyList(),
                     bondCount = 0,
-                    fofCount = 0
+                    fofCount = 0,
+                    bondRatioPercent = 0.0,
+                    fofRatioPercent = 0.0,
+                    etfCode = etfCode,
+                    etfName = etfName
                 )
             }
             throw FundHoldingParseException(
@@ -142,8 +178,41 @@ object FundHoldingParser {
             reportDate = reportDate,
             stocks = stocks,
             bondCount = bondCount,
-            fofCount = fofCount
+            fofCount = fofCount,
+            bondRatioPercent = bondRatio,
+            fofRatioPercent = fofRatio,
+            etfCode = etfCode,
+            etfName = etfName
         )
+    }
+
+    /**
+     * 债券 / FOF 持仓行的占比累加（百分数值）。
+     *
+     * 字段名按实测优先级取 [keys] 里第一个能解析出数字的：新报文是 `ZJZBL`，
+     * 早期版本 / 其它接口形态给的是 `ZQBL`（债）/ `JJBL`（基金）。
+     *
+     * 与股票行不同，这里的占比只用于「基金构成」展示，不参与金额计算，因此**不抛异常**：
+     * 单行缺失 / 非数字 / 越界一律跳过，避免一个展示字段把整只基金的穿透打挂。
+     * 合计封顶 100%，防止脏数据把占比显示成 180%。
+     */
+    private fun sumRatioPercent(array: JSONArray?, vararg keys: String): Double {
+        if (array == null) return 0.0
+        var sum = 0.0
+        for (index in 0 until array.length()) {
+            val row = array.optJSONObject(index) ?: continue
+            val value = keys.firstNotNullOfOrNull { key -> readPercent(row, key) } ?: continue
+            if (!value.isFinite() || value <= 0.0 || value > 100.0) continue
+            sum += value
+        }
+        return sum.coerceAtMost(100.0)
+    }
+
+    /** 从一行里读百分数值：JSON 数字或数字字符串都接受；缺失 / 非法返回 null。 */
+    private fun readPercent(row: JSONObject, key: String): Double? = when (val raw = row.opt(key)) {
+        is Number -> raw.toDouble()
+        is String -> raw.trim().toDoubleOrNull()
+        else -> null
     }
 
     /**

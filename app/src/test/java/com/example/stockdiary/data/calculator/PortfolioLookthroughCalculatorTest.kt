@@ -66,7 +66,11 @@ class PortfolioLookthroughCalculatorTest {
         reportDate: String,
         vararg rows: Triple<String, String, Double>,
         bondCount: Int = 0,
-        fofCount: Int = 0
+        fofCount: Int = 0,
+        bondRatio: Double = 0.0,
+        fofRatio: Double = 0.0,
+        etfCode: String = "",
+        etfName: String = ""
     ) = FundHoldingParser.Snapshot(
         fundCode = code,
         reportDate = reportDate,
@@ -82,6 +86,10 @@ class PortfolioLookthroughCalculatorTest {
         },
         bondCount = bondCount,
         fofCount = fofCount,
+        bondRatioPercent = bondRatio,
+        fofRatioPercent = fofRatio,
+        etfCode = etfCode,
+        etfName = etfName,
         fetchedAt = 0L
     )
 
@@ -170,7 +178,11 @@ class PortfolioLookthroughCalculatorTest {
         val missing = result.unpenetrated.first()
         assertEquals("fund_004972", missing.fundSymbol)
         assertEquals(400.0, missing.marketValueCny, 1e-6)
-        assertEquals("持仓抓取失败：网络超时", missing.reason)
+        assertEquals("网络超时", missing.reason)
+        assertEquals(
+            PortfolioLookthroughCalculator.LookthroughStatus.FETCH_FAILED,
+            missing.status
+        )
         assertEquals(1, result.penetratedFundCount)
         assertEquals(2, result.totalFundCount)
         assertTrue(result.exposures.none { it.key == "fund_004972" })
@@ -178,27 +190,35 @@ class PortfolioLookthroughCalculatorTest {
     }
 
     @Test
-    fun `未披露股票持仓的基金也进未穿透列表`() {
+    fun `有报告期但没有股票行归尚未披露`() {
         val result = PortfolioLookthroughCalculator.calculate(
             assets = listOf(fundA),
             snapshots = mapOf("fund_110022" to snapshot("110022", "2026-06-30"))
         )
         assertEquals(1, result.unpenetrated.size)
-        assertEquals("未披露前十大股票持仓", result.unpenetrated.first().reason)
+        assertEquals("报告期 2026-06-30", result.unpenetrated.first().reason)
+        assertEquals(
+            PortfolioLookthroughCalculator.LookthroughStatus.NOT_DISCLOSED,
+            result.unpenetrated.first().status
+        )
         assertTrue(result.exposures.isEmpty())
     }
 
     @Test
-    fun `合法未披露的空报告期快照也归未披露且报告期范围不显示空值`() {
+    fun `无报告期的空响应归无法判断而不是抓取失败或未披露`() {
         // 2026-12-18：解析器对「Success=true、Expansion 空、三类持仓都没有」返回
-        // 空快照（reportDate=""）。计算层必须归「未披露前十大股票持仓」而不是抓取失败，
-        // 且空报告期不得让范围显示空串（offerReportDate / reportDateRange 均过滤空值）。
+        // 空快照（reportDate=""）。它与「代码不存在」同形，只能归「无法判断」，
+        // 不能硬说「未披露」，也不能算抓取失败（抓取本身是成功的）。
         val result = PortfolioLookthroughCalculator.calculate(
             assets = listOf(fundA),
             snapshots = mapOf("fund_110022" to snapshot("110022", ""))
         )
         assertEquals(1, result.unpenetrated.size)
-        assertEquals("未披露前十大股票持仓", result.unpenetrated.first().reason)
+        assertEquals("接口返回空，可能尚未披露或代码已失效", result.unpenetrated.first().reason)
+        assertEquals(
+            PortfolioLookthroughCalculator.LookthroughStatus.UNKNOWN,
+            result.unpenetrated.first().status
+        )
         assertTrue(result.exposures.isEmpty())
         assertEquals("—", result.reportDateRange)
     }
@@ -249,28 +269,197 @@ class PortfolioLookthroughCalculatorTest {
     }
 
     @Test
-    fun `债券与FOF计数消费为归因文案而不是未披露`() {
-        // 审查 P1-3：bondCount / fofCount 解析了却没人用，纯债基金被标成「未披露」。
-        val bondFund = fund(10, "fund_004972", "纯债基金", 200.0, 2.0)
-        val bondOnly = PortfolioLookthroughCalculator.calculate(
+    fun `债券与FOF按占比归因而不是未披露`() {
+        // 2026-12-18：占比（ZJZBL）消费后，纯债 / 二级债 / 可转债 / FOF 各自有画像。
+        val pureBond = fund(10, "fund_004972", "纯债基金", 200.0, 2.0)
+        val pure = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(pureBond),
+            snapshots = mapOf(
+                "fund_004972" to snapshot(
+                    "004972", "2026-06-30", bondCount = 8, bondRatio = 92.0
+                )
+            )
+        )
+        assertEquals("债券 92.0%（无股票前十大）", pure.unpenetrated.single().reason)
+        assertEquals(
+            PortfolioLookthroughCalculator.LookthroughStatus.PURE_BOND,
+            pure.unpenetrated.single().status
+        )
+        val composition = pure.compositions.single()
+        assertEquals(PortfolioLookthroughCalculator.FundProfile.PURE_BOND, composition.profile)
+        assertEquals(92.0, composition.bondRatioPercent, 1e-9)
+
+        val fof = fund(11, "fund_006000", "FOF基金", 100.0, 1.0)
+        val fofResult = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(fof),
+            snapshots = mapOf(
+                "fund_006000" to snapshot(
+                    "006000", "2026-06-30", fofCount = 2, fofRatio = 95.0
+                )
+            )
+        )
+        assertEquals("基金 95.0%，底层基金未穿透", fofResult.unpenetrated.single().reason)
+        assertEquals(
+            PortfolioLookthroughCalculator.LookthroughStatus.FOF,
+            fofResult.unpenetrated.single().status
+        )
+        assertEquals(
+            PortfolioLookthroughCalculator.FundProfile.FOF,
+            fofResult.compositions.single().profile
+        )
+    }
+
+    @Test
+    fun `二级债与可转债按股票占比和名称区分`() {
+        val secondary = fund(12, "fund_002000", "稳健增利债券", 100.0, 1.0)
+        val secondaryResult = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(secondary),
+            snapshots = mapOf(
+                "fund_002000" to snapshot(
+                    "002000", "2026-06-30",
+                    Triple("600519", "贵州茅台", 6.0),
+                    bondCount = 5, bondRatio = 80.0
+                )
+            )
+        )
+        // 有股票行（6%）就算已穿透，但构成画像应归二级债。
+        assertEquals(
+            PortfolioLookthroughCalculator.FundProfile.SECONDARY_BOND,
+            secondaryResult.compositions.single().profile
+        )
+
+        val convertible = fund(13, "fund_003000", "可转债增强债券", 100.0, 1.0)
+        val convertibleResult = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(convertible),
+            snapshots = mapOf(
+                "fund_003000" to snapshot(
+                    "003000", "2026-06-30", bondCount = 6, bondRatio = 88.0
+                )
+            )
+        )
+        assertEquals(
+            PortfolioLookthroughCalculator.LookthroughStatus.CONVERTIBLE_BOND,
+            convertibleResult.unpenetrated.single().status
+        )
+    }
+
+    @Test
+    fun `报文没给占比时退回按条数归因`() {
+        val bondFund = fund(14, "fund_004972", "纯债基金", 200.0, 2.0)
+        val result = PortfolioLookthroughCalculator.calculate(
             assets = listOf(bondFund),
             snapshots = mapOf(
                 "fund_004972" to snapshot("004972", "2026-06-30", bondCount = 8)
             )
         )
-        assertEquals("仅披露债券 8 只（无股票前十大）", bondOnly.unpenetrated.single().reason)
+        assertEquals("披露债券 8 只（未给出占比）", result.unpenetrated.single().reason)
+        assertEquals(
+            PortfolioLookthroughCalculator.LookthroughStatus.PURE_BOND,
+            result.unpenetrated.single().status
+        )
+    }
 
-        val fofFund = fund(11, "fund_006000", "FOF基金", 100.0, 1.0)
-        val both = PortfolioLookthroughCalculator.calculate(
-            assets = listOf(fofFund),
-            snapshots = mapOf(
-                "fund_006000" to snapshot("006000", "2026-06-30", bondCount = 3, fofCount = 2)
-            )
+    @Test
+    fun `REIT与商品QDII各有独立状态`() {
+        val reit = fund(15, "fund_508000", "华夏中国交建REIT", 100.0, 3.0)
+        val reitResult = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(reit),
+            snapshots = mapOf("fund_508000" to snapshot("508000", "2026-06-30"))
         )
         assertEquals(
-            "仅披露债券 3 只 / FOF 2 只（无股票前十大）",
-            both.unpenetrated.single().reason
+            PortfolioLookthroughCalculator.LookthroughStatus.REIT,
+            reitResult.unpenetrated.single().status
         )
+
+        val commodity = fund(16, "fund_000217", "黄金QDII", 100.0, 2.0)
+        val commodityResult = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(commodity),
+            snapshots = mapOf("fund_000217" to snapshot("000217", "2026-06-30"))
+        )
+        assertEquals(
+            PortfolioLookthroughCalculator.LookthroughStatus.COMMODITY_QDII,
+            commodityResult.unpenetrated.single().status
+        )
+    }
+
+    @Test
+    fun `代码形态不对归代码无效且不发请求也能区分`() {
+        val badCode = fund(17, "ABC123", "代码录错的基金", 100.0, 1.0)
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(badCode),
+            snapshots = emptyMap()
+        )
+        val item = result.unpenetrated.single()
+        assertEquals("不是 6 位数字基金代码，未发起请求", item.reason)
+        assertEquals(
+            PortfolioLookthroughCalculator.LookthroughStatus.INVALID_CODE,
+            item.status
+        )
+    }
+
+    @Test
+    fun `经目标ETF穿透时报告期与来源标注都用目标ETF`() {
+        val feeder = fund(18, "fund_012345", "某某ETF联接A", 100.0, 2.0)
+        val etfSnapshot = FundHoldingParser.Snapshot(
+            fundCode = "515080",
+            reportDate = "2026-06-30",
+            stocks = listOf(
+                FundHoldingParser.StockHolding(
+                    code = "600519", name = "贵州茅台", ratioPercent = 10.0,
+                    exchange = "1", indexCode = "", industry = "食品饮料"
+                )
+            ),
+            bondCount = 0,
+            fofCount = 0,
+            etfCode = "", // 只穿一层：目标 ETF 自己再带 ETFCODE 也不往下
+            fetchedAt = 0L
+        )
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(feeder),
+            snapshots = mapOf("fund_012345" to etfSnapshot),
+            penetrationPaths = mapOf(
+                "fund_012345" to LookthroughEtfResolver.Path(
+                    etfCode = "515080",
+                    etfName = "中证500ETF",
+                    fallbackReason = null
+                )
+            )
+        )
+
+        assertEquals(1, result.etfPenetratedFundCount)
+        assertEquals(0, result.etfFallbackFundCount)
+        val source = result.exposures.single().sources.single()
+        assertEquals("经目标 ETF 中证500ETF 穿透", source.penetrationNote)
+        assertEquals("2026-06-30", result.reportDateRange)
+    }
+
+    @Test
+    fun `目标ETF失败时回落直接持股并标注原因`() {
+        val feeder = fund(19, "fund_012345", "某某ETF联接A", 100.0, 2.0)
+        val ownSnapshot = snapshot(
+            "012345", "2026-03-31",
+            Triple("600519", "贵州茅台", 3.0),
+            etfCode = "515080",
+            etfName = "中证500ETF"
+        )
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(feeder),
+            snapshots = mapOf("fund_012345" to ownSnapshot),
+            penetrationPaths = mapOf(
+                "fund_012345" to LookthroughEtfResolver.Path(
+                    etfCode = "515080",
+                    etfName = "中证500ETF",
+                    fallbackReason = "HTTP 502"
+                )
+            )
+        )
+
+        assertEquals(0, result.etfPenetratedFundCount)
+        assertEquals(1, result.etfFallbackFundCount)
+        val source = result.exposures.single().sources.single()
+        assertEquals("目标 ETF 中证500ETF 未取到，回落本基金前十大", source.penetrationNote)
+        // 回落用的是本基金自己的报告期，不能假装成目标 ETF 的
+        assertEquals("2026-03-31", result.reportDateRange)
     }
 
     @Test

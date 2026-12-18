@@ -216,6 +216,12 @@
 
 ## 最近交接
 
+### 2026-12-18 15:31 · 小伍（本机）— 场内基金归一键剥市场前缀 + 「Success=true 但未披露」归未披露
+
+- **为什么**：梦瑶 15:15 真机：穿透 43/109，仍 11 只报「持仓抓取失败」。两个根因：① `requestFcode` 只剥 `fund_`，但归一键还有 `sh515080` / `sh508080` / `sz159915` / `sz000961`（场内 ETF/LOF/REIT 与被 `inferMarketPrefix` 推成 sz 的场外基金），带市场前缀接口也 `Success=true` 但 `Expansion` / `fundStocks` 空 → 解析抛「缺少报告期」；② `031567`（创金合信全球芯片(QDII)T）`Success=true, ErrCode=0, Expansion=null` 且三类持仓数组全 null，是合法未披露响应却同样抛错。
+- **坑（文件:行）**：`FundHoldingAPI.kt:164` `requestFcode` 先 `stripFundPrefix` 再剥 `sh/sz/bj`（8 位 + 后 6 位纯数字，大小写不敏感）——⚠️ `sh600519` 也会被剥成 `600519`，这是**基金码**语义（只服务持仓请求），测试旧断言已反转写明；`StockCodeManager` 未动（AI-B 链路）。`FundHoldingParser.kt:102-103` 改为先读 `Datas` / stocks / 债券 / FOF 计数，再判 `reportDate` 空：仅当「报告期空且三类持仓全无」返回空快照（`reportDate=""`），有持仓仍抛「缺少报告期」，`Datas` 缺失仍抛错、`checkBusinessStatus` 仍先跑。计算层无需改：`PortfolioLookthroughCalculator.kt:135` 空 stocks 已归「未披露前十大股票持仓」，`:95` 跳过空报告期、`:201` 无来源时范围 `—`（新增测试钉住 `reportDate=""` 不显示空值）。
+- **验证**：`bash tools/check_gate.sh` 全绿 `GATE PASSED` / `GATE_EXIT=0`，**2571 例 / 失败 0 / 错误 0 / 跳过 0 / 232 XML**；定向 3 个测试类先过（BUILD SUCCESSFUL，+5 用例：`FundHoldingRequestFcodeTest` +3、`FundHoldingParserTest` +1、`PortfolioLookthroughCalculatorTest` +1）。1 笔提交（代码 + 测试）+ HANDOFF 提交，**未 push、未出包**。遗留：无；门禁不含真机验证，11 只真机复测待梦瑶安装新包。
+
 ### 2026-12-18 15:11 · 小伍（本机）— 拆掉刷新 / 导入入口的 15:00 当日快照闸门（全时段落点）
 
 - **为什么**：用户 12-18 拍板「以后只要资产或价格变动或点击刷新就保存快照」，经澄清确认拆 `saveTodaySnapshotIfEligible` 与 `refreshTodaySnapshotAfterImport` 的 15:00 落点闸门——15:00 前 / 周末 / 非交易日刷新、价格变动、导入都落当日快照。代价：午间 / 盘中价写进当日快照，15:00 后再刷按同日覆盖变收盘价（用户明确接受）。保留同步完整性门槛（截断 / 全跳过 / 失败率过半）、「手动修正优先」、历史页手动保存的「可能非收盘价」提示。

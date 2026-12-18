@@ -13,6 +13,8 @@ import org.junit.Test
  * 2. 报告期来自顶层 `Expansion`，不是 Datas 里的任何字段；
  * 3. `Success=false` / `ErrCode!=0` / 占比非法一律抛明确异常，**绝不静默返回空持仓**
  *    ——那会把「抓失败」伪装成「这只基金没有前十大」，用户看到假的完整结果。
+ *    唯一例外（2026-12-18）：`Success=true`/`ErrCode=0`、`Expansion` 空且三类持仓都没有 →
+ *    合法的「尚未披露」响应，返回空快照（reportDate=""），由计算层归「未披露前十大」。
  */
 class FundHoldingParserTest {
 
@@ -87,8 +89,36 @@ class FundHoldingParserTest {
     }
 
     @Test
-    fun `缺少报告期抛明确错误`() {
-        val json = """{"Success":true,"ErrCode":0,"Datas":{"fundStocks":[]}}"""
+    fun `空持仓且缺少报告期_合法未披露响应返回空快照不再抛`() {
+        // 旧用例 `缺少报告期抛明确错误` 的数据是「空股票 + 缺报告期」；
+        // 2026-12-18 起按「尚未披露」处理（不是抓取失败），返回空快照。
+        val emptyStocks = FundHoldingParser.parse(
+            """{"Success":true,"ErrCode":0,"Datas":{"fundStocks":[]}}""",
+            "110022"
+        )
+        assertTrue(emptyStocks.stocks.isEmpty())
+        assertEquals("", emptyStocks.reportDate)
+        assertEquals(0, emptyStocks.bondCount)
+        assertEquals(0, emptyStocks.fofCount)
+
+        // 真机实测形态（031567 创金合信全球芯片(QDII)T 份额）：Expansion=null、三类数组全 null
+        val allNull = FundHoldingParser.parse(
+            """{"Success":true,"ErrCode":0,"Expansion":null,"Datas":{"fundStocks":null,"fundboods":null,"fundfofs":null}}""",
+            "031567"
+        )
+        assertTrue(allNull.stocks.isEmpty())
+        assertEquals("", allNull.reportDate)
+        assertEquals(0, allNull.bondCount)
+        assertEquals(0, allNull.fofCount)
+    }
+
+    @Test
+    fun `有股票持仓但缺少报告期仍抛明确错误`() {
+        // 报告期空但有持仓 → 仍是结构异常，不能静默成空快照（否则丢敞口）
+        val json = """
+            {"Success":true,"ErrCode":0,
+             "Datas":{"fundStocks":[{"GPDM":"600519","GPJC":"贵州茅台","JZBL":"9.96"}]}}
+        """.trimIndent()
         val error = assertParseFails(json, "110022")
         assertTrue(error.message!!.contains("Expansion"))
     }

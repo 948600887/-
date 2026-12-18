@@ -144,15 +144,37 @@ object FundHoldingAPI : FundHoldingLoader {
     internal fun isDisabled(): Boolean = gate.isUnavailable()
 
     /**
-     * 把调用方传入的归一键换成接口要的 FCODE。
+     * 把调用方传入的归一键换成接口要的 FCODE（**6 位纯数字**）。
      *
-     * 调用方传的是 `LookthroughSymbolNormalizer.normalizeFund` 的结果（带 `fund_` 前缀，
-     * 用于 UI/缓存归并）；但 `FundMNInverstPosition` 只认**纯数字**基金码——带前缀会
-     * 静默返回 `Success=true` 且 `fundStocks` 为空（2026-12-18 真机 109 只全挂的第二个根因）。
+     * 调用方传的是 `LookthroughSymbolNormalizer.normalizeFund` 的结果，实际有两种形态：
+     * - 场外基金：`fund_012350`（带 `fund_` 前缀，用于 UI / 缓存归并）；
+     * - 场内 ETF / LOF / REIT 以及被 `inferMarketPrefix` 推成 sz 的部分场外基金：
+     *   `sh515080` / `sh508080` / `sz159915` / `sz000961`（市场前缀 + 6 位数字）。
+     *
+     * `FundMNInverstPosition` 只认**纯数字**基金码：带 `fund_` 或 `sh/sz/bj` 前缀都会
+     * 静默返回 `Success=true` 但 `Expansion` / `fundStocks` 为空（2026-12-18 真机 109 只
+     * 全挂、以及穿透 43/109 后仍失败 11 只的两个根因），解析器随之抛「缺少报告期」。
+     *
+     * ⚠️ 这里剥 `sh/sz/bj` 是**基金码**语义，不是股票码语义：`requestFcode` 只服务基金
+     * 持仓请求，`sh600519` 这种入参同样会被剥成 `600519`（不再「原样保留」）；别把本函数
+     * 当通用股票代码清洗器复用。
+     *
      * 抽成纯函数便于回归测试直接钉住该契约。
      */
-    internal fun requestFcode(normalizedKey: String): String =
-        StockCodeManager.stripFundPrefix(normalizedKey.trim())
+    internal fun requestFcode(normalizedKey: String): String {
+        val stripped = StockCodeManager.stripFundPrefix(normalizedKey.trim())
+        // 8 位且为 sh/sz/bj（大小写不敏感）+ 6 位纯数字 → 剥市场前缀。
+        // 前缀后必须是纯数字：`sh600519` / `SH515080` 命中，`shIBUSDT` 之类不会误剥。
+        if (stripped.length == 8 &&
+            (stripped.startsWith("sh", ignoreCase = true) ||
+                stripped.startsWith("sz", ignoreCase = true) ||
+                stripped.startsWith("bj", ignoreCase = true)) &&
+            stripped.substring(2).all { it.isDigit() }
+        ) {
+            return stripped.substring(2)
+        }
+        return stripped
+    }
 
     /** 真实回源：只带 UA + Referer，不额外塞 Accept / Accept-Encoding（主链路口径不动）。 */
     private suspend fun fetchFromNetwork(code: String): FundHoldingParser.Snapshot {

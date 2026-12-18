@@ -175,6 +175,21 @@ class PortfolioLookthroughCalculatorTest {
     }
 
     @Test
+    fun `合法未披露的空报告期快照也归未披露且报告期范围不显示空值`() {
+        // 2026-12-18：解析器对「Success=true、Expansion 空、三类持仓都没有」返回
+        // 空快照（reportDate=""）。计算层必须归「未披露前十大股票持仓」而不是抓取失败，
+        // 且空报告期不得让范围显示空串（offerReportDate / reportDateRange 均过滤空值）。
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(fundA),
+            snapshots = mapOf("fund_110022" to snapshot("110022", ""))
+        )
+        assertEquals(1, result.unpenetrated.size)
+        assertEquals("未披露前十大股票持仓", result.unpenetrated.first().reason)
+        assertTrue(result.exposures.isEmpty())
+        assertEquals("—", result.reportDateRange)
+    }
+
+    @Test
     fun `A股归一带sh sz前缀`() {
         val result = PortfolioLookthroughCalculator.calculate(
             assets = listOf(fundA),

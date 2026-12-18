@@ -19,6 +19,16 @@ import org.json.JSONObject
  * 而不是「抓取失败、请重试」。所以业务失败 / 结构异常 / 单行占比非法一律
  * 抛 [FundHoldingParseException]，由 [FundHoldingAPI] 转成明确的 Result.failure。
  *
+ * ## 唯一例外：合法「尚未披露」返回空快照（2026-12-18）
+ *
+ * `Success=true` / `ErrCode=0`、`Expansion` 为空且 `fundStocks` / `fundboods` / `fundfofs`
+ * 三类持仓都没有（null 或空数组）——实测 031567（创金合信全球芯片(QDII)T 份额）即此形态。
+ * 这不是抓取失败，是基金还没披露季报前十大，因此返回空快照（`reportDate=""`、
+ * `stocks=[]`、`bondCount=0`、`fofCount=0`），由 `PortfolioLookthroughCalculator` 的
+ * `snapshot.stocks.isEmpty()` 分支归为「未披露前十大股票持仓」。
+ * 若 `reportDate` 为空但**有**持仓（例如有股票行）→ 仍是结构异常，照旧抛异常；
+ * `Datas` 缺失同样照旧抛异常。
+ *
  * `JZBL` 是百分数值，这里**原样保留**为 [StockHolding.ratioPercent]；
  * 换算成倍数（/100）在 `PortfolioLookthroughCalculator` 做，且那里**不再乘汇率**
  * ——汇率已由资产侧 `totalValueCny` 承担，重复乘会把敞口算小一个汇率倍数。
@@ -44,7 +54,7 @@ object FundHoldingParser {
      */
     data class Snapshot(
         val fundCode: String,
-        /** 报告期（`Expansion`，形如 `2026-06-30`）。 */
+        /** 报告期（`Expansion`，形如 `2026-06-30`）；合法「尚未披露」响应为空串。 */
         val reportDate: String,
         val stocks: List<StockHolding>,
         val bondCount: Int,
@@ -58,7 +68,8 @@ object FundHoldingParser {
     class FundHoldingParseException(message: String) : Exception(message)
 
     /**
-     * 解析一份持仓响应。任何失败都抛 [FundHoldingParseException]，绝不返回半截数据。
+     * 解析一份持仓响应。业务 / 结构失败一律抛 [FundHoldingParseException]，绝不返回半截数据；
+     * 唯一例外是「合法尚未披露」：`Expansion` 为空且三类持仓都没有 → 返回空快照（reportDate=""）。
      *
      * @param json HTTP 响应体
      * @param fundCode 请求用的基金码，用于错误信息定位
@@ -78,17 +89,28 @@ object FundHoldingParser {
 
         checkBusinessStatus(root, fundCode)
 
-        val reportDate = extractReportDate(root)
-        if (reportDate.isEmpty()) {
-            throw FundHoldingParseException("持仓响应缺少报告期 Expansion: fundCode=$fundCode")
-        }
-
+        // 持仓字段必须先于报告期判空读取：合法「尚未披露」响应只有「报告期空 + 三类持仓都空」
+        // 这一种形态（031567 实测）；报告期空但有持仓仍是结构异常。Datas 缺失照旧抛错。
         val datas = root.optJSONObject("Datas")
             ?: throw FundHoldingParseException("持仓响应 Datas 缺失或不是对象: fundCode=$fundCode")
 
         val stocks = parseStocks(datas, fundCode)
         val bondCount = datas.optJSONArray("fundboods")?.length() ?: 0
         val fofCount = datas.optJSONArray("fundfofs")?.length() ?: 0
+        val reportDate = extractReportDate(root)
+
+        if (reportDate.isEmpty()) {
+            if (stocks.isEmpty() && bondCount == 0 && fofCount == 0) {
+                return Snapshot(
+                    fundCode = fundCode,
+                    reportDate = "",
+                    stocks = emptyList(),
+                    bondCount = 0,
+                    fofCount = 0
+                )
+            }
+            throw FundHoldingParseException("持仓响应缺少报告期 Expansion: fundCode=$fundCode")
+        }
 
         return Snapshot(
             fundCode = fundCode,

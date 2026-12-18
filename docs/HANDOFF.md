@@ -39,7 +39,17 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-16 21:35）
+## 当前状态（2026-12-18 13:43）
+
+- **出包基线 `5662128`（2026-12-18 13:43）**：`releases/GoldVault-1.0.0-release-arm64-v8a-5662128.apk`，**26,952,090 B**，SHA-256 `3bbcf34ad6c6e2717fa3fd6b907e2a32bd1a03e253c44d2bd21234dc4ea0cb19`。含 `fc760ba` 之后 **3 笔**（`ce9c710` 解析+内存缓存 / `de468a8` 计算层 / `5662128` UI+入口）：**组合穿透 P0**（基金前十大重仓穿透 + 自持合并，只读视图，纯内存缓存，未升 Room v19）。
+- 门禁 **2561 例 / 0 失败 / 0 错误 / 0 跳过 / 231 XML**（12-17 00:12 本轮，出包前未再重跑——代码自那以后零改动；变异验证 12-18 已补，见下）。
+- **变异验证（12-18 13:20 补做）**：严过关选 Calculator 第 150 行去掉 `/100` → `PortfolioLookthroughCalculatorTest` 3 例红（19.92→1992 等）；精确还原后 14 例全绿（8+6/0 失败）。工作树还原干净、未 commit。证明两个新测试类非假绿。
+- 校验：v3 签名（v1/v2/v3.1/v4 均 false，与历史基线一致）/ `zipalign -c -P 4 4` exit 0（注意必须写**两个 4**，只写一个会打 usage）/ 仅 arm64-v8a / 两 dex DEFLATED(compress=8) / `resources.arsc` STORED(compress=0) 全过。
+- **推送口径**：出包前经梦瑶「一起」授权，`git push origin main` 把 3 笔功能提交推到远端；推后 `git status -sb` 无 ahead，`git ls-remote origin refs/heads/main` 与本地 HEAD 同为 `5662128` —— 包 / 远端 / 本地三方一致。
+- `releases/` 只留此包，旧 `23576c7` 与 `*.idsig` 已删（已授权）。
+- **本包未经真机验证**（本机无 adb）：接口仅做过探针字段验证（本机 4/4 成功），页面未真机视觉走查；天天基金接口有 IP/频率风控可能，真机失败会显示「暂无持仓明细」（已做降级不崩）。按梦瑶偏好不主动提醒。
+
+## 历史状态（2026-12-16 21:35）
 
 - **出包基线 `23576c7`**（2026-12-16 21:35）：`releases/GoldVault-1.0.0-release-arm64-v8a-23576c7.apk`，**26,935,706 B**，SHA-256 `0c9bdbb278388b1c59a3e9eba005c28df6aabf18f41e7c81a4547903b25c5d1d`。含 `eb8e8c5` 之后 **1 笔**（`23576c7`，12-16 用户拍板）：去掉「20:00 后基金仍 T-1」的落点拦截，改 `SnapshotRepository` / `ColdStartRefreshPolicy` / `PriceSyncWorker` / `SnapshotWorker` / `SyncSnapshotPolicy` 五个生产文件 + 4 个测试类。
 - 门禁 **2547 例 / 0 失败 / 0 错误 / 0 跳过 / 229 XML**（21:26 本轮实跑，229 个 XML 全部本轮生成；比 12-15 的 2545 多 2 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` 且日志 `GATE PASSED`（第十四次误报）。

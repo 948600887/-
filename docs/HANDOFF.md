@@ -39,9 +39,10 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-18 14:30 · 真机全挂修复待出包）
+## 当前状态（2026-12-18 14:37 · 真机全挂修复已出包）
 
-- **真机 bug 修复 `1042642`（未出包）**：梦瑶 14:01 真机截图 + 14:03 诊断日志显示穿透页 109 只基金**全部抓取失败**。日志每条都是 `Success=false ErrCode=61136403`，且基金码是 `fund_012350` 带前缀形态。定位两个叠加根因（均在取数边界）：
+- **出包基线 `f604ab7`（2026-12-18 14:37）**：`releases/GoldVault-1.0.0-release-arm64-v8a-f604ab7.apk`，**26,952,090 B**（与上一包体积完全相同，别据此判没重打），SHA-256 `dfa1cbfb08157dd8a373f3a28610d0d0bebf826f48eaec9e7924f598da1d45a6`。含 `5662128` 之后 3 笔（`483ff1f` 出包文档 / `1042642` 真机全挂修复 / `f604ab7` 交接文档）。门禁 2564 例 / 0 失败 / 232 XML 全本轮。v3 签名 / zipalign / 仅 arm64-v8a / 两 dex DEFLATED / arsc STORED 全过。**进包判据**：新包 classes*.dex 含手机 UA 串 `Pixel 7`、旧包 `5662128` 无（SHA `3bbcf34a…`→`dfa1cbfb…`）。releases 只留此包，旧包已删。推送：`git push` 后本地=远端=`f604ab7`、无 ahead。
+- **真机 bug 修复 `1042642`**：梦瑶 14:01 真机截图 + 14:03 诊断日志显示穿透页 109 只基金**全部抓取失败**。日志每条都是 `Success=false ErrCode=61136403`，且基金码是 `fund_012350` 带前缀形态。定位两个叠加根因（均在取数边界）：
   1. **UA 风控**：`FundMNInverstPosition` 是移动端接口，只认手机 UA；App 共用的 `USER_AGENT` 是桌面 UA → `ErrCode=61136403`。沙箱实测同一接口桌面 UA 失败、手机 UA 返回 10 只。修法：APIConfig 新增 `MOBILE_UA` 常量**只给持仓接口用**，不动共用 UA（汇率链路在用）。
   2. **FCODE 带前缀**：调用方传归一键 `fund_012350`，接口只认纯数字，带前缀会 `Success=true` 但 `fundStocks` 空（**静默空结果**）。修法：抽 `FundHoldingAPI.requestFcode()` 调现成 `StockCodeManager.stripFundPrefix` 剥前缀，与净值同步同口径；`FundHoldingRequestFcodeTest` 3 例钉死。
   - 第 3 次失败触发进程级熔断（`allowProbe=false`、重启才自愈）把前几只失败放大成 109 全挂——本次未改熔断策略，先验证修复有效性。

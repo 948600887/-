@@ -220,6 +220,12 @@
 
 ## 最近交接
 
+### 2026-12-18 19:44 · 小伍（本机）— 持仓穿透三项：ETF 联接二次穿透 / 债券 FOF 占比 / 状态分型
+
+- **为什么**：联接基金 90%+ 净值投在目标 ETF 上，只看自己的前十大等于把基金当空仓，而接口里的 `ETFCODE` 被直接丢弃；债券 / FOF 只数条数不出口径，纯债、二级债、可转债、FOF 没法区分；「抓失败」「未披露」「代码无效」「REIT / 商品 QDII」全挤在一条「未披露前十大」里，用户分不清是没数据还是坏了。用户确认「按照你的想法优化」，三项一起做。
+- **坑（文件:行）**：`FundHoldingParser.kt:86` 新增 `Snapshot.validStocks`（`(0,100]` 单源，计算层与二次穿透共用）；`:198` 债券 / FOF 占比 `ZJZBL` 优先、兼容 `ZQBL` / `JJBL`，**展示字段不抛异常**、单行非法跳过、合计封顶 100；`ETFCODE` / `ETFSHORTNAME` 落 `etfCode` / `etfName`。`LookthroughEtfResolver.kt:62` 联接判据 = `ETFCODE` 非空 **且** 自持前十大 ≤20%（只看 ETFCODE 会把有完整持仓的 FOF 误替换）；`:79` 只遍历本轮资产表、不读目标 ETF 的 `ETFCODE`（单层）；`:38` 目标上限 32；同目标按 6 位请求码去重、`known` 复用「用户也直接持有 ETF」的快照、串行回源；目标失败 / 空持仓 / 代码无效都回落本基金并写 `fallbackReason`。`PortfolioLookthroughCalculator.kt:390` 状态 + 文案唯一出口（13 态）；`:509`「基金构成」只收债券 / FOF 画像（股票 ≥40% 先判股票型，债券 ≥15% 才归债，可转债只认名称含「转债」——拿不准落 UNKNOWN，不硬猜）。`LookthroughSymbolNormalizer.kt:104` `isValidFundCode` 是「代码无效」唯一可靠信号（接口对不存在代码也是 `Success=true` + 全空）。`PortfolioLookthroughViewModel.kt:104` 形态不对不发请求；`:137` 二次穿透在**主批次之后**执行，目标 ETF 失败不进 `failures`（只回落，不污染「抓取失败」提示）。UI：覆盖率卡加「N 只经目标 ETF 二次穿透；M 只回落」，来源行标注「经目标 ETF XXX 穿透」，新增「基金构成（债券 / FOF）」卡，未穿透行加状态标签。
+- **验证**：`bash tools/check_gate.sh` 全绿 `GATE PASSED` / `GATE_EXIT=0`，**2610 例 / 失败 0 / 错误 0 / 跳过 0 / 235 XML**（含 `check_collab`）；定向 6 个测试类 140 例先过（`LookthroughEtfResolverTest` 9、`PortfolioLookthroughCalculatorTest` 20、`FundHoldingParserTest` 11、`LookthroughSymbolNormalizerTest` 6、`FundHoldingAPITest` 7、`StockCodeManagerTest` 87）。2 笔提交（代码+测试 / 交接），**已 push**。遗留（真机才能验）：①联接基金是否稳定识别、报告期是否真取到目标 ETF 的；②同一目标 ETF 多只联接是否只发一次请求（看缓存/日志）；③纯债 / 二级债 / 可转债 / FOF 的构成比例与名称画像是否合理；④REIT / 商品 QDII 是否落到正确状态；⑤代码录错的基金是否显示「代码无效」而不是「无法判断」。
+
 ### 2026-12-18 19:00 · 小伍（本机）— 持仓穿透专项收敛：CNY 口径 / 可恢复熔断 / 归一键 / 请求码四处收口
 
 - **为什么**：19:00 只读审查（P0-1～P2-9）发现两类问题——①金额与口径：基金侧用原币 `totalValue` 当人民币（非 CNY 基金少算一个汇率倍数）、债券/FOF 计数解析后丢弃（债基被标「未披露前十大股票持仓」）、港股与转债归一键分裂导致同一标的拆两行、0% 与 >100% 占比产出假数据；②链路各自为政：请求码两套（`requestFcode` vs 大小写敏感的 `extractPureCode`）、市场标签三套、持仓缓存不参与「清空缓存」、熔断一开闸即进程级粘死（库里 3 只异常代码就能永久禁用整页、刷新按钮也救不回）。用户拍板「全部优化」，按审查优先级全部落地。

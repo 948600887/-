@@ -55,6 +55,15 @@ object APIEndpoints {
         const val SINA_REFERER = "https://finance.sina.com.cn"
         const val EASTMONEY_REFERER = "https://fundf10.eastmoney.com/"
         const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        /**
+         * 天天基金**移动端**持仓接口（`FundMNInverstPosition`）专用 UA。
+         *
+         * 该接口只认移动端 UA：桌面 UA 会返回 `Success=false / ErrCode=61136403
+         * （"网络繁忙"）`，静默拿不到任何持仓（2026-12-18 真机 109 只全挂实证）。
+         * 不能改共用的 [USER_AGENT]——汇率等链路在用桌面 UA 且无此限制。
+         */
+        const val MOBILE_UA =
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
     }
 }
 

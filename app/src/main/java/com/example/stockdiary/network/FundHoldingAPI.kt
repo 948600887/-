@@ -6,6 +6,7 @@ import com.example.stockdiary.common.CacheConfig
 import com.example.stockdiary.common.Result
 import com.example.stockdiary.common.ThreeStateCircuitBreaker
 import com.example.stockdiary.utils.AppLogger
+import com.example.stockdiary.utils.StockCodeManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -41,8 +42,12 @@ interface FundHoldingLoader {
 object FundHoldingAPI : FundHoldingLoader {
     const val TAG = "FundHoldingAPI"
 
-    /** 内存缓存上限：用户池里的基金数量远小于 64，真超了说明有脏数据，淘汰最旧即可。 */
-    internal const val MAX_ENTRIES = 64
+    /**
+     * 内存缓存上限。2026-12-18 从 64 提到 128：真机实测用户持有 109 只基金，
+     * 64 会在一轮抓取中把早期抓到的基金挤出缓存，导致二次进入/详情重抓、对有风控的
+     * 接口造成不必要的重复请求。128 覆盖当前规模并留有余量；仍超则按写入时间淘汰最旧。
+     */
+    internal const val MAX_ENTRIES = 128
 
     /** 连续失败阈值：与净值源同口径（3 次），但计数实例独立。 */
     private const val FAILURE_THRESHOLD = 3
@@ -138,16 +143,29 @@ object FundHoldingAPI : FundHoldingLoader {
     /** 本链路是否已熔断（单测用） */
     internal fun isDisabled(): Boolean = gate.isUnavailable()
 
+    /**
+     * 把调用方传入的归一键换成接口要的 FCODE。
+     *
+     * 调用方传的是 `LookthroughSymbolNormalizer.normalizeFund` 的结果（带 `fund_` 前缀，
+     * 用于 UI/缓存归并）；但 `FundMNInverstPosition` 只认**纯数字**基金码——带前缀会
+     * 静默返回 `Success=true` 且 `fundStocks` 为空（2026-12-18 真机 109 只全挂的第二个根因）。
+     * 抽成纯函数便于回归测试直接钉住该契约。
+     */
+    internal fun requestFcode(normalizedKey: String): String =
+        StockCodeManager.stripFundPrefix(normalizedKey.trim())
+
     /** 真实回源：只带 UA + Referer，不额外塞 Accept / Accept-Encoding（主链路口径不动）。 */
     private suspend fun fetchFromNetwork(code: String): FundHoldingParser.Snapshot {
+        val fcode = requestFcode(code)
         val url = APIEndpoints.Eastmoney.MOBILE_BASE_URL +
             APIEndpoints.Eastmoney.FUND_HOLDINGS_PATH +
-            "?FCODE=$code&deviceid=Wap&plat=Wap&product=EFund&version=2.0.0"
+            "?FCODE=$fcode&deviceid=Wap&plat=Wap&product=EFund&version=2.0.0"
         AppLogger.v(AppLogger.sanitizeForLog("GET $url"), TAG)
 
         val request = Request.Builder()
             .url(url)
-            .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT)
+            // 移动端接口必须带手机 UA：桌面 UA 会返回 ErrCode=61136403（真机实测 109 只全挂）。
+            .addHeader("User-Agent", APIEndpoints.Headers.MOBILE_UA)
             .addHeader("Referer", APIEndpoints.Headers.EASTMONEY_REFERER)
             .build()
 

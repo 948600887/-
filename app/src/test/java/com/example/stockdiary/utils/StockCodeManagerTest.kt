@@ -803,4 +803,31 @@ class StockCodeManagerTest {
         assertNotEquals(CodeCategory.STOCK.color, CodeCategory.CONVERTIBLE_BOND.color)
         assertNotEquals(CodeCategory.OTC_FUND.colorDark, CodeCategory.CONVERTIBLE_BOND.colorDark)
     }
+
+    @Test
+    fun `fundRequestCode 大小写不敏感地剥 fund_ 与市场前缀`() {
+        // 分红与持仓穿透共用的请求码：带任何前缀都会让东财接口静默返回空数据。
+        assertEquals("515080", StockCodeManager.fundRequestCode("sh515080"))
+        assertEquals("515080", StockCodeManager.fundRequestCode("SH515080"))
+        assertEquals("159915", StockCodeManager.fundRequestCode("sz159915"))
+        assertEquals("400030", StockCodeManager.fundRequestCode("fund_400030"))
+        assertEquals("400030", StockCodeManager.fundRequestCode("FUND-400030"))
+        assertEquals("110022", StockCodeManager.fundRequestCode("110022"))
+        assertEquals("", StockCodeManager.fundRequestCode("  "))
+        // 基金码语义：sh600519 也会被剥（仅服务基金请求，不得当通用股票清洗器）
+        assertEquals("600519", StockCodeManager.fundRequestCode("sh600519"))
+    }
+
+    @Test
+    fun `marketLabel 由 classifyCode 统一给出`() {
+        assertEquals("A股·沪", StockCodeManager.marketLabel("sh600519"))
+        assertEquals("A股·深", StockCodeManager.marketLabel("sz000858"))
+        assertEquals("A股·京", StockCodeManager.marketLabel("bj430047"))
+        assertEquals("ETF·沪", StockCodeManager.marketLabel("sh510300"))
+        assertEquals("场外基金", StockCodeManager.marketLabel("fund_110022"))
+        assertEquals("可转债·沪", StockCodeManager.marketLabel("sh110059"))
+        assertEquals("港股", StockCodeManager.marketLabel("hk00700"))
+        assertEquals("美股", StockCodeManager.marketLabel("usSPY"))
+        assertEquals("未知", StockCodeManager.marketLabel(""))
+    }
 }

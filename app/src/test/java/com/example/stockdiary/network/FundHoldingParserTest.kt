@@ -157,6 +157,41 @@ class FundHoldingParserTest {
         assertEquals("2026-06-30", snapshot.reportDate)
     }
 
+    @Test
+    fun `失败归属_网络繁忙计源级_代码不存在计符号级`() {
+        // 审查 P0-2：只有源级失败才允许喂熔断，单只基金的数据缺口不能。
+        assertEquals(
+            FundHoldingParser.FailureKind.SOURCE,
+            assertParseFails(
+                """{"Success":false,"ErrCode":61136403,"ErrMsg":"网络繁忙","Datas":null}""",
+                "110022"
+            ).kind
+        )
+        assertEquals(
+            FundHoldingParser.FailureKind.SYMBOL,
+            assertParseFails(
+                """{"Success":false,"ErrCode":1,"ErrMsg":"基金代码不存在","Datas":null}""",
+                "999999"
+            ).kind
+        )
+        // 结构级异常（Datas 缺失 / 非 JSON）是源级；单行占比非法是符号级。
+        assertEquals(
+            FundHoldingParser.FailureKind.SOURCE,
+            assertParseFails(
+                """{"Success":true,"ErrCode":0,"Expansion":"2026-06-30"}""",
+                "110022"
+            ).kind
+        )
+        assertEquals(
+            FundHoldingParser.FailureKind.SYMBOL,
+            assertParseFails(
+                """{"Success":true,"ErrCode":0,"Expansion":"2026-06-30",
+                   "Datas":{"fundStocks":[{"GPDM":"600519","JZBL":"--"}]}}""",
+                "110022"
+            ).kind
+        )
+    }
+
     private fun assertParseFails(
         json: String,
         fundCode: String

@@ -364,9 +364,7 @@ class DividendRepository private constructor(
                     emptyConclusionSource = fundOutcome.get()?.source
                 )
             ) {
-                val pureCode = StockCodeManager.extractPureCode(
-                    StockCodeManager.stripFundPrefix(normalizedSymbol)
-                )
+                val pureCode = StockCodeManager.fundRequestCode(normalizedSymbol)
                 AppLogger.w(
                     "分红页记录(${data.size})少于库里自动记录($existingAutoCount)，cache-bust 重抓一次: $normalizedSymbol",
                     "DividendRepository"
@@ -595,7 +593,8 @@ class DividendRepository private constructor(
         // 不剥的话 stockCode 会带着 "fund_" 传下去，于是 isOTCFundCode / isETF 全部判错，
         // 最后拿着 "fund_004502" 去请求接口——场外基金的分红永远抓不到，而且失败是静默的
         val pureSymbol = StockCodeManager.stripFundPrefix(normalizedSymbol)
-        val stockCode = StockCodeManager.extractPureCode(pureSymbol)
+        // 请求码统一走 fundRequestCode（大小写不敏感）：SH515080 这类大写前缀也必须剥成纯数字。
+        val stockCode = StockCodeManager.fundRequestCode(normalizedSymbol)
         // 剥完前缀还不够：fund_ 本身就是「场外份额」的显式标记，但 400030 / 420102
         // 落在 400/420 号段，isOTCFundCode 按号段认不出它们。不把前缀算进场外判定，
         // 这些真基金会被送进东财 + 新浪股票接口，而场外基金的分红只在天天基金有

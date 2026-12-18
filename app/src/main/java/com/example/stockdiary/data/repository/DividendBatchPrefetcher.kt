@@ -66,7 +66,8 @@ internal class DividendBatchPrefetcher(
             if (StockCodeManager.isOTCFund(symbol)) continue
 
             val pure = StockCodeManager.stripFundPrefix(symbol)
-            val code = StockCodeManager.extractPureCode(pure)
+            // 请求码统一走 fundRequestCode（大小写不敏感），与持仓穿透 / 分红主链路同一口径。
+            val code = StockCodeManager.fundRequestCode(symbol)
 
             eastmoneySymbols += symbol
             val candidates = codesBySymbol.getOrPut(symbol) { mutableListOf() }

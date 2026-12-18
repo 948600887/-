@@ -37,11 +37,25 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.stockdiary.data.calculator.PortfolioLookthroughCalculator
 import com.example.stockdiary.ui.theme.AppTheme
 import com.example.stockdiary.ui.viewmodels.PortfolioLookthroughViewModel
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 /** 金额展示：与持仓页一致的两位小数；负数（负债）自然带符号。 */
 private fun formatAmount(value: Double): String =
     String.format(Locale.CHINA, "%,.2f", value)
+
+private val FETCH_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm")
+
+/** 抓取时刻展示；时间戳异常时给 `—`，不让格式化异常崩页面。 */
+private fun formatFetchTime(epochMillis: Long): String = try {
+    Instant.ofEpochMilli(epochMillis)
+        .atZone(ZoneId.systemDefault())
+        .format(FETCH_TIME_FORMATTER)
+} catch (e: Exception) {
+    "—"
+}
 
 /**
  * 基金前十大持仓穿透页（独立页，从持仓页顶栏进入）。
@@ -110,7 +124,12 @@ fun PortfolioLookthroughScreen(
                         penetrated = result.penetratedFundCount,
                         total = result.totalFundCount,
                         reportDateRange = result.reportDateRange,
-                        unpenetratedValue = unpenetratedValue
+                        unpenetratedValue = unpenetratedValue,
+                        indirectExposure = result.indirectExposureCny,
+                        fundMarketValue = result.fundMarketValueCny,
+                        coverageRatio = result.coverageRatio,
+                        fetchedAt = uiState.fetchedAt,
+                        cachedCount = uiState.cachedFundCount
                     )
                 }
 
@@ -159,7 +178,12 @@ private fun CoverageCard(
     penetrated: Int,
     total: Int,
     reportDateRange: String,
-    unpenetratedValue: Double
+    unpenetratedValue: Double,
+    indirectExposure: Double,
+    fundMarketValue: Double,
+    coverageRatio: Double?,
+    fetchedAt: Long?,
+    cachedCount: Int
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = AppTheme.colors.surfaceContainer)
@@ -168,10 +192,27 @@ private fun CoverageCard(
             Text("覆盖情况", style = MaterialTheme.typography.titleMedium, color = AppTheme.colors.onSurface)
             Text("已穿透 $penetrated / 共 $total 只基金", style = MaterialTheme.typography.bodyMedium)
             Text("报告期：$reportDateRange", style = MaterialTheme.typography.bodyMedium)
+            if (fundMarketValue > 0.0 && coverageRatio != null) {
+                // 对账行：前十大只覆盖基金净值的一部分，单独给出分母，避免用户把
+                // 标的敞口合计误当成基金总市值（或反过来以为金额算丢了）。
+                Text(
+                    "前十大敞口 ¥${formatAmount(indirectExposure)} / 基金市值 ¥${formatAmount(fundMarketValue)}" +
+                        "（${String.format(Locale.CHINA, "%.1f", coverageRatio * 100)}%）",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            }
             Text(
                 "未穿透市值 ¥${formatAmount(unpenetratedValue)}",
                 style = MaterialTheme.typography.bodyMedium
             )
+            fetchedAt?.let { millis ->
+                val cacheNote = if (cachedCount > 0) "（其中 $cachedCount 只来自内存缓存）" else ""
+                Text(
+                    "数据抓取：${formatFetchTime(millis)}$cacheNote",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppTheme.colors.onSurfaceVariant
+                )
+            }
             Text(
                 "非实时 · 仅前十大 · 滞后约一个季度；仅供观察，不构成投资建议",
                 style = MaterialTheme.typography.bodySmall,

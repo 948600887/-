@@ -232,6 +232,18 @@ object StockCodeManager {
             UNKNOWN -> Color.Gray
         }
 
+        /**
+         * 标的列表的**市场标签前缀**：与 [label] 的差异只有 STOCK 用「A股」而不是「股票」。
+         *
+         * 集中在这里是为了让持仓穿透等只读视图不再各写一套 when —— 同一份分类只在
+         * [classifyCode] 里判一次，展示文案跟着枚举走（例如将来新增品类时不会三处漂移）。
+         */
+        val marketLabel: String
+            get() = when (this) {
+                STOCK -> "A股"
+                else -> label
+            }
+
         /** 映射到 AssetType（STOCK 或 FUND）。可转债是场内品种，走股票行情口径。 */
         fun toAssetType(): AssetType = when (this) {
             STOCK, US_STOCK, CONVERTIBLE_BOND -> AssetType.STOCK
@@ -595,6 +607,81 @@ object StockCodeManager {
             sinaCode.substring(2)
         } else {
             sinaCode
+        }
+    }
+
+    /**
+     * 基金接口请求码：剥掉 `fund_` 与 `sh/sz/bj` 市场前缀，返回 **6 位纯数字**形态。
+     *
+     * 与 [extractPureCode] 的区别是**大小写不敏感**：`SH515080` 也必须剥成 `515080`。
+     * 东财基金接口（`FundMNInverstPosition` / 天天基金分红）只认纯数字，带任何前缀都会
+     * `Success=true` 但数据为空 —— 失败是静默的，所以这里必须一条口径管住。
+     *
+     * 为什么不能直接用 [extractPureCode]：它 `startsWith("sh")` 是大小写敏感的，
+     * `SH515080` 会原样返回；2026-12-18 真机 11 只场内基金抓取失败正是这个前缀形态。
+     *
+     * 调用方：`FundHoldingAPI` 与分红链路（`DividendRepository` / `DividendBatchPrefetcher` /
+     * `DividendAuditWorker`）。**不要**把它当通用股票代码清洗器：`sh600519` 也会被剥成
+     * `600519`，这是基金码语义。
+     */
+    fun fundRequestCode(input: String?): String {
+        val trimmed = input?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ""
+        val stripped = stripFundPrefix(trimmed)
+        // 8 位且为 sh/sz/bj（大小写不敏感）+ 后 6 位纯数字 → 剥市场前缀。
+        if (stripped.length == 8 &&
+            (stripped.startsWith("sh", ignoreCase = true) ||
+                stripped.startsWith("sz", ignoreCase = true) ||
+                stripped.startsWith("bj", ignoreCase = true)) &&
+            stripped.substring(2).all { it.isDigit() }
+        ) {
+            return stripped.substring(2)
+        }
+        return stripped
+    }
+
+    /**
+     * 只读视图用的**市场标签**（如 `A股·沪` / `ETF·深` / `场外基金` / `港股` / `美股`）。
+     *
+     * 分类只走 [classifyCode]（[CodeCategory.marketLabel]），沪/深/京由前缀或号段补一位；
+     * 港股与美股不在 [CodeCategory] 里，单独短路。集中一处，避免「持仓页分组一套、
+     * 穿透页标签另一套」的漂移。
+     */
+    fun marketLabel(symbol: String?): String {
+        val raw = symbol?.trim().orEmpty()
+        if (raw.isEmpty()) return CodeCategory.UNKNOWN.marketLabel
+        // 港股：内部形态 hk00700（小写前缀 + 5 位数字）。
+        if (raw.length > 2 && raw.startsWith("hk", ignoreCase = true) && raw.substring(2).all { it.isDigit() }) {
+            return "港股"
+        }
+        if (hasFundPrefix(raw)) return CodeCategory.OTC_FUND.marketLabel
+        if (isUsSymbol(raw)) return CodeCategory.US_STOCK.marketLabel
+
+        val category = classifyCode(raw)
+        if (category == CodeCategory.OTC_FUND ||
+            category == CodeCategory.US_STOCK ||
+            category == CodeCategory.UNKNOWN
+        ) {
+            return category.marketLabel
+        }
+        val suffix = marketSuffix(raw)
+        return if (suffix.isEmpty()) category.marketLabel else "${category.marketLabel}·$suffix"
+    }
+
+    /** [marketLabel] 的沪/深/京后缀：优先看显式前缀，其次按 6 位号段推断。 */
+    private fun marketSuffix(symbol: String): String {
+        val lower = symbol.lowercase()
+        when {
+            lower.startsWith("sh") -> return "沪"
+            lower.startsWith("sz") -> return "深"
+            lower.startsWith("bj") -> return "京"
+        }
+        val digits = extractDigits(symbol)
+        if (digits.length != 6) return ""
+        return when (inferMarketPrefix(digits)) {
+            "sh" -> "沪"
+            "bj" -> "京"
+            else -> "深"
         }
     }
     

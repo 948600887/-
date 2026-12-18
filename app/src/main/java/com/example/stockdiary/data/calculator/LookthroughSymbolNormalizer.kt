@@ -29,27 +29,58 @@ object LookthroughSymbolNormalizer {
         val raw = code?.trim().orEmpty()
         if (raw.isEmpty()) return ""
 
-        // 已经是内部规范形态（sh/sz/bj + 6 位数字、fund_ + 数字、usTICKER）：
-        // 再走一遍 normalizeSymbol 是幂等的，但按市场前缀判定前先挡掉大小写差异。
+        // 6 位纯数字：A 股 / ETF / 场内基金。
+        //
+        // 转债必须在这里单独分流：110/111/113/118 与场外基金号段数学上重叠，
+        // 直接交给 normalizeSymbol 会被落成 `fund_110059`（场外基金）——既标错市场，
+        // 也无法与用户自持的 `sh110059` 合并。转债只按市场前缀 + 号段归一键。
         if (isSixDigits(raw)) {
+            if (StockCodeManager.isConvertibleBondCode(raw)) {
+                val market =
+                    if (raw.take(3) in StockCodeManager.SH_CONVERTIBLE_BOND_PREFIXES) "sh" else "sz"
+                return "$market$raw"
+            }
             return StockCodeManager.normalizeSymbol(raw)
         }
+
+        // 已带 fund_ / sh / sz / bj 前缀：复用统一归一（幂等）。
+        // 外层括号不能省：`&&` 优先级高于 `||`，否则 substring(2) 会在短串上越界。
         if (raw.startsWith(StockCodeManager.FUND_PREFIX, ignoreCase = true) ||
-            raw.startsWith("sh", ignoreCase = true) && isSixDigits(raw.substring(2)) ||
-            raw.startsWith("sz", ignoreCase = true) && isSixDigits(raw.substring(2)) ||
-            raw.startsWith("bj", ignoreCase = true) && isSixDigits(raw.substring(2))
+            ((raw.startsWith("sh", ignoreCase = true) ||
+                raw.startsWith("sz", ignoreCase = true) ||
+                raw.startsWith("bj", ignoreCase = true)) && isSixDigits(raw.substring(2)))
         ) {
             return StockCodeManager.normalizeSymbol(raw)
         }
 
-        val hint = exchange?.trim().orEmpty()
-        if (hint.equals("HK", ignoreCase = true) || hint.equals("hk", ignoreCase = true)) {
-            val body = raw.removePrefix("hk").removePrefix("HK")
-            return "hk${body.uppercase()}"
-        }
+        // 港股：显式 hk 前缀 / 交易所提示 / 1~5 位纯数字（A 股与场外基金都是 6 位），
+        // 一律归成 `hk` + 5 位补零数字。自持路径也走这里，否则直接持有与基金持有会因
+        // 大小写（HK00700 vs hk00700）或补零（700 vs 00700）差异分成两行、金额不相加。
+        normalizeHk(raw, exchange)?.let { return it }
+
         // QDII 报文中美股 ticker 是纯字母短码，复用 StockCodeManager 的美股归一口径。
         if (StockCodeManager.isUsSymbol(raw)) return StockCodeManager.toUsSymbol(raw)
         return raw.uppercase()
+    }
+
+    /**
+     * 港股归一键：成功返回 `hk` + 5 位数字，不是港股形态返回 null。
+     *
+     * 判据按可信度排序：显式 `hk` 前缀 > 交易所提示（`HK` / 含「港」）> 1~5 位纯数字。
+     * 最后一条是「报文没给交易所提示」时的兜底——A 股与场外基金都是 6 位，港股是 5 位，
+     * 不会互相误判；不补这一步，QDII 前十大里的港股（NEWTEXCH 常是 1/0 而非 HK）
+     * 会落到 `raw.uppercase()`，与自持的 `hk00700` 永远合不上。
+     */
+    private fun normalizeHk(raw: String, exchange: String?): String? {
+        val prefixed = raw.length > 2 && raw.startsWith("hk", ignoreCase = true)
+        val hint = exchange?.trim().orEmpty()
+        val hinted = hint.equals("HK", ignoreCase = true) || hint.contains("港")
+        val numeric = raw.length in 1..5 && raw.all { it.isDigit() }
+        if (!prefixed && !hinted && !numeric) return null
+
+        val body = if (prefixed) raw.substring(2) else raw
+        if (body.isEmpty() || body.length > 5 || !body.all { it.isDigit() }) return null
+        return "hk" + body.padStart(5, '0')
     }
 
     /**
@@ -63,19 +94,17 @@ object LookthroughSymbolNormalizer {
         return StockCodeManager.normalizeSymbol(raw)
     }
 
-    /** 归一键对应的展示市场；报告期与金额都不依赖它，仅用于列表标注。 */
+    /**
+     * 归一键对应的展示市场。
+     *
+     * 分类与文案统一交给 [StockCodeManager.marketLabel]（底层是 `classifyCode` /
+     * `CodeCategory`），本对象不再维护第二份号段→市场的 when —— 两份规则一旦漂移，
+     * 同一只标的在持仓页与穿透页会显示成不同市场。
+     */
     fun marketOf(key: String, exchangeHint: String = ""): String {
-        val body = key.removePrefix("hk").removePrefix("HK")
-        return when {
-            key.length == 8 && key.startsWith("sh") && isSixDigits(key.substring(2)) -> "A股·沪"
-            key.length == 8 && key.startsWith("sz") && isSixDigits(key.substring(2)) -> "A股·深"
-            key.length == 8 && key.startsWith("bj") && isSixDigits(key.substring(2)) -> "A股·京"
-            key.startsWith(StockCodeManager.FUND_PREFIX) -> "场外基金"
-            key.startsWith("us", ignoreCase = true) -> "美股"
-            key.startsWith("hk", ignoreCase = true) -> "港股"
-            isSixDigits(body) -> "A股"
-            exchangeHint.equals("HK", ignoreCase = true) -> "港股"
-            else -> "其他"
+        if (exchangeHint.equals("HK", ignoreCase = true) || exchangeHint.contains("港")) {
+            return "港股"
         }
+        return StockCodeManager.marketLabel(key)
     }
 }

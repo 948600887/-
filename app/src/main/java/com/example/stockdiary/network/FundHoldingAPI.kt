@@ -3,6 +3,7 @@ package com.example.stockdiary.network
 import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.common.BoundedTtlCache
 import com.example.stockdiary.common.CacheConfig
+import com.example.stockdiary.common.PriceCacheClearRegistry
 import com.example.stockdiary.common.Result
 import com.example.stockdiary.common.ThreeStateCircuitBreaker
 import com.example.stockdiary.utils.AppLogger
@@ -29,11 +30,19 @@ import okhttp3.Request
  * - 上限 64 只，超限时 [BoundedTtlCache.trim] 按过期 / 写入时间淘汰；
  * - `forceRefresh=true` 跳过 TTL 直接回源，手动刷新按钮走这条路。
  *
- * ## 熔断是**本链路自己**的
+ * ## 熔断是**本链路自己**的，但口径与净值源对齐
  *
  * 连续失败计数 / 进程级禁用闸都是本对象独有的实例，**不与净值源
  * [FundAPI] 共享**。理由：两个接口、两种频度、两种失败含义，净值源熔断
  * 不该让穿透页也拿不到数据，反之亦然。
+ *
+ * 但**失败分类**必须与净值源同口径（见 [FundHoldingParser.FailureKind]）：
+ * - 只有源级失败（网络/网关/接口契约）计入连续失败，单只基金的数据缺口不计；
+ * - 任一成功立即清零并闭路；
+ * - 达到阈值后只暂停 [COOLDOWN_MS]（不是进程级粘死），冷却到期或用户手动刷新都放行。
+ *
+ * 2026-12-18 审查 P0-2：旧实现把「任何异常」都算失败且一开闸就永不恢复，
+ * 库里 3 只异常代码就能把整页永久禁用、刷新按钮也救不回。
  */
 interface FundHoldingLoader {
     suspend fun getHoldings(fundCode: String, forceRefresh: Boolean = false): Result<FundHoldingParser.Snapshot>
@@ -55,6 +64,14 @@ object FundHoldingAPI : FundHoldingLoader {
     /** 失败时间窗：两次失败间隔超过 10 分钟就不算同一轮故障。 */
     private const val FAILURE_WINDOW_MS = 10 * 60 * 1000L
 
+    /**
+     * 熔断后的暂停时长：60s，与净值/分红链路的限流退避同口径。
+     *
+     * 不用「进程级粘死」：这是用户主动打开的只读页，一开闸就永不自愈会让刷新按钮
+     * 变成死键（2026-12-18 审查 P0-2）。
+     */
+    private const val COOLDOWN_MS = 60_000L
+
     private val client = NetworkClient.fundClient
     private val cache = BoundedTtlCache<String, FundHoldingParser.Snapshot>(MAX_ENTRIES)
     private val failureWindow = ConsecutiveFailureWindow(
@@ -62,10 +79,17 @@ object FundHoldingAPI : FundHoldingLoader {
         windowMs = FAILURE_WINDOW_MS
     )
     private val gate = ThreeStateCircuitBreaker(
-        cooldownMs = 0L,
+        cooldownMs = COOLDOWN_MS,
         probeTimeoutMs = 0L,
-        allowProbe = { false } // 进程级粘死：重启才自愈，与净值源轻量源同口径
+        // 本链路不用 HALF_OPEN 单探针：冷却到期直接放行整批（页面是用户触发的短时任务，
+        // 不存在后台轮询），到期判定见 getHoldings 的 blockedUntil 分支。
+        allowProbe = { false }
     )
+
+    init {
+        // 清缓存注册制：设置页「清空缓存」也要能清掉持仓快照，避免与净值源的维护链分家。
+        PriceCacheClearRegistry.register("fund-holding") { clearCache() }
+    }
 
     /**
      * 回源注入点，默认走真实网络。JVM 单测替换成假源即可钉死缓存 / 熔断语义。
@@ -77,6 +101,14 @@ object FundHoldingAPI : FundHoldingLoader {
         fetchFromNetwork(code)
     }
 
+    /**
+     * 时钟注入点：默认系统时间。单测用它推进「冷却到期」而不真的等 60s。
+     *
+     * 只影响 TTL / 熔断冷却判定，不参与报文内容。
+     */
+    @Volatile
+    internal var nowProvider: () -> Long = { System.currentTimeMillis() }
+
     override suspend fun getHoldings(
         fundCode: String,
         forceRefresh: Boolean
@@ -86,38 +118,80 @@ object FundHoldingAPI : FundHoldingLoader {
             return@withContext Result.failure("基金代码为空，无法抓取持仓")
         }
 
-        val now = System.currentTimeMillis()
+        val now = nowProvider()
         val cached = cache.get(code)
         if (!forceRefresh && cached != null && now - cached.timestamp < CacheConfig.FUND_HOLDING_TTL_MS) {
             return@withContext Result.success(cached.value.copy(isFromCache = true))
         }
 
+        // 熔断闸：冷却期内直接失败；冷却到期或用户手动刷新都重新放行。
+        // 手动刷新（forceRefresh）视为用户主动要求重试——不 reset 的话，页面上的刷新按钮
+        // 在熔断后永远救不回来，只能杀进程（2026-12-18 审查 P0-2）。
         if (gate.isUnavailable()) {
-            return@withContext Result.failure(
-                IllegalStateException("基金持仓源连续失败 $FAILURE_THRESHOLD 次，本进程已熔断（重启后恢复）")
-            )
+            if (forceRefresh || now >= gate.blockedUntil()) {
+                resetBreaker()
+            } else {
+                return@withContext Result.failure(
+                    IllegalStateException(
+                        "基金持仓源连续失败，冷却中（约 ${COOLDOWN_MS / 1000}s 后自动重试，或点刷新）"
+                    )
+                )
+            }
         }
 
         try {
             val snapshot = holdingSource(code)
-            failureWindow.recordSuccess()
+            // 任一成功即闭路：熔断只在「连续源级失败」时维持。
+            resetBreaker()
             cache.put(code, snapshot, now)
             cache.trim(now - CacheConfig.FUND_HOLDING_TTL_MS)
             Result.success(snapshot)
         } catch (e: CancellationException) {
             throw e
+        } catch (e: FundHoldingParser.FundHoldingParseException) {
+            noteFailure(code, e, e.kind)
+            Result.failure(e)
         } catch (e: Exception) {
-            val failures = failureWindow.recordFailure()
-            if (failures >= FAILURE_THRESHOLD && !gate.isUnavailable()) {
-                gate.tryOpenIfClosed(now)
-                AppLogger.w(
-                    "基金持仓源连续失败 $failures 次（最后一只 $code），本进程停止重试: ${e.message}",
-                    TAG
-                )
-            }
-            AppLogger.w("抓取基金持仓失败: $code ${e.message}", TAG)
+            noteFailure(code, e, FundHoldingParser.FailureKind.SOURCE)
             Result.failure(e)
         }
+    }
+
+    /**
+     * 清零失败计数与熔断闸。
+     *
+     * **计数必须和闸一起清**：只清闸不清计数的话，冷却到期后第一次失败就会
+     * 立刻凑满阈值重新开闸，等于每 60s 只放一只基金过去——「可恢复」形同虚设。
+     */
+    private fun resetBreaker() {
+        failureWindow.reset()
+        gate.reset()
+    }
+
+    /**
+     * 记一次失败，并按 [FundHoldingParser.FailureKind] 决定要不要喂熔断。
+     *
+     * 符号级失败（代码不存在 / 单行占比非法 / 缺报告期）只记日志，不计数：
+     * 库里 3 只异常代码不该让整页永久不可用。只有源级失败才累计到阈值并开闸。
+     */
+    private fun noteFailure(
+        code: String,
+        e: Exception,
+        kind: FundHoldingParser.FailureKind
+    ) {
+        if (kind == FundHoldingParser.FailureKind.SYMBOL) {
+            AppLogger.w("抓取基金持仓失败（单只标的，不计熔断）: $code ${e.message}", TAG)
+            return
+        }
+        val failures = failureWindow.recordFailure()
+        if (failures >= FAILURE_THRESHOLD) {
+            gate.tryOpenIfClosed(nowProvider())
+            AppLogger.w(
+                "基金持仓源连续失败 $failures 次（最后一只 $code），暂停 ${COOLDOWN_MS / 1000}s: ${e.message}",
+                TAG
+            )
+        }
+        AppLogger.w("抓取基金持仓失败: $code ${e.message}", TAG)
     }
 
     /** 清掉内存缓存（进程重启等价物）；手动「清空缓存」入口与单测复位共用。 */
@@ -132,6 +206,7 @@ object FundHoldingAPI : FundHoldingLoader {
      */
     internal fun resetForTesting() {
         holdingSource = { code -> fetchFromNetwork(code) }
+        nowProvider = { System.currentTimeMillis() }
         failureWindow.reset()
         gate.reset()
         cache.clear()
@@ -159,22 +234,11 @@ object FundHoldingAPI : FundHoldingLoader {
      * 持仓请求，`sh600519` 这种入参同样会被剥成 `600519`（不再「原样保留」）；别把本函数
      * 当通用股票代码清洗器复用。
      *
-     * 抽成纯函数便于回归测试直接钉住该契约。
+     * 具体规则收口在 [StockCodeManager.fundRequestCode]（大小写不敏感），分红链路共用同一份；
+     * 这里保留薄封装只为让既有回归测试继续钉住「持仓请求码」这条契约。
      */
-    internal fun requestFcode(normalizedKey: String): String {
-        val stripped = StockCodeManager.stripFundPrefix(normalizedKey.trim())
-        // 8 位且为 sh/sz/bj（大小写不敏感）+ 6 位纯数字 → 剥市场前缀。
-        // 前缀后必须是纯数字：`sh600519` / `SH515080` 命中，`shIBUSDT` 之类不会误剥。
-        if (stripped.length == 8 &&
-            (stripped.startsWith("sh", ignoreCase = true) ||
-                stripped.startsWith("sz", ignoreCase = true) ||
-                stripped.startsWith("bj", ignoreCase = true)) &&
-            stripped.substring(2).all { it.isDigit() }
-        ) {
-            return stripped.substring(2)
-        }
-        return stripped
-    }
+    internal fun requestFcode(normalizedKey: String): String =
+        StockCodeManager.fundRequestCode(normalizedKey)
 
     /** 真实回源：只带 UA + Referer，不额外塞 Accept / Accept-Encoding（主链路口径不动）。 */
     private suspend fun fetchFromNetwork(code: String): FundHoldingParser.Snapshot {
@@ -195,12 +259,14 @@ object FundHoldingAPI : FundHoldingLoader {
         response.use {
             if (!it.isSuccessful) {
                 throw FundHoldingParser.FundHoldingParseException(
-                    "持仓源 HTTP ${it.code}: fundCode=$code"
+                    "持仓源 HTTP ${it.code}: fundCode=$code",
+                    FundHoldingParser.FailureKind.SOURCE
                 )
             }
             val body = ResponseBodyLimits.readTextLimited(it.body)
                 ?: throw FundHoldingParser.FundHoldingParseException(
-                    "持仓响应体为空或超过大小上限: fundCode=$code"
+                    "持仓响应体为空或超过大小上限: fundCode=$code",
+                    FundHoldingParser.FailureKind.SOURCE
                 )
             return FundHoldingParser.parse(body, code)
         }

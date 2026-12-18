@@ -228,7 +228,7 @@ class DividendAuditWorker(
 
         /** 去掉 fund_/sh/sz 前缀后的 6 位纯数字代码；非 6 位数字返回 null。 */
         private fun pureFundCode(symbol: String): String? {
-            val pure = StockCodeManager.extractPureCode(StockCodeManager.stripFundPrefix(symbol))
+            val pure = StockCodeManager.fundRequestCode(symbol)
             return pure.takeIf { it.length == 6 && it.all(Char::isDigit) }
         }
     }

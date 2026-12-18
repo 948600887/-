@@ -64,8 +64,23 @@ object FundHoldingParser {
         val isFromCache: Boolean = false
     )
 
+    /**
+     * 失败归属：决定这次失败要不要喂「整源熔断」。
+     *
+     * - [SOURCE]：源级故障（网络/网关/反爬/接口契约变化）→ 计入连续失败，可熔断；
+     * - [SYMBOL]：单只基金的数据缺口（代码不存在、某行占比非法、缺报告期）→ **不计入**，
+     *   否则库里 3 只异常代码就能把整个穿透页永久禁用（2026-12-18 审查 P0-2）。
+     *
+     * 与 [com.example.stockdiary.network.FundAPI] 的 `NavFailureKind.SYMBOL` 同一口径：
+     * 个别标的数据缺失不该连坐整个源。
+     */
+    enum class FailureKind { SOURCE, SYMBOL }
+
     /** 明确的解析/业务失败；message 已含基金码与原因，可直接展示或记日志。 */
-    class FundHoldingParseException(message: String) : Exception(message)
+    class FundHoldingParseException(
+        message: String,
+        val kind: FailureKind = FailureKind.SYMBOL
+    ) : Exception(message)
 
     /**
      * 解析一份持仓响应。业务 / 结构失败一律抛 [FundHoldingParseException]，绝不返回半截数据；
@@ -76,14 +91,18 @@ object FundHoldingParser {
      */
     fun parse(json: String, fundCode: String): Snapshot {
         if (json.isBlank()) {
-            throw FundHoldingParseException("持仓响应为空: fundCode=$fundCode")
+            throw FundHoldingParseException(
+                "持仓响应为空: fundCode=$fundCode",
+                FailureKind.SOURCE
+            )
         }
 
         val root = try {
             JSONObject(json)
         } catch (e: Exception) {
             throw FundHoldingParseException(
-                "持仓响应不是合法 JSON: fundCode=$fundCode（${e.message ?: e.javaClass.simpleName}）"
+                "持仓响应不是合法 JSON: fundCode=$fundCode（${e.message ?: e.javaClass.simpleName}）",
+                FailureKind.SOURCE
             )
         }
 
@@ -92,7 +111,10 @@ object FundHoldingParser {
         // 持仓字段必须先于报告期判空读取：合法「尚未披露」响应只有「报告期空 + 三类持仓都空」
         // 这一种形态（031567 实测）；报告期空但有持仓仍是结构异常。Datas 缺失照旧抛错。
         val datas = root.optJSONObject("Datas")
-            ?: throw FundHoldingParseException("持仓响应 Datas 缺失或不是对象: fundCode=$fundCode")
+            ?: throw FundHoldingParseException(
+                "持仓响应 Datas 缺失或不是对象: fundCode=$fundCode",
+                FailureKind.SOURCE
+            )
 
         val stocks = parseStocks(datas, fundCode)
         val bondCount = datas.optJSONArray("fundboods")?.length() ?: 0
@@ -109,7 +131,10 @@ object FundHoldingParser {
                     fofCount = 0
                 )
             }
-            throw FundHoldingParseException("持仓响应缺少报告期 Expansion: fundCode=$fundCode")
+            throw FundHoldingParseException(
+                "持仓响应缺少报告期 Expansion: fundCode=$fundCode",
+                FailureKind.SYMBOL
+            )
         }
 
         return Snapshot(
@@ -130,7 +155,10 @@ object FundHoldingParser {
         val success = root.optBoolean("Success", false)
         val errCodeValue = root.opt("ErrCode")
         if (errCodeValue == null) {
-            throw FundHoldingParseException("持仓响应缺少 ErrCode: fundCode=$fundCode")
+            throw FundHoldingParseException(
+                "持仓响应缺少 ErrCode: fundCode=$fundCode",
+                FailureKind.SOURCE
+            )
         }
         val errCode = errCodeValue.toString().trim()
         val errMsg = root.optString("ErrMsg", "")
@@ -139,8 +167,27 @@ object FundHoldingParser {
 
         if (!success || errCode != "0" && errCode != "0.0") {
             throw FundHoldingParseException(
-                "持仓源业务失败: fundCode=$fundCode Success=$success ErrCode=$errCode ErrMsg=$errMsg"
+                "持仓源业务失败: fundCode=$fundCode Success=$success ErrCode=$errCode ErrMsg=$errMsg",
+                businessFailureKind(errCode, errMsg)
             )
+        }
+    }
+
+    /**
+     * 业务失败是「源挂了」还是「这只基金没有」。
+     *
+     * - 61136403 是东财「网络繁忙」的固定码（2026-12-18 真机 109 只全挂就是它）→ 源级；
+     * - 描述里明确说代码不存在/查不到 → 符号级；
+     * - 其余默认源级：宁可熔断让用户稍后重试，也不要把一次全站故障当成 109 只基金各自缺失、
+     *   每只都重打一遍请求。
+     */
+    private fun businessFailureKind(errCode: String, errMsg: String): FailureKind {
+        if (errCode == "61136403") return FailureKind.SOURCE
+        val symbolLevel = listOf("不存在", "无此", "没有", "未找到", "not found", "无数据")
+        return if (symbolLevel.any { errMsg.contains(it, ignoreCase = true) }) {
+            FailureKind.SYMBOL
+        } else {
+            FailureKind.SOURCE
         }
     }
 

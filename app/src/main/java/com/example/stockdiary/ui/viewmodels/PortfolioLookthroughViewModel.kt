@@ -16,6 +16,7 @@ import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -44,11 +45,18 @@ class PortfolioLookthroughViewModel(
         val result: PortfolioLookthroughCalculator.Result = PortfolioLookthroughCalculator.Result.EMPTY,
         /** 部分失败提示（非阻塞）；成功抓取的基金照常展示。 */
         val error: String? = null,
-        val expandedKeys: Set<String> = emptySet()
+        val expandedKeys: Set<String> = emptySet(),
+        /** 本轮快照里最新的抓取时刻（epoch ms）；没有成功快照时为 null。 */
+        val fetchedAt: Long? = null,
+        /** 本轮命中内存缓存的基金数（0 表示全部回源）。 */
+        val cachedFundCount: Int = 0
     )
 
     /** 穿透页并发上限：纯 JSON 每只约 2KB，6 路足够，且完全独立于主同步闸。 */
     private val fetchConcurrency = 6
+
+    /** 当前刷新任务：连点刷新时只允许一轮在跑。 */
+    private var refreshJob: Job? = null
 
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         AppLogger.e("持仓穿透加载失败: ${throwable.message}", throwable, "LookthroughVM")
@@ -67,7 +75,10 @@ class PortfolioLookthroughViewModel(
 
     /** 手动刷新按钮：绕过 TTL 重新回源。 */
     fun refresh(forceRefresh: Boolean = false) {
-        viewModelScope.launch(exceptionHandler) {
+        // 连点/并发刷新保护：一次只跑一轮，避免两轮并发写同一份 UiState、
+        // 也避免对同一批基金重复回源（页面刷新按钮在 loading 时仍可被快速连点）。
+        if (refreshJob?.isActive == true) return
+        refreshJob = viewModelScope.launch(exceptionHandler) {
             _uiState.update { it.copy(isLoading = true, error = null) }
             val assets = assetRepository.getAllAssets().first()
             val funds = assets.filter { asset ->
@@ -76,7 +87,8 @@ class PortfolioLookthroughViewModel(
 
             // 批内并发写：必须用线程安全容器，LinkedHashMap 在这里会丢条目。
             val snapshots = ConcurrentHashMap<String, FundHoldingParser.Snapshot>()
-            val failed = Collections.synchronizedSet(LinkedHashSet<String>())
+            // key = 归一键，value = 失败原因：既给未穿透列表写清原因，也用于页面提示。
+            val failures = ConcurrentHashMap<String, String>()
             val failedNames = Collections.synchronizedList(ArrayList<String>())
 
             funds.chunked(fetchConcurrency).forEach { batch ->
@@ -90,13 +102,14 @@ class PortfolioLookthroughViewModel(
                                 if (snapshot != null) {
                                     snapshots[key] = snapshot
                                 } else {
-                                    failed += key
+                                    failures[key] =
+                                        outcome.exceptionOrNull()?.message ?: "未知错误"
                                     failedNames += fund.name
                                 }
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
-                                failed += key
+                                failures[key] = e.message ?: "未知错误"
                                 failedNames += fund.name
                                 AppLogger.w("基金持仓抓取异常: $key ${e.message}", "LookthroughVM")
                             }
@@ -105,7 +118,7 @@ class PortfolioLookthroughViewModel(
                 }
             }
 
-            val result = PortfolioLookthroughCalculator.calculate(assets, snapshots, failed.toSet())
+            val result = PortfolioLookthroughCalculator.calculate(assets, snapshots, failures)
             val error = if (failedNames.isEmpty()) {
                 null
             } else {
@@ -113,7 +126,15 @@ class PortfolioLookthroughViewModel(
                 val more = if (failedNames.size > 3) " 等 ${failedNames.size} 只" else ""
                 "$preview$more 持仓抓取失败，已列入未穿透列表"
             }
-            _uiState.update { it.copy(isLoading = false, result = result, error = error) }
+            _uiState.update {
+                it.copy(
+                    isLoading = false,
+                    result = result,
+                    error = error,
+                    fetchedAt = snapshots.values.maxOfOrNull { snapshot -> snapshot.fetchedAt },
+                    cachedFundCount = snapshots.values.count { snapshot -> snapshot.isFromCache }
+                )
+            }
         }
     }
 

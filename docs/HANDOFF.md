@@ -14,6 +14,10 @@
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
+- **2026-12-18 19:00** 依据本轮「持仓穿透」只读审查结论（P0-1～P2-9）与用户原话「全部优化」（经主理人转达），用户已授权，由**本机**实施穿透专项优化。涉及 `utils/StockCodeManager.kt`——按 AGENTS.md「符号归一」归属 AI-B，但 `tools/check_collab.py` 的 CHAIN_AI_B 按文件名未命中（清单只列 `SymbolPolicy` / `AssetRepository` 修复段 / `*SymbolRepair` / `AddAssetDialog|EditAssetDialog|AssetInputValidation`），仍按跨链路改动记录。
+  **范围**：`StockCodeManager.kt` **只新增**两个纯函数——`fundRequestCode`（大小写不敏感地剥 `fund_` 与 `sh/sz/bj`，替代 `extractPureCode` 的大小写敏感缺陷）与 `marketLabel`（复用 `classifyCode` / `CodeCategory.marketLabel`）；`normalizeSymbol` / `classifyCode` / `isConvertibleBondCode` / `extractPureCode` 全部一字未动。请求码收口到 `FundHoldingAPI` + 分红三文件共四处。
+  **约束**：不改 DB 版本、不改并发常量、不改 OkHttp 头、不碰 `AssetRepository` 修复段；穿透页继续纯内存、不落库、不进快照与净资产。实施后请 AI-B 复审，保留回滚权。
+
 - **2026-12-14 18:05** 依据 `docs/reviews/2026-12-10-App构造全面体检.md` 第 7 条**前半**（快照纯委托收口）+ 体检报告剩余 8 条遗留，用户已授权（原话「全部修复」，经主理人转达本机实施）。涉及 AI-B 单主清单内的 `data/repository/AssetRepository.kt`（`tools/check_collab.py` CHAIN_AI_B 按整文件判定）。
   **范围**：只删 `AssetRepository.kt` 里那批「方法体只有一行 `snapshotRepository.xxx(...)`」的纯委托（17 条里下线 15 条，剩 `replaceSnapshotForDate` / `isSnapshotManuallyAdjusted` 待下一轮），并把调用方（Dashboard / History / Settings / Calendar 四个 VM、StartupOrchestrator、SnapshotWorker）改成直连 `SnapshotRepository`。
   **约束**：**不碰** AI-B 的修复段（`repairLdDirtySymbols` / `applyLdSymbolRename` / `renameSymbolMerging` 及其执行器）、不碰并发常量、OkHttp 头与 AGP 构建脚本；纯委托删除不改变任何判定/级联口径，对象图也不变（`SnapshotRepository` 两条取法拿到的是同一进程内单例）。实施后请 AI-B 复审，**保留回滚权**。
@@ -215,6 +219,12 @@
   - 处置：本轮**不修**，单独立项。**不要**用「重跑到绿」当成已修；谁改了它要在提交正文写清是「修时序」还是「放宽断言」。
 
 ## 最近交接
+
+### 2026-12-18 19:00 · 小伍（本机）— 持仓穿透专项收敛：CNY 口径 / 可恢复熔断 / 归一键 / 请求码四处收口
+
+- **为什么**：19:00 只读审查（P0-1～P2-9）发现两类问题——①金额与口径：基金侧用原币 `totalValue` 当人民币（非 CNY 基金少算一个汇率倍数）、债券/FOF 计数解析后丢弃（债基被标「未披露前十大股票持仓」）、港股与转债归一键分裂导致同一标的拆两行、0% 与 >100% 占比产出假数据；②链路各自为政：请求码两套（`requestFcode` vs 大小写敏感的 `extractPureCode`）、市场标签三套、持仓缓存不参与「清空缓存」、熔断一开闸即进程级粘死（库里 3 只异常代码就能永久禁用整页、刷新按钮也救不回）。用户拍板「全部优化」，按审查优先级全部落地。
+- **坑（文件:行）**：`PortfolioLookthroughCalculator.kt:162` 基金市值改 `totalValueCny`（ratio 里仍不乘汇率）；`:168` 只收 `(0,100]`；`:257` 覆盖计数按去重归一键；`Result.indirectExposureCny/fundMarketValueCny/coverageRatio` 只算基金前十大、**不含自持**（对账分母是基金总市值）。`FundHoldingParser.kt:19` 新增 `FailureKind`（SOURCE/SYMBOL），`checkBusinessStatus` 把 `61136403` 与「不存在/未找到」分开，`Datas` 缺失/非 JSON 记 SOURCE，单行占比非法记 SYMBOL。`FundHoldingAPI.kt:131` 冷却到期或 `forceRefresh` 放行，`:166` `resetBreaker()` **必须同时清计数**——只清闸不清计数会退化成每 60s 只放一只；`:91` 注册 `PriceCacheClearRegistry`；`:84` 注入 `nowProvider` 供单测推进冷却。`LookthroughSymbolNormalizer.kt:38` 转债 110/111/113/118 单独走 sh/sz（不能交给 `normalizeSymbol`，否则落 `fund_`）；`:74` 港股统一 `hk`+5 位补零，1~5 位纯数字兜底；`:104` 市场标签委托 `StockCodeManager.marketLabel`。`StockCodeManager.kt:627` 新增 `fundRequestCode`（大小写不敏感，**不能**直接用 `extractPureCode`）、`:650` `marketLabel`，请求码收口 `FundHoldingAPI` + `DividendRepository`×2 + `DividendBatchPrefetcher` + `DividendAuditWorker`。`PortfolioLookthroughScreen.kt` 覆盖率卡新增「前十大敞口 / 基金市值（%）」「抓取时间（缓存 N 只）」，`PortfolioLookthroughViewModel.kt` 加 `refreshJob` 并发保护与失败原因透传。
+- **验证**：`bash tools/check_gate.sh` 全绿 `GATE PASSED` / `GATE_EXIT=0`，**2594 例 / 失败 0 / 错误 0 / 跳过 0 / 234 XML**（含 `check_collab`）；定向先过 6 个测试类 130 例（`FundHoldingAPITest` 7、`FundHoldingParserTest` 10、`FundHoldingRequestFcodeTest` 6、`LookthroughSymbolNormalizerTest` 6、`PortfolioLookthroughCalculatorTest` 14、`StockCodeManagerTest` 87）。2 笔提交（代码+测试 / 交接），**已 push**。遗留（真机才能验）：①非 CNY 基金敞口是否与首页基金市值一致；②QDII 港股「自持+基金持有」是否合并成一行、市场标签是否「港股」；③债基/FOF 未穿透文案；④异常代码不再熔断、手动刷新可重开；⑤覆盖率卡对账比例口径。
 
 ### 2026-12-18 15:31 · 小伍（本机）— 场内基金归一键剥市场前缀 + 「Success=true 但未披露」归未披露
 

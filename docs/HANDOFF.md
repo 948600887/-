@@ -216,6 +216,12 @@
 
 ## 最近交接
 
+### 2026-12-18 15:11 · 小伍（本机）— 拆掉刷新 / 导入入口的 15:00 当日快照闸门（全时段落点）
+
+- **为什么**：用户 12-18 拍板「以后只要资产或价格变动或点击刷新就保存快照」，经澄清确认拆 `saveTodaySnapshotIfEligible` 与 `refreshTodaySnapshotAfterImport` 的 15:00 落点闸门——15:00 前 / 周末 / 非交易日刷新、价格变动、导入都落当日快照。代价：午间 / 盘中价写进当日快照，15:00 后再刷按同日覆盖变收盘价（用户明确接受）。保留同步完整性门槛（截断 / 全跳过 / 失败率过半）、「手动修正优先」、历史页手动保存的「可能非收盘价」提示。
+- **坑（文件:行）**：`SyncSnapshotPolicy.kt:64` 的 `isSnapshotGateOpen` **没删**，它仍被冷启动 / 15:10 兜底三条链路消费：`CloseRefreshPolicy.kt:279`（`coldStartSnapshotSkipReason`）、`ColdStartRefreshPolicy.kt:263`（`coldStartSnapshotRoute`）、`StartupOrchestrator.kt:290`（`fillMissingSnapshots`）——它们仍守 15:00 闸门并自带 `hasPriceAfterMarketClose` 价格口径护栏（¥382 事故），不要把「刷新入口全时段」注释套过去。`SyncSnapshotWriteGuardTest` 原 14:59 / 15 点前导入 / 10 点导入三例已反转成正向；`WeekendSnapshotPolicyTest` 刷新模型去掉 `isSnapshotGateOpen`（14:59 / 10:00 刷新期望改 true，进入 / 兜底仍 false）；新增 `SnapshotIntradayOverlayQaTest` 10:00 正向用例（快照=当时市值）与 `SyncSnapshotPolicyTest` 10:00 正向 + 完整性仍拦。`SnapshotRepository.kt:85`、`StartupOrchestrator.kt:286` 注释已按 A/B 区分。
+- **验证**：`bash tools/check_gate.sh` 全绿 `GATE PASSED` / `GATE_EXIT=0`，**2566 例 / 失败 0 / 错误 0 / 跳过 0 / 232 XML**；先跑定向 9 个测试类 BUILD SUCCESSFUL。2 笔提交（代码 + 测试 / HANDOFF），**未 push**。遗留：无；门禁不含真机验证（脚本提示）。
+
 ### 2026-12-18 00:12 · 小伍（本机）— 基金前十大持仓穿透（**因 A7 护栏选纯内存缓存、未升 v19**）
 
 - **为什么：** 梦瑶 12-17 拍板做组合穿透 P0：前十大 + 只读 + 标的/行业聚合 + 入口在持仓页顶栏。拿到的实测接口（`FundMNInverstPosition`）纯 JSON 约 2KB/只，带报告期、代码、名称、占净值比、行业，足以算标的敞口；这是可重抓的派生数据，不该为此动用户资产库。

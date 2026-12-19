@@ -283,6 +283,47 @@ class FundHoldingAPITest {
         assertEquals(6, february[0].month)
     }
 
+    @Test
+    fun `档案514立即短路移动端并标记限流回落`() = runBlocking {
+        var archiveCalls = 0
+        FundHoldingAPI.archiveFetcher = { _, _, _, _ ->
+            archiveCalls++
+            throw FundArchiveTrafficGate.ThrottledException("档案源 HTTP 514")
+        }
+        FundHoldingAPI.mobileFetcher = { code -> snapshot(code) }
+
+        val first = FundHoldingAPI.getHoldings("sh510300")
+
+        assertTrue(first.isSuccess)
+        val snap = first.getOrNull()!!
+        assertEquals(FundHoldingParser.SOURCE_MOBILE, snap.source)
+        assertTrue(snap.archiveThrottled)
+        // 514 后当轮立即停手：只打了第一个报告期候选，没有继续问季报/债券
+        assertEquals(1, archiveCalls)
+        assertEquals(1, FundArchiveTrafficGate.throttleCount())
+
+        // 同轮后续基金：档案整段跳过、直接移动端；回落成功**不**清零 514 计数
+        val second = FundHoldingAPI.getHoldings("fund_110022")
+
+        assertTrue(second.isSuccess)
+        assertEquals(1, archiveCalls)
+        assertTrue(second.getOrNull()!!.archiveThrottled)
+        assertEquals(1, FundArchiveTrafficGate.throttleCount())
+    }
+
+    @Test
+    fun `未限流时移动端回落不标记archiveThrottled`() = runBlocking {
+        // 档案空表（货币 ETF 形态）：回落是「源里就没有」，不是「被限流」
+        FundHoldingAPI.archiveFetcher = { _, _, _, _ -> EMPTY_BODY }
+        FundHoldingAPI.mobileFetcher = { code -> snapshot(code) }
+
+        val snap = FundHoldingAPI.getHoldings("fund_511990").getOrNull()!!
+
+        assertEquals(FundHoldingParser.SOURCE_MOBILE, snap.source)
+        assertFalse(snap.archiveThrottled)
+        assertEquals(0, FundArchiveTrafficGate.throttleCount())
+    }
+
     private companion object {
         const val ARCHIVE_BODY = "var apidata={ content:\"<div class='box'><div class='boxitem w790'>" +
             "<h4 class='t'><label class='left'>沪深300ETF</label>" +

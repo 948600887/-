@@ -609,4 +609,35 @@ class PortfolioLookthroughCalculatorTest {
         // 另一只基金没有 Path，来源行不得出现任何「目标 ETF」文案
         assertEquals(null, fromNormal.penetrationNote)
     }
+
+    @Test
+    fun `数据来源把限流回落与真正前十大分开`() {
+        val throttled = snapshot("110022", "2026-06-30", Triple("600519", "贵州茅台", 9.96))
+            .copy(source = FundHoldingParser.SOURCE_MOBILE, archiveThrottled = true)
+        val normal = snapshot("000961", "2026-06-30", Triple("600519", "贵州茅台", 5.0))
+            .copy(source = FundHoldingParser.SOURCE_MOBILE)
+
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(fundA, fundB),
+            snapshots = mapOf("fund_110022" to throttled, "fund_000961" to normal)
+        )
+
+        assertEquals(1, result.throttledFallbackCount)
+        assertEquals("前十大 2 只（其中 1 只因档案限流回落）", result.sourceSummary)
+    }
+
+    @Test
+    fun `没有限流回落时数据来源不带限流文案`() {
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(fundA, fundB),
+            snapshots = mapOf(
+                "fund_110022" to snapshotA,
+                "fund_000961" to snapshotB.copy(source = FundHoldingParser.SOURCE_MOBILE)
+            )
+        )
+
+        assertEquals(0, result.throttledFallbackCount)
+        // 两份快照都回落移动端（默认来源），但都不是「被限流」→ 不带限流文案
+        assertEquals("前十大 2 只", result.sourceSummary)
+    }
 }

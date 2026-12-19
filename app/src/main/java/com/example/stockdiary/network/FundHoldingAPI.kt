@@ -264,6 +264,8 @@ object FundHoldingAPI : FundHoldingLoader {
         failureWindow.reset()
         gate.reset()
         cache.clear()
+        // 档案流量闸也是进程级单例：令牌 / 514 熔断 / 负缓存必须一起复位。
+        FundArchiveTrafficGate.resetForTesting()
     }
 
     /** 当前连续失败次数（单测用） */
@@ -316,22 +318,47 @@ object FundHoldingAPI : FundHoldingLoader {
      * 货币 ETF 的 `jjcc` / `zqcc` 都是空表（实测 511990 返回 50 字节空 content）。
      * 空表按**成功快照**返回（`source=SOURCE_ARCHIVE_EMPTY`），由计算层归到
      * 「无股票敞口」而不是「抓取失败」。
+     *
+     * ## 流量闸（2026-12-19 线上 514 事故）
+     *
+     * 每次 `archiveFetcher` 前都过 [FundArchiveTrafficGate]：先取令牌（4 次/秒），
+     * 再判熔断 / 负缓存。见到一次 514 就 `markThrottled` 并**当轮立刻停手**，
+     * 后面的基金不再打档案，直接回落移动端且快照标 `archiveThrottled=true`。
      */
     private suspend fun fetchFromNetwork(code: String): FundHoldingParser.Snapshot {
         val fcode = requestFcode(code)
+        val numericFcode = fcode.length == 6 && fcode.all { it.isDigit() }
+        // 档案闸已关（514 熔断 / 这只基金自己的 514 负缓存）：整条档案路跳过，
+        // 直接回落移动端，并把快照标成「因限流回落」供覆盖率卡区分口径。
+        val archiveAllowed = numericFcode && FundArchiveTrafficGate.canUseArchive(code)
+        var archiveThrottled = numericFcode && !archiveAllowed
         var archiveError: Exception? = null
 
-        if (fcode.length == 6 && fcode.all { it.isDigit() }) {
+        if (archiveAllowed) {
             val plan = archivePlan(nowProvider())
             for (query in plan) {
+                // 并发里别的基金已经撞上 514：本轮立即停手，不再打档案。
+                if (!FundArchiveTrafficGate.canUseArchive(code)) {
+                    archiveThrottled = true
+                    break
+                }
                 val body = try {
+                    FundArchiveTrafficGate.acquire()
                     archiveFetcher(fcode, query.year, query.month, false)
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: FundArchiveTrafficGate.ThrottledException) {
+                    // 514 只由 fetchArchive 抛；注入点单测同样用它模拟。
+                    archiveError = e
+                    FundArchiveTrafficGate.markThrottled(code)
+                    archiveThrottled = true
+                    break
                 } catch (e: Exception) {
                     archiveError = e
                     continue
                 }
+                // 档案返回 200：清零 514 计数（移动端回落成功**不**清零）。
+                FundArchiveTrafficGate.markArchiveOk(code)
                 val periods = try {
                     FundArchivesParser.parseStockArchive(body, code)
                 } catch (e: CancellationException) {
@@ -346,32 +373,46 @@ object FundHoldingAPI : FundHoldingLoader {
             }
 
             // 债券 ETF：股票表为空不等于「没持仓」，改问债券表。
-            val bondQuery = plan.first()
-            val bond = try {
-                val body = archiveFetcher(fcode, bondQuery.year, bondQuery.month, true)
-                FundArchivesParser.parseBondArchive(body, code)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                archiveError = e
-                null
+            // 本轮已被 514 打断（含并发里别的基金触发的熔断）就不再打——514 是源级拒绝，
+            // 多打一次只会更糟。
+            if (!archiveThrottled && !FundArchiveTrafficGate.canUseArchive(code)) {
+                archiveThrottled = true
             }
-            if (bond != null && bond.bondCount > 0) {
-                return FundHoldingParser.Snapshot(
-                    fundCode = code,
-                    reportDate = bond.reportDate,
-                    stocks = emptyList(),
-                    bondCount = bond.bondCount,
-                    fofCount = 0,
-                    bondRatioPercent = bond.bondRatioPercent,
-                    fofRatioPercent = 0.0,
-                    coveragePercent = 0.0,
-                    source = FundHoldingParser.SOURCE_ARCHIVE_BOND
-                )
+            if (!archiveThrottled) {
+                val bondQuery = plan.first()
+                val bond = try {
+                    FundArchiveTrafficGate.acquire()
+                    val body = archiveFetcher(fcode, bondQuery.year, bondQuery.month, true)
+                    FundArchiveTrafficGate.markArchiveOk(code)
+                    FundArchivesParser.parseBondArchive(body, code)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: FundArchiveTrafficGate.ThrottledException) {
+                    archiveError = e
+                    FundArchiveTrafficGate.markThrottled(code)
+                    archiveThrottled = true
+                    null
+                } catch (e: Exception) {
+                    archiveError = e
+                    null
+                }
+                if (bond != null && bond.bondCount > 0) {
+                    return FundHoldingParser.Snapshot(
+                        fundCode = code,
+                        reportDate = bond.reportDate,
+                        stocks = emptyList(),
+                        bondCount = bond.bondCount,
+                        fofCount = 0,
+                        bondRatioPercent = bond.bondRatioPercent,
+                        fofRatioPercent = 0.0,
+                        coveragePercent = 0.0,
+                        source = FundHoldingParser.SOURCE_ARCHIVE_BOND
+                    )
+                }
             }
         }
 
-        return try {
+        val mobile = try {
             // 走注入点而不是直调 fetchFromMobile：单测要能只替换网络、保留本条编排。
             mobileFetcher(code)
         } catch (e: CancellationException) {
@@ -380,6 +421,7 @@ object FundHoldingAPI : FundHoldingLoader {
             // 档案接口与移动端都失败时，把档案侧的真实原因抛出去（通常是网络 / 反爬），
             // 而不是移动端那句「缺少报告期」——后者会把人往「这只基金没披露」上带。
             val cause = archiveError
+            if (cause is FundArchiveTrafficGate.ThrottledException) throw cause
             if (cause is FundHoldingParser.FundHoldingParseException &&
                 cause.kind == FundHoldingParser.FailureKind.SOURCE
             ) {
@@ -389,6 +431,7 @@ object FundHoldingAPI : FundHoldingLoader {
         } catch (e: Exception) {
             throw archiveError ?: e
         }
+        return if (archiveThrottled) mobile.copy(archiveThrottled = true) else mobile
     }
 
     /**
@@ -487,6 +530,12 @@ object FundHoldingAPI : FundHoldingLoader {
             .build()
         val response = client.newCall(request).execute()
         response.use {
+            if (it.code == FundArchiveTrafficGate.THROTTLE_HTTP_CODE) {
+                // 东财的「请求过密」：单独一类，编排层据此当轮停用档案并回落移动端。
+                throw FundArchiveTrafficGate.ThrottledException(
+                    "档案源 HTTP ${it.code}: fundCode=$fcode"
+                )
+            }
             if (!it.isSuccessful) {
                 throw FundHoldingParser.FundHoldingParseException(
                     "档案源 HTTP ${it.code}: fundCode=$fcode",

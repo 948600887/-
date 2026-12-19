@@ -183,7 +183,14 @@ object PortfolioLookthroughCalculator {
          */
         val sourceSummary: String = "—",
         /** 半年报 / 年报**全量**快照的基金数（覆盖率通常 90%+）。 */
-        val fullHoldingsFundCount: Int = 0
+        val fullHoldingsFundCount: Int = 0,
+        /**
+         * 其中「档案接口被 514 限流、回落移动端前十大」的基金数。
+         *
+         * 与「本来就只有前十大」分开：前者是**本可以更全**、重试即可改善的口径，
+         * 后者是数据源就到这里。覆盖率卡把它并进「数据来源」一行。
+         */
+        val throttledFallbackCount: Int = 0
     ) {
         /** 前十大敞口 ÷ 基金总市值；基金市值为 0 时返回 null（UI 不显示比例）。 */
         val coverageRatio: Double?
@@ -427,7 +434,10 @@ object PortfolioLookthroughCalculator {
             etfFallbackFundCount = penetrationPaths.count { (_, path) -> path.isFallback },
             compositions = compositions.values.toList(),
             sourceSummary = buildSourceSummary(snapshots),
-            fullHoldingsFundCount = snapshots.values.count { it.isFullHoldings }
+            fullHoldingsFundCount = snapshots.values.count { it.isFullHoldings },
+            throttledFallbackCount = snapshots.values.count {
+                it.source == FundHoldingParser.SOURCE_MOBILE && it.archiveThrottled
+            }
         )
     }
 
@@ -446,7 +456,18 @@ object PortfolioLookthroughCalculator {
         counts[FundHoldingParser.SOURCE_ARCHIVE_QUARTER]?.let { parts += "季报明细 $it 只" }
         counts[FundHoldingParser.SOURCE_ARCHIVE_BOND]?.let { parts += "债券 $it 只" }
         counts[FundHoldingParser.SOURCE_ARCHIVE_EMPTY]?.let { parts += "无股票持仓 $it 只" }
-        counts[FundHoldingParser.SOURCE_MOBILE]?.let { parts += "前十大 $it 只" }
+        counts[FundHoldingParser.SOURCE_MOBILE]?.let { mobile ->
+            // 「限流回落」并进前十大这一档，而不是单独一档：它的口径同样是前十大，
+            // 区别只在「为什么退回前十大」——不标出来会被当成数据源本来就这么全。
+            val throttled = snapshots.values.count {
+                it.source == FundHoldingParser.SOURCE_MOBILE && it.archiveThrottled
+            }
+            parts += if (throttled > 0) {
+                "前十大 $mobile 只（其中 $throttled 只因档案限流回落）"
+            } else {
+                "前十大 $mobile 只"
+            }
+        }
         val known = setOf(
             FundHoldingParser.SOURCE_ARCHIVE_FULL,
             FundHoldingParser.SOURCE_ARCHIVE_QUARTER,

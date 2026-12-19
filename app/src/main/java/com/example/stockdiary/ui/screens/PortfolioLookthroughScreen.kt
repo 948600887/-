@@ -135,6 +135,7 @@ fun PortfolioLookthroughScreen(
                         etfPenetratedCount = result.etfPenetratedFundCount,
                         etfFallbackCount = result.etfFallbackFundCount,
                         sourceSummary = result.sourceSummary,
+                        throttledFallbackCount = result.throttledFallbackCount,
                         indexWeightChecks = uiState.indexWeightChecks
                     )
                 }
@@ -200,6 +201,7 @@ private fun CoverageCard(
     etfPenetratedCount: Int,
     etfFallbackCount: Int,
     sourceSummary: String,
+    throttledFallbackCount: Int,
     indexWeightChecks: List<IndexWeightReconciler.Check>
 ) {
     Card(
@@ -214,6 +216,15 @@ private fun CoverageCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = AppTheme.colors.onSurfaceVariant
             )
+            if (throttledFallbackCount > 0) {
+                // 限流回落是本可以更全的那部分：告诉用户「重试可改善」，
+                // 别让档案接口的 514 被理解成「这只基金本来就只有前十大」。
+                Text(
+                    "其中 $throttledFallbackCount 只因档案接口限流回落前十大（稍后重试可改善）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppTheme.colors.onSurfaceVariant
+                )
+            }
             if (etfPenetratedCount > 0 || etfFallbackCount > 0) {
                 val viaEtf = if (etfPenetratedCount > 0) "$etfPenetratedCount 只经目标 ETF 二次穿透" else ""
                 val fallback = if (etfFallbackCount > 0) "$etfFallbackCount 只目标 ETF 未取到、已回落自身前十大" else ""

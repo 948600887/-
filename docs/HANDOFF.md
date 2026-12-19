@@ -11,6 +11,7 @@
 |---|---|---|---|
 | 小伍 | 12-13 13:38 | `PortfolioScreen.kt`、`AssetCards.kt`、`PortfolioGroupingTest.kt` | 持仓页「抵押」行并入同币种普通行（只改展示），代码已提交 `7dcfb193`；交接记录见下方 13:38 条，无后续改动则 4 小时后自动过期 |
 | 小伍 | 12-13 17:35 | `SettingsScreen.kt`、`SettingsViewModel.kt`、`SettingsUiState.kt`、`SettingsViewModelFactory.kt`、`settings/components/DataSourceKeyDialog.kt`、`SkillCredentialsManager.kt`、`ApiKeyMask.kt`、`EastmoneySkillApi.kt`、`StockDiaryApplication.kt`、`AppContainer.kt` | 设置页「数据源」分组：扶摇/妙想 Key 输入、掩码、清除；妙想用户 Key 优先、空则回落 BuildConfig |
+| 小伍 | 12-19 18:20 | `network/FundArchiveTrafficGate.kt`、`network/FundHoldingAPI.kt`、`network/FundHoldingParser.kt`、`data/calculator/PortfolioLookthroughCalculator.kt`、`data/calculator/IndexWeightCheckRunner.kt`、`ui/viewmodels/PortfolioLookthroughViewModel.kt`、`ui/screens/PortfolioLookthroughScreen.kt` | 修 12-19 线上 514/主线程对账：档案令牌桶 + 514 熔断 + 限流回落标记；对账切 IO；候选场内优先 + 市值降序；逐只 INFO 日志 |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 

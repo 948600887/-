@@ -108,7 +108,15 @@ object FundHoldingParser {
          */
         val coveragePercent: Double = 0.0,
         /** 来源标识，取值见 `SOURCE_*` 常量；默认移动端（历史快照都是它）。 */
-        val source: String = SOURCE_MOBILE
+        val source: String = SOURCE_MOBILE,
+        /**
+         * 这份快照是不是「档案接口被限流（HTTP 514）后回落移动端」的产物。
+         *
+         * [FundHoldingAPI] 在档案闸关闭（514 熔断 / 单只负缓存）时置 true；
+         * 覆盖率卡据此把「限流回落」与「真的只有前十大」分开，不再混成一个数。
+         * 仅对 [SOURCE_MOBILE] 快照有意义，档案快照恒为 false。
+         */
+        val archiveThrottled: Boolean = false
     ) {
         /** 参与敞口计算的股票行：占比必须落在 `(0, 100]`。 */
         val validStocks: List<StockHolding>

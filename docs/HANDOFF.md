@@ -43,7 +43,17 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-19 22:40 · 穿透五项产品裁决落地）
+## 当前状态（2026-12-19 22:56）
+
+- **出包基线 `ef5d1d6`**（2026-12-19 22:56）：`releases/GoldVault-1.0.0-release-arm64-v8a-ef5d1d6.apk`，**26,984,858 B**，SHA-256 `d1742b0924d89e5b3cbaf48f93cbac1bdb848a55d3f6a6e486cb79f0c9ed70ff`。含 `562fbbd` 之后 **5 笔**（均已 push，出包时 ahead=0）：`7835a9f` 持仓快照落盘 + 有效期按披露期 + 抓取去重与对账移出首屏、`df4f1cc` 修档案报告期错配/闸与落盘并发、刷新按钮不再静默失效、`4766a9f` 落地穿透 5 条产品裁决（空表/比例缩放/限流落盘/负缓存/不猜指数），另 2 笔交接文档。
+- 门禁 **2678 例 / 0 失败 / 0 错误 / 0 跳过 / 243 XML**（22:50 本轮实跑，243 个 XML 全部本轮生成；比 19:55 的 562fbbd 多 29 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` + `GATE PASSED`（第十八次误报）。
+- 校验：v3 签名 / `zipalign -c -P 4` / 仅 arm64-v8a / 两 dex DEFLATED / `resources.arsc` STORED 全过。
+- **⚠️ 与 19:55 包 `562fbbd` 体积完全相同（26,984,858 B）**，别据此判没重打。区分靠：SHA（`208c8702…` → `d1742b09…`）；classes2.dex 独有 `FundHoldingDisk` / `持仓磁盘缓存写入失败` / `持仓磁盘缓存恢复` / `档案接口返回空表` / `指数名匹配不到`（旧包全 MISSING，`archiveThrottled` 旧包已有不可用）；结构计数 methods 62095→62136、classes 16241→16253、strings 64670→64733、file_size +15,452 B。
+- 出包前 `git status -sb` 无 ahead（5 笔此前已 push），满足 AGENTS.md。
+- `releases/` 只留此包，旧 `562fbbd` 与 `*.idsig` 已删（已授权）。
+- **待真机复测**（本批首次进包）：持仓快照落盘（按披露期判新鲜度）、报告期错配修复、刷新按钮不再静默失效、穿透 5 条裁决。QA 备注 `bj` 分支缺测试。
+
+## 历史状态（2026-12-19 22:40 · 穿透五项产品裁决落地）
 
 用户对上一轮 5 条待确认逐条裁决，本轮全部按裁决实施（未动 DB / 快照 / 分红 / 取价链路）：
 

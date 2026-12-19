@@ -149,8 +149,8 @@ object FundHoldingParser {
         val fofCount = fofs?.length() ?: 0
         val bondRatio = sumRatioPercent(bonds, "ZJZBL", "ZQBL")
         val fofRatio = sumRatioPercent(fofs, "ZJZBL", "JJBL")
-        val etfCode = datas.optString("ETFCODE", "").trim()
-        val etfName = datas.optString("ETFSHORTNAME", "").trim()
+        val etfCode = readText(datas, "ETFCODE")
+        val etfName = readText(datas, "ETFSHORTNAME")
         val reportDate = extractReportDate(root)
 
         if (reportDate.isEmpty()) {
@@ -184,6 +184,20 @@ object FundHoldingParser {
             etfCode = etfCode,
             etfName = etfName
         )
+    }
+
+    /**
+     * 读文本字段：JSON null 与字符串 `"null"` 一律当空。
+     *
+     * 坑：Android `JSONObject.optString(key, "")` 对 `"ETFCODE": null` 返回的是字面量
+     * `"null"`（不是 fallback），不是空串。2026-12-19 线上 82 只非联接基金因此被当成
+     * 联接（etfCode 非空）进了二次穿透回落分支，覆盖率卡还把它们算成「目标 ETF 未取到」。
+     */
+    private fun readText(obj: JSONObject, key: String): String {
+        val raw = obj.opt(key) ?: return ""
+        if (raw == JSONObject.NULL) return ""
+        val text = raw.toString().trim()
+        return if (text.equals("null", ignoreCase = true)) "" else text
     }
 
     /**

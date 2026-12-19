@@ -73,7 +73,7 @@ fun PortfolioLookthroughScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val result = uiState.result
-    val unpenetratedValue = result.unpenetrated.sumOf { it.marketValueCny }
+    val unpenetratedValue = result.unpenetratedValueCny
 
     Scaffold(
         modifier = modifier,
@@ -127,6 +127,7 @@ fun PortfolioLookthroughScreen(
                         unpenetratedValue = unpenetratedValue,
                         indirectExposure = result.indirectExposureCny,
                         fundMarketValue = result.fundMarketValueCny,
+                        beyondTop10Value = result.beyondTop10ValueCny,
                         coverageRatio = result.coverageRatio,
                         fetchedAt = uiState.fetchedAt,
                         cachedCount = uiState.cachedFundCount,
@@ -189,6 +190,7 @@ private fun CoverageCard(
     unpenetratedValue: Double,
     indirectExposure: Double,
     fundMarketValue: Double,
+    beyondTop10Value: Double,
     coverageRatio: Double?,
     fetchedAt: Long?,
     cachedCount: Int,
@@ -212,16 +214,21 @@ private fun CoverageCard(
                 )
             }
             if (fundMarketValue > 0.0 && coverageRatio != null) {
-                // 对账行：前十大只覆盖基金净值的一部分，单独给出分母，避免用户把
-                // 标的敞口合计误当成基金总市值（或反过来以为金额算丢了）。
                 Text(
                     "前十大敞口 ¥${formatAmount(indirectExposure)} / 基金市值 ¥${formatAmount(fundMarketValue)}" +
                         "（${String.format(Locale.CHINA, "%.1f", coverageRatio * 100)}%）",
                     style = MaterialTheme.typography.bodyMedium
                 )
+                // 三项对账：敞口 + 前十大之外 + 未穿透 = 基金市值。
+                // 前十大只披露基金净值的一部分，剩余仓位不列出来就会被当成「算丢了」。
+                Text(
+                    "其中：同一基金前十大之外 ¥${formatAmount(beyondTop10Value)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppTheme.colors.onSurfaceVariant
+                )
             }
             Text(
-                "未穿透市值 ¥${formatAmount(unpenetratedValue)}",
+                "未穿透市值 ¥${formatAmount(unpenetratedValue)}（无股票敞口 / 抓取失败 / 代码无效）",
                 style = MaterialTheme.typography.bodyMedium
             )
             fetchedAt?.let { millis ->

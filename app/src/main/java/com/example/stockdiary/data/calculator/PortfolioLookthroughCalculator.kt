@@ -167,6 +167,8 @@ object PortfolioLookthroughCalculator {
         val indirectExposureCny: Double = 0.0,
         /** 全部基金市值合计（CNY，含未穿透），对账分母。 */
         val fundMarketValueCny: Double = 0.0,
+        /** 已成功产出敞口的基金市值合计（CNY）；用于算「前十大之外」的剩余仓位。 */
+        val penetratedFundMarketValueCny: Double = 0.0,
         /** 经目标 ETF 二次穿透成功的基金数（按去重归一键）。 */
         val etfPenetratedFundCount: Int = 0,
         /** 目标 ETF 没取到、已回落本基金直接持股的基金数。 */
@@ -177,6 +179,36 @@ object PortfolioLookthroughCalculator {
         /** 前十大敞口 ÷ 基金总市值；基金市值为 0 时返回 null（UI 不显示比例）。 */
         val coverageRatio: Double?
             get() = if (fundMarketValueCny > 0.0) indirectExposureCny / fundMarketValueCny else null
+
+        /**
+         * 未穿透市值：没有任何股票敞口的基金（纯债 / 货币 / REIT / 商品 QDII / 失败 / 未披露）。
+         *
+         * UI 直接用它做「三项对账」的第三项，不要在页面里再 sum 一遍。
+         */
+        val unpenetratedValueCny: Double
+            get() = unpenetrated.sumOf { it.marketValueCny }
+
+        /**
+         * 已穿透基金里、前十大之外的剩余仓位（CNY）。
+         *
+         * 前十大通常只覆盖基金净值的一部分（20%~70%），剩下的钱不是算丢了，
+         * 只是没披露到具体标的。不单独列出来，覆盖率卡就会出现「敞口 + 未穿透 < 基金市值」
+         * 的缺口（2026-12-19 线上 82 只债基约 ¥75k 被误当缺口）。
+         */
+        val beyondTop10ValueCny: Double
+            get() = (penetratedFundMarketValueCny - indirectExposureCny).coerceAtLeast(0.0)
+
+        /**
+         * 对账缺口：`基金市值 − 前十大敞口 − 前十大之外 − 未穿透`。
+         *
+         * 正常应恒为 0；非 0 说明有基金既没进敞口也没进未穿透（统计漏算），
+         * 单测把它钉死，避免下次再出现无法解释的差额。
+         */
+        val reconciliationGapCny: Double
+            get() = fundMarketValueCny -
+                indirectExposureCny -
+                beyondTop10ValueCny -
+                unpenetratedValueCny
 
         companion object {
             val EMPTY = Result(
@@ -255,6 +287,9 @@ object PortfolioLookthroughCalculator {
         val compositions = LinkedHashMap<String, FundComposition>()
         var fundMarketValueTotal = 0.0
         var indirectExposureTotal = 0.0
+        // 真正产出了敞口的基金市值：它减去间接敞口就是「前十大之外」的剩余仓位，
+        // 用于把「敞口 + 未穿透 < 基金市值」的缺口显式解释掉。
+        var penetratedFundValue = 0.0
 
         fun markUnpenetrated(key: String, name: String, value: Double, reason: String, status: LookthroughStatus) {
             val existing = unpenetrated[key]
@@ -299,6 +334,7 @@ object PortfolioLookthroughCalculator {
                 }
                 else -> {
                     penetratedKeys += fundKey
+                    penetratedFundValue += marketValue
                     validRows.forEach { stock ->
                         val key = LookthroughSymbolNormalizer.normalizeUnderlying(
                             stock.code, stock.exchange
@@ -375,6 +411,7 @@ object PortfolioLookthroughCalculator {
             reportDateRange = range,
             indirectExposureCny = indirectExposureTotal,
             fundMarketValueCny = fundMarketValueTotal,
+            penetratedFundMarketValueCny = penetratedFundValue,
             etfPenetratedFundCount = penetrationPaths.count { (_, path) -> !path.isFallback },
             etfFallbackFundCount = penetrationPaths.count { (_, path) -> path.isFallback },
             compositions = compositions.values.toList()
@@ -409,11 +446,11 @@ object PortfolioLookthroughCalculator {
         if (snapshot.validStocks.isNotEmpty()) {
             if (path != null && path.isFallback) {
                 return LookthroughStatus.VIA_ETF_FALLBACK to
-                    "目标 ETF ${path.etfName.ifBlank { path.etfCode }} 抓取失败（${path.fallbackReason}），已回落本基金直接持股"
+                    "目标 ETF ${path.etfName.ifBlank { path.etfCode }.ifBlank { "目标 ETF" }} 抓取失败（${path.fallbackReason}），已回落本基金直接持股"
             }
             if (path != null) {
                 return LookthroughStatus.VIA_ETF to
-                    "经目标 ETF ${path.etfName.ifBlank { path.etfCode }} 穿透"
+                    "经目标 ETF ${path.etfName.ifBlank { path.etfCode }.ifBlank { "目标 ETF" }} 穿透"
             }
             return LookthroughStatus.PENETRATED to ""
         }
@@ -421,7 +458,7 @@ object PortfolioLookthroughCalculator {
         // 没有可用股票行：如果目标 ETF 也失败，仍归「拿不到」，不要伪装成未披露。
         if (path != null && path.isFallback) {
             return LookthroughStatus.FETCH_FAILED to
-                "目标 ETF ${path.etfName.ifBlank { path.etfCode }} 抓取失败（${path.fallbackReason}），且本基金无股票前十大"
+                "目标 ETF ${path.etfName.ifBlank { path.etfCode }.ifBlank { "目标 ETF" }} 抓取失败（${path.fallbackReason}），且本基金无股票前十大"
         }
 
         val stockRatio = snapshot.stocks.sumOf {
@@ -540,8 +577,8 @@ object PortfolioLookthroughCalculator {
 
     private fun penetrationNote(path: LookthroughEtfResolver.Path?): String? = when {
         path == null -> null
-        path.isFallback -> "目标 ETF ${path.etfName.ifBlank { path.etfCode }} 未取到，回落本基金前十大"
-        else -> "经目标 ETF ${path.etfName.ifBlank { path.etfCode }} 穿透"
+        path.isFallback -> "目标 ETF ${path.etfName.ifBlank { path.etfCode }.ifBlank { "目标 ETF" }} 未取到，回落本基金前十大"
+        else -> "经目标 ETF ${path.etfName.ifBlank { path.etfCode }.ifBlank { "目标 ETF" }} 穿透"
     }
 
     private fun isReit(fundName: String): Boolean = fundName.contains("REIT", ignoreCase = true)

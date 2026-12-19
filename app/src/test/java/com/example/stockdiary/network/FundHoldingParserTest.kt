@@ -171,6 +171,29 @@ class FundHoldingParserTest {
     }
 
     @Test
+    fun `ETFCODE 为 JSON null 或字符串 null 时视为非联接`() {
+        // 2026-12-19 线上事故：Android optString 把 JSON null 读成字面量 "null"，
+        // 82 只非联接基金被当成联接进了回落分支。
+        val json = """
+            {"Success":true,"ErrCode":0,"Expansion":"2026-06-30","Datas":{
+              "fundStocks":[{"GPDM":"600519","GPJC":"贵州茅台","JZBL":"0.76"}],
+              "ETFCODE":null,"ETFSHORTNAME":null}}
+        """.trimIndent()
+        val snapshot = FundHoldingParser.parse(json, "006840")
+        assertEquals("", snapshot.etfCode)
+        assertEquals("", snapshot.etfName)
+        assertTrue(!snapshot.etfCode.equals("null", ignoreCase = true))
+
+        val stringNull = """
+            {"Success":true,"ErrCode":0,"Expansion":"2026-06-30","Datas":{
+              "ETFCODE":"null","ETFSHORTNAME":"null"}}
+        """.trimIndent()
+        val second = FundHoldingParser.parse(stringNull, "006840")
+        assertEquals("", second.etfCode)
+        assertEquals("", second.etfName)
+    }
+
+    @Test
     fun `债券占比非法行跳过_合计封顶一百`() {
         val json = """
             {"Success":true,"ErrCode":0,"Expansion":"2026-06-30","Datas":{

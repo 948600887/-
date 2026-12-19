@@ -58,9 +58,17 @@ object LookthroughEtfResolver {
         val paths: Map<String, Path>
     )
 
-    /** 是否 ETF 联接：有目标 ETF 代码，且自己的股票前十大合计很低。 */
+    /**
+     * 是否 ETF 联接：目标 ETF 代码**能请求**，且自己的股票前十大合计很低。
+     *
+     * 代码必须先是 6 位纯数字（`fund_` / 市场前缀会先被剥掉）：
+     * 2026-12-19 线上 `"ETFCODE": null` 被 Android `optString` 读成字面量 `"null"`，
+     * 非空就进了联接分支，82 只债基/混合基金被误标「目标 ETF 未取到」。现在空值、
+     * `"null"`、乱码都直接按**非联接**处理——不建 Path、不请求、不计回落。
+     */
     fun isFeeder(snapshot: FundHoldingParser.Snapshot): Boolean {
         if (snapshot.etfCode.isBlank()) return false
+        if (!LookthroughSymbolNormalizer.isValidFundCode(snapshot.etfCode)) return false
         val top10 = snapshot.stocks.sumOf { stock ->
             stock.ratioPercent.takeIf {
                 it > 0.0 && it <= FundHoldingParser.MAX_RATIO_PERCENT
@@ -89,14 +97,6 @@ object LookthroughEtfResolver {
         direct.forEach { (key, snapshot) ->
             if (!isFeeder(snapshot)) return@forEach
             val code = StockCodeManager.fundRequestCode(snapshot.etfCode)
-            if (!LookthroughSymbolNormalizer.isValidFundCode(code)) {
-                paths[key] = Path(
-                    etfCode = snapshot.etfCode,
-                    etfName = snapshot.etfName,
-                    fallbackReason = "目标 ETF 代码无法识别"
-                )
-                return@forEach
-            }
             byTarget.getOrPut(code) { mutableListOf() } += key
         }
         if (byTarget.isEmpty()) return Resolution(direct, paths)

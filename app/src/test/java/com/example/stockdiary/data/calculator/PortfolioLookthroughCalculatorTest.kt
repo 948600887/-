@@ -553,4 +553,60 @@ class PortfolioLookthroughCalculatorTest {
         assertEquals(44.34, result.indirectExposureCny, 1e-6)
         assertEquals(44.34 / 400.0, result.coverageRatio!!, 1e-9)
     }
+
+    @Test
+    fun `敞口加前十大之外加未穿透等于基金市值`() {
+        // 2026-12-19 线上缺口：前十大敞口 + 未穿透 比基金市值少了一大截，
+        // 少掉的是「已穿透基金里前十大之外的仓位」。必须显式列第三项且对账为 0。
+        val bond = fund(40, "fund_004972", "纯债基金", 200.0, 2.0) // 市值 400，无股票行
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(fundA, bond),
+            snapshots = mapOf(
+                "fund_110022" to snapshotA,
+                "fund_004972" to snapshot("004972", "2026-06-30", bondRatio = 92.0)
+            )
+        )
+
+        assertEquals(600.0, result.fundMarketValueCny, 1e-6)
+        assertEquals(34.34, result.indirectExposureCny, 1e-6)
+        assertEquals(200.0, result.penetratedFundMarketValueCny, 1e-6)
+        assertEquals(200.0 - 34.34, result.beyondTop10ValueCny, 1e-6)
+        assertEquals(400.0, result.unpenetratedValueCny, 1e-6)
+        assertEquals(0.0, result.reconciliationGapCny, 1e-6)
+        // 三项相加 = 基金市值
+        assertEquals(
+            result.fundMarketValueCny,
+            result.indirectExposureCny + result.beyondTop10ValueCny + result.unpenetratedValueCny,
+            1e-6
+        )
+    }
+
+    @Test
+    fun `覆盖卡只统计真正的目标ETF回落`() {
+        // Path 只在「有可用目标 ETF 代码」时才会生成；这里用真实回落路径计数，
+        // 没有 Path 的非联接基金不会被算进「N 只回落」。
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(fundA, fundB),
+            snapshots = mapOf(
+                "fund_110022" to snapshotA,
+                "fund_000961" to snapshotB
+            ),
+            penetrationPaths = mapOf(
+                "fund_110022" to LookthroughEtfResolver.Path(
+                    etfCode = "515080",
+                    etfName = "中证500ETF",
+                    fallbackReason = "HTTP 502"
+                )
+            )
+        )
+
+        assertEquals(0, result.etfPenetratedFundCount)
+        assertEquals(1, result.etfFallbackFundCount)
+        val maotaiSources = result.exposures.first { it.key == "sh600519" }.sources
+        val fromFallback = maotaiSources.first { it.fundSymbol == "fund_110022" }
+        val fromNormal = maotaiSources.first { it.fundSymbol == "fund_000961" }
+        assertEquals("目标 ETF 中证500ETF 未取到，回落本基金前十大", fromFallback.penetrationNote)
+        // 另一只基金没有 Path，来源行不得出现任何「目标 ETF」文案
+        assertEquals(null, fromNormal.penetrationNote)
+    }
 }

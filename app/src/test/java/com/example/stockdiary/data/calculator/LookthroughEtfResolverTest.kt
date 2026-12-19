@@ -4,7 +4,6 @@ import com.example.stockdiary.common.Result
 import com.example.stockdiary.network.FundHoldingParser
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -165,17 +164,30 @@ class LookthroughEtfResolverTest {
     }
 
     @Test
-    fun `目标ETF代码无法识别时回落且不请求`() = runBlocking {
-        val own = snapshot("001", listOf("600519" to 2.0), etfCode = "N/A", etfName = "未知")
+    fun `ETFCODE 为空或无效时按非联接处理_不建回落路径`() = runBlocking {
+        // 2026-12-19 线上事故：ETFCODE 为 null（被读成 "null"）也进了回落分支，
+        // 82 只债基/混合被误标「目标 ETF 未取到」。非联接必须原样透传、零路径、零请求。
+        val emptyCode = snapshot("001", listOf("600519" to 2.0))
+        val literalNull = snapshot("002", listOf("600519" to 2.0), etfCode = "null")
+        val garbage = snapshot("003", listOf("600519" to 2.0), etfCode = "N/A", etfName = "未知")
         var calls = 0
-        val resolution = LookthroughEtfResolver.resolve(linkedMapOf("fund_001" to own)) {
+
+        val resolution = LookthroughEtfResolver.resolve(
+            linkedMapOf(
+                "fund_001" to emptyCode,
+                "fund_002" to literalNull,
+                "fund_003" to garbage
+            )
+        ) {
             calls++
-            Result.success(snapshot("000000"))
+            Result.success(snapshot("000000", listOf("600519" to 10.0)))
         }
 
         assertEquals(0, calls)
-        assertEquals(own, resolution.snapshots["fund_001"])
-        assertNotNull(resolution.paths.getValue("fund_001").fallbackReason)
+        assertTrue(resolution.paths.isEmpty())
+        assertEquals(emptyCode, resolution.snapshots["fund_001"])
+        assertEquals(literalNull, resolution.snapshots["fund_002"])
+        assertEquals(garbage, resolution.snapshots["fund_003"])
     }
 
     @Test

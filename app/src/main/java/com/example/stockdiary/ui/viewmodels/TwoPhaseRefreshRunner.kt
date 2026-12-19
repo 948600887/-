@@ -11,6 +11,7 @@ import com.example.stockdiary.data.sync.PriceSyncRequest
 import com.example.stockdiary.data.sync.SyncProgress
 import com.example.stockdiary.data.sync.SyncResult
 import com.example.stockdiary.data.sync.SyncScenario
+import com.example.stockdiary.data.sync.SnapshotWriteOrigin
 import com.example.stockdiary.data.sync.saveTodaySnapshotIfEligible
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.utils.AppLogger
@@ -98,12 +99,21 @@ internal class TwoPhaseRefreshRunner(
                 // 全量手动刷新成功 → 覆盖当日快照（补齐手动路径，后台 Worker 早已这么做）：
                 // ① 只挂全量手动刷新——batchSync/导入后同步/详情页单标的刷新都是子集刷新，
                 //    全量快照会混入大量旧价；后台 Worker 有自己的存快照，不重复；
-                // ② 截断不存——saveTodaySnapshotIfEligible 内的门槛挡掉 truncatedByTimeLimit，
-                //    避免把「部分新价 + 部分旧价」固化成当日快照、污染净值曲线；
-                // ③ 放 phase-2（分红计算）前——快照只取决于价格（sync 内已逐标的落库），
+                // ② 完整性判定整体放行（仅手动刷新）：截断 / 全跳过 / 失败率过半都不拦——
+                //    用户 2026-12-19 口径是「每天不能缺点」，同一天里混了新旧价的微小误差可接受，
+                //    长期记录里会被时间抹平；手动修正保护仍然拦（在 saveTodaySnapshotIfEligible 内）；
+                // ③ 自动链路（Worker / 冷启动 / 21:30 / 21:40）不传这个来源，仍按原完整性门槛，
+                //    周末等值点不会因为手动刷新这条放行被自动造出来；收盘点的兜底另由
+                //    saveFloorSnapshotIfDayEmpty 在「当天完全没点」时补一个可区分的保底点；
+                // ④ 放 phase-2（分红计算）前——快照只取决于价格（sync 内已逐标的落库），
                 //    sync 一返回就能存、不必等分红；且避开「phase-2 中途协程被取消时，finally 里的
                 //    suspend 调用立刻抛 CancellationException」的坑。
-                saveTodaySnapshotIfEligible(repository, syncResult, tag)
+                saveTodaySnapshotIfEligible(
+                    repository = repository,
+                    result = syncResult,
+                    tag = tag,
+                    origin = SnapshotWriteOrigin.MANUAL_REFRESH
+                )
             } catch (e: CancellationException) {
                 // 取消（退后台 onStop / VM 销毁）时 rethrow 会跳过下面第二阶段的 finally，
                 // isRefreshing 会永远停在 true、后续刷新全被挡死、界面一直转圈——

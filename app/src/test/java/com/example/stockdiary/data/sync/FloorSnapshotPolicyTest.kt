@@ -1,0 +1,149 @@
+package com.example.stockdiary.data.sync
+
+import android.content.Context
+import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
+import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.data.repository.SnapshotRepository
+import com.example.stockdiary.database.AssetSnapshot
+import io.mockk.coEvery
+import io.mockk.coVerify
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.mockkObject
+import io.mockk.unmockkObject
+import io.mockk.verify
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.time.LocalDateTime
+
+/**
+ * 「每日保底点」判定与落盘。
+ *
+ * 用户 2026-12-19 口径：**每天不能缺点**。收盘点（21:30 补偿 / 21:40 兜底）仍是主路径；
+ * 兜底时刻（21:40）过后当天仍一个点都没有时，才用当时可用数据强制补一个保底点，
+ * 即使同步被截断或基金仍是 T-1 也照补。
+ *
+ * 这里钉住四条边界：
+ * - 没到 21:40 一律不补（不能抢在收盘主路径前面）；
+ * - 当天已有任何点（收盘点 / 手动刷新点 / 手改点）一律不补，也绝不覆盖；
+ * - 空组合（createSnapshot 返回 null）不落；
+ * - 非交易日同样只补一次（第二次调用看到当天已有点 → 不再写）。
+ */
+class FloorSnapshotPolicyTest {
+
+    private val context = mockk<Context>(relaxed = true)
+    private val repository = mockk<AssetRepository>(relaxed = true)
+    private val snapshotRepository = mockk<SnapshotRepository>(relaxed = true)
+    private val floorStore = mockk<SnapshotFloorPointStore>(relaxed = true)
+
+    @Before
+    fun setUp() {
+        mockkObject(SnapshotFloorPointStore)
+        every { SnapshotFloorPointStore.getInstance(any()) } returns floorStore
+    }
+
+    @After
+    fun tearDown() {
+        unmockkObject(SnapshotFloorPointStore)
+    }
+
+    private fun snapshot(date: String, timestamp: Long) = AssetSnapshot(
+        date = date,
+        timestamp = timestamp,
+        totalAssets = 100.0,
+        totalLiabilities = 0.0,
+        netAssets = 100.0
+    )
+
+    private fun floorAt(
+        now: LocalDateTime,
+        existing: AssetSnapshot?,
+        created: AssetSnapshot? = snapshot(now.toLocalDate().toString(), 0L)
+    ) = runBlocking {
+        coEvery { snapshotRepository.getSnapshotByDate(any()) } returns existing
+        coEvery { repository.createSnapshot(any()) } returns created
+        saveFloorSnapshotIfDayEmpty(
+            context = context,
+            repository = repository,
+            snapshotRepository = snapshotRepository,
+            tag = "test",
+            now = now
+        )
+    }
+
+    @Test
+    fun `21点39没点_不补`() {
+        // 保底时刻之前不抢跑：21:30 补偿 / 21:40 兜底还有机会给出真正的收盘点。
+        assertFalse(isFloorSnapshotWindow(LocalDateTime.of(2026, 12, 5, 21, 39)))
+        assertFalse(isFloorSnapshotWindow(LocalDateTime.of(2026, 12, 5, 15, 0)))
+        assertTrue(isFloorSnapshotWindow(LocalDateTime.of(2026, 12, 5, 21, 40)))
+        assertTrue(isFloorSnapshotWindow(LocalDateTime.of(2026, 12, 5, 23, 59)))
+    }
+
+    @Test
+    fun `21点39没点_落盘入口也不补`() {
+        val saved = floorAt(
+            now = LocalDateTime.of(2026, 12, 5, 21, 39),
+            existing = null
+        )
+
+        assertFalse(saved)
+        coVerify(exactly = 0) { repository.createSnapshot(any()) }
+    }
+
+    @Test
+    fun `周六21点40没点_补一次并打保底标记`() {
+        // 非交易日也补：当天完全没点时先给一个点，长期记录里缺一天比小偏差更糟。
+        val saved = floorAt(
+            now = LocalDateTime.of(2026, 12, 5, 21, 40),
+            existing = null
+        )
+
+        assertTrue(saved)
+        coVerify(exactly = 1) { repository.createSnapshot("2026-12-05") }
+        verify(exactly = 1) { floorStore.mark("2026-12-05") }
+    }
+
+    @Test
+    fun `已有收盘点_不再补保底_也不覆盖`() {
+        // 21:30 补偿已落 21:30 的收盘点：保底点不得覆盖，也不重复写。
+        val close = snapshot("2026-12-05", 1_765_000_000_000L)
+        val saved = floorAt(
+            now = LocalDateTime.of(2026, 12, 5, 21, 41),
+            existing = close
+        )
+
+        assertFalse(saved)
+        coVerify(exactly = 0) { repository.createSnapshot(any()) }
+        verify(exactly = 0) { floorStore.mark(any()) }
+    }
+
+    @Test
+    fun `非交易日只补一次_第二次看到当天已有点就不写`() {
+        // 第一次：当天无点 → 补；第二次（同一天稍晚）：getSnapshotByDate 已能读到 → 不再补。
+        val now = LocalDateTime.of(2026, 12, 6, 22, 10) // 周日
+        val first = floorAt(now = now, existing = null)
+        val second = floorAt(now = now.plusMinutes(20), existing = snapshot("2026-12-06", 0L))
+
+        assertTrue(first)
+        assertFalse(second)
+        coVerify(exactly = 1) { repository.createSnapshot("2026-12-06") }
+    }
+
+    @Test
+    fun `空组合_不落`() {
+        // createSnapshot 对「没有任何非债务持仓」返回 null，保底点也不该落，更不该打标记。
+        val saved = floorAt(
+            now = LocalDateTime.of(2026, 12, 5, 21, 40),
+            existing = null,
+            created = null
+        )
+
+        assertFalse(saved)
+        verify(exactly = 0) { floorStore.mark(any()) }
+    }
+}

@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.withTransaction
 import com.example.stockdiary.data.calculator.SnapshotAmountEditor
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
+import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
 import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
 import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
 import com.example.stockdiary.data.sync.isSyncResultCompleteForSnapshot
@@ -214,6 +215,9 @@ class SnapshotRepository private constructor(
         // 重存/自动快照覆盖都是机器重算，该日原来的「手动修正」标记不再成立。
         // 失败或主动跳过（null）不动标记：库里那一行并没有被覆盖。
         created?.let { SnapshotManualAdjustmentStore.getInstance(context).clear(date) }
+        // 同理清掉「保底点」标记：这一行已经被一次新的写入替换，不再是当初那个
+        // 「当天完全没点、用当时可用数据强补」的点（补保底点自身的 mark 在写入之后才打）。
+        created?.let { SnapshotFloorPointStore.getInstance(context).clear(date) }
         created
     }
 
@@ -241,6 +245,9 @@ class SnapshotRepository private constructor(
         if (updated == snapshot) return false
         snapshotDao.updateSnapshot(updated)
         SnapshotManualAdjustmentStore.getInstance(context).mark(date)
+        // 用户把这天的金额改成自己的口径后，它就不再是「保底点」，标记必须一起清掉，
+        // 否则历史页会把一个手改过的点显示成机器强补的保底点。
+        SnapshotFloorPointStore.getInstance(context).clear(date)
         AppLogger.i(
             "Snapshot edited: $date, totalAssets=${updated.totalAssets}, netAssets=${updated.netAssets}",
             "SnapshotRepository"

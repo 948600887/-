@@ -23,6 +23,7 @@ import com.example.stockdiary.data.sync.coldStartSnapshotRoute
 import com.example.stockdiary.data.sync.isSnapshotGateOpen
 import com.example.stockdiary.data.sync.launchStartupPlans
 import com.example.stockdiary.data.sync.nowShanghai
+import com.example.stockdiary.data.sync.saveFloorSnapshotIfDayEmpty
 import com.example.stockdiary.data.sync.saveTodaySnapshotIfEligible
 import com.example.stockdiary.data.sync.shouldAdvanceLastSyncTimeAfterColdStart
 import com.example.stockdiary.data.sync.shouldRefreshOnColdStart
@@ -322,6 +323,17 @@ class StartupOrchestrator(
                     "StockDiaryApplication"
                 )
             }
+            // 兜底时刻（21:40）过后当天仍一个点都没有 → 补一个可区分的保底点（一天最多一次）。
+            // 放在所有分支之后：门禁没过 / LEGACY 判定不写 / 已经写了点，都由
+            // saveFloorSnapshotIfDayEmpty 自己按「当天有没有点 + 是否已过 21:40」再判一次，
+            // 因此不会覆盖收盘点，也不会在非交易日无节制造等值点。
+            saveFloorSnapshotIfDayEmpty(
+                context = appContext,
+                repository = container.assetRepository,
+                snapshotRepository = container.snapshotRepository,
+                tag = "StockDiaryApplication",
+                now = now
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

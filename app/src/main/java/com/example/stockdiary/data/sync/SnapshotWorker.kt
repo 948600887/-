@@ -44,6 +44,17 @@ class SnapshotWorker(
             val repository = AssetRepository.getInstance(applicationContext)
             // 快照读走快照仓库本身（体检第 7 条：不再经 AssetRepository 的一行转发）
             val snapshotRepository = SnapshotRepository.getInstance(applicationContext)
+            // 每日保底点：本次兜底若最终没写点，且当天仍一个点都没有，就补一个（一天最多一次）。
+            // 只在「放弃」分支调用——21:40 之后的 Worker 重试仍要保留给出真正收盘点的机会。
+            val floor: suspend () -> Unit = {
+                saveFloorSnapshotIfDayEmpty(
+                    context = applicationContext,
+                    repository = repository,
+                    snapshotRepository = snapshotRepository,
+                    tag = "SnapshotWorker",
+                    now = now
+                )
+            }
             val prefs = PriceSyncPreferencesManager.getInstance(applicationContext)
             val assets = repository.getAllAssets().first()
             // 与 createSnapshot 的判空口径完全一致：Asset.isDebt = 负债类型 或 负余额借币。
@@ -76,7 +87,7 @@ class SnapshotWorker(
                         throw e
                     } catch (e: Exception) {
                         AppLogger.e("夜间快照补刷失败: ${e.message}", e, "SnapshotWorker")
-                        return retryOrGiveUp("夜间快照补刷失败")
+                        return retryOrGiveUp("夜间快照补刷失败", floor)
                     }
                     if (!isSyncResultCompleteForSnapshot(result, now)) {
                         AppLogger.w(
@@ -85,7 +96,7 @@ class SnapshotWorker(
                                 "本轮不落点",
                             "SnapshotWorker"
                         )
-                        return retryOrGiveUp("夜间快照补刷不完整")
+                        return retryOrGiveUp("夜间快照补刷不完整", floor)
                     }
                     // 完整同步：推进节流器，避免用户紧接着打开 App 又触发一轮冷启动全量。
                     prefs.setLastSyncTimeMillis(System.currentTimeMillis())
@@ -105,6 +116,8 @@ class SnapshotWorker(
                             "staleFundNav=${lastFullSync.staleFundNavCount}），跳过夜间兜底快照",
                         "SnapshotWorker"
                     )
+                    // 收盘点写不了，但「每天不能缺点」：兜底时刻已过且当天完全没点时补保底点。
+                    floor()
                     return Result.success()
                 }
             }
@@ -130,12 +143,15 @@ class SnapshotWorker(
                         "（$today，避免把午间价/隔夜价固化成当日净值）",
                     "SnapshotWorker"
                 )
+                // 收盘点不成立，但今天若一个点都没有，仍补一个可区分的保底点（每天不能缺点）。
+                floor()
                 return Result.success()
             }
             // 用户手动修正优先：兜底与后台补偿一样是机器重算，覆盖会清掉修正标记，
             // 金额不可恢复。要重存请走历史页的显式「保存快照」。
             if (repository.isSnapshotManuallyAdjusted(today)) {
                 AppLogger.i("今日快照已被手动修正，跳过 21:40 兜底覆盖: $today", "SnapshotWorker")
+                floor()
                 return Result.success()
             }
 
@@ -156,12 +172,14 @@ class SnapshotWorker(
     }
 
     /** 夜间补刷失败/不完整：最多重试 [MAX_NIGHT_SNAPSHOT_RETRIES] 次，之后放行到下一天。 */
-    private fun retryOrGiveUp(reason: String): Result =
+    private suspend fun retryOrGiveUp(reason: String, floor: suspend () -> Unit): Result =
         if (runAttemptCount < MAX_NIGHT_SNAPSHOT_RETRIES) {
             AppLogger.i("$reason，稍后重试（第 ${runAttemptCount + 1} 次）", "SnapshotWorker")
             Result.retry()
         } else {
             AppLogger.w("$reason，已达到夜间重试上限，今日不落点", "SnapshotWorker")
+            // 最后一次机会也没成：当天若完全没有点，补一个保底点（非收盘点口径）。
+            floor()
             Result.success()
         }
 

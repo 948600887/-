@@ -219,4 +219,132 @@ class SyncSnapshotWriteGuardTest {
 
         coVerify(exactly = 0) { repository.replaceSnapshotForDate(any()) }
     }
+
+    // ---------- 2026-12-19 方案 1：手动刷新多放行「本轮全跳过」 ----------
+    //
+    // 用户口径：手动刷新是显式操作，本轮全部跳过也应当落点——场外基金拿到的是真实的
+    // 上一个交易日净值、股票是真实当前价，不存在同一天新旧价混杂。截断 / 失败率过半 /
+    // 手动修正三条照旧拦；默认来源（自动链路）行为一字未改。
+
+    /** 全跳过轮：0 成功 / 0 失败 / 21 只基金仍是上一交易日净值（周末与 20:00 前的常态）。 */
+    private fun allSkippedResult() = SyncResult(
+        successCount = 0,
+        failedCount = 0,
+        skippedByReason = mapOf(SKIP_REASON_FUND_NAV_STALE to 21)
+    )
+
+    @Test
+    fun `手动刷新本轮全跳过_周六21点也落点`() = runBlocking {
+        val repository = mockk<AssetRepository>(relaxed = true)
+        every { repository.isSnapshotManuallyAdjusted("2026-12-05") } returns false
+        coEvery { repository.replaceSnapshotForDate("2026-12-05") } returns AssetSnapshot(
+            date = "2026-12-05",
+            totalAssets = 100.0,
+            totalLiabilities = 0.0,
+            netAssets = 100.0
+        )
+
+        val saved = saveTodaySnapshotIfEligible(
+            repository = repository,
+            result = allSkippedResult(),
+            tag = "test",
+            now = LocalDateTime.of(2026, 12, 5, 21, 0),
+            origin = SnapshotWriteOrigin.MANUAL_REFRESH
+        )
+
+        assertTrue(saved)
+        // 放行不等于跳过保护：手动修正标记仍必须先查
+        verify(exactly = 1) { repository.isSnapshotManuallyAdjusted("2026-12-05") }
+        coVerify(exactly = 1) { repository.replaceSnapshotForDate("2026-12-05") }
+    }
+
+    @Test
+    fun `自动链路本轮全跳过_默认来源仍不落点`() = runBlocking {
+        // 21:30 补偿 / 21:40 兜底 / 冷启动都不传 origin，必须保持「全跳过不存」，
+        // 否则周末会被自动链路造出等值点。
+        val repository = mockk<AssetRepository>(relaxed = true)
+        every { repository.isSnapshotManuallyAdjusted(any()) } returns false
+
+        val saved = saveTodaySnapshotIfEligible(
+            repository = repository,
+            result = allSkippedResult(),
+            tag = "test",
+            now = LocalDateTime.of(2026, 12, 5, 21, 40)
+        )
+
+        assertFalse(saved)
+        coVerify(exactly = 0) { repository.replaceSnapshotForDate(any()) }
+    }
+
+    @Test
+    fun `手动刷新本轮截断_也落点`() = runBlocking {
+        // 2026-12-19 用户口径（每天不能缺点）：同一天里混了新旧价的微小误差可接受，
+        // 手动刷新是显式操作，截断不再拦。
+        val repository = mockk<AssetRepository>(relaxed = true)
+        every { repository.isSnapshotManuallyAdjusted(any()) } returns false
+        coEvery { repository.replaceSnapshotForDate("2026-12-05") } returns AssetSnapshot(
+            date = "2026-12-05",
+            totalAssets = 100.0,
+            totalLiabilities = 0.0,
+            netAssets = 100.0
+        )
+
+        val saved = saveTodaySnapshotIfEligible(
+            repository = repository,
+            result = SyncResult(
+                successCount = 0,
+                failedCount = 0,
+                truncatedByTimeLimit = true,
+                skippedByReason = mapOf("超时截断" to 40)
+            ),
+            tag = "test",
+            now = LocalDateTime.of(2026, 12, 5, 21, 0),
+            origin = SnapshotWriteOrigin.MANUAL_REFRESH
+        )
+
+        assertTrue(saved)
+        coVerify(exactly = 1) { repository.replaceSnapshotForDate("2026-12-05") }
+    }
+
+    @Test
+    fun `手动刷新失败率过半_也落点`() = runBlocking {
+        // 显式刷新一律落点：1 成 3 败也不再拦（误差可接受）。
+        val repository = mockk<AssetRepository>(relaxed = true)
+        every { repository.isSnapshotManuallyAdjusted(any()) } returns false
+        coEvery { repository.replaceSnapshotForDate("2026-12-05") } returns AssetSnapshot(
+            date = "2026-12-05",
+            totalAssets = 100.0,
+            totalLiabilities = 0.0,
+            netAssets = 100.0
+        )
+
+        val saved = saveTodaySnapshotIfEligible(
+            repository = repository,
+            result = SyncResult(successCount = 1, failedCount = 3),
+            tag = "test",
+            now = LocalDateTime.of(2026, 12, 5, 21, 0),
+            origin = SnapshotWriteOrigin.MANUAL_REFRESH
+        )
+
+        assertTrue(saved)
+        coVerify(exactly = 1) { repository.replaceSnapshotForDate("2026-12-05") }
+    }
+
+    @Test
+    fun `手动刷新撞上手动修正_仍不落点`() = runBlocking {
+        // 手改金额不可恢复：放行「全跳过」不改变「手动修正优先」。
+        val repository = mockk<AssetRepository>(relaxed = true)
+        every { repository.isSnapshotManuallyAdjusted("2026-12-05") } returns true
+
+        val saved = saveTodaySnapshotIfEligible(
+            repository = repository,
+            result = allSkippedResult(),
+            tag = "test",
+            now = LocalDateTime.of(2026, 12, 5, 21, 0),
+            origin = SnapshotWriteOrigin.MANUAL_REFRESH
+        )
+
+        assertFalse(saved)
+        coVerify(exactly = 0) { repository.replaceSnapshotForDate(any()) }
+    }
 }

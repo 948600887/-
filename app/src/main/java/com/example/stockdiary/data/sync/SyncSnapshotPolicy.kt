@@ -1,12 +1,16 @@
 package com.example.stockdiary.data.sync
 
+import android.content.Context
 import com.example.stockdiary.common.DateFormats
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.common.TradingCalendar
+import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
 import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.CancellationException
 import java.time.LocalDateTime
+import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 
 /**
@@ -26,6 +30,16 @@ import java.time.format.DateTimeFormatter
  * 过半）与「手动修正优先」（[AssetRepository.isSnapshotManuallyAdjusted]）。
  * 冷启动补刷与 15:10 / 21:40 兜底仍守 15:00 闸门——[isSnapshotGateOpen] 因此保留，
  * 其 KDoc 列出了仍在用它的三条链路。
+ *
+ * ## 2026-12-19：手动刷新「只要不是空组合就落点」+ 每日保底点（用户口径：每天不能缺点）
+ *
+ * - **手动刷新**（首页 / 持仓页顶栏）是显式操作，完整性判定整体跳过：截断 / 全跳过 /
+ *   失败率过半都放行，同一天里混了新旧价的微小误差用户明确接受。手动修正保护仍然拦。
+ * - **自动链路**（默认 [SnapshotWriteOrigin.AUTO]）一行未放宽：收盘点仍由 21:30 补偿 /
+ *   21:40 兜底按完整性判据决定。
+ * - **每日保底点** [saveFloorSnapshotIfDayEmpty]：兜底时刻（21:40）过后当天仍一个点都没有时，
+ *   用当时可用数据强制补一个，并在 [SnapshotFloorPointStore] 里标记为「保底点」以便与收盘点区分。
+ *   只补「当天完全没点」，一天最多一次，非交易日也不会无节制造等值点。
  */
 
 /** 与 [PriceSyncWorker] 同一日期格式（yyyy-MM-dd），别自创 */
@@ -222,10 +236,43 @@ internal fun isSyncResultCompleteForSnapshot(
 ): Boolean = snapshotSkipReason(result) == SnapshotSkipReason.NONE
 
 /**
+ * 快照写入的触发来源。
+ *
+ * 只影响**日志归因**与「本轮全部跳过是否放行」，不落库、不加表列：Room v19 迁移无法
+ * 离线验证（HANDOFF 的 A7 约束），所以快照行本身没有「来源」列；「是不是收盘点」仍只由
+ * 既有口径（timestamp ≥ 当日 15:00，见 `shouldCreateCloseFallbackSnapshot` /
+ * `todaySnapshotReplaceReason`）判定，本枚举不参与。
+ */
+enum class SnapshotWriteOrigin(val label: String) {
+    /**
+     * 机器重算：后台 Worker、冷启动补刷、21:30 补偿、21:40 兜底、导入后刷新。
+     *
+     * 完整性门槛原样生效（截断 / 全跳过 / 失败率过半都拦）。
+     */
+    AUTO("自动链路"),
+
+    /**
+     * 用户手动点刷新（首页顶栏 / 持仓页顶栏，见 `TwoPhaseRefreshRunner`）。
+     *
+     * 与 [AUTO] 的**唯一**行为差异：完整性判定整体跳过——只要不是空组合就落点，
+     * 截断 / 全跳过 / 失败率过半都放行（用户 2026-12-19 口径：当天不能缺点，
+     * 同一天里混了新旧价的微小误差可接受）。手动修正保护仍然拦。
+     * 非交易日落下的点是「用户刷新点」而不是收盘点，日志会写明交易日状态，
+     * 且不参与「今晚已完成」标记（该标记只看收盘补偿轮自己的结果）。
+     */
+    MANUAL_REFRESH("手动刷新")
+}
+
+/**
  * 同步成功后按 [shouldSaveSnapshotAfterSync] 判定，合格则覆盖当日快照。
  *
  * 2026-12-18 用户拍板后本入口**全时段落点**（含 15:00 前、周末、非交易日），
  * 不再看 15:00 收盘闸门；保留「手动修正优先」与完整性门槛（截断 / 全跳过 / 失败率过半）。
+ *
+ * 2026-12-19 起多一个例外：`origin = MANUAL_REFRESH` 时**只要不是空组合就落点**（用户口径：
+ * 当天不能缺点，同一天里混了新旧价的微小误差可接受），完整性判定整体跳过；手动修正保护不变。
+ * 默认 [SnapshotWriteOrigin.AUTO] 保持原行为，自动链路零改动（收盘点仍由 21:30 / 21:40 主路径负责，
+ * 当天完全没点时才另有 [saveFloorSnapshotIfDayEmpty] 补一个可区分的保底点）。
  *
  * 「同日覆盖、以最后一次为准」由 [AssetRepository.replaceSnapshotForDate] 内部事务保证
  * （先删同日旧快照、再插入），这里**不**自己造去重逻辑。
@@ -237,6 +284,7 @@ internal fun isSyncResultCompleteForSnapshot(
  * @param repository 资产仓库（VM 里现成的 container.assetRepository）
  * @param result 本轮同步结果，用于 [shouldSaveSnapshotAfterSync] 判定与跳过日志
  * @param tag 日志 tag（调用方 VM 名）
+ * @param origin 触发来源；只有 [SnapshotWriteOrigin.MANUAL_REFRESH] 会把「全跳过」放行
  * @return 是否真的落了当日快照。补偿轮据此判断能不能写「今晚已完成」标记：
  *   同步有效但快照没落（失败率过半 / 落盘失败）时不能标记完成，否则今日快照会永久停在午间价。
  *   其它调用方（DashboardVM / PortfolioVM）忽略返回值，行为不变。
@@ -245,7 +293,8 @@ suspend fun saveTodaySnapshotIfEligible(
     repository: AssetRepository,
     result: SyncResult,
     tag: String,
-    now: LocalDateTime = nowShanghai()
+    now: LocalDateTime = nowShanghai(),
+    origin: SnapshotWriteOrigin = SnapshotWriteOrigin.AUTO
 ): Boolean {
     // 2026-12-18 用户拍板「以后只要资产或价格变动或点击刷新就保存快照」：本入口
     // **全时段落点**（含 15:00 前、周末、非交易日），不再看 isSnapshotGateOpen——
@@ -285,13 +334,35 @@ suspend fun saveTodaySnapshotIfEligible(
     // ——判据移除后那分支**永不成立**：`skipReason == NONE` 与 `isSyncResultCompleteForSnapshot`
     // 现在是同一个条件，进了外层 `if` 就不可能再满足内层。故整段删除，而不是留一条打不出来的
     // WARN 骗后来人「这里还有一道基金时效的闸」。仍在拦的只有上一条 FAILURE_RATE，排障信息未丢。
-    if (!isSyncResultCompleteForSnapshot(result, now)) {
+    //
+    // 2026-12-19（用户口径 v2）：手动刷新是显式操作，**只要不是空组合**一律落点——
+    // 连截断也不再拦（同一天里混了新旧价的微小误差可接受，长期记录里会被时间抹平）。
+    // 仍然保留：手动修正优先（上一段）、空组合由 createSnapshot 返回 null 兜底、未知币种拒写。
+    // 自动链路（默认 AUTO）一行不放宽：截断 / 全跳过 / 失败率过半照旧拦。
+    if (origin == SnapshotWriteOrigin.MANUAL_REFRESH) {
+        AppLogger.i(
+            "手动刷新写当日快照: $today（完整性判定按用户口径跳过；" +
+                "success=${result.successCount}, failed=${result.failedCount}, " +
+                "skipped=${result.skippedCount}, truncated=${result.truncatedByTimeLimit}，" +
+                "交易日=${TradingCalendar.isTradingDay(now)}）",
+            tag
+        )
+    } else if (!isSyncResultCompleteForSnapshot(result, now)) {
         return false
     }
     return try {
         val snapshot = repository.replaceSnapshotForDate(today)
         if (snapshot != null) {
-            AppLogger.i("全量刷新后已刷新当日快照: ${snapshot.date}, 净资产: ¥${snapshot.netAssets}", tag)
+            // 来源不同、日志不同：手动刷新点（可能是截断/非交易日等值点）不得被误读成收盘点。
+            if (origin == SnapshotWriteOrigin.MANUAL_REFRESH) {
+                AppLogger.i(
+                    "手动刷新已写当日快照（${origin.label}）: ${snapshot.date}, " +
+                        "净资产: ¥${snapshot.netAssets}",
+                    tag
+                )
+            } else {
+                AppLogger.i("全量刷新后已刷新当日快照: ${snapshot.date}, 净资产: ¥${snapshot.netAssets}", tag)
+            }
             true
         } else {
             AppLogger.w("全量刷新后刷新当日快照失败（不影响刷新结果）", tag)
@@ -370,5 +441,98 @@ suspend fun refreshTodaySnapshotAfterImport(
         throw e
     } catch (e: Exception) {
         AppLogger.e("导入后刷新当日快照失败（不影响导入结果）: ${e.message}", e, tag)
+    }
+}
+
+/** 「每日保底点」的最早时刻：21:40（与每日兜底 Worker 同一时刻）。 */
+internal val FLOOR_SNAPSHOT_TIME: LocalTime = LocalTime.of(21, 40)
+
+/**
+ * 现在是否已过「保底时刻」（北京时间 21:40）。
+ *
+ * 保底点只能在这个时刻之后补：此前 21:30 补偿 / 21:40 兜底还有机会给出真正的收盘点，
+ * 抢在前面补会把主路径的结果顶掉。
+ */
+internal fun isFloorSnapshotWindow(now: LocalDateTime): Boolean =
+    !now.toLocalTime().isBefore(FLOOR_SNAPSHOT_TIME)
+
+/**
+ * 该不该补「保底点」。纯判定，只有两个条件：
+ * - 已过 [FLOOR_SNAPSHOT_TIME]；
+ * - 今天**一个快照点都没有**（有任何一个点就不再补）。
+ *
+ * 「一天最多一次」由「当天已有任意点即不补」自然保证：补完当天就有点了，后续调用/重试
+ * 全部返回 false。非交易日同样只会在整天无点时补一次，不会无节制造等值点。
+ */
+internal fun shouldSaveFloorSnapshot(now: LocalDateTime, hasSnapshotToday: Boolean): Boolean =
+    !hasSnapshotToday && isFloorSnapshotWindow(now)
+
+/**
+ * 当天完全没有快照点时，用库内当时的可用数据强制补一个「保底点」。
+ *
+ * ## 为什么要有它（用户 2026-12-19 口径：每天不能缺点）
+ *
+ * 收盘点（21:30 补偿 / 21:40 兜底）仍是主路径，优先级不变；但两者都可能因为同步被截断、
+ * 场外基金仍是 T-1、OEM 把 WorkManager 压掉而不落点，于是一整天没有点。长期记录里缺一天
+ * 比一个略有偏差的点更糟，所以兜底时刻过后强制补一个：**不看完整性判据**（截断 / 全跳过 /
+ * 失败率过半都不管），只要求「今天完全没点」。
+ *
+ * ## 与收盘点怎么区分
+ *
+ * - 数据层：落成功后把日期写进 [SnapshotFloorPointStore]，该标记在任何后续写入
+ *   （收盘点覆盖 / 历史页重存 / 手动修正）时被清掉，所以「日期在集合里」== 「当前这行是保底点」；
+ * - 日志：单独一条 WARN，带「非收盘点口径」与净资产；
+ * - 不参与「今晚已完成」标记：该标记只由收盘补偿轮按自己的结果写
+ *   （[shouldMarkCloseRefreshComplete]），本函数不碰任何偏好。
+ *
+ * ## 边界
+ *
+ * - 空组合：`createSnapshot` 返回 null（它不会删除当天旧行），这里只记一条日志；
+ * - 未知币种：`createSnapshot` 抛异常，这里吞掉记日志（保底点是附属动作，不能把
+ *   Worker / 冷启动判失败）；
+ * - 已有任何点（含用户手动刷新点、收盘点、更早的保底点）：直接返回 false，绝不覆盖。
+ *
+ * @return 是否真的补上了保底点
+ */
+suspend fun saveFloorSnapshotIfDayEmpty(
+    context: Context,
+    repository: AssetRepository,
+    snapshotRepository: SnapshotRepository,
+    tag: String,
+    now: LocalDateTime = nowShanghai()
+): Boolean {
+    val today = now.toLocalDate().format(SNAPSHOT_DATE_FORMATTER)
+    // 读当天快照判「有没有点」。读失败按「有点」处理：不能在读不到库状态时盲写，
+    // 否则可能把已有的收盘点顶掉（createSnapshot 是同日先删后插）。
+    val existing = try {
+        snapshotRepository.getSnapshotByDate(today)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        AppLogger.w("读取当日快照失败，放弃补保底点: ${e.message}", tag)
+        return false
+    }
+    if (!shouldSaveFloorSnapshot(now, hasSnapshotToday = existing != null)) {
+        return false
+    }
+    return try {
+        val snapshot = repository.createSnapshot(today)
+        if (snapshot == null) {
+            AppLogger.w("补保底点跳过：当天没有可计入的持仓: $today", tag)
+            false
+        } else {
+            SnapshotFloorPointStore.getInstance(context).mark(today)
+            AppLogger.w(
+                "已补当日保底点（非收盘点口径）: ${snapshot.date}, 净资产: ¥${snapshot.netAssets}；" +
+                    "今日此前无任何快照点，本点用当时库内可用价格强制落，可能含截断/基金T-1的旧价",
+                tag
+            )
+            true
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        AppLogger.e("补保底点失败（不影响当天其它流程）: ${e.message}", e, tag)
+        false
     }
 }

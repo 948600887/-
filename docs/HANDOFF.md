@@ -43,7 +43,17 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-19 18:35）
+## 当前状态（2026-12-19 19:55）
+
+- **出包基线 `562fbbd`**（2026-12-19 19:55）：`releases/GoldVault-1.0.0-release-arm64-v8a-562fbbd.apk`，**26,984,858 B**，SHA-256 `208c870232f988e1770b06655d80bfda4b8b6b4def54a6b6cb328721ba91a76b`。含 `8c6b7b3` 之后 **3 笔**（均已 push，出包时 ahead=0）：`edf7203` 档案接口加流量闸、514 限流当轮熔断并标记回落、`75bb425` 指数权重对账切 IO（候选场内优先 + 市值降序 + 逐只 INFO 日志），另 1 笔交接文档。
+- 门禁 **2649 例 / 0 失败 / 0 错误 / 0 跳过 / 241 XML**（19:49 本轮实跑，241 个 XML 全部本轮生成；比下午 8c6b7b3 的 2636 多 13 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` + `GATE PASSED`（第十七次误报）。
+- 校验：v3 签名 / `zipalign -c -P 4` / 仅 arm64-v8a / 两 dex DEFLATED / `resources.arsc` STORED 全过。
+- **进包证据**：新包 classes2.dex 独有 `FundArchiveGate` / `IndexWeightCheck` / `档案接口 HTTP` / `因档案限流回落` / `停用档案`（旧包全 MISSING，`其中 ` 旧包也有不可用）；结构计数 methods 62066→62095、classes 16230→16241、strings 64623→64670、file_size +10,412 B。包体积比旧包大 16,384 B。
+- 出包前 `git status -sb` 无 ahead（3 笔此前已 push），满足 AGENTS.md。
+- `releases/` 只留此包，旧 `8c6b7b3` 与 `*.idsig` 已删（已授权）。
+- **待真机复测**（本批首次进包）：514 限流闸（当轮熔断 + 标记回落前十大）、指数权重对账切 IO；QA 备注 `bj` 分支缺测试。
+
+## 历史状态（2026-12-19 18:35）
 
 - **本轮修线上 514 与主线程对账**：`edf7203` 档案接口流量闸（4 次/秒令牌桶 + 514 全局停用 10 分钟 + 单只负缓存 60 分钟 + 514 独立计数）、`75bb425` 对账切 IO / 候选场内优先 + 市值降序 / 逐只 INFO 日志。门禁 **2649 例 / 0 失败 / 0 错误 / 0 跳过 / 241 XML**（比 15:28 的 2636 多 13 例）。
 - 514 根因：109 只 × 2~3 个报告期候选 ÷ 6 路并发，5 秒打了 273 次 `FundArchivesDatas.aspx`，被东财按 IP 返回 514（0B），当天没有一次档案 200。现在同一轮里见到一次 514 就整轮改用移动端，不再逐只重试。

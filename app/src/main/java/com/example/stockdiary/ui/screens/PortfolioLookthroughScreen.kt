@@ -34,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.stockdiary.data.calculator.IndexWeightReconciler
 import com.example.stockdiary.data.calculator.PortfolioLookthroughCalculator
 import com.example.stockdiary.ui.theme.AppTheme
 import com.example.stockdiary.ui.viewmodels.PortfolioLookthroughViewModel
@@ -133,7 +134,8 @@ fun PortfolioLookthroughScreen(
                         cachedCount = uiState.cachedFundCount,
                         etfPenetratedCount = result.etfPenetratedFundCount,
                         etfFallbackCount = result.etfFallbackFundCount,
-                        sourceSummary = result.sourceSummary
+                        sourceSummary = result.sourceSummary,
+                        indexWeightChecks = uiState.indexWeightChecks
                     )
                 }
 
@@ -197,7 +199,8 @@ private fun CoverageCard(
     cachedCount: Int,
     etfPenetratedCount: Int,
     etfFallbackCount: Int,
-    sourceSummary: String
+    sourceSummary: String,
+    indexWeightChecks: List<IndexWeightReconciler.Check>
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = AppTheme.colors.surfaceContainer)
@@ -246,6 +249,22 @@ private fun CoverageCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = AppTheme.colors.onSurfaceVariant
                 )
+            }
+            // 指数权重对账：单独一段、明确写「不覆盖实际持仓」。取不到时不占位，
+            // 避免用户以为「没显示 = 没问题」；它本来就只是交叉校验。
+            if (indexWeightChecks.isNotEmpty()) {
+                Text(
+                    "指数权重对账（仅提示，不覆盖上方敞口）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppTheme.colors.onSurfaceVariant
+                )
+                indexWeightChecks.forEach { check ->
+                    Text(
+                        check.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AppTheme.colors.onSurfaceVariant
+                    )
+                }
             }
             Text(
                 "非实时 · 持仓合计（半年报/年报全量，季报取明细行）· 报告期见上；仅供观察，不构成投资建议",

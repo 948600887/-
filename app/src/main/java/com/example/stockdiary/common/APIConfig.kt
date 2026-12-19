@@ -63,6 +63,34 @@ object APIEndpoints {
     }
 
     // ===== 请求头 =====
+    /**
+     * 中证指数（阶段 3 的「指数权重对账」用，2026-12-19 实测可用）。
+     *
+     * 三个入口配合使用：基金档案页取「跟踪标的」中文名 → 指数搜索把名称换成指数代码 →
+     * 权重 `.xls` 取全成分权重。权重文件是**低频**的（`closeweight/` 为固定路径、
+     * 内容截至上月末；`closeweightlintiao/{yyyyMMdd}/` 只有最新一期，相邻日期会 404），
+     * 所以只做对账、不参与主展示。
+     */
+    object Csindex {
+        const val BASE_URL = "https://www.csindex.com.cn"
+
+        /** 名称 → 指数代码（实测返回 `{"data":[{"indexCode":"000300","indexName":"沪深300"}]}`）。 */
+        const val FUZZY_SEARCH_PATH = "/csindex-home/indexInfo/index-fuzzy-search"
+
+        /**
+         * 全成分权重 `.xls` 的固定路径前缀（拼 `{indexCode}closeweight.xls`）。
+         *
+         * 注意旧域名 `csi-web-dev.oss-cn-shanghai-finance-1-pub.aliyuncs.com` 已 403，
+         * 只有 `oss-ch.csindex.com.cn` 可用；深证/国证系（399xxx）在这里是 404，
+         * 所以阶段 3 只对中证系 A 股指数生效。
+         */
+        const val WEIGHT_BASE_URL =
+            "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/autofile/closeweight"
+
+        /** 基金档案页（东方财富），取「跟踪标的」。 */
+        const val FUND_PROFILE_PATH = "/jbgk_%s.html"
+    }
+
     object Headers {
         const val SINA_REFERER = "https://finance.sina.com.cn"
         const val EASTMONEY_REFERER = "https://fundf10.eastmoney.com/"

@@ -47,6 +47,23 @@ object FundHoldingParser {
      */
     const val MAX_RATIO_PERCENT = 100.0
 
+    /**
+     * 快照的来源标识：决定缓存 TTL、覆盖率卡文案与「数据来源」汇总。
+     *
+     * - [SOURCE_ARCHIVE_FULL]：网页端档案接口的半年报 / 年报**全部持仓**（覆盖率 90%+，
+     *   但一年只刷新两次，TTL 7 天）；
+     * - [SOURCE_ARCHIVE_QUARTER]：网页端档案接口的**季报明细**（行数远多于前十大，
+     *   TTL 1 天）；
+     * - [SOURCE_ARCHIVE_BOND]：债券 ETF 的 `zqcc` 债券持仓（无股票行）；
+     * - [SOURCE_ARCHIVE_EMPTY]：档案接口明确返回空表（货币 ETF 等），**不是抓取失败**；
+     * - [SOURCE_MOBILE]：移动端 `FundMNInverstPosition` 回落（前十大，TTL 6 小时）。
+     */
+    const val SOURCE_ARCHIVE_FULL = "archive_full"
+    const val SOURCE_ARCHIVE_QUARTER = "archive_quarter"
+    const val SOURCE_ARCHIVE_BOND = "archive_bond"
+    const val SOURCE_ARCHIVE_EMPTY = "archive_empty"
+    const val SOURCE_MOBILE = "mobile"
+
     /** 一行股票持仓（`Datas.fundStocks[]`）。 */
     data class StockHolding(
         val code: String,
@@ -81,13 +98,27 @@ object FundHoldingParser {
         val etfName: String = "",
         val fetchedAt: Long = System.currentTimeMillis(),
         /** 由 [FundHoldingAPI] 在命中内存缓存时置 true，解析器本身恒为 false。 */
-        val isFromCache: Boolean = false
+        val isFromCache: Boolean = false,
+        /**
+         * 这份快照覆盖了多少净值（合法股票占比合计，百分数值）。
+         *
+         * 半年报 / 年报全量约 90%~99%，季报明细 19%~28%，移动端前十大 9%~22%，
+         * 债券快照为 0（占比记在 [bondRatioPercent]）。覆盖率卡用它解释「敞口合计」
+         * 与「基金市值」的差额，不再假设差额只是「前十大之外」。
+         */
+        val coveragePercent: Double = 0.0,
+        /** 来源标识，取值见 `SOURCE_*` 常量；默认移动端（历史快照都是它）。 */
+        val source: String = SOURCE_MOBILE
     ) {
         /** 参与敞口计算的股票行：占比必须落在 `(0, 100]`。 */
         val validStocks: List<StockHolding>
             get() = stocks.filter {
                 it.ratioPercent > 0.0 && it.ratioPercent <= MAX_RATIO_PERCENT
             }
+
+        /** 是否半年报 / 年报的全量持仓（决定缓存 7 天、文案标「全量」）。 */
+        val isFullHoldings: Boolean
+            get() = source == SOURCE_ARCHIVE_FULL
     }
 
     /**
@@ -164,7 +195,9 @@ object FundHoldingParser {
                     bondRatioPercent = 0.0,
                     fofRatioPercent = 0.0,
                     etfCode = etfCode,
-                    etfName = etfName
+                    etfName = etfName,
+                    coveragePercent = 0.0,
+                    source = SOURCE_MOBILE
                 )
             }
             throw FundHoldingParseException(
@@ -182,7 +215,13 @@ object FundHoldingParser {
             bondRatioPercent = bondRatio,
             fofRatioPercent = fofRatio,
             etfCode = etfCode,
-            etfName = etfName
+            etfName = etfName,
+            // 移动端快照的覆盖率就是前十大的合法占比合计；调用方（覆盖率卡）据此
+            // 解释「敞口 + 未穿透 < 基金市值」的差额，不再把所有差额都叫「前十大之外」。
+            coveragePercent = stocks.sumOf { row ->
+                row.ratioPercent.takeIf { it > 0.0 && it <= MAX_RATIO_PERCENT } ?: 0.0
+            },
+            source = SOURCE_MOBILE
         )
     }
 

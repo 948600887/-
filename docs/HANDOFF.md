@@ -12,6 +12,8 @@
 | 小伍 | 12-13 13:38 | `PortfolioScreen.kt`、`AssetCards.kt`、`PortfolioGroupingTest.kt` | 持仓页「抵押」行并入同币种普通行（只改展示），代码已提交 `7dcfb193`；交接记录见下方 13:38 条，无后续改动则 4 小时后自动过期 |
 | 小伍 | 12-13 17:35 | `SettingsScreen.kt`、`SettingsViewModel.kt`、`SettingsUiState.kt`、`SettingsViewModelFactory.kt`、`settings/components/DataSourceKeyDialog.kt`、`SkillCredentialsManager.kt`、`ApiKeyMask.kt`、`EastmoneySkillApi.kt`、`StockDiaryApplication.kt`、`AppContainer.kt` | 设置页「数据源」分组：扶摇/妙想 Key 输入、掩码、清除；妙想用户 Key 优先、空则回落 BuildConfig |
 
+| 小伍 | 12-19 14:33 | `FundHoldingAPI.kt`、`FundHoldingParser.kt`、`FundArchivesParser.kt`、`PortfolioLookthroughCalculator.kt`、`PortfolioLookthroughScreen.kt`、`PortfolioLookthroughViewModel.kt`、`LookthroughSymbolNormalizer.kt`、`APIConfig.kt` | 持仓穿透数据源三阶段升级（网页端全量持仓 → 跨境归一键 → 中证权重偏差对账），纯内存、不落库、不动 Room 版本 |
+
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
 - **2026-12-18 19:00** 依据本轮「持仓穿透」只读审查结论（P0-1～P2-9）与用户原话「全部优化」（经主理人转达），用户已授权，由**本机**实施穿透专项优化。涉及 `utils/StockCodeManager.kt`——按 AGENTS.md「符号归一」归属 AI-B，但 `tools/check_collab.py` 的 CHAIN_AI_B 按文件名未命中（清单只列 `SymbolPolicy` / `AssetRepository` 修复段 / `*SymbolRepair` / `AddAssetDialog|EditAssetDialog|AssetInputValidation`），仍按跨链路改动记录。

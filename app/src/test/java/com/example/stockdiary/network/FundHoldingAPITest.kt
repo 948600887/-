@@ -174,4 +174,138 @@ class FundHoldingAPITest {
         assertTrue(FundHoldingAPI.getHoldings("   ").isError)
         assertEquals(0, calls)
     }
+
+    // ---------------------------------------------------------------- 2026-12-19 数据源升级
+
+    @Test
+    fun `档案接口优先_全量快照记来源与覆盖率`() = runBlocking {
+        FundHoldingAPI.archiveFetcher = { _, _, _, bond -> if (bond) EMPTY_BODY else ARCHIVE_BODY }
+        FundHoldingAPI.mobileFetcher = { code ->
+            snapshot(code).copy(etfCode = "510300", etfName = "沪深300ETF")
+        }
+
+        val snap = FundHoldingAPI.getHoldings("sh510300").getOrNull()!!
+
+        assertEquals(FundHoldingParser.SOURCE_ARCHIVE_FULL, snap.source)
+        assertTrue(snap.isFullHoldings)
+        assertEquals(6.65, snap.coveragePercent, 0.001)
+        assertEquals(2, snap.stocks.size)
+        // 覆盖率 < 20% → 额外问一次移动端补 ETFCODE（联接基金的穿透判据），
+        // 但股票行与来源仍取档案接口那份。
+        assertEquals("510300", snap.etfCode)
+        assertEquals(FundHoldingParser.SOURCE_ARCHIVE_FULL, snap.source)
+    }
+
+    @Test
+    fun `档案空表回落移动端且不计失败`() = runBlocking {
+        FundHoldingAPI.archiveFetcher = { _, _, _, _ -> EMPTY_BODY }
+        var mobileCalls = 0
+        FundHoldingAPI.mobileFetcher = { code ->
+            mobileCalls++
+            snapshot(code).copy(reportDate = "STUB")
+        }
+
+        val outcome = FundHoldingAPI.getHoldings("fund_511990")
+
+        assertTrue(outcome.isSuccess)
+        assertEquals(FundHoldingParser.SOURCE_MOBILE, outcome.getOrNull()!!.source)
+        assertEquals("STUB", outcome.getOrNull()!!.reportDate)
+        assertEquals(1, mobileCalls)
+        // 空表不是源级失败：不喂熔断
+        assertEquals(0, FundHoldingAPI.failureCount())
+    }
+
+    @Test
+    fun `债券ETF股票表为空时改问债券持仓`() = runBlocking {
+        FundHoldingAPI.archiveFetcher = { _, _, _, bond -> if (bond) BOND_BODY else EMPTY_BODY }
+        var mobileCalls = 0
+        FundHoldingAPI.mobileFetcher = { code ->
+            mobileCalls++
+            snapshot(code)
+        }
+
+        val snap = FundHoldingAPI.getHoldings("sh511010").getOrNull()!!
+
+        assertEquals(FundHoldingParser.SOURCE_ARCHIVE_BOND, snap.source)
+        assertEquals(2, snap.bondCount)
+        assertEquals(48.38, snap.bondRatioPercent, 0.001)
+        assertEquals(0, mobileCalls)
+    }
+
+    @Test
+    fun `全量快照缓存7天_季报快照只缓存1天`() = runBlocking {
+        var now = 10_000_000L
+        FundHoldingAPI.nowProvider = { now }
+        var calls = 0
+        FundHoldingAPI.holdingSource = { code ->
+            calls++
+            snapshot(code).copy(source = FundHoldingParser.SOURCE_ARCHIVE_FULL)
+        }
+
+        FundHoldingAPI.getHoldings("fund_600001")
+        now += 2L * 24 * 60 * 60 * 1000
+        assertTrue(FundHoldingAPI.getHoldings("fund_600001").getOrNull()!!.isFromCache)
+        assertEquals(1, calls)
+
+        FundHoldingAPI.holdingSource = { code ->
+            calls++
+            snapshot(code).copy(source = FundHoldingParser.SOURCE_ARCHIVE_QUARTER)
+        }
+        FundHoldingAPI.getHoldings("fund_600002")
+        now += 2L * 24 * 60 * 60 * 1000
+        // 季报 TTL 只有 1 天：两天后必须回源
+        assertFalse(FundHoldingAPI.getHoldings("fund_600002").getOrNull()!!.isFromCache)
+        assertEquals(3, calls)
+    }
+
+    @Test
+    fun `档案候选报告期随披露节奏切换`() {
+        fun planAt(iso: String) = FundHoldingAPI.archivePlan(
+            java.time.ZonedDateTime.parse(iso).toInstant().toEpochMilli()
+        )
+
+        // 12 月：本年半年报（6 月）是最新全量；季报兜底取本年 9 月
+        val december = planAt("2026-12-19T10:00:00+08:00")
+        assertEquals(2026, december[0].year)
+        assertEquals(6, december[0].month)
+        assertEquals(FundHoldingParser.SOURCE_ARCHIVE_FULL, december[0].source)
+        assertEquals(9, december[1].month)
+        assertEquals(FundHoldingParser.SOURCE_ARCHIVE_QUARTER, december[1].source)
+
+        // 4 月：上年年报（12 月）才是最新全量
+        val april = planAt("2027-04-10T10:00:00+08:00")
+        assertEquals(2026, april[0].year)
+        assertEquals(12, april[0].month)
+
+        // 2 月：上年半年报（6 月）是最近的全量（年报 3 月底才截止）
+        val february = planAt("2027-02-01T10:00:00+08:00")
+        assertEquals(2026, february[0].year)
+        assertEquals(6, february[0].month)
+    }
+
+    private companion object {
+        const val ARCHIVE_BODY = "var apidata={ content:\"<div class='box'><div class='boxitem w790'>" +
+            "<h4 class='t'><label class='left'>沪深300ETF</label>" +
+            "<label class='right lab2 xq505'>截止至：<font class='px12'>2026-06-30</font></label></h4>" +
+            "<table class='w782 comm tzxq'><tbody>" +
+            "<tr><td>1</td><td><a href='//quote.eastmoney.com/unify/r/0.300308'>300308</a></td>" +
+            "<td class='tol'><a>中际旭创</a></td><td class='tor'></td><td class='tor'></td><td class='xglj'></td>" +
+            "<td class='tor'>3.56%</td><td class='tor'>470.63</td><td class='tor'>380,479.67</td></tr>" +
+            "<tr><td>2</td><td><a href='//quote.eastmoney.com/unify/r/1.600519'>600519</a></td>" +
+            "<td class='tol'><a>贵州茅台</a></td><td class='tor'></td><td class='tor'></td><td class='xglj'></td>" +
+            "<td class='tor'>3.09%</td><td class='tor'>262.74</td><td class='tor'>330,685.92</td></tr>" +
+            "</tbody></table></div></div>\",arryear:[2026],curyear:2026};"
+
+        const val BOND_BODY = "var apidata={ content:\"<div class='box'><div class='boxitem w790'>" +
+            "<h4 class='t'><label class='left'>国债ETF</label>" +
+            "<label class='right lab2 xq505'>截止至：<font class='px12'>2026-06-30</font></label></h4>" +
+            "<table class='w782 comm tzxq'><tbody>" +
+            "<tr><td>1</td><td>250020</td><td class='tol'>25附息国债20</td>" +
+            "<td class='tor'>24.59%</td><td class='tor'>74,291.32</td></tr>" +
+            "<tr><td>2</td><td>019793</td><td class='tol'>25国债20</td>" +
+            "<td class='tor'>23.79%</td><td class='tor'>71,877.15</td></tr>" +
+            "</tbody></table></div></div>\",arryear:[2026],curyear:2026};"
+
+        const val EMPTY_BODY = "var apidata={ content:\"\",arryear:[2026],curyear:2026};"
+    }
 }

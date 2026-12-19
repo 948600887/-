@@ -132,7 +132,8 @@ fun PortfolioLookthroughScreen(
                         fetchedAt = uiState.fetchedAt,
                         cachedCount = uiState.cachedFundCount,
                         etfPenetratedCount = result.etfPenetratedFundCount,
-                        etfFallbackCount = result.etfFallbackFundCount
+                        etfFallbackCount = result.etfFallbackFundCount,
+                        sourceSummary = result.sourceSummary
                     )
                 }
 
@@ -195,7 +196,8 @@ private fun CoverageCard(
     fetchedAt: Long?,
     cachedCount: Int,
     etfPenetratedCount: Int,
-    etfFallbackCount: Int
+    etfFallbackCount: Int,
+    sourceSummary: String
 ) {
     Card(
         colors = CardDefaults.cardColors(containerColor = AppTheme.colors.surfaceContainer)
@@ -204,6 +206,11 @@ private fun CoverageCard(
             Text("覆盖情况", style = MaterialTheme.typography.titleMedium, color = AppTheme.colors.onSurface)
             Text("已穿透 $penetrated / 共 $total 只基金", style = MaterialTheme.typography.bodyMedium)
             Text("报告期：$reportDateRange", style = MaterialTheme.typography.bodyMedium)
+            Text(
+                "数据来源：$sourceSummary",
+                style = MaterialTheme.typography.bodySmall,
+                color = AppTheme.colors.onSurfaceVariant
+            )
             if (etfPenetratedCount > 0 || etfFallbackCount > 0) {
                 val viaEtf = if (etfPenetratedCount > 0) "$etfPenetratedCount 只经目标 ETF 二次穿透" else ""
                 val fallback = if (etfFallbackCount > 0) "$etfFallbackCount 只目标 ETF 未取到、已回落自身前十大" else ""
@@ -215,14 +222,15 @@ private fun CoverageCard(
             }
             if (fundMarketValue > 0.0 && coverageRatio != null) {
                 Text(
-                    "前十大敞口 ¥${formatAmount(indirectExposure)} / 基金市值 ¥${formatAmount(fundMarketValue)}" +
+                    "持仓合计敞口 ¥${formatAmount(indirectExposure)} / 基金市值 ¥${formatAmount(fundMarketValue)}" +
                         "（${String.format(Locale.CHINA, "%.1f", coverageRatio * 100)}%）",
                     style = MaterialTheme.typography.bodyMedium
                 )
-                // 三项对账：敞口 + 前十大之外 + 未穿透 = 基金市值。
-                // 前十大只披露基金净值的一部分，剩余仓位不列出来就会被当成「算丢了」。
+                // 三项对账：敞口 + 未披露明细 + 未穿透 = 基金市值。
+                // 报告期只披露基金净值的一部分（全量约 95%、季报明细约 20%~28%，
+                // 前十大 9%~22%），剩余仓位不列出来就会被当成「算丢了」。
                 Text(
-                    "其中：同一基金前十大之外 ¥${formatAmount(beyondTop10Value)}",
+                    "其中：同一基金未披露明细 ¥${formatAmount(beyondTop10Value)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = AppTheme.colors.onSurfaceVariant
                 )
@@ -240,7 +248,7 @@ private fun CoverageCard(
                 )
             }
             Text(
-                "非实时 · 仅前十大 · 滞后约一个季度；仅供观察，不构成投资建议",
+                "非实时 · 持仓合计（半年报/年报全量，季报取明细行）· 报告期见上；仅供观察，不构成投资建议",
                 style = MaterialTheme.typography.bodySmall,
                 color = AppTheme.colors.onSurfaceVariant
             )

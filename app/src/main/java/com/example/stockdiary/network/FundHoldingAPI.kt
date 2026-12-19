@@ -12,6 +12,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Request
+import java.util.Calendar
+import java.util.TimeZone
 
 /**
  * 基金前十大持仓明细的取数入口：**纯内存缓存**，不落 Room、不建 DAO、不升库版本。
@@ -23,11 +25,15 @@ import okhttp3.Request
  * 「本机无 adb，v19 迁移无法真机端到端验证」——这类不可验证的改动不值得。
  * 进程重启后缓存清空，进页面重新抓即可，UI 无需提示。
  *
- * ## 缓存与新鲜度
+ * ## 缓存与新鲜度（2026-12-19 起分级）
  *
- * - key = 基金代码，value = [FundHoldingParser.Snapshot]（含报告期 + 抓取时刻）；
- * - TTL 取 [CacheConfig.FUND_HOLDING_TTL_MS]（6 小时，季度数据不需要更短）；
- * - 上限 64 只，超限时 [BoundedTtlCache.trim] 按过期 / 写入时间淘汰；
+ * - key = 基金代码，value = [FundHoldingParser.Snapshot]（含报告期 + 抓取时刻 + 来源）；
+ * - **TTL 跟着快照来源走**（见 [ttlMs]）：半年报 / 年报全量 7 天、季报明细 1 天、
+ *   移动端回落仍 6 小时。数据源升级后单只全量 150~250KB，统一按 6 小时重抓纯属浪费
+ *   （109 只一轮 15~25MB）；
+ * - 上限 128 只，超限时 [BoundedTtlCache.trim] 按过期 / 写入时间淘汰。全量快照解析后
+ *   每只约 500 行持仓对象（约 60KB），128 只约 7~8MB，可接受；缓存里存的是解析结果，
+ *   不是 150~250KB 的原始 HTML。
  * - `forceRefresh=true` 跳过 TTL 直接回源，手动刷新按钮走这条路。
  *
  * ## 熔断是**本链路自己**的，但口径与净值源对齐
@@ -72,6 +78,18 @@ object FundHoldingAPI : FundHoldingLoader {
      */
     private const val COOLDOWN_MS = 60_000L
 
+    /**
+     * 覆盖率低于这个值（百分数值）时，额外问一次移动端接口只为拿 `ETFCODE`。
+     *
+     * 档案接口（[APIEndpoints.Eastmoney.FUND_ARCHIVES_PATH]）不返回 `Datas.ETFCODE`，
+     * 而联接基金的二次穿透判据正是它。联接基金在档案接口里的股票行占比只有 0.4%~1.9%
+     * （实测 000961 = 1.87%、110020 = 0.44%），所以「覆盖很低」正好是它们的特征：
+     * 只对这批基金补一次移动端请求，其余基金不为拿 ETFCODE 多付一次请求。
+     * 20.0 与 `LookthroughEtfResolver.FEEDER_TOP10_MAX_PERCENT` 同口径（此处不复用常量是
+     * 为了不让 network 层反向依赖 calculator 层；两处漂移由单测钉住）。
+     */
+    private const val LOW_COVERAGE_FEEDER_PROBE = 20.0
+
     private val client = NetworkClient.fundClient
     private val cache = BoundedTtlCache<String, FundHoldingParser.Snapshot>(MAX_ENTRIES)
     private val failureWindow = ConsecutiveFailureWindow(
@@ -102,6 +120,23 @@ object FundHoldingAPI : FundHoldingLoader {
     }
 
     /**
+     * 档案接口（网页端）的原始响应取数点：`(基金码, 年, 月, 是否债券)` → 响应体。
+     *
+     * 与 [holdingSource] 分开是为了让单测能**只替换网络**、保留真实的
+     * 「档案 → 债券 → 移动端」编排与解析（那是本类最容易写错的部分）。
+     */
+    @Volatile
+    internal var archiveFetcher: suspend (String, Int, Int, Boolean) -> String = { code, year, month, bond ->
+        fetchArchive(code, year, month, bond)
+    }
+
+    /** 移动端接口的取数点（回落路径）：返回已解析的快照；注入点同样只为单测。 */
+    @Volatile
+    internal var mobileFetcher: suspend (String) -> FundHoldingParser.Snapshot = { code ->
+        fetchFromMobile(code)
+    }
+
+    /**
      * 时钟注入点：默认系统时间。单测用它推进「冷却到期」而不真的等 60s。
      *
      * 只影响 TTL / 熔断冷却判定，不参与报文内容。
@@ -120,7 +155,7 @@ object FundHoldingAPI : FundHoldingLoader {
 
         val now = nowProvider()
         val cached = cache.get(code)
-        if (!forceRefresh && cached != null && now - cached.timestamp < CacheConfig.FUND_HOLDING_TTL_MS) {
+        if (!forceRefresh && cached != null && now - cached.timestamp < ttlMs(cached.value)) {
             return@withContext Result.success(cached.value.copy(isFromCache = true))
         }
 
@@ -155,6 +190,23 @@ object FundHoldingAPI : FundHoldingLoader {
             noteFailure(code, e, FundHoldingParser.FailureKind.SOURCE)
             Result.failure(e)
         }
+    }
+
+    /**
+     * 缓存新鲜度**按快照来源分级**（2026-12-19 数据源升级）。
+     *
+     * - 半年报 / 年报全量（[FundHoldingParser.SOURCE_ARCHIVE_FULL]）：7 天。
+     *   一年只披露两次，报告期内数据不变；单只 150~250KB，短 TTL 纯浪费流量。
+     * - 季报明细（[FundHoldingParser.SOURCE_ARCHIVE_QUARTER]）：1 天。
+     * - 债券 / 空表 / 移动端回落：沿用 6 小时（历史口径，变化最快的是季报前十大）。
+     *
+     * 用**快照自己的来源**而不是「请求参数」判定：缓存里可能同时存在同一只基金的
+     * 全量快照与季报快照（报告期滚动后），TTL 必须跟着那份数据走。
+     */
+    private fun ttlMs(snapshot: FundHoldingParser.Snapshot): Long = when (snapshot.source) {
+        FundHoldingParser.SOURCE_ARCHIVE_FULL -> CacheConfig.FUND_ARCHIVE_FULL_TTL_MS
+        FundHoldingParser.SOURCE_ARCHIVE_QUARTER -> CacheConfig.FUND_ARCHIVE_QUARTER_TTL_MS
+        else -> CacheConfig.FUND_HOLDING_TTL_MS
     }
 
     /**
@@ -206,6 +258,8 @@ object FundHoldingAPI : FundHoldingLoader {
      */
     internal fun resetForTesting() {
         holdingSource = { code -> fetchFromNetwork(code) }
+        archiveFetcher = { code, year, month, bond -> fetchArchive(code, year, month, bond) }
+        mobileFetcher = { code -> fetchFromMobile(code) }
         nowProvider = { System.currentTimeMillis() }
         failureWindow.reset()
         gate.reset()
@@ -240,8 +294,215 @@ object FundHoldingAPI : FundHoldingLoader {
     internal fun requestFcode(normalizedKey: String): String =
         StockCodeManager.fundRequestCode(normalizedKey)
 
-    /** 真实回源：只带 UA + Referer，不额外塞 Accept / Accept-Encoding（主链路口径不动）。 */
+    /**
+     * 真实回源：**档案接口优先，移动端回落**（2026-12-19 数据源升级）。
+     *
+     * ## 编排顺序
+     *
+     * 1. 网页端档案 `type=jjcc` 按「最新全量期 → 最新季报期」逐个请求，同一响应内多个
+     *    报告期取**覆盖率更高**的那份（产品口径）。全量期是半年报 / 年报，
+     *    实测能覆盖 90%~99% 净值；季报期也能给到 40~80 行明细（19%~28%），
+     *    而移动端只有前十大（9%~22%）。
+     * 2. 股票档案一行可用行都没有时，再问 `type=zqcc`（债券持仓）——债券 ETF 的
+     *    `jjcc` 是空表（实测 511010 年报 12 只债券、5KB），不补这一步会被误判成抓取失败。
+     * 3. 仍然没有 → 回落移动端 [fetchFromMobile]（旧接口保留，不删）。
+     *
+     * 覆盖率低于 [LOW_COVERAGE_FEEDER_PROBE] 时额外问一次移动端，只为补 `ETFCODE`
+     * /`ETFSHORTNAME`：联接基金在档案接口里的股票行只有 0.4%~1.9%，没有 ETFCODE
+     * 就无法二次穿透（[LookthroughEtfResolver] 的判据），这一份快照本身照常使用。
+     *
+     * ## 货币 ETF 不是失败
+     *
+     * 货币 ETF 的 `jjcc` / `zqcc` 都是空表（实测 511990 返回 50 字节空 content）。
+     * 空表按**成功快照**返回（`source=SOURCE_ARCHIVE_EMPTY`），由计算层归到
+     * 「无股票敞口」而不是「抓取失败」。
+     */
     private suspend fun fetchFromNetwork(code: String): FundHoldingParser.Snapshot {
+        val fcode = requestFcode(code)
+        var archiveError: Exception? = null
+
+        if (fcode.length == 6 && fcode.all { it.isDigit() }) {
+            val plan = archivePlan(nowProvider())
+            for (query in plan) {
+                val body = try {
+                    archiveFetcher(fcode, query.year, query.month, false)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    archiveError = e
+                    continue
+                }
+                val periods = try {
+                    FundArchivesParser.parseStockArchive(body, code)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    archiveError = e
+                    continue
+                }
+                val best = FundArchivesParser.pickBest(periods) ?: continue
+                val snapshot = snapshotOf(code, best, query.source)
+                return withFeederInfo(snapshot, code)
+            }
+
+            // 债券 ETF：股票表为空不等于「没持仓」，改问债券表。
+            val bondQuery = plan.first()
+            val bond = try {
+                val body = archiveFetcher(fcode, bondQuery.year, bondQuery.month, true)
+                FundArchivesParser.parseBondArchive(body, code)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                archiveError = e
+                null
+            }
+            if (bond != null && bond.bondCount > 0) {
+                return FundHoldingParser.Snapshot(
+                    fundCode = code,
+                    reportDate = bond.reportDate,
+                    stocks = emptyList(),
+                    bondCount = bond.bondCount,
+                    fofCount = 0,
+                    bondRatioPercent = bond.bondRatioPercent,
+                    fofRatioPercent = 0.0,
+                    coveragePercent = 0.0,
+                    source = FundHoldingParser.SOURCE_ARCHIVE_BOND
+                )
+            }
+        }
+
+        return try {
+            // 走注入点而不是直调 fetchFromMobile：单测要能只替换网络、保留本条编排。
+            mobileFetcher(code)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FundHoldingParser.FundHoldingParseException) {
+            // 档案接口与移动端都失败时，把档案侧的真实原因抛出去（通常是网络 / 反爬），
+            // 而不是移动端那句「缺少报告期」——后者会把人往「这只基金没披露」上带。
+            val cause = archiveError
+            if (cause is FundHoldingParser.FundHoldingParseException &&
+                cause.kind == FundHoldingParser.FailureKind.SOURCE
+            ) {
+                throw cause
+            }
+            throw e
+        } catch (e: Exception) {
+            throw archiveError ?: e
+        }
+    }
+
+    /**
+     * 低覆盖快照补 `ETFCODE`：只为让联接基金能走二次穿透。
+     *
+     * 移动端自己失败**不影响**这份快照——它的股票行是完整的，缺的只是「目标 ETF 是谁」。
+     */
+    private suspend fun withFeederInfo(
+        snapshot: FundHoldingParser.Snapshot,
+        code: String
+    ): FundHoldingParser.Snapshot {
+        if (snapshot.coveragePercent > LOW_COVERAGE_FEEDER_PROBE) return snapshot
+        return try {
+            val mobile = mobileFetcher(code)
+            if (mobile.etfCode.isBlank()) {
+                snapshot
+            } else {
+                snapshot.copy(etfCode = mobile.etfCode, etfName = mobile.etfName)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.v("补 ETFCODE 失败（不影响本次快照）: $code ${e.message}", TAG)
+            snapshot
+        }
+    }
+
+    /** 档案接口一个报告期的解析结果 → 快照。 */
+    private fun snapshotOf(
+        code: String,
+        period: FundArchivesParser.Period,
+        source: String
+    ): FundHoldingParser.Snapshot = FundHoldingParser.Snapshot(
+        fundCode = code,
+        reportDate = period.reportDate,
+        stocks = period.stocks,
+        bondCount = period.bondCount,
+        fofCount = 0,
+        bondRatioPercent = period.bondRatioPercent,
+        fofRatioPercent = 0.0,
+        coveragePercent = period.coveragePercent,
+        source = source
+    )
+
+    /** 档案接口的一次候选请求。 */
+    internal data class ArchiveQuery(val year: Int, val month: Int, val source: String)
+
+    /**
+     * 按当前日期给出档案接口的候选报告期：**先最新全量期（半年报 / 年报），再最新季报期**。
+     *
+     * 披露节奏（法定截止日）：季报 4/30、半年报 8/31、年报次年 3/31。所以：
+     * - 9 月及以后：本年半年报（6 月）已披露 → 全量期 = (本年, 6)；否则……
+     * - 4~8 月：只有上年年报（12 月）是全量；
+     * - 1~3 月：上年半年报（6 月）是最近的全量（上年年报 3/31 才截止，可能还没出）。
+     *
+     * 季报候选用于「新基金 / 报表还没出全量」的兜底，取最近一个已过披露日的季末。
+     * 两个候选都是**月份**语义，与接口的 `month` 参数一一对应（3/6/9/12）。
+     */
+    internal fun archivePlan(nowMillis: Long): List<ArchiveQuery> {
+        val calendar = Calendar.getInstance(TimeZone.getTimeZone("Asia/Shanghai")).apply {
+            timeInMillis = nowMillis
+        }
+        val year = calendar.get(Calendar.YEAR)
+        val month = calendar.get(Calendar.MONTH) + 1
+
+        val full = when {
+            month >= 9 -> ArchiveQuery(year, 6, FundHoldingParser.SOURCE_ARCHIVE_FULL)
+            month >= 4 -> ArchiveQuery(year - 1, 12, FundHoldingParser.SOURCE_ARCHIVE_FULL)
+            month >= 3 -> ArchiveQuery(year - 1, 12, FundHoldingParser.SOURCE_ARCHIVE_FULL)
+            else -> ArchiveQuery(year - 1, 6, FundHoldingParser.SOURCE_ARCHIVE_FULL)
+        }
+        val quarter = when {
+            month >= 11 -> ArchiveQuery(year, 9, FundHoldingParser.SOURCE_ARCHIVE_QUARTER)
+            month >= 5 -> ArchiveQuery(year, 3, FundHoldingParser.SOURCE_ARCHIVE_QUARTER)
+            else -> ArchiveQuery(year - 1, 9, FundHoldingParser.SOURCE_ARCHIVE_QUARTER)
+        }
+        return listOf(full, quarter)
+    }
+
+    /** 网页端档案接口：桌面 UA + Referer（移动端 UA 反而拿不到，与移动端接口相反）。 */
+    private suspend fun fetchArchive(
+        fcode: String,
+        year: Int,
+        month: Int,
+        bond: Boolean
+    ): String {
+        val url = APIEndpoints.Eastmoney.BASE_URL +
+            APIEndpoints.Eastmoney.FUND_ARCHIVES_PATH +
+            "?type=${if (bond) "zqcc" else "jjcc"}" +
+            "&code=$fcode&topline=10&year=$year&month=$month&rt=0.1"
+        AppLogger.v(AppLogger.sanitizeForLog("GET $url"), TAG)
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT)
+            .addHeader("Referer", "${APIEndpoints.Eastmoney.BASE_URL}/ccmx_$fcode.html")
+            .build()
+        val response = client.newCall(request).execute()
+        response.use {
+            if (!it.isSuccessful) {
+                throw FundHoldingParser.FundHoldingParseException(
+                    "档案源 HTTP ${it.code}: fundCode=$fcode",
+                    FundHoldingParser.FailureKind.SOURCE
+                )
+            }
+            return ResponseBodyLimits.readTextLimited(it.body)
+                ?: throw FundHoldingParser.FundHoldingParseException(
+                    "档案响应体为空或超过大小上限: fundCode=$fcode",
+                    FundHoldingParser.FailureKind.SOURCE
+                )
+        }
+    }
+
+    /** 移动端回落：只带 UA + Referer，不额外塞 Accept / Accept-Encoding（主链路口径不动）。 */
+    private suspend fun fetchFromMobile(code: String): FundHoldingParser.Snapshot {
         val fcode = requestFcode(code)
         val url = APIEndpoints.Eastmoney.MOBILE_BASE_URL +
             APIEndpoints.Eastmoney.FUND_HOLDINGS_PATH +

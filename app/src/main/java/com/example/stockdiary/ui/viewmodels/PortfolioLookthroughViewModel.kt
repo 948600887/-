@@ -54,7 +54,13 @@ class PortfolioLookthroughViewModel(
         val cachedFundCount: Int = 0
     )
 
-    /** 穿透页并发上限：纯 JSON 每只约 2KB，6 路足够，且完全独立于主同步闸。 */
+    /**
+     * 穿透页并发上限：6 路。
+     *
+     * 单只响应大小随数据源变化很大——移动端前十大约 2KB，网页端半年报全量
+     * 150~250KB（实测 510500 为 241KB）。6 路同时在途约 1.5MB，仍远低于单份
+     * 响应的 16MB 上限，也不会像同步主链那样与其它任务抢信号量。
+     */
     private val fetchConcurrency = 6
 
     /** 当前刷新任务：连点刷新时只允许一轮在跑。 */

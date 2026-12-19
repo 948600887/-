@@ -21,6 +21,18 @@ object APIEndpoints {
         const val MOBILE_BASE_URL = "https://fundmobapi.eastmoney.com"
         /** 基金持仓明细端点，拼在 [MOBILE_BASE_URL] 之后，FCODE=基金代码。 */
         const val FUND_HOLDINGS_PATH = "/FundMNewApi/FundMNInverstPosition"
+        /**
+         * 基金档案持仓端点（网页端），拼在 [BASE_URL] 之后。
+         *
+         * 参数：`type=jjcc`（股票）/ `type=zqcc`（债券）、`code`、`topline=10`、
+         * `year`、`month`（3/6/9/12，对应季报 / 半年报 / 季报 / 年报）。
+         * 只有 `month` 指定的那一期给全量或明细行，其它期一律只给前十大 ——
+         * 所以「全量」必须按报告期逐个请求，不能指望一次拿全。
+         *
+         * 与移动端接口主机不同（这里要**桌面 UA**，移动端 UA 反而拿不到），
+         * 详见 `FundHoldingAPI.fetchFromNetwork` 的说明。
+         */
+        const val FUND_ARCHIVES_PATH = "/FundArchivesDatas.aspx"
     }
 
     // ===== 币安 =====
@@ -100,6 +112,23 @@ object CacheConfig {
      * 的无谓请求，没必要按净值那种分钟级口径走。App 重启即清空，重新抓即可。
      */
     const val FUND_HOLDING_TTL_MS = 6 * 60 * 60 * 1000L
+
+    /**
+     * 网页端档案接口「半年报 / 年报全量持仓」的 TTL：7 天。
+     *
+     * 全量持仓一年只披露两次（半年报 8 月底前、年报次年 3 月底前），报告期内数据
+     * 不会变；7 天只是兜住「披露窗口当天抓到了旧一期」的情形，再短就是纯浪费
+     * ——单只全量响应 150~250KB，109 只基金一轮要 15~25MB。
+     */
+    const val FUND_ARCHIVE_FULL_TTL_MS = 7L * 24 * 60 * 60 * 1000
+
+    /**
+     * 网页端档案接口「季报明细」的 TTL：1 天。
+     *
+     * 季报明细行数远多于前十大（实测 40~80 行），但仍随季报更新；1 天足以挡住
+     * 同一页面反复进出，也不会让刚出的季报被缓存 7 天锁死。
+     */
+    const val FUND_ARCHIVE_QUARTER_TTL_MS = 24 * 60 * 60 * 1000L
 }
 
 object RequestLimits {

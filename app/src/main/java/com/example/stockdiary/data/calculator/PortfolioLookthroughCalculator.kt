@@ -174,7 +174,16 @@ object PortfolioLookthroughCalculator {
         /** 目标 ETF 没取到、已回落本基金直接持股的基金数。 */
         val etfFallbackFundCount: Int = 0,
         /** 债券 / FOF 等非股票型基金的构成（含占比），供「基金构成」卡展示。 */
-        val compositions: List<FundComposition> = emptyList()
+        val compositions: List<FundComposition> = emptyList(),
+        /**
+         * 持仓来源汇总，如「全量 62 只 · 季报 9 只 · 债券 3 只 · 前十大 12 只」。
+         *
+         * 覆盖率卡必须显示它：半年报/年报全量（90%+）、季报明细（19%~28%）、移动端
+         * 前十大（9%~22%）混在同一张列表里，不标来源用户会以为同一份口径。
+         */
+        val sourceSummary: String = "—",
+        /** 半年报 / 年报**全量**快照的基金数（覆盖率通常 90%+）。 */
+        val fullHoldingsFundCount: Int = 0
     ) {
         /** 前十大敞口 ÷ 基金总市值；基金市值为 0 时返回 null（UI 不显示比例）。 */
         val coverageRatio: Double?
@@ -189,11 +198,13 @@ object PortfolioLookthroughCalculator {
             get() = unpenetrated.sumOf { it.marketValueCny }
 
         /**
-         * 已穿透基金里、前十大之外的剩余仓位（CNY）。
+         * 已穿透基金里、持仓明细之外的剩余仓位（CNY）。
          *
-         * 前十大通常只覆盖基金净值的一部分（20%~70%），剩下的钱不是算丢了，
-         * 只是没披露到具体标的。不单独列出来，覆盖率卡就会出现「敞口 + 未穿透 < 基金市值」
-         * 的缺口（2026-12-19 线上 82 只债基约 ¥75k 被误当缺口）。
+         * 口径随数据源升级而变（2026-12-19）：从前只算「前十大之外」，现在是「这份
+         * 快照未覆盖的部分」——半年报/年报全量约 1%~5%，季报明细约 70%~80%。
+         * 剩下的钱不是算丢了，只是这份报告期没披露到具体标的。不单独列出来，
+         * 覆盖率卡就会出现「敞口 + 未穿透 < 基金市值」的缺口
+         * （2026-12-19 线上 82 只债基约 ¥75k 被误当缺口）。
          */
         val beyondTop10ValueCny: Double
             get() = (penetratedFundMarketValueCny - indirectExposureCny).coerceAtLeast(0.0)
@@ -414,8 +425,38 @@ object PortfolioLookthroughCalculator {
             penetratedFundMarketValueCny = penetratedFundValue,
             etfPenetratedFundCount = penetrationPaths.count { (_, path) -> !path.isFallback },
             etfFallbackFundCount = penetrationPaths.count { (_, path) -> path.isFallback },
-            compositions = compositions.values.toList()
+            compositions = compositions.values.toList(),
+            sourceSummary = buildSourceSummary(snapshots),
+            fullHoldingsFundCount = snapshots.values.count { it.isFullHoldings }
         )
+    }
+
+    /**
+     * 覆盖率卡的「数据来源」行：把不同来源的基金数拼成一行人话。
+     *
+     * 只在有快照时才有内容；全空返回 `—`，UI 直接展示、不再自己判空。
+     */
+    private fun buildSourceSummary(
+        snapshots: Map<String, FundHoldingParser.Snapshot>
+    ): String {
+        if (snapshots.isEmpty()) return "—"
+        val counts = snapshots.values.groupingBy { it.source }.eachCount()
+        val parts = ArrayList<String>(5)
+        counts[FundHoldingParser.SOURCE_ARCHIVE_FULL]?.let { parts += "全量 $it 只" }
+        counts[FundHoldingParser.SOURCE_ARCHIVE_QUARTER]?.let { parts += "季报明细 $it 只" }
+        counts[FundHoldingParser.SOURCE_ARCHIVE_BOND]?.let { parts += "债券 $it 只" }
+        counts[FundHoldingParser.SOURCE_ARCHIVE_EMPTY]?.let { parts += "无股票持仓 $it 只" }
+        counts[FundHoldingParser.SOURCE_MOBILE]?.let { parts += "前十大 $it 只" }
+        val known = setOf(
+            FundHoldingParser.SOURCE_ARCHIVE_FULL,
+            FundHoldingParser.SOURCE_ARCHIVE_QUARTER,
+            FundHoldingParser.SOURCE_ARCHIVE_BOND,
+            FundHoldingParser.SOURCE_ARCHIVE_EMPTY,
+            FundHoldingParser.SOURCE_MOBILE
+        )
+        val others = counts.filterKeys { it !in known }.values.sum()
+        if (others > 0) parts += "其它 $others 只"
+        return if (parts.isEmpty()) "—" else parts.joinToString(" · ")
     }
 
     /**

@@ -5,18 +5,19 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.stockdiary.data.calculator.IndexWeightCheckRunner
 import com.example.stockdiary.data.calculator.IndexWeightReconciler
 import com.example.stockdiary.data.calculator.LookthroughEtfResolver
 import com.example.stockdiary.data.calculator.LookthroughSymbolNormalizer
 import com.example.stockdiary.data.calculator.PortfolioLookthroughCalculator
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.di.AppContainer
-import com.example.stockdiary.network.CsiIndexApi
 import com.example.stockdiary.network.FundHoldingLoader
 import com.example.stockdiary.network.FundHoldingParser
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.StockCodeManager
+import com.example.stockdiary.utils.totalValueCny
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +32,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.Collections
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -57,7 +59,7 @@ class PortfolioLookthroughViewModel(
         /**
          * 指数权重对账提示（阶段 3）：**只用于提示，不参与任何金额计算**。
          *
-         * 最多 3 条（每轮只对市值/覆盖最高的几只全量快照做对账），取不到就是空列表。
+         * 最多 3 条（场内 ETF 优先 + 基金市值降序，见 [IndexWeightCheckRunner]），取不到就是空列表。
          */
         val indexWeightChecks: List<IndexWeightReconciler.Check> = emptyList()
     )
@@ -122,6 +124,7 @@ class PortfolioLookthroughViewModel(
                                 return@async
                             }
                             try {
+                                val startedAt = System.currentTimeMillis()
                                 val outcome = holdingLoader.getHoldings(key, forceRefresh)
                                 val snapshot = outcome.getOrNull()
                                 if (snapshot != null) {
@@ -129,10 +132,25 @@ class PortfolioLookthroughViewModel(
                                     StockCodeManager.fundRequestCode(fund.symbol)
                                         .takeIf { it.isNotEmpty() }
                                         ?.let { knownByRequestCode[it] = snapshot }
+                                    // 每只基金一条 INFO：release 包也落盘（AppLogger.i 不按 debug 过滤），
+                                    // 复盘中「这只为什么只有前十大 / 为什么慢」只看这一行。
+                                    AppLogger.i(
+                                        "持仓 ${fund.symbol} key=$key source=${snapshot.source} " +
+                                            "reportDate=${snapshot.reportDate.ifEmpty { "-" }} " +
+                                            "coverage=${String.format(Locale.US, "%.1f", snapshot.coveragePercent)}% " +
+                                            "costMs=${System.currentTimeMillis() - startedAt} " +
+                                            "fallback=${snapshot.archiveThrottled}",
+                                        "LookthroughVM"
+                                    )
                                 } else {
-                                    failures[key] =
-                                        outcome.exceptionOrNull()?.message ?: "未知错误"
+                                    val reason = outcome.exceptionOrNull()?.message ?: "未知错误"
+                                    failures[key] = reason
                                     failedNames += fund.name
+                                    AppLogger.w(
+                                        "持仓失败 ${fund.symbol} key=$key " +
+                                            "costMs=${System.currentTimeMillis() - startedAt} 原因=$reason",
+                                        "LookthroughVM"
+                                    )
                                 }
                             } catch (e: CancellationException) {
                                 throw e
@@ -154,6 +172,16 @@ class PortfolioLookthroughViewModel(
                 fetch = { code -> holdingLoader.getHoldings(code, forceRefresh) }
             )
             val mergedSnapshots = resolution.snapshots
+            // 回落不是主链失败（页面只标注来源），但 release 日志里必须能复盘「为什么没换成目标 ETF」。
+            resolution.paths.forEach { (key, path) ->
+                if (path.isFallback) {
+                    AppLogger.w(
+                        "二次穿透回落 $key → ${path.etfCode}(${path.etfName}) " +
+                            "原因=${path.fallbackReason}",
+                        "LookthroughVM"
+                    )
+                }
+            }
 
             val result = PortfolioLookthroughCalculator.calculate(
                 assets = assets,
@@ -170,7 +198,11 @@ class PortfolioLookthroughViewModel(
             }
             // 指数权重对账：只取「全量快照」的基金，最多 3 只，全链路失败静默跳过。
             // 它是提示性的旁路，不能因为对账失败影响主结果，也不能拖慢首屏（顺序执行 3 只）。
-            val checks = indexWeightChecks(mergedSnapshots)
+            // 取数全是阻塞式 OkHttp，必须整段在 IO 上跑（2026-12-19 线上 NetworkOnMainThreadException）。
+            val marketValueByKey = funds.associate {
+                LookthroughSymbolNormalizer.normalizeFund(it.symbol) to it.totalValueCny
+            }
+            val checks = IndexWeightCheckRunner.run(mergedSnapshots, marketValueByKey)
             _uiState.update {
                 it.copy(
                     isLoading = false,
@@ -182,47 +214,6 @@ class PortfolioLookthroughViewModel(
                 )
             }
         }
-    }
-
-    /**
-     * 指数权重对账（阶段 3）：对**半年报/年报全量快照**取跟踪指数权重，算偏差。
-     *
-     * 三条硬约束：
-     * 1. 只取全量快照 —— 季报/前十大只有 20%~28% 覆盖，和指数权重比出来的偏差没有意义；
-     * 2. 最多 [MAX_INDEX_CHECKS] 只 —— 每只都要档案页 + 指数搜索 + 一份 xls，代价不小；
-     * 3. 失败即跳过 —— 映射不到（深证/国证指数、非指数基金）或下载失败都不提示，
-     *    绝不把对账失败暴露成页面错误。
-     */
-    private suspend fun indexWeightChecks(
-        snapshots: Map<String, FundHoldingParser.Snapshot>
-    ): List<IndexWeightReconciler.Check> {
-        val targets = snapshots.entries
-            .filter { (_, snapshot) -> snapshot.isFullHoldings }
-            .take(MAX_INDEX_CHECKS)
-        if (targets.isEmpty()) return emptyList()
-
-        val checks = ArrayList<IndexWeightReconciler.Check>(targets.size)
-        targets.forEach { (key, snapshot) ->
-            try {
-                val requestCode = StockCodeManager.fundRequestCode(key)
-                if (requestCode.isEmpty()) return@forEach
-                val resolution = CsiIndexApi.resolve(requestCode) ?: return@forEach
-                val check = IndexWeightReconciler.compare(
-                    snapshot = snapshot,
-                    fundKey = key,
-                    indexCode = resolution.index.indexCode,
-                    indexName = resolution.index.indexName,
-                    weightDate = resolution.table.weightDate,
-                    indexWeights = resolution.table.constituents
-                )
-                if (check != null) checks += check
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                AppLogger.v("指数权重对账跳过: $key ${e.message}", "LookthroughVM")
-            }
-        }
-        return checks
     }
 
     /** 点开展开某标的的来源基金明细；再点收起。 */
@@ -238,8 +229,6 @@ class PortfolioLookthroughViewModel(
     }
 
     companion object {
-        /** 每轮最多对几只基金做指数权重对账：每只要 1 次档案页 + 1 次指数搜索 + 1 份 xls。 */
-        private const val MAX_INDEX_CHECKS = 3
         /** DI 工厂：依赖从容器取，不构造任何持久化 store（本功能是纯内存缓存）。 */
         fun factory(container: AppContainer): ViewModelProvider.Factory = viewModelFactory {
             initializer {

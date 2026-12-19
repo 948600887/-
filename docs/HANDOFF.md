@@ -11,7 +11,6 @@
 |---|---|---|---|
 | 小伍 | 12-13 13:38 | `PortfolioScreen.kt`、`AssetCards.kt`、`PortfolioGroupingTest.kt` | 持仓页「抵押」行并入同币种普通行（只改展示），代码已提交 `7dcfb193`；交接记录见下方 13:38 条，无后续改动则 4 小时后自动过期 |
 | 小伍 | 12-13 17:35 | `SettingsScreen.kt`、`SettingsViewModel.kt`、`SettingsUiState.kt`、`SettingsViewModelFactory.kt`、`settings/components/DataSourceKeyDialog.kt`、`SkillCredentialsManager.kt`、`ApiKeyMask.kt`、`EastmoneySkillApi.kt`、`StockDiaryApplication.kt`、`AppContainer.kt` | 设置页「数据源」分组：扶摇/妙想 Key 输入、掩码、清除；妙想用户 Key 优先、空则回落 BuildConfig |
-| 小伍 | 12-19 20:26 | `network/FundHoldingDiskStore.kt`、`network/FundHoldingTtlPolicy.kt`、`network/FundHoldingAPI.kt`、`StockDiaryApplication.kt`、`ui/viewmodels/PortfolioLookthroughViewModel.kt` | 持仓快照落盘 + 有效期按披露期、抓取去重、对账移出首屏 |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
@@ -44,7 +43,16 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-19 19:55）
+## 当前状态（2026-12-19 20:45）
+
+- **持仓穿透冷启动优化**（`7835a9f`，**未进包**：出包基线仍是 `562fbbd`，本笔在其后 1 笔）：快照落 `filesDir/lookthrough/holdings/`（一只一个 JSON，`writeAtomically` + 版本号 + 坏文件/版本不符自愈删除），有效期改按**披露期**；`MAX_ENTRIES` 128→160；资产按归一键去重 + 同代码 in-flight 去重；指数对账移到 `isLoading=false` **之后**再异步回填。门禁 **2664 例 / 0 失败 / 0 错误 / 0 跳过 / 243 XML**（+15）。
+- 披露期口径（`FundHoldingTtlPolicy`）：全量 6 月报→次年 3/31、12 月报→当年 8/31；季报→下一份定期报告（报告期 +3 个月）的截止日；债券/空表同全量；移动端前十大仍 6 小时；报告期缺失退回 7 天/1 天。截止日当天仍有效，次日 0 点失效。
+- 冷启动请求量：**新披露那一轮**仍是约 273 次档案请求（4 次/秒 ≈ 68s，首屏等这段）；**同一报告期内再冷启动 = 0 次**，只读盘 + 用当前资产现算敞口。
+- 「一个季度只抓一次」的失效条件：新披露窗口到达、手动刷新（forceRefresh 绕过有效期）、设置页清空缓存（内存 + 磁盘）、磁盘文件损坏/版本号不符、移动端 6 小时到期、新增/更换基金代码。
+- 已知遗留（本轮未做）：`CsiIndexApi` 的指数映射/权重仍是**进程内 7 天**缓存，每次冷启动还会为对账打约 9~12 次请求（首屏之后）。
+- **待真机复测**：109 只首次读盘（约 2~5MB / 109 个 JSON）耗时与首屏是否 <1s；「清空缓存」后磁盘目录确实清空；同一报告期内杀进程重进是否零请求。
+
+## 历史状态（2026-12-19 19:55 · 出包 562fbbd）
 
 - **出包基线 `562fbbd`**（2026-12-19 19:55）：`releases/GoldVault-1.0.0-release-arm64-v8a-562fbbd.apk`，**26,984,858 B**，SHA-256 `208c870232f988e1770b06655d80bfda4b8b6b4def54a6b6cb328721ba91a76b`。含 `8c6b7b3` 之后 **3 笔**（均已 push，出包时 ahead=0）：`edf7203` 档案接口加流量闸、514 限流当轮熔断并标记回落、`75bb425` 指数权重对账切 IO（候选场内优先 + 市值降序 + 逐只 INFO 日志），另 1 笔交接文档。
 - 门禁 **2649 例 / 0 失败 / 0 错误 / 0 跳过 / 241 XML**（19:49 本轮实跑，241 个 XML 全部本轮生成；比下午 8c6b7b3 的 2636 多 13 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` + `GATE PASSED`（第十七次误报）。

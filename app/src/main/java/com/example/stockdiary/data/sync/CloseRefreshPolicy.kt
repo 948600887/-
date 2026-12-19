@@ -320,8 +320,6 @@ internal fun describeColdStartSnapshotSkip(reason: ColdStartSnapshotSkipReason):
 internal enum class TodaySnapshotReplaceReason {
     /** 覆盖/补建今日一条（昨日点只补今天，绝不逐日回填） */
     REPLACE,
-    /** 今日快照是手动修正点：覆盖会清掉修正，必须保留 */
-    KEEP_MANUAL_ADJUSTMENT,
     /** 今日已有 15:00 后的收盘点：不重复覆盖 */
     KEEP_CLOSE_SNAPSHOT,
     /** 最新快照日期在未来：不猜、不覆盖 */
@@ -329,22 +327,20 @@ internal enum class TodaySnapshotReplaceReason {
 }
 
 /**
- * 今日快照覆盖决策的原因（纯判定，[isManualAdjusted] 由调用方从轻量存储取值）。
+ * 今日快照覆盖决策的原因（纯判定）。
  *
  * 准入层 [shouldCreateColdStartSnapshot] 已判定「今天 15:00 后确实刷到过价」，且把
  * 今日午间价点当作「尚未有收盘点」放行；落点层必须同样允许同日覆盖，否则午间价点
  * 会全天留在历史页——关闭自动同步的用户没有 21:30 补偿链路纠正。
  *
- * 手动修正优先级最高：`AssetRepository.createSnapshot` 会清掉该日手动修正标记，
- * 一旦覆盖，用户刚改过的金额会被机器重算值顶掉且无法恢复。
+ * 2026-12-19 用户裁决取消了「手动修正优先」：手改只记当时的金额，刷新按用户当前份额 ×
+ * 刷新价重算并覆盖，所以这里不再有 [KEEP_MANUAL_ADJUSTMENT] 分支。
  */
 internal fun todaySnapshotReplaceReason(
     latestDate: LocalDate,
     today: LocalDate,
-    closeSnapshotExistsToday: Boolean,
-    isManualAdjusted: Boolean
+    closeSnapshotExistsToday: Boolean
 ): TodaySnapshotReplaceReason = when {
-    isManualAdjusted -> TodaySnapshotReplaceReason.KEEP_MANUAL_ADJUSTMENT
     latestDate.isAfter(today) -> TodaySnapshotReplaceReason.KEEP_FUTURE_DATE
     latestDate == today && closeSnapshotExistsToday -> TodaySnapshotReplaceReason.KEEP_CLOSE_SNAPSHOT
     else -> TodaySnapshotReplaceReason.REPLACE
@@ -354,11 +350,9 @@ internal fun todaySnapshotReplaceReason(
 internal fun shouldReplaceStaleTodaySnapshot(
     latestDate: LocalDate,
     today: LocalDate,
-    closeSnapshotExistsToday: Boolean,
-    isManualAdjusted: Boolean
+    closeSnapshotExistsToday: Boolean
 ): Boolean = todaySnapshotReplaceReason(
     latestDate,
     today,
-    closeSnapshotExistsToday,
-    isManualAdjusted
+    closeSnapshotExistsToday
 ) == TodaySnapshotReplaceReason.REPLACE

@@ -18,7 +18,6 @@ import com.example.stockdiary.database.TransactionType
 import com.example.stockdiary.data.contract.PendingPriceWrite
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
 import com.example.stockdiary.data.prefs.QuoteAsOfStore
-import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
 import com.example.stockdiary.data.sync.AssetSyncFailureStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -85,8 +84,8 @@ class AssetRepository private constructor(
      * 历史页只读快照，资产变更不会自动改动「今天」那个点：用户改完持仓回历史页，
      * 今日点仍是旧值，与首页数字对不上（本次审计的缺陷 #1）。
      * 判据用快照时间戳与本次修改时间：没有当日快照、或快照更早 → 保存一次；
-     * 快照更晚（已经反映最新持仓）→ 不重复保存。这条路径不再看「手动修正」标记，
-     * 旧口径下更早的手动点会被覆盖；其它同步/补偿链路的手动保护不变。
+     * 快照更晚（已经反映最新持仓）→ 不重复保存。这条路径从来不看「手改」标记，
+     * 12-19 起其它同步/补偿链路也一样：刷新只改价格，份额由用户自己记。
      * createSnapshot 对空组合返回 null 且不删旧行，因此清空最后一笔资产不会抹掉已有快照。
      *
      * 快照是附属动作：刷新失败只记日志，不能把资产保存/删除本身打成失败。
@@ -344,8 +343,6 @@ class AssetRepository private constructor(
             // 清完库后最长 7 天不再真正重抓，分红一直空白（见 DividendRepository.clearFetchState）。
             DividendRepository.getInstance(context).clearFetchState()
         }
-        // 快照都没了，手动修正标记也没有指向对象
-        SnapshotManualAdjustmentStore.getInstance(context).clearAll()
         // as-of 日期同样指向已不存在的持仓，留着只会在重新录入同代码时误判「今天有收盘价」
         quoteAsOfStore.clearAll()
     }
@@ -553,19 +550,16 @@ class AssetRepository private constructor(
     suspend fun replaceSnapshotForDate(date: String): AssetSnapshot? =
         snapshotRepository.replaceSnapshotForDate(date)
 
-    /** 指定日期的快照是否有用户手动修正，自动覆盖前必须先查（门面） */
-    fun isSnapshotManuallyAdjusted(date: String): Boolean =
-        snapshotRepository.isManualAdjustment(date)
-
     // ==================== 快照读取 / 删除：不再经本类转发（体检第 7 条）====================
     //
-    // 12-09 拆出 SnapshotRepository 时，这里有 **17 条**一行转发到它的纯委托；本次下线 15 条，
-    // 只留 2 条（原因见末段）。下线的 15 条是：getAllSnapshots /
+    // 12-09 拆出 SnapshotRepository 时，这里有 **17 条**一行转发到它的纯委托；本次下线 16 条，
+    // 只留 1 条（原因见末段）。下线的 15 条是：getAllSnapshots /
     // getSnapshotsInDateRange / getSnapshotBeforeDate / getInvalidDateSnapshots /
     // getSnapshotCountFlow / getSnapshotMaxTimestampFlow / getSnapshotsPage / getAllSnapshotsSync /
     // getSnapshotsSinceSync / deleteSnapshotsByDate（以上 10 条按调用方迁移）、
     // getLatestSnapshot / getSnapshotByDate（这 2 条随 StartupOrchestrator / SnapshotWorker 一起迁移），
     // 以及 getSnapshotsSince / getRecentSnapshots / deleteSnapshot（这 3 条全仓零调用方，直接删除）。
+    // 第 16 条 isSnapshotManuallyAdjusted 随 2026-12-19「手改保护作废」一并删除。
     //
     // 为什么必须收口：纯委托没有任何附加语义，却让「改快照写入/读取」的人必须同时读两个文件，
     // 也让「谁在读快照」只能靠两层 grep（12-09 只拆了文件、调用图没变）。
@@ -573,11 +567,11 @@ class AssetRepository private constructor(
     // 直接持有 `container.snapshotRepository`；StartupOrchestrator 用 `container.snapshotRepository`，
     // SnapshotWorker 用 `SnapshotRepository.getInstance(context)`（同一条单例链路）。
     //
-    // **仍未下线的 2 条**（replaceSnapshotForDate / isSnapshotManuallyAdjusted）都有真实调用方，
-    // 但都经 SyncSnapshotPolicy 的 `repository: AssetRepository` 形参（该形参由
-    // saveTodaySnapshotIfEligible / refreshTodaySnapshotAfterImport 的 5 个生产调用点传入）。
-    // 收掉它们要连带改这两个签名 + PriceSyncWorker / StartupOrchestrator / 两个导入 VM /
-    // TwoPhaseRefreshRunner + 3 个测试类，属下一轮，见 HANDOFF 的余项清单。
+    // **仍未下线的 1 条**（replaceSnapshotForDate）有真实调用方，且经 SyncSnapshotPolicy 的
+    // `repository: AssetRepository` 形参传入（该形参由 saveTodaySnapshotIfEligible /
+    // refreshTodaySnapshotAfterImport 的 5 个生产调用点传入）。收掉它要连带改这两个签名 +
+    // PriceSyncWorker / StartupOrchestrator / 两个导入 VM / TwoPhaseRefreshRunner + 3 个测试类，
+    // 属下一轮，见 HANDOFF 的余项清单。
 
     /**
      * 添加或合并股票/基金资产（替代旧 Portfolio 逻辑）

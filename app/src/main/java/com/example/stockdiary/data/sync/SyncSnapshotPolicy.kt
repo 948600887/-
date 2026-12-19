@@ -27,14 +27,15 @@ import java.time.format.DateTimeFormatter
  * 收盘闸门，15:00 前、周末、非交易日刷新 / 价格变动 / 导入都落当日快照。代价：
  * 午间 / 盘中价写进当日快照，15:00 后再刷会按同日覆盖变为收盘价（用户明确接受）。
  * 保留的护栏一个都没拆：完整性门槛（[snapshotSkipReason]：截断 / 全跳过 / 失败率
- * 过半）与「手动修正优先」（[AssetRepository.isSnapshotManuallyAdjusted]）。
- * 冷启动补刷与 15:10 / 21:40 兜底仍守 15:00 闸门——[isSnapshotGateOpen] 因此保留，
+ * 过半）。冷启动补刷与 15:10 / 21:40 兜底仍守 15:00 闸门——[isSnapshotGateOpen] 因此保留，
  * 其 KDoc 列出了仍在用它的三条链路。
  *
  * ## 2026-12-19：手动刷新「只要不是空组合就落点」+ 每日保底点（用户口径：每天不能缺点）
  *
  * - **手动刷新**（首页 / 持仓页顶栏）是显式操作，完整性判定整体跳过：截断 / 全跳过 /
- *   失败率过半都放行，同一天里混了新旧价的微小误差用户明确接受。手动修正保护仍然拦。
+ *   失败率过半都放行，同一天里混了新旧价的微小误差用户明确接受。
+ *   同日另拍板：**「手动修正优先」整体作废**——用户原话「我改了份额就记录啊，刷新的是价格
+ *   又不是份额，价格就按刷新后的来」，所以手改点也照常被刷新/补偿/兜底覆盖。
  * - **自动链路**（默认 [SnapshotWriteOrigin.AUTO]）一行未放宽：收盘点仍由 21:30 补偿 /
  *   21:40 兜底按完整性判据决定。
  * - **每日保底点** [saveFloorSnapshotIfDayEmpty]：兜底时刻（21:40）过后当天仍一个点都没有时，
@@ -256,7 +257,7 @@ enum class SnapshotWriteOrigin(val label: String) {
      *
      * 与 [AUTO] 的**唯一**行为差异：完整性判定整体跳过——只要不是空组合就落点，
      * 截断 / 全跳过 / 失败率过半都放行（用户 2026-12-19 口径：当天不能缺点，
-     * 同一天里混了新旧价的微小误差可接受）。手动修正保护仍然拦。
+     * 同一天里混了新旧价的微小误差可接受）。
      * 非交易日落下的点是「用户刷新点」而不是收盘点，日志会写明交易日状态，
      * 且不参与「今晚已完成」标记（该标记只看收盘补偿轮自己的结果）。
      */
@@ -267,10 +268,11 @@ enum class SnapshotWriteOrigin(val label: String) {
  * 同步成功后按 [shouldSaveSnapshotAfterSync] 判定，合格则覆盖当日快照。
  *
  * 2026-12-18 用户拍板后本入口**全时段落点**（含 15:00 前、周末、非交易日），
- * 不再看 15:00 收盘闸门；保留「手动修正优先」与完整性门槛（截断 / 全跳过 / 失败率过半）。
+ * 不再看 15:00 收盘闸门；保留完整性门槛（截断 / 全跳过 / 失败率过半）。
  *
  * 2026-12-19 起多一个例外：`origin = MANUAL_REFRESH` 时**只要不是空组合就落点**（用户口径：
- * 当天不能缺点，同一天里混了新旧价的微小误差可接受），完整性判定整体跳过；手动修正保护不变。
+ * 当天不能缺点，同一天里混了新旧价的微小误差可接受），完整性判定整体跳过。
+ * 同日另拍板取消「手动修正优先」：手改只记当时的金额，刷新按用户当前份额 × 刷新价重算并覆盖。
  * 默认 [SnapshotWriteOrigin.AUTO] 保持原行为，自动链路零改动（收盘点仍由 21:30 / 21:40 主路径负责，
  * 当天完全没点时才另有 [saveFloorSnapshotIfDayEmpty] 补一个可区分的保底点）。
  *
@@ -301,13 +303,6 @@ suspend fun saveTodaySnapshotIfEligible(
     // 午间 / 盘中价写进当日快照，15:00 后再刷会按同日覆盖变为收盘价（用户明确接受）。
     // 冷启动 / 15:10 兜底自己的闸门仍在各自入口，不在此处。
     val today = now.toLocalDate().format(SNAPSHOT_DATE_FORMATTER)
-    // 手动修正优先于任何机器重算：createSnapshot 覆盖成功后必须清标记（旧修正已不成立），
-    // 所以一旦覆盖，用户改过的金额与「手动修正」标签都不可恢复。冷启动链路早就有这道保护，
-    // 同步/刷新链路漏了——后台 21:30 补偿或用户点一次刷新就能把刚改的今日点顶掉。
-    if (repository.isSnapshotManuallyAdjusted(today)) {
-        AppLogger.i("今日快照已被手动修正，本轮不覆盖（保留用户金额）: $today", tag)
-        return false
-    }
     val skipReason = snapshotSkipReason(result)
     // 失败率过半（或全失败）是唯一「本该有快照却没有」的静默分支：补一条 WARN，
     // 带上轮次与三项计数，事后能从日志判断当天净值为什么停在前一天，
@@ -337,7 +332,8 @@ suspend fun saveTodaySnapshotIfEligible(
     //
     // 2026-12-19（用户口径 v2）：手动刷新是显式操作，**只要不是空组合**一律落点——
     // 连截断也不再拦（同一天里混了新旧价的微小误差可接受，长期记录里会被时间抹平）。
-    // 仍然保留：手动修正优先（上一段）、空组合由 createSnapshot 返回 null 兜底、未知币种拒写。
+    // 仍然保留：空组合由 createSnapshot 返回 null 兜底、未知币种拒写。
+    // 「手动修正优先」同日整体作废：刷新按用户当前份额/持仓 × 刷新价重算，手改点照样覆盖。
     // 自动链路（默认 AUTO）一行不放宽：截断 / 全跳过 / 失败率过半照旧拦。
     if (origin == SnapshotWriteOrigin.MANUAL_REFRESH) {
         AppLogger.i(
@@ -392,7 +388,7 @@ suspend fun saveTodaySnapshotIfEligible(
  * **这条 KDoc 此前是假的**：两处各自重写了一遍条件，谁也没调 [isSyncResultCompleteForSnapshot]。
  * 体检第 1 条把它收口成真正共用——本函数与 [saveTodaySnapshotIfEligible] 现在都直接调用它，
  * 改判据只需改那一处。两边剩下的差异只有各自的**前置条件**（本函数要求
- * `successCount > 0`，手动修正标记也各自先判；15:00 闸门 12-18 起两边都已拆掉，
+ * `successCount > 0`；15:00 闸门 12-18 起两边都已拆掉，
  * 全时段落点），与完整性判据无关。
  *
  * ## 硬约束（调用方必须遵守）
@@ -400,7 +396,7 @@ suspend fun saveTodaySnapshotIfEligible(
  * **调用方必须先完成 `PriceSyncCoordinator.sync`，并把该轮的 [SyncResult] 原样传入；
  * 未完成行情同步的导入入口不得调用本函数。** 少一次前置同步就调本函数，会用未取价的
  * 成交价（新建 Asset 无 `currentPrice` 时按 `purchasePrice` 估值）覆盖当日快照，且
- * `replaceSnapshotForDate` 会删当日全部旧快照并不可逆清掉当日手动调整记录。
+ * `replaceSnapshotForDate` 会删当日全部旧快照并不可逆覆盖掉当天已有那个点。
  * 合规调用见 `HoldingSnapshotViewModel` / `BinanceImportViewModel`（都先 `sync` 再刷）；
  * 交割单导入入口刻意不补前置同步，因此**不调用**本函数，快照交给后台 Worker / 手动刷新补。
  */
@@ -414,11 +410,7 @@ suspend fun refreshTodaySnapshotAfterImport(
     val today = now.toLocalDate().format(SNAPSHOT_DATE_FORMATTER)
     // 2026-12-18 起导入后刷新与 [saveTodaySnapshotIfEligible] 同一口径：拆掉 15:00 闸门，
     // 全时段（含上午导入拿到的午间价）落点，15:00 后再刷覆盖为收盘价；用户已确认接受
-    // 午间价进当日快照。完整性门槛与「手动修正优先」仍原样保留。
-    if (repository.isSnapshotManuallyAdjusted(today)) {
-        AppLogger.i("今日快照已被手动修正，导入后不覆盖（保留用户金额）: $today", tag)
-        return
-    }
+    // 午间价进当日快照。完整性门槛原样保留（「手动修正优先」12-19 起作废）。
     if (!isSyncResultCompleteForSnapshot(result, now)) {
         AppLogger.w(
             "导入后同步不完整（截断/全跳过/失败率过半），跳过当日快照：" +

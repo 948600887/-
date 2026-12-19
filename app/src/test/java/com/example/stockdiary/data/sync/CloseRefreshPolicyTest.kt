@@ -508,13 +508,11 @@ class CloseRefreshPolicyTest {
 
     private fun replaceReason(
         latest: String,
-        closeSnapshotExistsToday: Boolean = false,
-        isManualAdjusted: Boolean = false
+        closeSnapshotExistsToday: Boolean = false
     ): TodaySnapshotReplaceReason = todaySnapshotReplaceReason(
         latestDate = LocalDate.parse(latest),
         today = today,
-        closeSnapshotExistsToday = closeSnapshotExistsToday,
-        isManualAdjusted = isManualAdjusted
+        closeSnapshotExistsToday = closeSnapshotExistsToday
     )
 
     @Test
@@ -525,31 +523,8 @@ class CloseRefreshPolicyTest {
             shouldReplaceStaleTodaySnapshot(
                 latestDate = today,
                 today = today,
-                closeSnapshotExistsToday = false,
-                isManualAdjusted = false
+                closeSnapshotExistsToday = false
             )
-        )
-    }
-
-    @Test
-    fun `今日午间价快照_手动修正过_不覆盖`() {
-        // createSnapshot 会清掉该日手动修正标记，用户改过的金额会被机器重算值顶掉。
-        assertEquals(
-            TodaySnapshotReplaceReason.KEEP_MANUAL_ADJUSTMENT,
-            replaceReason("2026-11-30", isManualAdjusted = true)
-        )
-        assertFalse(
-            shouldReplaceStaleTodaySnapshot(
-                latestDate = today,
-                today = today,
-                closeSnapshotExistsToday = false,
-                isManualAdjusted = true
-            )
-        )
-        // 手动修正优先级高于收盘点：即便该点已是收盘点也不能动
-        assertEquals(
-            TodaySnapshotReplaceReason.KEEP_MANUAL_ADJUSTMENT,
-            replaceReason("2026-11-30", closeSnapshotExistsToday = true, isManualAdjusted = true)
         )
     }
 
@@ -563,8 +538,7 @@ class CloseRefreshPolicyTest {
             shouldReplaceStaleTodaySnapshot(
                 latestDate = today,
                 today = today,
-                closeSnapshotExistsToday = true,
-                isManualAdjusted = false
+                closeSnapshotExistsToday = true
             )
         )
     }
@@ -576,8 +550,7 @@ class CloseRefreshPolicyTest {
             shouldReplaceStaleTodaySnapshot(
                 latestDate = today.minusDays(1),
                 today = today,
-                closeSnapshotExistsToday = false,
-                isManualAdjusted = false
+                closeSnapshotExistsToday = false
             )
         )
     }
@@ -589,8 +562,7 @@ class CloseRefreshPolicyTest {
             shouldReplaceStaleTodaySnapshot(
                 latestDate = today.plusDays(1),
                 today = today,
-                closeSnapshotExistsToday = false,
-                isManualAdjusted = false
+                closeSnapshotExistsToday = false
             )
         )
     }

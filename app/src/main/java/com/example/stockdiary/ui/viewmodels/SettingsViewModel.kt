@@ -15,7 +15,6 @@ import com.example.stockdiary.data.backup.UnsupportedBackupVersionException
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.prefs.DashboardPreferences
 import com.example.stockdiary.data.prefs.DashboardPreferencesManager
-import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
 import com.example.stockdiary.data.export.DataExporter
 import com.example.stockdiary.common.PriceCacheMaintenance
 import com.example.stockdiary.data.sync.AssetSyncFailureStore
@@ -664,7 +663,7 @@ class SettingsViewModel(
      * 恢复成功后复位进程内内存态（QA R06 / B6）。**派生行情缓存不在这里**——见 [restoreBackup]
      * 的 B1 说明，它必须在事务之前清，否则会把刚写回的第 7 张表删光。
      *
-     * 账目整表换掉了，旧的分红缓存 / 汇率 / 同步失败标记 / 手动修正标记都指向旧数据，
+     * 账目整表换掉了，旧的分红缓存 / 汇率 / 同步失败标记都指向旧数据，
      * 不清会显示错值或残留旧标签。逐项尽力而为：某项缓存单例抛错不该把「账目已恢复」
      * 报成失败，但取消必须原样向外抛，不能吞掉。
      *
@@ -676,9 +675,6 @@ class SettingsViewModel(
         safelyReset("年度分红缓存") { dashboardPreferencesManager.invalidateAnnualDividendIncome() }
         safelyReset("分红内存缓存") { dividendRepository.clearCache() }
         safelyReset("分红抓取状态") { dividendRepository.clearFetchState() }
-        // B6：历史页「手动修正」标记按日期存 SharedPreferences，恢复后旧日期的标记
-        // 会挂在新库的快照上。它不属于 Room 7 张表，必须单独清。
-        safelyReset("快照手动修正标记") { SnapshotManualAdjustmentStore.getInstance(appContext).clearAll() }
         safelyReset("汇率") { ExchangeRateManager.resetToDefaultRates() }
         safelyReset("同步失败集合") { AssetSyncFailureStore.getInstance(appContext).clear() }
         // A4：旧备份可能带着历史脏形态，而当前安装的修复守卫早已置位。清掉后下一轮

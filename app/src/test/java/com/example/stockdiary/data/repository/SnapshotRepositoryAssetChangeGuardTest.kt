@@ -3,7 +3,6 @@ package com.example.stockdiary.data.repository
 import android.content.Context
 import androidx.room.withTransaction
 import com.example.stockdiary.data.calculator.SnapshotAnalyzer
-import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
 import com.example.stockdiary.data.sync.SKIP_REASON_FUND_NAV_STALE
@@ -47,8 +46,8 @@ import java.util.concurrent.Executor
  * - 通过后再看**时间戳**：没有当日快照，或快照 timestamp 早于本次修改 → 保存一次；
  *   快照不早于本次修改 → 已经反映最新持仓，不重复保存。
  *
- * 用户口径（2026-12-07）：允许覆盖手动修正点，以最新最准确的数据为准；覆盖由
- * createSnapshot 清掉「手动修正」标记。下面用手动标记 + 时间戳组合钉住。
+ * 用户口径（2026-12-19）：手改保护作废——改份额只记当时的金额，刷新只改价格；
+ * 这里用「更早的旧点 + 时间戳」组合钉住覆盖判据，与手改无关。
  *
  * 覆盖链（盘中点 → 收盘点）用 [InMemorySnapshotStore] 把 SnapshotDao 换成内存实现，
  * 让 [SnapshotRepository.refreshTodayAfterAssetChange] 与 [saveTodaySnapshotIfEligible]
@@ -65,7 +64,6 @@ class SnapshotRepositoryAssetChangeGuardTest {
     private val mockDb = mockk<StockDatabase>(relaxed = true)
     private val snapshotDao = mockk<SnapshotDao>(relaxed = true)
     private val assetDao = mockk<AssetDao>(relaxed = true)
-    private val adjustmentStore = mockk<SnapshotManualAdjustmentStore>(relaxed = true)
     private val prefs = mockk<PriceSyncPreferencesManager>(relaxed = true)
     private val txExecutor = mockk<Executor>()
 
@@ -79,9 +77,6 @@ class SnapshotRepositoryAssetChangeGuardTest {
         every { mockDb.snapshotDao() } returns snapshotDao
         every { mockDb.assetDao() } returns assetDao
         every { mockDb.transactionExecutor } returns txExecutor
-
-        mockkObject(SnapshotManualAdjustmentStore)
-        every { SnapshotManualAdjustmentStore.getInstance(any()) } returns adjustmentStore
 
         mockkObject(MarketClock)
         every { MarketClock.todayKey() } returns today
@@ -134,7 +129,7 @@ class SnapshotRepositoryAssetChangeGuardTest {
         return ctor.newInstance(assetDao, snapshotDao, ctx)
     }
 
-    private fun manualSnapshot(netAssets: Double, timestamp: Long = 0L) = AssetSnapshot(
+    private fun editedSnapshot(netAssets: Double, timestamp: Long = 0L) = AssetSnapshot(
         date = today,
         timestamp = timestamp,
         totalAssets = netAssets,
@@ -143,7 +138,7 @@ class SnapshotRepositoryAssetChangeGuardTest {
     )
 
     private fun snapshotAt(timestamp: Long) =
-        manualSnapshot(100.0, timestamp = timestamp)
+        editedSnapshot(100.0, timestamp = timestamp)
 
     @Test
     fun `没有当日快照_资产变更后自动保存一次`() = runBlocking {
@@ -158,13 +153,11 @@ class SnapshotRepositoryAssetChangeGuardTest {
     fun `快照早于本次修改_重新保存`() = runBlocking {
         // 旧点没有反映这次持仓变更，必须重算
         coEvery { snapshotDao.getSnapshotByDate(today) } returns snapshotAt(1_000L)
-        every { adjustmentStore.dates } returns MutableStateFlow(emptySet())
 
         repository().refreshTodayAfterAssetChange(modifiedAtMillis = 2_000L)
 
         coVerify(exactly = 1) { snapshotDao.deleteSnapshotsByDate(today) }
         coVerify(exactly = 1) { snapshotDao.insertSnapshot(any()) }
-        verify(exactly = 1) { adjustmentStore.clear(today) }
     }
 
     @Test
@@ -176,7 +169,6 @@ class SnapshotRepositoryAssetChangeGuardTest {
 
         coVerify(exactly = 0) { snapshotDao.deleteSnapshotsByDate(any()) }
         coVerify(exactly = 0) { snapshotDao.insertSnapshot(any()) }
-        verify(exactly = 0) { adjustmentStore.clear(any()) }
     }
 
     @Test
@@ -189,17 +181,15 @@ class SnapshotRepositoryAssetChangeGuardTest {
     }
 
     @Test
-    fun `手动修正标记不再拦这条路径_更早的手动点会被覆盖`() = runBlocking {
-        // 口径取舍：改持仓发生在手动修正之后 → 手动点更旧，允许被覆盖并清掉标记
+    fun `更早的旧点_照常被覆盖`() = runBlocking {
+        // 旧点是用户当时记下的金额；本次持仓/价格变更更晚，允许被重算覆盖。
         coEvery { snapshotDao.getSnapshotByDate(today) } returns
-            manualSnapshot(999.0, timestamp = 1_000L)
-        every { adjustmentStore.dates } returns MutableStateFlow(setOf(today))
+            editedSnapshot(999.0, timestamp = 1_000L)
 
         repository().refreshTodayAfterAssetChange(modifiedAtMillis = 2_000L)
 
         coVerify(exactly = 1) { snapshotDao.deleteSnapshotsByDate(today) }
         coVerify(exactly = 1) { snapshotDao.insertSnapshot(any()) }
-        verify(exactly = 1) { adjustmentStore.clear(today) }
     }
 
     // ---------- P1-1 / P1-2(c)：收盘闸门与「不全的数据不覆盖」 ----------
@@ -215,9 +205,6 @@ class SnapshotRepositoryAssetChangeGuardTest {
 
         coVerify(exactly = 1) { snapshotDao.deleteSnapshotsByDate(today) }
         coVerify(exactly = 1) { snapshotDao.insertSnapshot(any()) }
-        // 盘中自动点绝不能打「手动修正」标记：一旦打上，收盘点会被
-        // isSnapshotManuallyAdjusted 永久挡住 —— 那是「覆盖链断掉」的地雷。
-        verify(exactly = 0) { adjustmentStore.mark(any()) }
     }
 
     @Test
@@ -235,7 +222,6 @@ class SnapshotRepositoryAssetChangeGuardTest {
 
         coVerify(exactly = 0) { snapshotDao.deleteSnapshotsByDate(any()) }
         coVerify(exactly = 0) { snapshotDao.insertSnapshot(any()) }
-        verify(exactly = 0) { adjustmentStore.mark(any()) }
     }
 
     @Test
@@ -244,7 +230,6 @@ class SnapshotRepositoryAssetChangeGuardTest {
         // 「拆掉 timestamp 判据」这一变异点会让 insertCount 变 2，本用例必红。
         val store = InMemorySnapshotStore().also { it.install(snapshotDao) }
         coEvery { assetDao.getAllAssets() } returns flowOf(listOf(stockAsset(balance = 10.0, price = 100.0)))
-        every { adjustmentStore.dates } returns MutableStateFlow(emptySet())
         val intraday = LocalDateTime.of(2026, 12, 6, 10, 30)
 
         repository().refreshTodayAfterAssetChange(modifiedAtMillis = 1L, now = intraday)
@@ -264,16 +249,12 @@ class SnapshotRepositoryAssetChangeGuardTest {
         val store = InMemorySnapshotStore().also { it.install(snapshotDao) }
         val assets = MutableStateFlow(listOf(stockAsset(balance = 10.0, price = 100.0)))
         coEvery { assetDao.getAllAssets() } returns assets
-        every { adjustmentStore.dates } returns MutableStateFlow(emptySet())
 
         // ① 盘中落点
         repository().refreshTodayAfterAssetChange(now = LocalDateTime.of(2026, 12, 6, 10, 30))
         val intraday = requireNotNull(store.row) { "10:30 的资产变更应当落下当日快照" }
         assertEquals("盘中点用的是盘中价", 1_000.0, intraday.netAssets, 1e-6)
         assertEquals(1, store.insertCount)
-        // createSnapshot 只 clear 手动标记、绝不 mark：否则 SyncSnapshotPolicy:160 的
-        // isSnapshotManuallyAdjusted 会把收盘覆盖挡死，当天这条点就再也改不掉了。
-        verify(exactly = 0) { adjustmentStore.mark(any()) }
 
         // ② 收盘点覆盖（同步成功后走 saveTodaySnapshotIfEligible；12-18 起该入口全时段落点，不看 15:00 闸门）
         assets.value = listOf(stockAsset(balance = 10.0, price = 120.0))
@@ -308,31 +289,29 @@ class SnapshotRepositoryAssetChangeGuardTest {
     /** P1-1 的旧用例已随口径变更改写（见 `盘中10点半资产变更_立即落点`）。 */
 
     @Test
-    fun `最近一轮全量同步被截断_资产变更不覆盖手改`() = runBlocking {
+    fun `最近一轮全量同步被截断_资产变更不覆盖`() = runBlocking {
         every { prefs.getLastFullSyncResult() } returns SyncResult(
             successCount = 20,
             failedCount = 0,
             truncatedByTimeLimit = true
         )
         coEvery { snapshotDao.getSnapshotByDate(today) } returns
-            manualSnapshot(999.0, timestamp = 1_000L)
-        every { adjustmentStore.dates } returns MutableStateFlow(setOf(today))
+            editedSnapshot(999.0, timestamp = 1_000L)
 
         repository().refreshTodayAfterAssetChange(modifiedAtMillis = 2_000L)
 
         coVerify(exactly = 0) { snapshotDao.deleteSnapshotsByDate(any()) }
         coVerify(exactly = 0) { snapshotDao.insertSnapshot(any()) }
-        verify(exactly = 0) { adjustmentStore.clear(any()) }
     }
 
     @Test
-    fun `20点后基金仍T1_12-16起资产变更照常覆盖手改`() = runBlocking {
+    fun `20点后基金仍T1_12-16起资产变更照常覆盖`() = runBlocking {
         // 反转用例（旧名 `20点后基金仍T1_资产变更不覆盖手改`）：
         // 12-16 起「20:00 后基金仍是 T-1」不再算「本轮不完整」（用户拍板：刷新有变动就落点），
-        // 这条完整性闸门放行 → 后面的时间戳判据接管：快照 1_000 早于本次修改 2_000，
-        // 于是照常重算一次并清掉「手动修正」标记（12-07 口径）。
+        // 这条完整性闸门放行 → 后面的时间戳判据接管：旧点 1_000 早于本次修改 2_000，
+        // 于是照常重算一次。
         // 12-07 是周一（交易日）：20:00 后仍 T-1 曾是「不完整」；周末 stale 一直是正常状态。
-        // 日期跟着注入的 now 走（today 由 now 推导），否则「今日手改」的桩会落不到当天。
+        // 日期跟着注入的 now 走（today 由 now 推导），否则「今日旧点」的桩会落不到当天。
         val tradingDay = "2026-12-07"
         every { MarketClock.now() } returns LocalDateTime.of(2026, 12, 7, 21, 0)
         every { prefs.getLastFullSyncResult() } returns SyncResult(
@@ -341,14 +320,12 @@ class SnapshotRepositoryAssetChangeGuardTest {
             skippedByReason = mapOf(SKIP_REASON_FUND_NAV_STALE to 2)
         )
         coEvery { snapshotDao.getSnapshotByDate(tradingDay) } returns
-            manualSnapshot(999.0, timestamp = 1_000L)
-        every { adjustmentStore.dates } returns MutableStateFlow(setOf(tradingDay))
+            editedSnapshot(999.0, timestamp = 1_000L)
 
         repository().refreshTodayAfterAssetChange(modifiedAtMillis = 2_000L)
 
         coVerify(exactly = 1) { snapshotDao.deleteSnapshotsByDate(tradingDay) }
         coVerify(exactly = 1) { snapshotDao.insertSnapshot(any()) }
-        verify(exactly = 1) { adjustmentStore.clear(tradingDay) }
     }
 
     @Test
@@ -362,7 +339,6 @@ class SnapshotRepositoryAssetChangeGuardTest {
             skippedByReason = mapOf(SKIP_REASON_FUND_NAV_STALE to 2)
         )
         coEvery { snapshotDao.getSnapshotByDate(tradingDay) } returns null
-        every { adjustmentStore.dates } returns MutableStateFlow(emptySet())
 
         repository().refreshTodayAfterAssetChange(modifiedAtMillis = 2_000L)
 
@@ -370,16 +346,14 @@ class SnapshotRepositoryAssetChangeGuardTest {
     }
 
     @Test
-    fun `最近一轮同步完整_仍按时间戳覆盖手改并清标记`() = runBlocking {
+    fun `最近一轮同步完整_仍按时间戳覆盖旧点`() = runBlocking {
         every { prefs.getLastFullSyncResult() } returns SyncResult(successCount = 20, failedCount = 0)
         coEvery { snapshotDao.getSnapshotByDate(today) } returns
-            manualSnapshot(999.0, timestamp = 1_000L)
-        every { adjustmentStore.dates } returns MutableStateFlow(setOf(today))
+            editedSnapshot(999.0, timestamp = 1_000L)
 
         repository().refreshTodayAfterAssetChange(modifiedAtMillis = 2_000L)
 
         coVerify(exactly = 1) { snapshotDao.insertSnapshot(any()) }
-        verify(exactly = 1) { adjustmentStore.clear(today) }
     }
 
     /**

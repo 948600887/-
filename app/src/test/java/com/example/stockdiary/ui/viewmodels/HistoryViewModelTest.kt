@@ -3,7 +3,6 @@ package com.example.stockdiary.ui.viewmodels
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
 import com.example.stockdiary.data.prefs.DashboardPreferences
 import com.example.stockdiary.data.prefs.DashboardPreferencesManager
-import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.database.Asset
@@ -60,7 +59,6 @@ class HistoryViewModelTest {
     /** 快照读写改由快照仓库本身提供（体检第 7 条：不再经 AssetRepository 的一行转发） */
     private val snapshotRepository = mockk<SnapshotRepository>(relaxed = true)
     private val preferencesManager = mockk<DashboardPreferencesManager>(relaxed = true)
-    private val manualAdjustmentStore = mockk<SnapshotManualAdjustmentStore>(relaxed = true)
 
     private val asset = Asset(
         name = "长江电力", type = AssetType.STOCK, symbol = "600900",
@@ -81,7 +79,7 @@ class HistoryViewModelTest {
         every { snapshotRepository.getSnapshotBeforeDate(any()) } returns flowOf(null)
         every { snapshotRepository.getSnapshotCountFlow() } returns flowOf(1)
 
-        val vm = HistoryViewModel(assetRepository, snapshotRepository, preferencesManager, manualAdjustmentStore)
+        val vm = HistoryViewModel(assetRepository, snapshotRepository, preferencesManager)
 
         val state = withTimeout(5_000) {
             vm.uiState.first { it.snapshotsFrameReady }
@@ -102,7 +100,7 @@ class HistoryViewModelTest {
         every { snapshotRepository.getSnapshotCountFlow() } returns flowOf(1)
         coEvery { assetRepository.createSnapshot(any()) } throws RuntimeException("disk full")
 
-        val vm = HistoryViewModel(assetRepository, snapshotRepository, preferencesManager, manualAdjustmentStore)
+        val vm = HistoryViewModel(assetRepository, snapshotRepository, preferencesManager)
         vm.saveSnapshot()
 
         val state = withTimeout(5_000) {
@@ -126,7 +124,7 @@ class HistoryViewModelTest {
         every { snapshotRepository.getSnapshotBeforeDate(any()) } returns flowOf(null)
         every { snapshotRepository.getSnapshotCountFlow() } returns flowOf(1)
 
-        val vm = HistoryViewModel(assetRepository, snapshotRepository, preferencesManager, manualAdjustmentStore)
+        val vm = HistoryViewModel(assetRepository, snapshotRepository, preferencesManager)
         vm.updateManagedSnapshot("2026-11-01", SnapshotAmountInput())
 
         val state = withTimeout(5_000) {

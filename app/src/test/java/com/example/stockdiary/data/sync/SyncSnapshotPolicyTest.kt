@@ -206,7 +206,6 @@ class SyncSnapshotPolicyTest {
     /** 落盘入口的真实结果：仓库用 relaxed mock，前置闸门全部放行，只隔离完整性判据本身。 */
     private fun entryVerdict(result: SyncResult, now: LocalDateTime): Boolean {
         val repository = mockk<AssetRepository>(relaxed = true)
-        every { repository.isSnapshotManuallyAdjusted(any()) } returns false
         coEvery { repository.replaceSnapshotForDate(any()) } returns AssetSnapshot(
             date = now.toLocalDate().toString(),
             totalAssets = 100.0,

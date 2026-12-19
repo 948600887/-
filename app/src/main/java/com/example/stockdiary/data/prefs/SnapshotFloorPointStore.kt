@@ -17,14 +17,14 @@ import kotlinx.coroutines.flow.asStateFlow
  *
  * ## 为什么用 SharedPreferences 而不是加列
  *
- * 与 [SnapshotManualAdjustmentStore] 同一理由：`asset_snapshots` 加一列要把 DB 版本提到 19，
+ * 为什么用 SharedPreferences 而不是加列：`asset_snapshots` 加一列要把 DB 版本提到 19，
  * 而 v19 迁移没有真机可验证（`tools/check_invariants.py` 的 A7 锁 Room v18）。这个标记只影响
  * 「这一点是保底点还是收盘点」的展示与日志，丢了也不会算错金额。
  *
  * ## 清理时机（与写入路径严格对应）
  *
  * - 保底点写成功后 → [mark]；
- * - 该日被任何后续写入覆盖（收盘点覆盖 / 历史页重存 / 用户手动修正）→ [clear]
+ * - 该日被任何后续写入覆盖（收盘点覆盖 / 历史页重存 / 用户手改金额）→ [clear]
  *   （见 `SnapshotRepository.createSnapshot` / `updateSnapshotAmounts`）；
  * - 清空全部数据 → [clearAll]。
  *

@@ -233,7 +233,7 @@ internal enum class ColdStartSnapshotRoute {
     /** 本轮补刷完成：交给 [saveTodaySnapshotIfEligible]，允许覆盖 15:10 兜底点 */
     SYNC_RESULT,
 
-    /** 本轮未补刷（数据仍新鲜）：沿用原有的「收盘点/未来日期/手动修正」判定 */
+    /** 本轮未补刷（数据仍新鲜）：沿用原有的「收盘点/未来日期」判定 */
     LEGACY,
 
     /** 不该补（完整性不足，或价格还没达到收盘口径） */
@@ -246,7 +246,7 @@ internal enum class ColdStartSnapshotRoute {
  * 为什么补刷成功时不能继续走 [todaySnapshotReplaceReason]：那里把「今天已有 15:00
  * 后的点」当成收盘点并拒绝覆盖，但 15:10 兜底点可能混着前一日净值；晚间补刷成功
  * 后正是要用新净值覆盖它。[saveTodaySnapshotIfEligible] 没有 close-exists 拦截，
- * 但仍保留手动修正、截断、失败率过半的保护，是这里唯一正确的落点。
+ * 但仍保留截断、失败率过半的保护，是这里唯一正确的落点。
  *
  * 补刷成功仍要求价格达到收盘口径（[shouldCreateCloseFallbackSnapshot]，并把
  * close-exists 固定为 false），避免「本轮 0 个有效更新」时拿旧价重写历史。

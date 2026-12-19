@@ -12,7 +12,6 @@ import com.example.stockdiary.data.calculator.SnapshotAmountInput
 import com.example.stockdiary.data.calculator.SnapshotAnalyzer
 import com.example.stockdiary.data.calculator.SnapshotStats
 import com.example.stockdiary.data.prefs.DashboardPreferencesManager
-import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.common.MarketClock
@@ -52,8 +51,7 @@ class HistoryViewModel(
     private val assetRepository: AssetRepository,
     /** 快照读写全部走本仓库：不再经 [AssetRepository] 的一行转发（体检第 7 条） */
     private val snapshotRepository: SnapshotRepository,
-    private val dashboardPreferencesManager: DashboardPreferencesManager,
-    private val snapshotManualAdjustmentStore: SnapshotManualAdjustmentStore
+    private val dashboardPreferencesManager: DashboardPreferencesManager
 ) : ViewModel() {
 
     companion object {
@@ -71,8 +69,7 @@ class HistoryViewModel(
                 HistoryViewModel(
                     assetRepository = container.assetRepository,
                     snapshotRepository = container.snapshotRepository,
-                    dashboardPreferencesManager = container.dashboardPreferencesManager,
-                    snapshotManualAdjustmentStore = container.snapshotManualAdjustmentStore
+                    dashboardPreferencesManager = container.dashboardPreferencesManager
                 )
             }
         }
@@ -146,9 +143,6 @@ class HistoryViewModel(
             }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
-
-    /** 手动修正过的快照日期：列表与趋势图据此显示「手动修正」 */
-    val manualAdjustedDates: StateFlow<Set<String>> = snapshotManualAdjustmentStore.dates
 
     private val _selectedPeriod = MutableStateFlow(defaultPeriod)
 

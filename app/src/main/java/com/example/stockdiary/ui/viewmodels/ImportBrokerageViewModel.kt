@@ -393,7 +393,7 @@ open class ImportBrokerageViewModel(
             // （截图导入 HoldingSnapshotVM、币安导入 BinanceImportVM 都先跑 sync 再刷）。
             // 唯独交割单入口既不补前置行情同步，也不该把 commit 的 successCount 冒充同步结果：
             // applyBuy 新建 Asset 不设 currentPrice，会按成交价 purchasePrice 估值，此时
-            // replaceSnapshotForDate 会删当日全部旧快照并不可逆清 SnapshotManualAdjustmentStore，
+            // replaceSnapshotForDate 会删当日全部旧快照并不可逆覆盖掉当天已有的点，
             // 把未同步的价格固化进历史曲线。补前置 sync 会引入网络调用、改变导入耗时与失败分支
             // 语义，故按约定回到原状：等后台 Worker / 用户手动刷新时补当日快照。
         }

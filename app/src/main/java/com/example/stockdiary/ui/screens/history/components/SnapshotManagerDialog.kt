@@ -44,12 +44,11 @@ import java.time.temporal.ChronoUnit
  *
  * 入口只在历史页右上角；趋势图不承担编辑入口。
  * 三个操作都必须二次确认——编辑逐项列出新旧值，重存会用当前持仓覆盖历史点
- * （汇率按重存时刻冻结）。手动修正过的日期在行内带「手动修正」标记。
+ * （汇率按重存时刻冻结）。
  */
 @Composable
 fun SnapshotManagerDialog(
     snapshots: List<AssetSnapshot>,
-    manualAdjustedDates: Set<String>,
     onDelete: (String) -> Unit,
     onResave: (String) -> Unit,
     onUpdate: (String, SnapshotAmountInput) -> Unit,
@@ -116,7 +115,6 @@ fun SnapshotManagerDialog(
                             SnapshotManagerRow(
                                 snapshot = snapshot,
                                 previous = previous,
-                                manuallyAdjusted = snapshot.date in manualAdjustedDates,
                                 onEdit = { editingSnapshot = snapshot },
                                 onDelete = {
                                     pendingAction = PendingAction.Delete(snapshot.date)
@@ -196,7 +194,6 @@ private sealed interface PendingAction {
 private fun SnapshotManagerRow(
     snapshot: AssetSnapshot,
     previous: AssetSnapshot?,
-    manuallyAdjusted: Boolean,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onResave: () -> Unit
@@ -234,14 +231,6 @@ private fun SnapshotManagerRow(
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium
             )
-            if (manuallyAdjusted) {
-                Text(
-                    text = "手动修正",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
             Text(
                 text = "净资产 ¥${snapshot.netAssets.format(2)}",
                 fontSize = 12.sp,

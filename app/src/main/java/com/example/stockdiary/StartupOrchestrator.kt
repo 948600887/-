@@ -373,7 +373,7 @@ class StartupOrchestrator(
             latestSnapshot.timestamp >= closeTimeMillis(today)
         // 落点路由（M1）：本轮补刷完成时交给 saveTodaySnapshotIfEligible，
         // 它没有 close-exists 拦截，能用今晚的新净值覆盖 15:10 兜底点；
-        // 未补刷时仍走原「收盘点/未来日期/手动修正」判定。
+        // 未补刷时仍走原「收盘点/未来日期」判定。
         val route = coldStartSnapshotRoute(
             outcome = outcome,
             assets = assets,
@@ -421,12 +421,11 @@ class StartupOrchestrator(
 
         if (latestDate == null) {
             val todayKey = today.toString()
-            // 今日已有快照就绝不动它：createSnapshot 是「同日覆盖」语义，会删掉当日旧行
-            // 并清掉「手动修正」标记——用户刚改过的金额会被机器重算值顶掉。
-            // 脏日期只影响「最后一条是哪天」的判断，不该成为覆盖用户修正的理由。
+            // 今日已有快照就绝不动它：createSnapshot 是「同日覆盖」语义，会删掉当日旧行。
+            // 脏日期只影响「最后一条是哪天」的判断，不该成为覆盖今天的理由。
             if (snapshotRepository.getSnapshotByDate(todayKey) != null) {
                 AppLogger.w(
-                    "最新快照日期不可解析（${latestSnapshot.date}），但今日已有快照，跳过重建以保留手动修正",
+                    "最新快照日期不可解析（${latestSnapshot.date}），但今日已有快照，跳过重建",
                     "StockDiaryApplication"
                 )
                 return
@@ -439,22 +438,16 @@ class StartupOrchestrator(
             return
         }
 
-        // 落点层与准入层共用一套口径：今日午间价点允许被今天的收盘价覆盖，
-        // 但手动修正过的点绝不能动（createSnapshot 内部会清掉该日修正标记）。
+        // 落点层与准入层共用一套口径：今日午间价点允许被今天的收盘价覆盖。
+        // 2026-12-19 起手改点也不再豁免（刷新只改价格，份额由用户自己记）。
         val todayKey = today.toString()
-        val isManualAdjusted = todayKey in container.snapshotManualAdjustmentStore.dates.value
         val replaceReason = todaySnapshotReplaceReason(
             latestDate = latestDate,
             today = today,
-            closeSnapshotExistsToday = closeSnapshotExistsToday,
-            isManualAdjusted = isManualAdjusted
+            closeSnapshotExistsToday = closeSnapshotExistsToday
         )
         if (replaceReason != TodaySnapshotReplaceReason.REPLACE) {
             when (replaceReason) {
-                TodaySnapshotReplaceReason.KEEP_MANUAL_ADJUSTMENT -> AppLogger.w(
-                    "今日快照为手动修正点，跳过收盘后覆盖以保留修正",
-                    "StockDiaryApplication"
-                )
                 TodaySnapshotReplaceReason.KEEP_CLOSE_SNAPSHOT -> AppLogger.i(
                     "今日已有 15:00 后的收盘点，跳过冷启动覆盖",
                     "StockDiaryApplication"
@@ -484,7 +477,7 @@ class StartupOrchestrator(
         } else {
             // latestDate == today 且不是收盘点：今日午间价点，收盘后用当前价格覆盖
             AppLogger.i(
-                "今日已有午间价快照且未被手动修正，收盘后用当前价格覆盖",
+                "今日已有午间价快照，收盘后用当前价格覆盖",
                 "StockDiaryApplication"
             )
         }

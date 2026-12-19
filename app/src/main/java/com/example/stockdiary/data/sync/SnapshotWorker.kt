@@ -147,14 +147,8 @@ class SnapshotWorker(
                 floor()
                 return Result.success()
             }
-            // 用户手动修正优先：兜底与后台补偿一样是机器重算，覆盖会清掉修正标记，
-            // 金额不可恢复。要重存请走历史页的显式「保存快照」。
-            if (repository.isSnapshotManuallyAdjusted(today)) {
-                AppLogger.i("今日快照已被手动修正，跳过 21:40 兜底覆盖: $today", "SnapshotWorker")
-                floor()
-                return Result.success()
-            }
-
+            // 用户手改点不再有豁免（2026-12-19 裁决：刷新只改价格，份额是用户自己记的），
+            // 兜底按当前持仓 × 当前价重算即可。
             val snapshot = repository.createSnapshot(today)
             if (snapshot != null) {
                 AppLogger.i("收盘后兜底快照成功: ${snapshot.date}, 净资产: ¥${snapshot.netAssets}", "SnapshotWorker")

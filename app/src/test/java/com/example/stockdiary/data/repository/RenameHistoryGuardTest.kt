@@ -1,7 +1,6 @@
 package com.example.stockdiary.data.repository
 
 import android.content.Context
-import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
 import com.example.stockdiary.data.sync.SyncResult
@@ -57,7 +56,6 @@ class RenameHistoryGuardTest {
     private val transactionDao = mockk<TransactionDao>(relaxed = true)
     private val snapshotDao = mockk<SnapshotDao>(relaxed = true)
     private val prefs = mockk<PriceSyncPreferencesManager>(relaxed = true)
-    private val adjustmentStore = mockk<SnapshotManualAdjustmentStore>(relaxed = true)
     private val txExecutor = mockk<Executor>()
 
     @Before
@@ -83,10 +81,6 @@ class RenameHistoryGuardTest {
             failedCount = 0,
             truncatedByTimeLimit = true
         )
-
-        mockkObject(SnapshotManualAdjustmentStore)
-        every { SnapshotManualAdjustmentStore.getInstance(any()) } returns adjustmentStore
-        every { adjustmentStore.dates } returns MutableStateFlow(emptySet())
 
         mockkObject(ExchangeRateManager)
         every { ExchangeRateManager.isKnownCurrency(any()) } returns true
@@ -149,7 +143,6 @@ class RenameHistoryGuardTest {
     private fun assertNoSnapshotWrite() {
         coVerify(exactly = 0) { snapshotDao.deleteSnapshotsByDate(any()) }
         coVerify(exactly = 0) { snapshotDao.insertSnapshot(any()) }
-        verify(exactly = 0) { adjustmentStore.clear(any()) }
     }
 
     private fun assertNoWarn() {

@@ -14,7 +14,6 @@ import com.example.stockdiary.data.prefs.DashboardPreferencesManager
 import com.example.stockdiary.data.prefs.SortOrder
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.common.PriceCacheMaintenance
-import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
 import com.example.stockdiary.data.sync.AssetSyncFailureStore
 import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
 import com.example.stockdiary.data.sync.PriceSyncScheduler
@@ -709,11 +708,6 @@ class SettingsViewModelTest {
         every { dividendRepository.clearCache() } answers { order.add("clearCache"); Unit }
         every { dividendRepository.clearFetchState() } answers { order.add("clearFetchState"); Unit }
 
-        val adjustments = mockk<SnapshotManualAdjustmentStore>(relaxed = true)
-        mockkObject(SnapshotManualAdjustmentStore)
-        every { SnapshotManualAdjustmentStore.getInstance(any()) } returns adjustments
-        every { adjustments.clearAll() } answers { order.add("clearAll"); Unit }
-
         mockkObject(ExchangeRateManager)
         every { ExchangeRateManager.resetToDefaultRates() } answers { order.add("rates"); Unit }
 
@@ -727,11 +721,11 @@ class SettingsViewModelTest {
         vm.restoreBackup()
         assertTrue(waitUntil { vm.uiState.value.backupResult != null })
 
-        // 6+1 项复位：前置 1 项（清旧库派生缓存）+ 后置 6 项
+        // 5+1 项复位：前置 1 项（清旧库派生缓存）+ 后置 5 项（手改标记随 12-19 裁决下线）
         assertEquals(
             listOf(
                 "clearDerived", "restore",
-                "invalidate", "clearCache", "clearFetchState", "clearAll", "rates", "failureStore"
+                "invalidate", "clearCache", "clearFetchState", "rates", "failureStore"
             ),
             order
         )

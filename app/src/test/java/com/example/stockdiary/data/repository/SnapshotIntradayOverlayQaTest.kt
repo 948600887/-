@@ -3,7 +3,6 @@ package com.example.stockdiary.data.repository
 import android.content.Context
 import androidx.room.withTransaction
 import com.example.stockdiary.data.calculator.SnapshotAnalyzer
-import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
 import com.example.stockdiary.data.sync.SyncResult
@@ -65,7 +64,6 @@ class SnapshotIntradayOverlayQaTest {
     private val mockDb = mockk<StockDatabase>(relaxed = true)
     private val snapshotDao = mockk<SnapshotDao>(relaxed = true)
     private val assetDao = mockk<AssetDao>(relaxed = true)
-    private val adjustmentStore = mockk<SnapshotManualAdjustmentStore>(relaxed = true)
     private val prefs = mockk<PriceSyncPreferencesManager>(relaxed = true)
     private val txExecutor = mockk<Executor>()
 
@@ -81,10 +79,6 @@ class SnapshotIntradayOverlayQaTest {
         every { mockDb.snapshotDao() } returns snapshotDao
         every { mockDb.assetDao() } returns assetDao
         every { mockDb.transactionExecutor } returns txExecutor
-
-        mockkObject(SnapshotManualAdjustmentStore)
-        every { SnapshotManualAdjustmentStore.getInstance(any()) } returns adjustmentStore
-        every { adjustmentStore.dates } returns MutableStateFlow(emptySet())
 
         mockkObject(PriceSyncPreferencesManager)
         every { PriceSyncPreferencesManager.getInstance(any()) } returns prefs
@@ -124,8 +118,6 @@ class SnapshotIntradayOverlayQaTest {
         val intraday = store.rows.single()
         assertEquals(sunday, intraday.date)
         assertEquals(1_000.0, intraday.netAssets, 1e-6)
-        // 自动路径绝不能打「手动修正」标记，否则收盘点会被 isSnapshotManuallyAdjusted 永久挡住
-        verify(exactly = 0) { adjustmentStore.mark(any()) }
 
         // ② 16:00 同步成功 → saveTodaySnapshotIfEligible 覆盖成收盘点
         //    （12-18 起该入口全时段落点，不看 15:00 闸门）
@@ -137,7 +129,6 @@ class SnapshotIntradayOverlayQaTest {
             now = LocalDateTime.of(2026, 12, 6, 16, 0)
         )
         assertTrue("收盘点应当覆盖盘中点（16:00 同步成功）", saved)
-        verify(exactly = 0) { adjustmentStore.mark(any()) }
 
         // ③ 仓库层：同日只留一行（真·多行假件才能证伪）
         assertEquals("同日必须只留一行，否则 date 不唯一", 1, store.rows.size)
@@ -222,7 +213,6 @@ class SnapshotIntradayOverlayQaTest {
         )
 
         assertEquals("同步不完整时不许落点", 0, store.rows.size)
-        verify(exactly = 0) { adjustmentStore.clear(any()) }
     }
 
     @Test
@@ -289,8 +279,7 @@ class SnapshotIntradayOverlayQaTest {
             todaySnapshotReplaceReason(
                 latestDate = today,
                 today = today,
-                closeSnapshotExistsToday = closeSnapshotExistsToday,
-                isManualAdjusted = false
+                closeSnapshotExistsToday = closeSnapshotExistsToday
             )
         )
     }

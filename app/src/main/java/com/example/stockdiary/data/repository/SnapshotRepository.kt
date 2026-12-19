@@ -5,7 +5,6 @@ import androidx.room.withTransaction
 import com.example.stockdiary.data.calculator.SnapshotAmountEditor
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
 import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
-import com.example.stockdiary.data.prefs.SnapshotManualAdjustmentStore
 import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
 import com.example.stockdiary.data.sync.isSyncResultCompleteForSnapshot
 import com.example.stockdiary.data.sync.nowShanghai
@@ -26,7 +25,7 @@ import java.time.format.DateTimeFormatter
  *
  * 从 [AssetRepository] 拆出来的理由：资产仓库同时背着「持仓 CRUD / 导入 / 分红 / 七个启动修复 /
  * 快照读写」五件事，文件一度超过千行；快照这块的写入顺序（先判空再删同日旧行）、
- * 未知币种拒绝、手动修正标记清理都有独立语义，混在资产仓库里改一处要通读全文。
+ * 未知币种拒绝都有独立语义，混在资产仓库里改一处要通读全文。
  *
  * [AssetRepository] 保留同名方法作为门面，调用点（ViewModel / Worker）无需改动。
  *
@@ -77,11 +76,7 @@ class SnapshotRepository private constructor(
      * [createSnapshot]（同日先删后插）把它覆盖掉；21:30 补偿轮与 21:40 兜底同样能覆盖，
      * 因为盘中点的 timestamp 早于当日 15:00，`closeSnapshotExistsToday` 判据不成立。
      *
-     * 盘中点**不会**打「手动修正」标记：只有用户显式编辑金额的
-     * [updateSnapshotAmounts] 会 [SnapshotManualAdjustmentStore.mark]，而自动落点走
-     * [createSnapshot]，它只会 [SnapshotManualAdjustmentStore.clear]。所以
-     * `saveTodaySnapshotIfEligible` 的「手动修正优先」保护不会把盘中点当成用户手改，
-     * 收盘点能正常覆盖它。
+     * 盘中点不需要任何「来源标记」：盘中、收盘、保底都只是同一天的一行，谁最后写谁生效。
      *
      * ## 2026-12-18 起：刷新 / 导入也全时段落点，仍守 15:00 闸门的只剩冷启动 / 兜底
      *
@@ -94,15 +89,14 @@ class SnapshotRepository private constructor(
      *
      * 保留的保护（一个都不拆）：
      * - 最近一轮**全量同步不完整**时不重写（P1-2c）：截断 / 全跳过 / 失败率过半，
-     *   不能用「部分新价 + 部分旧价」把已有金额（尤其用户手改过的）顶掉；
+     *   不能用「部分新价 + 部分旧价」把已有金额顶掉；
      *   （2026-12-16 起「20:00 后基金仍 T-1」不再算不完整，见 [isSyncResultCompleteForSnapshot]。）
      * - **时间戳**判据（L3 口径）：没有当日快照，或快照 timestamp 早于 [modifiedAtMillis]
      *   → 保存一次（旧点没反映这次变更）；快照不早于本次修改 → 已是最新，不重复保存。
      *
-     * 用户口径（2026-12-07 拍板）：**允许覆盖手动修正，以最新最准确的数据为准**。
-     * 这条路径不看 [SnapshotManualAdjustmentStore] 的标记；覆盖成功由 [createSnapshot]
-     * 负责清掉标记，避免状态撒谎。同步/导入/冷启动/21:30 补偿等其它路径仍保留
-     * 「手动修正优先」的保护。
+     * 「手动修正优先」已于 2026-12-19 整体作废（见 [updateSnapshotAmounts] 的说明）：
+     * 任何刷新都按「用户当前份额/持仓 × 刷新后的价格」重算，所以本路径和同步/导入/冷启动/
+     * 21:30 补偿一样，都不再看手改标记。
      *
      * createSnapshot 对空组合返回 null 且不删旧行，因此清空最后一笔资产不会抹掉已有快照。
      * 快照是附属动作：刷新失败只记日志，不能把资产保存/删除本身打成失败。
@@ -121,7 +115,7 @@ class SnapshotRepository private constructor(
             // 否则跨零点那一刻可能出现「按今天判、写到昨天」的错位。
             val today = now.toLocalDate().format(DateTimeFormatter.ISO_LOCAL_DATE)
             // 最近一轮全组合同步不完整时，资产变更也不重写：宁可保留旧点，
-            // 也不拿「部分新价 + 部分旧价」覆盖（尤其是用户手动修正过的金额）。
+            // 也不拿「部分新价 + 部分旧价」覆盖。
             val lastFullSync = runCatching {
                 PriceSyncPreferencesManager.getInstance(context).getLastFullSyncResult()
             }.getOrNull()
@@ -141,15 +135,6 @@ class SnapshotRepository private constructor(
                     "SnapshotRepository"
                 )
                 return
-            }
-            val manuallyAdjusted = runCatching {
-                SnapshotManualAdjustmentStore.getInstance(context).dates.value.contains(today)
-            }.getOrDefault(false)
-            if (manuallyAdjusted) {
-                AppLogger.i(
-                    "按用户口径用最新持仓/价格覆盖手动修正点，并清除「手动修正」标记: $today",
-                    "SnapshotRepository"
-                )
             }
             createSnapshot(today)
         } catch (e: CancellationException) {
@@ -212,11 +197,8 @@ class SnapshotRepository private constructor(
             AppLogger.e("Failed to create snapshot: ${e.message}", e)
             throw e
         }
-        // 重存/自动快照覆盖都是机器重算，该日原来的「手动修正」标记不再成立。
-        // 失败或主动跳过（null）不动标记：库里那一行并没有被覆盖。
-        created?.let { SnapshotManualAdjustmentStore.getInstance(context).clear(date) }
-        // 同理清掉「保底点」标记：这一行已经被一次新的写入替换，不再是当初那个
-        // 「当天完全没点、用当时可用数据强补」的点（补保底点自身的 mark 在写入之后才打）。
+        // 这一行已被一次新的写入替换，不再是当初那个「当天完全没点、用当时可用数据强补」的
+        // 保底点（补保底点自身的 mark 在写入之后才打）。
         created?.let { SnapshotFloorPointStore.getInstance(context).clear(date) }
         created
     }
@@ -225,26 +207,20 @@ class SnapshotRepository private constructor(
      * 快照编辑：直接改写某一天的五个分类金额并重算总资产/净资产。
      *
      * 只改金额与汇总字段，`date`/`timestamp`/历史成本列原样保留（快照日期不可改）。
-     * 与旧值完全一致时直接返回 false，不写库也不打标记。
+     * 与旧值完全一致时直接返回 false，不写库。
+     *
+     * **不再写「手动修正」标记**（2026-12-19 用户裁决）：手改只是把这一天当时的金额记下来，
+     * 之后任何刷新（手动 / 导入 / 冷启动 / 21:30 / 21:40）都会按「用户当前份额/持仓 ×
+     * 刷新后的价格」重算并覆盖它——用户原话「我改了份额就记录啊，刷新的是价格又不是份额，
+     * 价格就按刷新后的来」。所以这里不需要、也不该再拦机器重算。
      *
      * @return 是否真的写入了一行
      */
-    /**
-     * 指定日期的快照是否被用户手动修正过。
-     *
-     * 自动同步覆盖会走 [createSnapshot]，而它在成功后必须清掉手动标记（旧修正已不成立）。
-     * 因此所有「机器重算今日点」的入口都要在覆盖前先问这里，否则用户刚改过的金额会被
-     * 不可逆顶掉，标记也会一起消失。冷启动链路已按此保护；同步/导入链路同样复用。
-     */
-    fun isManualAdjustment(date: String): Boolean =
-        SnapshotManualAdjustmentStore.getInstance(context).dates.value.contains(date)
-
     suspend fun updateSnapshotAmounts(date: String, input: SnapshotAmountInput): Boolean {
         val snapshot = snapshotDao.getSnapshotByDate(date) ?: return false
         val updated = SnapshotAmountEditor.apply(snapshot, input)
         if (updated == snapshot) return false
         snapshotDao.updateSnapshot(updated)
-        SnapshotManualAdjustmentStore.getInstance(context).mark(date)
         // 用户把这天的金额改成自己的口径后，它就不再是「保底点」，标记必须一起清掉，
         // 否则历史页会把一个手改过的点显示成机器强补的保底点。
         SnapshotFloorPointStore.getInstance(context).clear(date)
@@ -295,8 +271,6 @@ class SnapshotRepository private constructor(
 
     suspend fun deleteSnapshotsByDate(date: String) {
         snapshotDao.deleteSnapshotsByDate(date)
-        // 该日已不存在，手动修正标记一并清掉，避免删除后重新自动生成时误标
-        SnapshotManualAdjustmentStore.getInstance(context).clear(date)
     }
 
     companion object {

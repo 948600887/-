@@ -6,6 +6,8 @@ import android.os.Bundle
 import com.example.stockdiary.di.AppContainer
 import com.example.stockdiary.network.EastmoneySkillApi
 import com.example.stockdiary.network.FundAPI
+import com.example.stockdiary.network.FundHoldingAPI
+import com.example.stockdiary.network.FundHoldingDiskStore
 import com.example.stockdiary.network.UnifiedPriceService
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.CrashRecoveryManager
@@ -72,6 +74,9 @@ class StockDiaryApplication : Application() {
         // 下次刷新直接读库复用，不再重下那份 0.5~2MB 的历史净值文件。
         // 未注入时 FundAPI 自动降级为纯内存缓存，不会 NPE。
         FundAPI.init(container.fundNavCacheStore)
+        // 持仓快照落盘（一只一个 JSON）：进程被杀后下次打开直接读回，有效期按披露期判。
+        // 未注入时 FundHoldingAPI 自动降级为纯内存，不会 NPE；不碰 Room、不改库版本。
+        FundHoldingAPI.init(FundHoldingDiskStore(filesDir))
         // 崩溃处理必须挂在 Application 级：只在 MainActivity 初始化时，启动早期崩溃无人记录。
         // GlobalExceptionHandler.initialize 有 isInitialized 幂等保护，MainActivity 重复调用无副作用。
         // 崩溃详情（含完整堆栈）由 handler 内部直接 recordCrash，这里不需要再传 onCrash。

@@ -1,0 +1,133 @@
+package com.example.stockdiary.network
+
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+
+/**
+ * 持仓磁盘层回归：一只一个 JSON、坏文件自愈、版本不符丢弃、清缓存整目录删除。
+ *
+ * 落盘的目的只有一个——**进程被杀后不用整批重抓**；所以最关键的断言是
+ * 「归一键与抓取时刻原样读回」以及「损坏文件不会拖垮整次加载」。
+ */
+class FundHoldingDiskStoreTest {
+
+    private val root: File = Files.createTempDirectory("fund-holdings").toFile()
+    private val store = FundHoldingDiskStore(root)
+
+    @After
+    fun tearDown() {
+        root.deleteRecursively()
+    }
+
+    private fun snapshot(
+        code: String,
+        reportDate: String = "2026-06-30",
+        source: String = FundHoldingParser.SOURCE_ARCHIVE_FULL
+    ) = FundHoldingParser.Snapshot(
+        fundCode = code,
+        reportDate = reportDate,
+        stocks = listOf(
+            FundHoldingParser.StockHolding(
+                code = "600519",
+                name = "贵州茅台",
+                ratioPercent = 3.09,
+                exchange = "1",
+                indexCode = "BK0477",
+                industry = "食品饮料"
+            )
+        ),
+        bondCount = 2,
+        fofCount = 1,
+        bondRatioPercent = 24.59,
+        fofRatioPercent = 3.0,
+        etfCode = "510300",
+        etfName = "沪深300ETF",
+        fetchedAt = 1_766_000_000_000L,
+        coveragePercent = 6.65,
+        source = source
+    )
+
+    @Test
+    fun `保存后按归一键原样读回`() {
+        store.save("sh510300", snapshot("510300"))
+        store.save("fund_012350", snapshot("012350", source = FundHoldingParser.SOURCE_ARCHIVE_QUARTER))
+
+        val loaded = store.loadAll()
+
+        assertEquals(2, loaded.size)
+        val full = loaded.getValue("sh510300")
+        assertEquals("510300", full.fundCode)
+        assertEquals("2026-06-30", full.reportDate)
+        assertEquals(3.09, full.stocks.single().ratioPercent, 1e-6)
+        assertEquals("食品饮料", full.stocks.single().industry)
+        assertEquals(2, full.bondCount)
+        assertEquals(1, full.fofCount)
+        assertEquals(24.59, full.bondRatioPercent, 1e-6)
+        assertEquals(3.0, full.fofRatioPercent, 1e-6)
+        assertEquals("510300", full.etfCode)
+        assertEquals(1_766_000_000_000L, full.fetchedAt)
+        assertEquals(6.65, full.coveragePercent, 1e-6)
+        assertEquals(FundHoldingParser.SOURCE_ARCHIVE_FULL, full.source)
+    }
+
+    @Test
+    fun `限流标记不落盘_读回恒为false`() {
+        store.save("fund_110022", snapshot("110022").copy(archiveThrottled = true))
+
+        assertFalse(store.loadAll().getValue("fund_110022").archiveThrottled)
+    }
+
+    @Test
+    fun `损坏文件被删除且不影响其它条目`() {
+        store.save("fund_110022", snapshot("110022"))
+        val broken = File(root, "lookthrough/holdings/broken.json")
+        broken.parentFile.mkdirs()
+        broken.writeText("{not-json")
+
+        val loaded = store.loadAll()
+
+        assertEquals(1, loaded.size)
+        assertTrue(loaded.containsKey("fund_110022"))
+        assertFalse(broken.exists())
+    }
+
+    @Test
+    fun `版本号不符的文件被丢弃`() {
+        store.save("fund_110022", snapshot("110022"))
+        val file = File(root, "lookthrough/holdings/fund_110022.json")
+        file.writeText(file.readText().replace("\"v\":1", "\"v\":999"))
+
+        assertTrue(store.loadAll().isEmpty())
+        assertFalse(file.exists())
+    }
+
+    @Test
+    fun `清缓存删掉整个目录`() {
+        store.save("fund_110022", snapshot("110022"))
+        assertEquals(1, store.fileCount())
+
+        store.clear()
+
+        assertEquals(0, store.fileCount())
+        assertTrue(store.loadAll().isEmpty())
+    }
+
+    @Test
+    fun `不同市场前缀不会互相覆盖`() {
+        store.save("sh510300", snapshot("510300"))
+        store.save("sz510300", snapshot("510300", source = FundHoldingParser.SOURCE_ARCHIVE_QUARTER))
+
+        val loaded = store.loadAll()
+
+        assertEquals(2, loaded.size)
+        assertEquals(
+            FundHoldingParser.SOURCE_ARCHIVE_QUARTER,
+            loaded.getValue("sz510300").source
+        )
+    }
+}

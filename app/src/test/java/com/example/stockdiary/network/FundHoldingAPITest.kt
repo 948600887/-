@@ -1,5 +1,9 @@
 package com.example.stockdiary.network
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -7,6 +11,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.nio.file.Files
 
 /**
  * 持仓取数链路的缓存 / 熔断回归（2026-12-18 审查 P0-2）。
@@ -233,30 +238,85 @@ class FundHoldingAPITest {
     }
 
     @Test
-    fun `全量快照缓存7天_季报快照只缓存1天`() = runBlocking {
-        var now = 10_000_000L
+    fun `持仓有效期按披露窗口而不是按天`() = runBlocking {
+        var now = at("2026-12-19T10:00:00+08:00")
         FundHoldingAPI.nowProvider = { now }
         var calls = 0
         FundHoldingAPI.holdingSource = { code ->
             calls++
-            snapshot(code).copy(source = FundHoldingParser.SOURCE_ARCHIVE_FULL)
+            snapshot(code).copy(
+                source = FundHoldingParser.SOURCE_ARCHIVE_FULL,
+                reportDate = "2026-06-30"
+            )
         }
 
-        FundHoldingAPI.getHoldings("fund_600001")
-        now += 2L * 24 * 60 * 60 * 1000
-        assertTrue(FundHoldingAPI.getHoldings("fund_600001").getOrNull()!!.isFromCache)
+        FundHoldingAPI.getHoldings("fund_110022")
         assertEquals(1, calls)
 
+        // 三周后仍命中：半年报有效到下一份年报的披露截止日（2027-03-31）
+        now = at("2027-01-10T10:00:00+08:00")
+        assertTrue(FundHoldingAPI.getHoldings("fund_110022").getOrNull()!!.isFromCache)
+        assertEquals(1, calls)
+
+        // 年报窗口过后失效，必须回源
+        now = at("2027-04-01T10:00:00+08:00")
+        assertFalse(FundHoldingAPI.getHoldings("fund_110022").getOrNull()!!.isFromCache)
+        assertEquals(2, calls)
+    }
+
+    @Test
+    fun `磁盘缓存让进程重启后不回源`() = runBlocking {
+        val root = Files.createTempDirectory("lookthrough-api").toFile()
+        try {
+            var now = at("2026-12-19T10:00:00+08:00")
+            FundHoldingAPI.nowProvider = { now }
+            FundHoldingAPI.init(FundHoldingDiskStore(root))
+            var calls = 0
+            FundHoldingAPI.holdingSource = { code ->
+                calls++
+                snapshot(code).copy(
+                    source = FundHoldingParser.SOURCE_ARCHIVE_FULL,
+                    reportDate = "2026-06-30"
+                )
+            }
+
+            FundHoldingAPI.getHoldings("fund_110022")
+            assertEquals(1, calls)
+
+            // 模拟进程重启：内存清空、磁盘保留
+            FundHoldingAPI.clearMemoryForTesting()
+            FundHoldingAPI.init(FundHoldingDiskStore(root))
+            now = at("2026-12-20T10:00:00+08:00")
+
+            val again = FundHoldingAPI.getHoldings("fund_110022")
+
+            assertTrue(again.isSuccess)
+            assertTrue(again.getOrNull()!!.isFromCache)
+            assertEquals(1, calls)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `同一代码并发请求只回源一次`() = runBlocking {
+        var calls = 0
         FundHoldingAPI.holdingSource = { code ->
             calls++
-            snapshot(code).copy(source = FundHoldingParser.SOURCE_ARCHIVE_QUARTER)
+            delay(50)
+            snapshot(code)
         }
-        FundHoldingAPI.getHoldings("fund_600002")
-        now += 2L * 24 * 60 * 60 * 1000
-        // 季报 TTL 只有 1 天：两天后必须回源
-        assertFalse(FundHoldingAPI.getHoldings("fund_600002").getOrNull()!!.isFromCache)
-        assertEquals(3, calls)
+
+        val results = (1..8).map {
+            async(Dispatchers.Default) { FundHoldingAPI.getHoldings("fund_110022") }
+        }.awaitAll()
+
+        assertEquals(1, calls)
+        assertTrue(results.all { it.isSuccess })
     }
+
+    private fun at(iso: String): Long =
+        java.time.ZonedDateTime.parse(iso).toInstant().toEpochMilli()
 
     @Test
     fun `档案候选报告期随披露节奏切换`() {

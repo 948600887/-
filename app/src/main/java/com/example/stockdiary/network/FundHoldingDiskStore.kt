@@ -1,0 +1,176 @@
+package com.example.stockdiary.network
+
+import com.example.stockdiary.data.export.writeAtomically
+import com.example.stockdiary.utils.AppLogger
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+/**
+ * 持仓快照的**磁盘层**：一只基金一个 JSON 文件，进程被杀后可直接复用。
+ *
+ * ## 为什么是文件而不是 Room
+ *
+ * 持仓是**可重抓的派生数据**，不是用户资产；为它建表就要走 v19 迁移，而门禁明确锁死
+ * 「本机无 adb，v19 迁移无法真机端到端验证」。文件方案不碰 DB 版本，且「清空缓存」
+ * 能整目录删掉，代价最小。
+ *
+ * ## 布局与语义
+ *
+ * - 目录：`filesDir/lookthrough/holdings/<安全化归一键>.json`；
+ * - 一只一个文件：一轮抓取里只重写变化的基金，不会为 109 只重写 3~5MB 单文件；
+ * - 每个文件带 [VERSION]，读回时版本不符 / JSON 损坏 / 字段非法 → **删掉该文件并跳过**
+ *   （静默回源），绝不因为一个坏文件让整页打不开；
+ * - 只存「持仓构成」：来源、报告期、持仓行、ETF 代码与抓取时刻。**不存** `isFromCache`
+ *   与 `archiveThrottled`——前者是内存态，后者是「本轮被限流」的临时标记，跨进程没有意义。
+ *
+ * 有效期判定不在这里：[FundHoldingAPI] 读回时用快照自己的 `fetchedAt` + 报告期，
+ * 交给 [FundHoldingTtlPolicy] 按披露窗口判，避免「磁盘层按天、内存层按季」两套口径。
+ */
+internal class FundHoldingDiskStore(filesDir: File) {
+
+    private val dir = File(filesDir, DIR_NAME)
+
+    /** 读回全部可解析的快照：归一键 → 快照。坏文件顺手删除。 */
+    fun loadAll(): Map<String, FundHoldingParser.Snapshot> {
+        val files = dir.listFiles { file -> file.isFile && file.name.endsWith(SUFFIX) }
+            ?: return emptyMap()
+        if (files.isEmpty()) return emptyMap()
+
+        val out = LinkedHashMap<String, FundHoldingParser.Snapshot>(files.size)
+        files.forEach { file ->
+            val parsed = try {
+                readOne(file)
+            } catch (e: Exception) {
+                null
+            }
+            if (parsed == null) {
+                // 损坏 / 版本不符 / 超限：自愈删除，下次回源重写。
+                file.delete()
+            } else {
+                out[parsed.first] = parsed.second
+            }
+        }
+        return out
+    }
+
+    /** 写一只基金；任何异常都吞掉并记一行 WARN（磁盘写失败不能影响本次结果）。 */
+    fun save(key: String, snapshot: FundHoldingParser.Snapshot) {
+        try {
+            if (!dir.exists() && !dir.mkdirs()) {
+                AppLogger.w("持仓磁盘缓存目录创建失败: ${dir.absolutePath}", TAG)
+                return
+            }
+            val root = JSONObject()
+                .put("v", VERSION)
+                .put("key", key)
+                .put("snapshot", toJson(snapshot))
+            writeAtomically(File(dir, fileNameOf(key)), root.toString())
+        } catch (e: Exception) {
+            AppLogger.w("持仓磁盘缓存写入失败: $key ${e.message}", TAG)
+        }
+    }
+
+    /** 删除整目录（与「清空缓存」联动）。 */
+    fun clear() {
+        try {
+            dir.deleteRecursively()
+        } catch (e: Exception) {
+            AppLogger.w("持仓磁盘缓存清理失败: ${e.message}", TAG)
+        }
+    }
+
+    /** 当前缓存文件数（单测 / 诊断用）。 */
+    fun fileCount(): Int =
+        dir.listFiles { file -> file.isFile && file.name.endsWith(SUFFIX) }?.size ?: 0
+
+    private fun readOne(file: File): Pair<String, FundHoldingParser.Snapshot>? {
+        if (file.length() > MAX_FILE_BYTES) return null
+        val root = JSONObject(file.readText())
+        if (root.optInt("v", -1) != VERSION) return null
+        val key = root.optString("key").trim()
+        val body = root.optJSONObject("snapshot") ?: return null
+        if (key.isEmpty()) return null
+        return key to fromJson(body)
+    }
+
+    private fun toJson(snapshot: FundHoldingParser.Snapshot): JSONObject {
+        val stocks = JSONArray()
+        snapshot.stocks.forEach { stock ->
+            stocks.put(
+                JSONObject()
+                    .put("code", stock.code)
+                    .put("name", stock.name)
+                    .put("ratioPercent", stock.ratioPercent)
+                    .put("exchange", stock.exchange)
+                    .put("indexCode", stock.indexCode)
+                    .put("industry", stock.industry)
+            )
+        }
+        return JSONObject()
+            .put("fundCode", snapshot.fundCode)
+            .put("reportDate", snapshot.reportDate)
+            .put("stocks", stocks)
+            .put("bondCount", snapshot.bondCount)
+            .put("fofCount", snapshot.fofCount)
+            .put("bondRatioPercent", snapshot.bondRatioPercent)
+            .put("fofRatioPercent", snapshot.fofRatioPercent)
+            .put("etfCode", snapshot.etfCode)
+            .put("etfName", snapshot.etfName)
+            .put("fetchedAt", snapshot.fetchedAt)
+            .put("coveragePercent", snapshot.coveragePercent)
+            .put("source", snapshot.source)
+    }
+
+    private fun fromJson(body: JSONObject): FundHoldingParser.Snapshot {
+        val rows = body.optJSONArray("stocks")
+        val stocks = ArrayList<FundHoldingParser.StockHolding>(rows?.length() ?: 0)
+        for (index in 0 until (rows?.length() ?: 0)) {
+            val row = rows?.optJSONObject(index) ?: continue
+            val code = row.optString("code").trim()
+            if (code.isEmpty()) continue
+            stocks += FundHoldingParser.StockHolding(
+                code = code,
+                name = row.optString("name"),
+                ratioPercent = row.optDouble("ratioPercent", 0.0),
+                exchange = row.optString("exchange"),
+                indexCode = row.optString("indexCode"),
+                industry = row.optString("industry")
+            )
+        }
+        return FundHoldingParser.Snapshot(
+            fundCode = body.optString("fundCode"),
+            reportDate = body.optString("reportDate"),
+            stocks = stocks,
+            bondCount = body.optInt("bondCount", 0),
+            fofCount = body.optInt("fofCount", 0),
+            bondRatioPercent = body.optDouble("bondRatioPercent", 0.0),
+            fofRatioPercent = body.optDouble("fofRatioPercent", 0.0),
+            etfCode = body.optString("etfCode"),
+            etfName = body.optString("etfName"),
+            fetchedAt = body.optLong("fetchedAt", 0L),
+            coveragePercent = body.optDouble("coveragePercent", 0.0),
+            source = body.optString("source").ifBlank { FundHoldingParser.SOURCE_MOBILE }
+        )
+    }
+
+    /** 归一键 → 文件名。基金键只含字母数字和 `_ . -`，其余字符统一替换，避免路径穿越。 */
+    private fun fileNameOf(key: String): String {
+        val safe = key.map { ch ->
+            if (ch.isLetterOrDigit() || ch == '_' || ch == '-' || ch == '.') ch else '_'
+        }.joinToString("")
+        return safe + SUFFIX
+    }
+
+    private companion object {
+        const val TAG = "FundHoldingDisk"
+        const val DIR_NAME = "lookthrough/holdings"
+        const val SUFFIX = ".json"
+
+        /** 格式版本：字段增删改时必须 +1，旧文件会被整体丢弃并回源。 */
+        const val VERSION = 1
+
+        /** 单文件上限：全量快照约 500 行、实测 20~30KB，8MB 只用来挡脏文件。 */
+        const val MAX_FILE_BYTES = 8L * 1024 * 1024
+    }
+}

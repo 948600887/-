@@ -102,6 +102,9 @@ class PortfolioLookthroughViewModel(
             val funds = assets.filter { asset ->
                 asset.type == AssetType.FUND && !asset.symbol.isNullOrBlank()
             }
+                // 同一只基金可能分散在多个账户：按归一键去重后再抓，否则会对同一只基金
+                // 并发发两次请求（计算层本来就按归一键合并，抓取层没理由不去重）。
+                .distinctBy { asset -> LookthroughSymbolNormalizer.normalizeFund(asset.symbol) }
 
             // 批内并发写：必须用线程安全容器，LinkedHashMap 在这里会丢条目。
             val snapshots = ConcurrentHashMap<String, FundHoldingParser.Snapshot>()
@@ -197,12 +200,9 @@ class PortfolioLookthroughViewModel(
                 "$preview$more 持仓抓取失败，已列入未穿透列表"
             }
             // 指数权重对账：只取「全量快照」的基金，最多 3 只，全链路失败静默跳过。
-            // 它是提示性的旁路，不能因为对账失败影响主结果，也不能拖慢首屏（顺序执行 3 只）。
-            // 取数全是阻塞式 OkHttp，必须整段在 IO 上跑（2026-12-19 线上 NetworkOnMainThreadException）。
-            val marketValueByKey = funds.associate {
-                LookthroughSymbolNormalizer.normalizeFund(it.symbol) to it.totalValueCny
-            }
-            val checks = IndexWeightCheckRunner.run(mergedSnapshots, marketValueByKey)
+            // 它是提示性的旁路，不能因为对账失败影响主结果，也不该占首屏：
+            // 先出结果（isLoading=false），再异步回填 checks（对账本身就是 3 只 × 3~4 个请求）。
+            // 取数全是阻塞式 OkHttp，线程切换收口在 IndexWeightCheckRunner 入口（Dispatchers.IO）。
             _uiState.update {
                 it.copy(
                     isLoading = false,
@@ -210,8 +210,15 @@ class PortfolioLookthroughViewModel(
                     error = error,
                     fetchedAt = mergedSnapshots.values.maxOfOrNull { snapshot -> snapshot.fetchedAt },
                     cachedFundCount = mergedSnapshots.values.count { snapshot -> snapshot.isFromCache },
-                    indexWeightChecks = checks
+                    indexWeightChecks = emptyList()
                 )
+            }
+            val marketValueByKey = funds.associate {
+                LookthroughSymbolNormalizer.normalizeFund(it.symbol) to it.totalValueCny
+            }
+            val checks = IndexWeightCheckRunner.run(mergedSnapshots, marketValueByKey)
+            if (checks.isNotEmpty()) {
+                _uiState.update { it.copy(indexWeightChecks = checks) }
             }
         }
     }

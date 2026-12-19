@@ -2,39 +2,43 @@ package com.example.stockdiary.network
 
 import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.common.BoundedTtlCache
-import com.example.stockdiary.common.CacheConfig
 import com.example.stockdiary.common.PriceCacheClearRegistry
 import com.example.stockdiary.common.Result
 import com.example.stockdiary.common.ThreeStateCircuitBreaker
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.StockCodeManager
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import java.util.Calendar
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * 基金前十大持仓明细的取数入口：**纯内存缓存**，不落 Room、不建 DAO、不升库版本。
+ * 基金前十大持仓明细的取数入口：**内存缓存 + 内部文件落盘**，不落 Room、不建 DAO、不升库版本。
  *
- * ## 为什么是纯内存缓存
+ * ## 为什么不用 Room
  *
  * 持仓明细是**可重抓的派生数据**（季报披露的前十大，纯 JSON 约 2KB/只），
  * 不是用户资产。为它加一张表就要走 v18→v19 migration，而 A7 门禁明确锁死
  * 「本机无 adb，v19 迁移无法真机端到端验证」——这类不可验证的改动不值得。
- * 进程重启后缓存清空，进页面重新抓即可，UI 无需提示。
+ * 改为一只一个 JSON 落在 `filesDir/lookthrough/holdings/`（[FundHoldingDiskStore]），
+ * 进程被杀后下次启动直接读回，不再「每次打开 App 都整批重抓」。
  *
- * ## 缓存与新鲜度（2026-12-19 起分级）
+ * ## 缓存与新鲜度（2026-12-19 起按披露期）
  *
  * - key = 基金代码，value = [FundHoldingParser.Snapshot]（含报告期 + 抓取时刻 + 来源）；
- * - **TTL 跟着快照来源走**（见 [ttlMs]）：半年报 / 年报全量 7 天、季报明细 1 天、
- *   移动端回落仍 6 小时。数据源升级后单只全量 150~250KB，统一按 6 小时重抓纯属浪费
- *   （109 只一轮 15~25MB）；
- * - 上限 128 只，超限时 [BoundedTtlCache.trim] 按过期 / 写入时间淘汰。全量快照解析后
- *   每只约 500 行持仓对象（约 60KB），128 只约 7~8MB，可接受；缓存里存的是解析结果，
- *   不是 150~250KB 的原始 HTML。
- * - `forceRefresh=true` 跳过 TTL 直接回源，手动刷新按钮走这条路。
+ * - 有效期由 [FundHoldingTtlPolicy] 判：全量留到下一份全量报告的披露截止日、
+ *   季报留到下一季报的截止日、移动端前十大仍 6 小时。**不按天算**；
+ * - 上限 160 只（109 只基金 + 最多 32 个目标 ETF + 余量），超限时 [BoundedTtlCache.trim]
+ *   只按写入时间淘汰——不再把「仍有 7 天/一个季度有效」的快照按 6 小时清掉；
+ * - 磁盘层只存持仓构成，读回时用快照自己的 `fetchedAt` 判新鲜度；格式版本不符或
+ *   文件损坏则删除该文件、静默回源；
+ * - `forceRefresh=true` 跳过新鲜度判定直接回源，手动刷新按钮走这条路。
  *
  * ## 熔断是**本链路自己**的，但口径与净值源对齐
  *
@@ -58,11 +62,13 @@ object FundHoldingAPI : FundHoldingLoader {
     const val TAG = "FundHoldingAPI"
 
     /**
-     * 内存缓存上限。2026-12-18 从 64 提到 128：真机实测用户持有 109 只基金，
-     * 64 会在一轮抓取中把早期抓到的基金挤出缓存，导致二次进入/详情重抓、对有风控的
-     * 接口造成不必要的重复请求。128 覆盖当前规模并留有余量；仍超则按写入时间淘汰最旧。
+     * 内存缓存上限。2026-12-18 从 64 提到 128；2026-12-19 再提到 160。
+     *
+     * 真机持有 109 只基金，二次穿透还会额外缓存最多 32 个目标 ETF：128 装不下两者之和，
+     * 每轮都会按写入时间挤掉最早抓到的那十几只，下一轮刷新又要回源。160 覆盖
+     * 109 + 32 + 余量；仍超则按写入时间淘汰最旧。
      */
-    internal const val MAX_ENTRIES = 128
+    internal const val MAX_ENTRIES = 160
 
     /** 连续失败阈值：与净值源同口径（3 次），但计数实例独立。 */
     private const val FAILURE_THRESHOLD = 3
@@ -96,6 +102,28 @@ object FundHoldingAPI : FundHoldingLoader {
         threshold = FAILURE_THRESHOLD,
         windowMs = FAILURE_WINDOW_MS
     )
+
+    /**
+     * 磁盘层（进程重启后复用持仓）：由 Application 在启动时注入。
+     *
+     * 未注入（JVM 单测 / 早期启动）时整条链路退回纯内存，行为与从前一致。
+     * 读盘是**惰性**的：第一次 `getHoldings` 才在 IO 上下文里加载，不在 Application 启动时同步读。
+     */
+    @Volatile
+    private var diskStore: FundHoldingDiskStore? = null
+
+    @Volatile
+    private var diskLoaded = false
+    private val diskLoadMutex = Mutex()
+
+    /**
+     * 同一只基金的 in-flight 去重：多账户持有同一只基金时只发一次请求。
+     *
+     * 缓存命中判据在此之前，所以这里只覆盖「并发首抓 / 并发刷新」；完成后无论成败都移除，
+     * 它只是合并并发，不承担缓存职责。
+     */
+    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<Result<FundHoldingParser.Snapshot>>>()
+
     private val gate = ThreeStateCircuitBreaker(
         cooldownMs = COOLDOWN_MS,
         probeTimeoutMs = 0L,
@@ -107,6 +135,16 @@ object FundHoldingAPI : FundHoldingLoader {
     init {
         // 清缓存注册制：设置页「清空缓存」也要能清掉持仓快照，避免与净值源的维护链分家。
         PriceCacheClearRegistry.register("fund-holding") { clearCache() }
+    }
+
+    /**
+     * 注入磁盘层（Application 启动时调用一次）。
+     *
+     * 传 null 可关闭落盘（单测复位用）。读盘是惰性的，注入本身不做任何 IO。
+     */
+    internal fun init(store: FundHoldingDiskStore?) {
+        diskStore = store
+        diskLoaded = false
     }
 
     /**
@@ -153,12 +191,42 @@ object FundHoldingAPI : FundHoldingLoader {
             return@withContext Result.failure("基金代码为空，无法抓取持仓")
         }
 
+        // 进程重启后的第一次调用：把磁盘上的持仓一次性读回内存缓存（只做一次）。
+        ensureDiskLoaded()
+
         val now = nowProvider()
         val cached = cache.get(code)
-        if (!forceRefresh && cached != null && now - cached.timestamp < ttlMs(cached.value)) {
+        if (!forceRefresh && cached != null &&
+            FundHoldingTtlPolicy.isFresh(cached.value, cached.timestamp, now)
+        ) {
             return@withContext Result.success(cached.value.copy(isFromCache = true))
         }
 
+        // 并发去重：多账户持有同一只基金（或刷新与首抓撞车）只发一次请求。
+        // 缓存命中已在上面返回，所以这里只合并「真正要回源」的并发。
+        val mine = CompletableDeferred<Result<FundHoldingParser.Snapshot>>()
+        val existing = inFlight.putIfAbsent(code, mine)
+        if (existing != null) {
+            return@withContext existing.await()
+        }
+        try {
+            val outcome = fetchAndCache(code, forceRefresh, now)
+            mine.complete(outcome)
+            outcome
+        } catch (e: CancellationException) {
+            mine.complete(Result.failure(e))
+            throw e
+        } finally {
+            inFlight.remove(code, mine)
+        }
+    }
+
+    /** 真正回源 + 写缓存 + 落盘；熔断闸在这一段内处理。 */
+    private suspend fun fetchAndCache(
+        code: String,
+        forceRefresh: Boolean,
+        now: Long
+    ): Result<FundHoldingParser.Snapshot> {
         // 熔断闸：冷却期内直接失败；冷却到期或用户手动刷新都重新放行。
         // 手动刷新（forceRefresh）视为用户主动要求重试——不 reset 的话，页面上的刷新按钮
         // 在熔断后永远救不回来，只能杀进程（2026-12-18 审查 P0-2）。
@@ -166,7 +234,7 @@ object FundHoldingAPI : FundHoldingLoader {
             if (forceRefresh || now >= gate.blockedUntil()) {
                 resetBreaker()
             } else {
-                return@withContext Result.failure(
+                return Result.failure(
                     IllegalStateException(
                         "基金持仓源连续失败，冷却中（约 ${COOLDOWN_MS / 1000}s 后自动重试，或点刷新）"
                     )
@@ -174,12 +242,16 @@ object FundHoldingAPI : FundHoldingLoader {
             }
         }
 
-        try {
+        return try {
             val snapshot = holdingSource(code)
             // 任一成功即闭路：熔断只在「连续源级失败」时维持。
             resetBreaker()
             cache.put(code, snapshot, now)
-            cache.trim(now - CacheConfig.FUND_HOLDING_TTL_MS)
+            // 只按容量淘汰：新鲜度由 [FundHoldingTtlPolicy] 判，不再用 6 小时当清理阈值
+            // （那会把仍有 7 天/一个季度有效的全量快照清掉）。
+            cache.trim(Long.MIN_VALUE)
+            // 落盘只存持仓构成；写失败不影响本次结果（内部已吞异常并记 WARN）。
+            diskStore?.save(code, snapshot)
             Result.success(snapshot)
         } catch (e: CancellationException) {
             throw e
@@ -193,20 +265,35 @@ object FundHoldingAPI : FundHoldingLoader {
     }
 
     /**
-     * 缓存新鲜度**按快照来源分级**（2026-12-19 数据源升级）。
+     * 惰性读回磁盘缓存：只执行一次，失败只降级为纯内存，不抛给调用方。
      *
-     * - 半年报 / 年报全量（[FundHoldingParser.SOURCE_ARCHIVE_FULL]）：7 天。
-     *   一年只披露两次，报告期内数据不变；单只 150~250KB，短 TTL 纯浪费流量。
-     * - 季报明细（[FundHoldingParser.SOURCE_ARCHIVE_QUARTER]）：1 天。
-     * - 债券 / 空表 / 移动端回落：沿用 6 小时（历史口径，变化最快的是季报前十大）。
-     *
-     * 用**快照自己的来源**而不是「请求参数」判定：缓存里可能同时存在同一只基金的
-     * 全量快照与季报快照（报告期滚动后），TTL 必须跟着那份数据走。
+     * 读回的条目用**快照自己的 `fetchedAt`** 作为缓存时间戳，这样
+     * [FundHoldingTtlPolicy] 判「有效到下个披露期」时不会被重启时刻骗过。
      */
-    private fun ttlMs(snapshot: FundHoldingParser.Snapshot): Long = when (snapshot.source) {
-        FundHoldingParser.SOURCE_ARCHIVE_FULL -> CacheConfig.FUND_ARCHIVE_FULL_TTL_MS
-        FundHoldingParser.SOURCE_ARCHIVE_QUARTER -> CacheConfig.FUND_ARCHIVE_QUARTER_TTL_MS
-        else -> CacheConfig.FUND_HOLDING_TTL_MS
+    private suspend fun ensureDiskLoaded() {
+        if (diskLoaded) return
+        val store = diskStore ?: run {
+            diskLoaded = true
+            return
+        }
+        diskLoadMutex.withLock {
+            if (diskLoaded) return
+            val loaded = try {
+                store.loadAll()
+            } catch (e: Exception) {
+                AppLogger.w("持仓磁盘缓存读取失败，按纯内存运行: ${e.message}", TAG)
+                emptyMap()
+            }
+            loaded.forEach { (key, snapshot) ->
+                if (cache.get(key) == null) {
+                    cache.put(key, snapshot, snapshot.fetchedAt)
+                }
+            }
+            diskLoaded = true
+            if (loaded.isNotEmpty()) {
+                AppLogger.i("持仓磁盘缓存恢复 ${loaded.size} 只（按披露期判定新鲜度）", TAG)
+            }
+        }
     }
 
     /**
@@ -246,9 +333,11 @@ object FundHoldingAPI : FundHoldingLoader {
         AppLogger.w("抓取基金持仓失败: $code ${e.message}", TAG)
     }
 
-    /** 清掉内存缓存（进程重启等价物）；手动「清空缓存」入口与单测复位共用。 */
+    /** 清掉内存与磁盘缓存（进程重启等价物）；手动「清空缓存」入口与单测复位共用。 */
     fun clearCache() {
         cache.clear()
+        diskLoaded = false
+        diskStore?.clear()
     }
 
     /**
@@ -263,9 +352,23 @@ object FundHoldingAPI : FundHoldingLoader {
         nowProvider = { System.currentTimeMillis() }
         failureWindow.reset()
         gate.reset()
-        cache.clear()
+        clearMemoryForTesting()
+        // 磁盘层不主动删：reset 只解绑，避免单测误删真实 filesDir；需要落盘的用例自己 init。
+        diskStore = null
         // 档案流量闸也是进程级单例：令牌 / 514 熔断 / 负缓存必须一起复位。
         FundArchiveTrafficGate.resetForTesting()
+    }
+
+    /**
+     * 单测专用：只清内存（等价于进程重启），保留已注入的磁盘层。
+     *
+     * 用来验证「落盘 → 重启 → 读回命中」：先 init(store) 抓一轮，再清内存，
+     * 第二次 `getHoldings` 必须命中磁盘而不是回源。
+     */
+    internal fun clearMemoryForTesting() {
+        cache.clear()
+        inFlight.clear()
+        diskLoaded = false
     }
 
     /** 当前连续失败次数（单测用） */

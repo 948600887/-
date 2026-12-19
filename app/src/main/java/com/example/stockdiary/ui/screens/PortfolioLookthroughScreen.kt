@@ -254,7 +254,9 @@ private fun CoverageCard(
                 style = MaterialTheme.typography.bodyMedium
             )
             fetchedAt?.let { millis ->
-                val cacheNote = if (cachedCount > 0) "（其中 $cachedCount 只来自内存缓存）" else ""
+                // 缓存既可能是本轮内存里留下的，也可能是冷启动从磁盘读回的：
+                // 只写「缓存」，避免把磁盘恢复的条目误标成内存命中。
+                val cacheNote = if (cachedCount > 0) "（其中 $cachedCount 只来自缓存）" else ""
                 Text(
                     "数据抓取：${formatFetchTime(millis)}$cacheNote",
                     style = MaterialTheme.typography.bodySmall,

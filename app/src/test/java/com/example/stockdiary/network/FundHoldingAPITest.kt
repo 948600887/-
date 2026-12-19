@@ -184,6 +184,8 @@ class FundHoldingAPITest {
 
     @Test
     fun `档案接口优先_全量快照记来源与覆盖率`() = runBlocking {
+        // 固定时钟：档案候选期依日期切换（12 月 → 2026 半年报），不定住就变成「今天才绿」的用例。
+        FundHoldingAPI.nowProvider = { at("2026-12-19T10:00:00+08:00") }
         FundHoldingAPI.archiveFetcher = { _, _, _, bond -> if (bond) EMPTY_BODY else ARCHIVE_BODY }
         FundHoldingAPI.mobileFetcher = { code ->
             snapshot(code).copy(etfCode = "510300", etfName = "沪深300ETF")
@@ -199,6 +201,77 @@ class FundHoldingAPITest {
         // 但股票行与来源仍取档案接口那份。
         assertEquals("510300", snap.etfCode)
         assertEquals(FundHoldingParser.SOURCE_ARCHIVE_FULL, snap.source)
+    }
+
+    @Test
+    fun `请求期没披露时不得把其它期的前十大记成全量`() = runBlocking {
+        // 2026-12-19 的计划是「2026 半年报 + 2026 三季报」。这里模拟两期都还没披露，
+        // 接口只回「别的期」的一块（真实响应里未披露期只回其它期的前十大）。
+        FundHoldingAPI.nowProvider = { at("2026-12-19T10:00:00+08:00") }
+        FundHoldingAPI.archiveFetcher = { _, _, _, bond ->
+            if (bond) {
+                EMPTY_BODY
+            } else {
+                // 只有 2026-03-31 这一期，不是本次请求的 2026-06 / 2026-09
+                "var apidata={ content:\"<div class='box'><div class='boxitem w790'>" +
+                    "<h4 class='t'><label class='left'>测试基金</label>" +
+                    "<label class='right lab2 xq505'>截止至：<font class='px12'>2026-03-31</font></label></h4>" +
+                    "<table class='w782 comm tzxq'><tbody>" +
+                    "<tr><td>1</td><td>600519</td><td>贵州茅台</td><td></td><td></td><td></td>" +
+                    "<td>3.09%</td><td>1.00</td><td>100.00</td></tr>" +
+                    "</tbody></table></div></div>\",arryear:[2026],curyear:2026};"
+            }
+        }
+        var mobileCalls = 0
+        FundHoldingAPI.mobileFetcher = { code ->
+            mobileCalls++
+            snapshot(code)
+        }
+
+        val snap = FundHoldingAPI.getHoldings("fund_110022").getOrNull()!!
+
+        // 取不到请求期 → 回落移动端；绝不把 03-31 那块当前十大/全量锁到下一个披露期
+        assertEquals(FundHoldingParser.SOURCE_MOBILE, snap.source)
+        assertEquals(1, mobileCalls)
+    }
+
+    @Test
+    fun `清空缓存期间的在途结果不写回内存与磁盘`() = runBlocking {
+        val root = Files.createTempDirectory("lookthrough-clear").toFile()
+        try {
+            FundHoldingAPI.init(FundHoldingDiskStore(root))
+            FundHoldingAPI.nowProvider = { at("2026-12-19T10:00:00+08:00") }
+            val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+            var calls = 0
+            FundHoldingAPI.holdingSource = { code ->
+                calls++
+                started.complete(Unit)
+                release.await()
+                snapshot(code).copy(
+                    source = FundHoldingParser.SOURCE_ARCHIVE_FULL,
+                    reportDate = "2026-06-30"
+                )
+            }
+
+            val pending = async(Dispatchers.Default) {
+                FundHoldingAPI.getHoldings("fund_110022")
+            }
+            kotlinx.coroutines.withTimeout(5_000) { started.await() }
+            // 抓取在途时用户点了「清空缓存」
+            FundHoldingAPI.clearCache()
+            release.complete(Unit)
+
+            assertTrue(pending.await().isSuccess)
+            // 内存与磁盘都不该被这轮在途结果回填
+            assertEquals(0, FundHoldingDiskStore(root).fileCount())
+
+            // 下一次必须重新回源，而不是命中上一轮写回的快照
+            FundHoldingAPI.getHoldings("fund_110022")
+            assertEquals(2, calls)
+        } finally {
+            root.deleteRecursively()
+        }
     }
 
     @Test

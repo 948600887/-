@@ -11,11 +11,13 @@ import org.junit.Test
  *
  * 样本按**真实响应**裁剪：`var apidata={ content:"<div class='boxitem'>…" }` 的 JS 包装、
  * `截止至：<font class='px12'>` 报告期标签、三种列布局（A 股 9 列 / 跨境 7 列 / 债券 5 列）
- * 都照抄线上（见 docs/HANDOFF 2026-12-19 的探针记录）。这里钉住四条契约：
- * 1. 指定报告期只解析该期，多期时 [FundArchivesParser.pickBest] 取**覆盖率更高**的那份；
- * 2. 占比按「最后一个百分号单元格」取，不被「涨跌幅」列骗到；
- * 3. 代码旁边的东财 marketid（`0.` / `1.` / `105.`）落到 `exchange` 供归一键做市场提示；
- * 4. `content:""`（货币 ETF / 债券 ETF 的 jjcc）是**空表不是错误**。
+ * 都照抄线上（见 docs/HANDOFF 2026-12-19 的探针记录）。这里钉住五条契约：
+ * 1. 股票持仓只取**与请求报告期一致**的那一块（[FundArchivesParser.pickForQuery]）；
+ *    请求期缺失（例如年报还没披露）必须返回 null，不能退回别的期的前十大；
+ * 2. 债券持仓 [FundArchivesParser.pickBest] 仍取覆盖率 / 行数最高、报告期最新的一份；
+ * 3. 占比按「最后一个百分号单元格」取，不被「涨跌幅」列骗到；
+ * 4. 代码旁边的东财 marketid（`0.` / `1.` / `105.`）落到 `exchange` 供归一键做市场提示；
+ * 5. `content:""`（货币 ETF / 债券 ETF 的 jjcc）是**空表不是错误**。
  */
 class FundArchivesParserTest {
 
@@ -58,6 +60,19 @@ class FundArchivesParserTest {
         // 06-30 期 2 行 6.65%，09-30 期 1 行 9.96% —— 取占比合计更高的一份
         assertEquals("2026-09-30", best!!.reportDate)
         assertEquals(9.96, best.coveragePercent, 0.001)
+    }
+
+    @Test
+    fun `请求期缺失时不得把其它期的前十大当全量`() {
+        val periods = FundArchivesParser.parseStockArchive(MULTI_PERIOD, "510500")
+
+        // 2026-12 年报还没披露：接口只回其它期的前十大，必须判「这一期没有数据」
+        assertNull(FundArchivesParser.pickForQuery(periods, 2026, 12))
+        assertNull(FundArchivesParser.pickForQuery(periods, 2025, 6))
+
+        // 请求期存在时只取该期，不因覆盖率高低跳到别的期
+        assertEquals("2026-06-30", FundArchivesParser.pickForQuery(periods, 2026, 6)!!.reportDate)
+        assertEquals("2026-09-30", FundArchivesParser.pickForQuery(periods, 2026, 9)!!.reportDate)
     }
 
     @Test

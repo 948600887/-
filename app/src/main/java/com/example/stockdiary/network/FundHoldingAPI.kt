@@ -117,6 +117,17 @@ object FundHoldingAPI : FundHoldingLoader {
     private val diskLoadMutex = Mutex()
 
     /**
+     * 缓存代际：每次 [clearCache] 自增。
+     *
+     * 在途抓取在开始时记下代际，回来时若已变化就**只返回结果、不写回内存/磁盘**——
+     * 否则「设置页清空缓存」与「正在跑的一轮抓取」撞车时，刚清掉的目录会被悄悄写回，
+     * 用户看到的就是「清空缓存后磁盘仍有文件」。不清代际也不影响正确性（数据本身有效），
+     * 但会让「清缓存」这个动作在真机上不可验证。
+     */
+    @Volatile
+    private var cacheEpoch = 0L
+
+    /**
      * 同一只基金的 in-flight 去重：多账户持有同一只基金时只发一次请求。
      *
      * 缓存命中判据在此之前，所以这里只覆盖「并发首抓 / 并发刷新」；完成后无论成败都移除，
@@ -210,7 +221,7 @@ object FundHoldingAPI : FundHoldingLoader {
             return@withContext existing.await()
         }
         try {
-            val outcome = fetchAndCache(code, forceRefresh, now)
+            val outcome = fetchAndCache(code, forceRefresh, now, cacheEpoch)
             mine.complete(outcome)
             outcome
         } catch (e: CancellationException) {
@@ -225,7 +236,8 @@ object FundHoldingAPI : FundHoldingLoader {
     private suspend fun fetchAndCache(
         code: String,
         forceRefresh: Boolean,
-        now: Long
+        now: Long,
+        epoch: Long
     ): Result<FundHoldingParser.Snapshot> {
         // 熔断闸：冷却期内直接失败；冷却到期或用户手动刷新都重新放行。
         // 手动刷新（forceRefresh）视为用户主动要求重试——不 reset 的话，页面上的刷新按钮
@@ -246,12 +258,17 @@ object FundHoldingAPI : FundHoldingLoader {
             val snapshot = holdingSource(code)
             // 任一成功即闭路：熔断只在「连续源级失败」时维持。
             resetBreaker()
-            cache.put(code, snapshot, now)
-            // 只按容量淘汰：新鲜度由 [FundHoldingTtlPolicy] 判，不再用 6 小时当清理阈值
-            // （那会把仍有 7 天/一个季度有效的全量快照清掉）。
-            cache.trim(Long.MIN_VALUE)
-            // 落盘只存持仓构成；写失败不影响本次结果（内部已吞异常并记 WARN）。
-            diskStore?.save(code, snapshot)
+            if (cacheEpoch == epoch) {
+                cache.put(code, snapshot, now)
+                // 只按容量淘汰：新鲜度由 [FundHoldingTtlPolicy] 判，不再用 6 小时当清理阈值
+                // （那会把仍有 7 天/一个季度有效的全量快照清掉）。
+                cache.trim(Long.MIN_VALUE)
+                // 落盘只存持仓构成；写失败不影响本次结果（内部已吞异常并记 WARN）。
+                diskStore?.save(code, snapshot)
+            } else {
+                // 抓取期间用户清过缓存：结果照常返回本次页面，但不回填，避免「清完又有」。
+                AppLogger.i("持仓缓存已在本轮抓取期间清空，$code 的快照不写回", TAG)
+            }
             Result.success(snapshot)
         } catch (e: CancellationException) {
             throw e
@@ -285,10 +302,12 @@ object FundHoldingAPI : FundHoldingLoader {
                 emptyMap()
             }
             loaded.forEach { (key, snapshot) ->
-                if (cache.get(key) == null) {
-                    cache.put(key, snapshot, snapshot.fetchedAt)
-                }
+                // 不用「先 get 再 put」：并发抓取刚写入的新快照不该被磁盘里的旧副本覆盖。
+                cache.putIfAbsent(key, snapshot, snapshot.fetchedAt)
             }
+            // 磁盘可能比内存上限多（换过基金 / 旧版本遗留）：读回后仍要守住容量上限，
+            // 否则内存会随文件数增长；淘汰只按写入时间，不按新鲜度。
+            cache.trim(Long.MIN_VALUE)
             diskLoaded = true
             if (loaded.isNotEmpty()) {
                 AppLogger.i("持仓磁盘缓存恢复 ${loaded.size} 只（按披露期判定新鲜度）", TAG)
@@ -335,6 +354,8 @@ object FundHoldingAPI : FundHoldingLoader {
 
     /** 清掉内存与磁盘缓存（进程重启等价物）；手动「清空缓存」入口与单测复位共用。 */
     fun clearCache() {
+        // 先换代：在途抓取回来时看到代际已变，就不会把刚清掉的目录重新写满。
+        cacheEpoch++
         cache.clear()
         diskLoaded = false
         diskStore?.clear()
@@ -405,9 +426,10 @@ object FundHoldingAPI : FundHoldingLoader {
      * ## 编排顺序
      *
      * 1. 网页端档案 `type=jjcc` 按「最新全量期 → 最新季报期」逐个请求，同一响应内多个
-     *    报告期取**覆盖率更高**的那份（产品口径）。全量期是半年报 / 年报，
-     *    实测能覆盖 90%~99% 净值；季报期也能给到 40~80 行明细（19%~28%），
-     *    而移动端只有前十大（9%~22%）。
+     *    报告期**只取与本次请求期一致**的那块（见 [FundArchivesParser.pickForQuery]：
+     *    接口只给请求期全量、其它期只给前十大，跨期取「覆盖率最高」会把前十大误记成全量）。
+     *    全量期是半年报 / 年报，实测能覆盖 90%~99% 净值；季报期也能给到 40~80 行明细
+     *    （19%~28%），而移动端只有前十大（9%~22%）。
      * 2. 股票档案一行可用行都没有时，再问 `type=zqcc`（债券持仓）——债券 ETF 的
      *    `jjcc` 是空表（实测 511010 年报 12 只债券、5KB），不补这一步会被误判成抓取失败。
      * 3. 仍然没有 → 回落移动端 [fetchFromMobile]（旧接口保留，不删）。
@@ -416,11 +438,12 @@ object FundHoldingAPI : FundHoldingLoader {
      * /`ETFSHORTNAME`：联接基金在档案接口里的股票行只有 0.4%~1.9%，没有 ETFCODE
      * 就无法二次穿透（[LookthroughEtfResolver] 的判据），这一份快照本身照常使用。
      *
-     * ## 货币 ETF 不是失败
+     * ## 「空表」不等于失败
      *
-     * 货币 ETF 的 `jjcc` / `zqcc` 都是空表（实测 511990 返回 50 字节空 content）。
-     * 空表按**成功快照**返回（`source=SOURCE_ARCHIVE_EMPTY`），由计算层归到
-     * 「无股票敞口」而不是「抓取失败」。
+     * 货币 ETF 的 `jjcc` 是空表（实测 511990 返回 50 字节空 content），此时会继续问
+     * `zqcc`（实测 10 行存款类持仓）；只有两张表都空才回落移动端。空表本身不抛异常、
+     * 不计熔断——`SOURCE_ARCHIVE_EMPTY` 是给「档案明确返回空表」预留的来源标识，
+     * 当前实现仍以移动端快照收尾（见 HANDOFF 2026-12-19 的待确认项）。
      *
      * ## 流量闸（2026-12-19 线上 514 事故）
      *
@@ -447,7 +470,14 @@ object FundHoldingAPI : FundHoldingLoader {
                 }
                 val body = try {
                     FundArchiveTrafficGate.acquire()
-                    archiveFetcher(fcode, query.year, query.month, false)
+                    // 排队等令牌期间，并发里的另一只基金可能已经撞上 514：这时不能再发，
+                    // 否则「见到 514 就当轮停手」会被在途的 6 路各自漏掉一次。
+                    if (!FundArchiveTrafficGate.canUseArchive(code)) {
+                        archiveThrottled = true
+                        null
+                    } else {
+                        archiveFetcher(fcode, query.year, query.month, false)
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: FundArchiveTrafficGate.ThrottledException) {
@@ -460,6 +490,7 @@ object FundHoldingAPI : FundHoldingLoader {
                     archiveError = e
                     continue
                 }
+                if (body == null) break
                 // 档案返回 200：清零 514 计数（移动端回落成功**不**清零）。
                 FundArchiveTrafficGate.markArchiveOk(code)
                 val periods = try {
@@ -470,7 +501,8 @@ object FundHoldingAPI : FundHoldingLoader {
                     archiveError = e
                     continue
                 }
-                val best = FundArchivesParser.pickBest(periods) ?: continue
+                val best = FundArchivesParser.pickForQuery(periods, query.year, query.month)
+                    ?: continue
                 val snapshot = snapshotOf(code, best, query.source)
                 return withFeederInfo(snapshot, code)
             }
@@ -485,9 +517,15 @@ object FundHoldingAPI : FundHoldingLoader {
                 val bondQuery = plan.first()
                 val bond = try {
                     FundArchiveTrafficGate.acquire()
-                    val body = archiveFetcher(fcode, bondQuery.year, bondQuery.month, true)
-                    FundArchiveTrafficGate.markArchiveOk(code)
-                    FundArchivesParser.parseBondArchive(body, code)
+                    if (!FundArchiveTrafficGate.canUseArchive(code)) {
+                        // 与股票档同一理由：等令牌期间已被 514 熔断，这一次不发了。
+                        archiveThrottled = true
+                        null
+                    } else {
+                        val body = archiveFetcher(fcode, bondQuery.year, bondQuery.month, true)
+                        FundArchiveTrafficGate.markArchiveOk(code)
+                        FundArchivesParser.parseBondArchive(body, code)
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: FundArchiveTrafficGate.ThrottledException) {

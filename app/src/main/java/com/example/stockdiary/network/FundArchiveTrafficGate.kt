@@ -26,6 +26,16 @@ import kotlinx.coroutines.sync.withLock
  *
  * 状态全在内存，进程重启即清零；不落库、不参与快照与净资产。
  * 时间与等待都可注入（[nowProvider] / [sleeper]），单测不真的等。
+ *
+ * ## 并发（2026-12-19 补）
+ *
+ * 这些状态**不是**只被一个协程访问：穿透页 6 路并发抓取，每只基金都会调
+ * [canUseArchive] / [markArchiveOk]，撞上 514 的还会调 [markThrottled]。因此：
+ * - 简单标量（熔断截止、514 计数）用 `@Volatile` 保证可见性；
+ * - 负缓存 `LinkedHashMap` 不是线程安全的，读写与 [trimNegative] 的遍历全部收进
+ *   [lock]；`markThrottled` 遍历时另一个线程 `remove` 会抛
+ *   `ConcurrentModificationException`，那会让正在收尾的抓取协程直接崩掉。
+ * 令牌桶本身只有 [acquire] 访问，仍用协程 [mutex]（其中不再触碰上面的状态，无锁序问题）。
  */
 internal object FundArchiveTrafficGate {
 
@@ -54,9 +64,16 @@ internal object FundArchiveTrafficGate {
 
     private val mutex = Mutex()
 
+    /** 负缓存 / 熔断截止 / 计数的互斥锁（见文件头「并发」）。 */
+    private val lock = Any()
+
     private var tokens = BURST_CAPACITY
     private var lastRefillMillis = 0L
+
+    @Volatile
     private var blockedUntilMillis = 0L
+
+    @Volatile
     private var throttleCountValue = 0
     private val negativeUntil = LinkedHashMap<String, Long>()
 
@@ -94,10 +111,12 @@ internal object FundArchiveTrafficGate {
     fun canUseArchive(code: String): Boolean {
         val now = nowProvider()
         if (now < blockedUntilMillis) return false
-        val until = negativeUntil[code] ?: return true
-        if (now < until) return false
-        negativeUntil.remove(code)
-        return true
+        synchronized(lock) {
+            val until = negativeUntil[code] ?: return true
+            if (now < until) return false
+            negativeUntil.remove(code)
+            return true
+        }
     }
 
     /** 取一枚令牌；不够就挂起到够为止。 */
@@ -124,15 +143,17 @@ internal object FundArchiveTrafficGate {
     /** 见到 514：熔断 10 分钟 + 该基金负缓存 60 分钟 + 独立计数 +1。 */
     fun markThrottled(code: String) {
         val now = nowProvider()
-        throttleCountValue += 1
-        blockedUntilMillis = now + BLOCK_MS
-        negativeUntil[code] = now + NEGATIVE_TTL_MS
-        trimNegative(now)
-        AppLogger.w(
-            "档案接口 HTTP $THROTTLE_HTTP_CODE，停用档案 ${BLOCK_MS / 60_000} 分钟，" +
-                "本轮回落移动端: code=$code 累计 ${throttleCountValue} 次",
-            TAG
-        )
+        synchronized(lock) {
+            throttleCountValue += 1
+            blockedUntilMillis = now + BLOCK_MS
+            negativeUntil[code] = now + NEGATIVE_TTL_MS
+            trimNegative(now)
+            AppLogger.w(
+                "档案接口 HTTP $THROTTLE_HTTP_CODE，停用档案 ${BLOCK_MS / 60_000} 分钟，" +
+                    "本轮回落移动端: code=$code 累计 ${throttleCountValue} 次",
+                TAG
+            )
+        }
     }
 
     /**
@@ -142,17 +163,21 @@ internal object FundArchiveTrafficGate {
      * 其余基金就会接着打——「当轮立即停用」等于没做。等 [BLOCK_MS] 自然到期。
      */
     fun markArchiveOk(code: String) {
-        throttleCountValue = 0
-        negativeUntil.remove(code)
+        synchronized(lock) {
+            throttleCountValue = 0
+            negativeUntil.remove(code)
+        }
     }
 
     /** 单测专用：恢复出厂值（令牌满桶、无熔断、无负缓存、计数归零）。 */
     fun resetForTesting() {
+        synchronized(lock) {
+            throttleCountValue = 0
+            blockedUntilMillis = 0L
+            negativeUntil.clear()
+        }
         tokens = BURST_CAPACITY
         lastRefillMillis = 0L
-        blockedUntilMillis = 0L
-        throttleCountValue = 0
-        negativeUntil.clear()
         nowProvider = { System.currentTimeMillis() }
         sleeper = { delay(it) }
     }

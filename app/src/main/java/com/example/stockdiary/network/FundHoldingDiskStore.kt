@@ -57,7 +57,9 @@ internal class FundHoldingDiskStore(filesDir: File) {
     /** 写一只基金；任何异常都吞掉并记一行 WARN（磁盘写失败不能影响本次结果）。 */
     fun save(key: String, snapshot: FundHoldingParser.Snapshot) {
         try {
-            if (!dir.exists() && !dir.mkdirs()) {
+            // 6 路并发首抓会同时到这里：`mkdirs()` 在目录已被别人创建时返回 false，
+            // 只判返回值会把「目录已存在」当成失败并直接跳过写入（首轮丢好几只）。
+            if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) {
                 AppLogger.w("持仓磁盘缓存目录创建失败: ${dir.absolutePath}", TAG)
                 return
             }

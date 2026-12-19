@@ -99,6 +99,32 @@ object FundArchivesParser {
         )
     }
 
+    /**
+     * 只接受**与请求报告期一致**的那一块（股票持仓用）。没有匹配期返回 null。
+     *
+     * ## 为什么必须按报告期过滤，不能直接 [pickBest]
+     *
+     * 一次响应里所有历史期都会出现，但**只有 `month` 对应的那一期给全量/明细**，
+     * 其它期一律只给前 10 行（2026-12-19 实测 510300：请求 `month=6` 时 2026-06-30
+     * 给 339 行 / 95.9%，2026-09-30 与 2026-03-31 各只给 10 行 / 约 22%）。
+     *
+     * 若直接取「覆盖率最高」的那份，在**请求期还没披露**时会退而取到别的期的前十大：
+     * 例如 3 月按计划请求上年年报（次年 3/31 才截止），接口只回三季报的 10 行（22%），
+     * 于是这份「前十大」被当成 `SOURCE_ARCHIVE_FULL` 记入缓存——报告期是 2026-09-30，
+     * 有效期却按全量算到 2027-08-31，覆盖率卡还把它数成「全量」。这是数据口径错误，
+     * 不是覆盖率高低的问题。返回 null 后由调用方继续问下一期 / 回落移动端。
+     *
+     * 债券持仓（[parseBondArchive]）不走这里：债券表各期本来就都只有前 10 行，
+     * 取最新一期只赚不亏，仍用 [pickBest]。
+     */
+    fun pickForQuery(periods: List<Period>, year: Int, month: Int): Period? {
+        val matched = periods.filter { period ->
+            val date = FundHoldingTtlPolicy.parseReportDate(period.reportDate) ?: return@filter false
+            date.year == year && date.monthValue == month
+        }
+        return pickBest(matched)
+    }
+
     private fun parse(
         raw: String,
         fundCode: String,

@@ -130,4 +130,21 @@ class FundHoldingDiskStoreTest {
             loaded.getValue("sz510300").source
         )
     }
+
+    /**
+     * 并发首写回归：6 路抓取会同时 `save`，而目录还没创建。
+     * `mkdirs()` 在「目录已被别人创建」时返回 false，旧实现把这条当成创建失败直接跳过写入，
+     * 首轮会静默丢掉几只基金的落盘。
+     */
+    @Test
+    fun `并发首写不会因为目录已被别人创建而丢文件`() {
+        val threads = (1..8).map { index ->
+            Thread { store.save("fund_00000$index", snapshot("00000$index")) }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join(10_000) }
+
+        assertTrue(threads.none { it.isAlive })
+        assertEquals(8, store.fileCount())
+    }
 }

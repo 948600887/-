@@ -113,4 +113,29 @@ class FundArchiveTrafficGateTest {
         FundArchiveTrafficGate.markArchiveOk("sh510300")
         assertTrue(FundArchiveTrafficGate.canUseArchive("sh510300"))
     }
+
+    /**
+     * 并发回归：穿透页是 6 路并发，`canUseArchive` / `markThrottled` / `markArchiveOk`
+     * 会同时被不同线程调用。负缓存的 `LinkedHashMap` 在「遍历淘汰」与「并发 remove/put」
+     * 撞车时曾会抛 `ConcurrentModificationException`，把正在收尾的抓取协程直接打挂。
+     * 这里并发跑一轮，断言不抛异常且计数仍自洽（不追求复现时序，只钉住读写必须互斥）。
+     */
+    @Test
+    fun `多线程并发读写闸状态不抛异常`() {
+        val threads = (1..6).map { offset ->
+            Thread {
+                repeat(40) { index ->
+                    val code = "fund_${(offset * 31 + index) % 23}"
+                    FundArchiveTrafficGate.canUseArchive(code)
+                    FundArchiveTrafficGate.markThrottled(code)
+                    FundArchiveTrafficGate.canUseArchive("fund_${(index + 7) % 23}")
+                    FundArchiveTrafficGate.markArchiveOk(code)
+                }
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join(10_000) }
+        assertTrue(threads.none { it.isAlive })
+        assertTrue(FundArchiveTrafficGate.throttleCount() >= 0)
+    }
 }

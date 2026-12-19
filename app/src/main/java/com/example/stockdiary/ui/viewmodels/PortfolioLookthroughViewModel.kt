@@ -76,6 +76,19 @@ class PortfolioLookthroughViewModel(
     /** 当前刷新任务：连点刷新时只允许一轮在跑。 */
     private var refreshJob: Job? = null
 
+    /**
+     * 指数权重对账（首屏之后才回填）的独立任务。
+     *
+     * 它必须与 [refreshJob] 分开：首屏一出 `isLoading=false`，刷新按钮就恢复可点，
+     * 而对账还要跑好几秒（3 只 × 3~4 个阻塞请求）。若仍挂在同一个 job 上，
+     * 这段时间的点击会被 `refreshJob.isActive` 静默忽略——按钮可点却什么也不发生。
+     * 现在点刷新会作废这轮对账（[round] 同时前进），直接开新一轮。
+     */
+    private var indexCheckJob: Job? = null
+
+    /** 轮次号：只允许最新一轮的对账写回 UiState，避免旧轮结果覆盖新结果。 */
+    private var round = 0
+
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         AppLogger.e("持仓穿透加载失败: ${throwable.message}", throwable, "LookthroughVM")
         _uiState.update {
@@ -93,9 +106,13 @@ class PortfolioLookthroughViewModel(
 
     /** 手动刷新按钮：绕过 TTL 重新回源。 */
     fun refresh(forceRefresh: Boolean = false) {
-        // 连点/并发刷新保护：一次只跑一轮，避免两轮并发写同一份 UiState、
-        // 也避免对同一批基金重复回源（页面刷新按钮在 loading 时仍可被快速连点）。
+        // 连点/并发刷新保护：抓取阶段一次只跑一轮，避免两轮并发写同一份 UiState、
+        // 也避免对同一批基金重复回源。
         if (refreshJob?.isActive == true) return
+        // 上一轮只剩「指数权重对账」在跑时不阻塞新刷新：取消它即可（首屏早已展示，
+        // 对账只是提示性旁路）。不取消就会让刷新按钮在可点状态下静默无效。
+        indexCheckJob?.cancel()
+        val currentRound = ++round
         refreshJob = viewModelScope.launch(exceptionHandler) {
             _uiState.update { it.copy(isLoading = true, error = null) }
             val assets = assetRepository.getAllAssets().first()
@@ -216,9 +233,13 @@ class PortfolioLookthroughViewModel(
             val marketValueByKey = funds.associate {
                 LookthroughSymbolNormalizer.normalizeFund(it.symbol) to it.totalValueCny
             }
-            val checks = IndexWeightCheckRunner.run(mergedSnapshots, marketValueByKey)
-            if (checks.isNotEmpty()) {
-                _uiState.update { it.copy(indexWeightChecks = checks) }
+            // 独立任务 + 轮次校验：新一轮刷新会 cancel 它并 ++round，旧轮结果不再回写。
+            indexCheckJob?.cancel()
+            indexCheckJob = viewModelScope.launch {
+                val checks = IndexWeightCheckRunner.run(mergedSnapshots, marketValueByKey)
+                if (checks.isNotEmpty() && currentRound == round) {
+                    _uiState.update { it.copy(indexWeightChecks = checks) }
+                }
             }
         }
     }

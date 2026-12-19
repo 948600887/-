@@ -12,8 +12,6 @@
 | 小伍 | 12-13 13:38 | `PortfolioScreen.kt`、`AssetCards.kt`、`PortfolioGroupingTest.kt` | 持仓页「抵押」行并入同币种普通行（只改展示），代码已提交 `7dcfb193`；交接记录见下方 13:38 条，无后续改动则 4 小时后自动过期 |
 | 小伍 | 12-13 17:35 | `SettingsScreen.kt`、`SettingsViewModel.kt`、`SettingsUiState.kt`、`SettingsViewModelFactory.kt`、`settings/components/DataSourceKeyDialog.kt`、`SkillCredentialsManager.kt`、`ApiKeyMask.kt`、`EastmoneySkillApi.kt`、`StockDiaryApplication.kt`、`AppContainer.kt` | 设置页「数据源」分组：扶摇/妙想 Key 输入、掩码、清除；妙想用户 Key 优先、空则回落 BuildConfig |
 
-| 小伍 | 12-19 14:33 | `FundHoldingAPI.kt`、`FundHoldingParser.kt`、`FundArchivesParser.kt`、`PortfolioLookthroughCalculator.kt`、`PortfolioLookthroughScreen.kt`、`PortfolioLookthroughViewModel.kt`、`LookthroughSymbolNormalizer.kt`、`APIConfig.kt` | 持仓穿透数据源三阶段升级（网页端全量持仓 → 跨境归一键 → 中证权重偏差对账），纯内存、不落库、不动 Room 版本 |
-
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
 - **2026-12-18 19:00** 依据本轮「持仓穿透」只读审查结论（P0-1～P2-9）与用户原话「全部优化」（经主理人转达），用户已授权，由**本机**实施穿透专项优化。涉及 `utils/StockCodeManager.kt`——按 AGENTS.md「符号归一」归属 AI-B，但 `tools/check_collab.py` 的 CHAIN_AI_B 按文件名未命中（清单只列 `SymbolPolicy` / `AssetRepository` 修复段 / `*SymbolRepair` / `AddAssetDialog|EditAssetDialog|AssetInputValidation`），仍按跨链路改动记录。
@@ -45,7 +43,21 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-19 11:56）
+## 当前状态（2026-12-19 15:20 · 持仓穿透数据源三阶段升级已提交）
+
+- **三笔提交**：`989060e` 持仓源改走网页端全量接口 / `300e1be` 归一键支持东财 marketid 跨境代码 / `36ba471` 中证指数权重偏差对账。三条都是**只读旁路**：纯内存缓存、不落库、不改 Room 版本、不参与快照与净资产；二次穿透仍只一层。
+- **为什么**：移动端 `FundMNInverstPosition` 只给季报前十大，宽基 ETF 覆盖率 9.2%~22.5%。换成网页端 `FundArchivesDatas.aspx?type=jjcc` 后，半年报/年报给全部持仓（实测 510300 339 行 95.9%、510500 534 行 95.2%、512480 99.6%、159915 99.96%），季报也给明细行（510300 40 行 28.0%、510500 78 行 19.5%）。
+- **坑（下次改这里先读）**：
+  1. `month` 参数决定**哪一期**给全量/明细，不带 `month` 时每一期都只回前 10 行；`topline=1000` 会静默回落成 10，只能用 10/100。
+  2. 档案接口**不返回 `ETFCODE`**，联接基金的二次穿透判据靠它；因此覆盖率 ≤20% 时会额外问一次移动端补目标 ETF（000961 全量 339 行但合计只 1.87%、110020 只 0.44%，这是联接基金的正常形态，不是抓取失败）。
+  3. 债券 ETF 的 `jjcc` 是空表（511010 实测空），要改问 `type=zqcc`；货币 ETF 两张表都空（511990 返回 50 字节），按**成功快照**处理不计失败。
+  4. 中证权重是 BIFF8 `.xls`：2710 个共享字符串跨 1 个 SST + 2 个 CONTINUE，字符串会跨记录截断，`CONTINUE` 首字节是剩余字符的编码标志（解析器自己实现的，没引 POI）。
+  5. 中证旧域名 `csi-web-dev.oss-cn-...` 已 403，只有 `oss-ch.csindex.com.cn` 可用；`399xxx`（深证/国证系）与该目录 404，`closeweightlintiao/{yyyyMMdd}/` 只有最新一期。
+  6. 沪深两所 PCF **不可公开直取**（上交所清单页浏览器渲染出空表 + JS 报错；深交所栏目页正文由 CMS 异步加载），正式分发走证通云盘/文件交换，已放弃。
+- **验证边界（未做真机）**：单测 2636 例 / 0 失败 / 0 跳过（门禁三轮实跑 2624→2627→2636），覆盖解析、编排、TTL 分级、归一键、偏差口径；**真机未验**：全量接口真实网络下的响应大小与解析耗时、109 只基金一轮的流量（单只 150~250KB）、跨境代码归并是否与自持同键、联接穿透后的覆盖率、报告期/来源文案在小屏的排版。
+- **回滚**：三笔都是新增旁路，`FundHoldingAPI` 保留移动端回落（`mobileFetcher`），删掉 `fetchFromNetwork` 里的档案段即回到旧口径。
+
+## 历史状态（2026-12-19 11:56）
 
 - **出包基线 `a4dc8b8`**（2026-12-19 11:56）：`releases/GoldVault-1.0.0-release-arm64-v8a-a4dc8b8.apk`，**26,968,474 B**，SHA-256 `23874b765f3ddcd5c1101f423c399788879db0f0ee12b73c101be90f344314f4`。含 `f604ab7` 之后 **8 笔**（均已 push，出包时 ahead=0）：`6df2cab` 快照 A 链路拆 15:00 闸门、`5677cd5` 场内基金剥 `sh/sz/bj` + 合法未披露归未披露、`3bc4891` 穿透口径/熔断/归一键/请求码收敛（审查 P0-P2）、`2096711` ETF 联接二次穿透 + 债券 FOF 占比 + 状态分型，另 4 笔交接文档。
 - 门禁 **2610 例 / 0 失败 / 0 错误 / 0 跳过 / 235 XML**（11:49 本轮实跑，235 个 XML 全部本轮生成；比 12-18 的 2564 多 46 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` + `GATE PASSED`（第十五次误报）。

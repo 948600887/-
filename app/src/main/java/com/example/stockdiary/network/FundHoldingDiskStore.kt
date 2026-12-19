@@ -119,9 +119,13 @@ internal class FundHoldingDiskStore(filesDir: File) {
             .put("fofRatioPercent", snapshot.fofRatioPercent)
             .put("etfCode", snapshot.etfCode)
             .put("etfName", snapshot.etfName)
+            .put("etfRatioPercent", snapshot.etfRatioPercent)
             .put("fetchedAt", snapshot.fetchedAt)
             .put("coveragePercent", snapshot.coveragePercent)
             .put("source", snapshot.source)
+            // 「因档案限流回落」是这份快照的属性，不是当轮状态：跟着快照落盘，
+            // 重启后只要还在 6 小时 TTL 内，覆盖率卡仍要提示「稍后重试可改善」。
+            .put("archiveThrottled", snapshot.archiveThrottled)
     }
 
     private fun fromJson(body: JSONObject): FundHoldingParser.Snapshot {
@@ -150,9 +154,11 @@ internal class FundHoldingDiskStore(filesDir: File) {
             fofRatioPercent = body.optDouble("fofRatioPercent", 0.0),
             etfCode = body.optString("etfCode"),
             etfName = body.optString("etfName"),
+            etfRatioPercent = body.optDouble("etfRatioPercent", 0.0),
             fetchedAt = body.optLong("fetchedAt", 0L),
             coveragePercent = body.optDouble("coveragePercent", 0.0),
-            source = body.optString("source").ifBlank { FundHoldingParser.SOURCE_MOBILE }
+            source = body.optString("source").ifBlank { FundHoldingParser.SOURCE_MOBILE },
+            archiveThrottled = body.optBoolean("archiveThrottled", false)
         )
     }
 
@@ -169,8 +175,14 @@ internal class FundHoldingDiskStore(filesDir: File) {
         const val DIR_NAME = "lookthrough/holdings"
         const val SUFFIX = ".json"
 
-        /** 格式版本：字段增删改时必须 +1，旧文件会被整体丢弃并回源。 */
-        const val VERSION = 1
+        /**
+         * 格式版本：字段增删改时必须 +1，旧文件会被整体丢弃并回源。
+         *
+         * v2（2026-12-19）：新增 `etfRatioPercent`（联接基金持有目标 ETF 的比例）。
+         * 旧快照读回后比例为 0 = 未取得，会一直走「不缩放」口径直到下次回源——
+         * 而全量快照 TTL 长达半年，等于这次修复对老用户永远不生效，因此必须换代重抓一次。
+         */
+        const val VERSION = 2
 
         /** 单文件上限：全量快照约 500 行、实测 20~30KB，8MB 只用来挡脏文件。 */
         const val MAX_FILE_BYTES = 8L * 1024 * 1024

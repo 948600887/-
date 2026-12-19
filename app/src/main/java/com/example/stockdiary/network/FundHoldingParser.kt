@@ -51,17 +51,16 @@ object FundHoldingParser {
      * 快照的来源标识：决定缓存 TTL、覆盖率卡文案与「数据来源」汇总。
      *
      * - [SOURCE_ARCHIVE_FULL]：网页端档案接口的半年报 / 年报**全部持仓**（覆盖率 90%+，
-     *   但一年只刷新两次，TTL 7 天）；
+     *   但一年只刷新两次，TTL 7 天）；档案接口明确返回空表（货币 ETF 等）也用这个来源，
+     *   由快照自身的「无持仓」把状态归为「无股票持仓」，不再单设来源常量（2026-12-19 产品裁决）；
      * - [SOURCE_ARCHIVE_QUARTER]：网页端档案接口的**季报明细**（行数远多于前十大，
      *   TTL 1 天）；
      * - [SOURCE_ARCHIVE_BOND]：债券 ETF 的 `zqcc` 债券持仓（无股票行）；
-     * - [SOURCE_ARCHIVE_EMPTY]：档案接口明确返回空表（货币 ETF 等），**不是抓取失败**；
      * - [SOURCE_MOBILE]：移动端 `FundMNInverstPosition` 回落（前十大，TTL 6 小时）。
      */
     const val SOURCE_ARCHIVE_FULL = "archive_full"
     const val SOURCE_ARCHIVE_QUARTER = "archive_quarter"
     const val SOURCE_ARCHIVE_BOND = "archive_bond"
-    const val SOURCE_ARCHIVE_EMPTY = "archive_empty"
     const val SOURCE_MOBILE = "mobile"
 
     /** 一行股票持仓（`Datas.fundStocks[]`）。 */
@@ -96,6 +95,14 @@ object FundHoldingParser {
         val etfCode: String = "",
         /** 目标 ETF 简称（`Datas.ETFSHORTNAME`），UI 上标「经目标 ETF XXX 穿透」。 */
         val etfName: String = "",
+        /**
+         * 联接基金持有目标 ETF 的**占净值比**（百分数值，来自 `FundMNAssetAllocation.JJ`）。
+         *
+         * 二次穿透用它缩放目标 ETF 的持仓占比：真实敞口 = 本基金市值 × 本比例 × ETF 内占比。
+         * `0.0` = **未取得**（非联接 / 接口没给），此时不缩放，并由穿透说明与日志明确标注，
+         * 不静默按 100% 冒充已缩放。
+         */
+        val etfRatioPercent: Double = 0.0,
         val fetchedAt: Long = System.currentTimeMillis(),
         /** 由 [FundHoldingAPI] 在命中内存缓存时置 true，解析器本身恒为 false。 */
         val isFromCache: Boolean = false,
@@ -115,6 +122,8 @@ object FundHoldingParser {
          * [FundHoldingAPI] 在档案闸关闭（514 熔断 / 单只负缓存）时置 true；
          * 覆盖率卡据此把「限流回落」与「真的只有前十大」分开，不再混成一个数。
          * 仅对 [SOURCE_MOBILE] 快照有意义，档案快照恒为 false。
+         * **跟着快照一起落盘**（2026-12-19 产品裁决）：它是这份数据的属性，不是当轮状态；
+         * 重启后只要快照没过 6 小时 TTL，覆盖率卡仍应提示「稍后重试可改善」。
          */
         val archiveThrottled: Boolean = false
     ) {
@@ -127,6 +136,15 @@ object FundHoldingParser {
         /** 是否半年报 / 年报的全量持仓（决定缓存 7 天、文案标「全量」）。 */
         val isFullHoldings: Boolean
             get() = source == SOURCE_ARCHIVE_FULL
+
+        /**
+         * 这份快照是否真的披露了持仓（股票 / 债券 / FOF 任一非空）。
+         *
+         * 档案接口明确返回空表时也会产出快照（`source=archive_*`、无报告期、三类全空），
+         * 覆盖率卡与状态分型靠它把「无股票持仓」和「全量」区分开——空表不是全量。
+         */
+        val hasHoldings: Boolean
+            get() = validStocks.isNotEmpty() || bondCount > 0 || fofCount > 0
     }
 
     /**
@@ -374,5 +392,37 @@ object FundHoldingParser {
             )
         }
         return result
+    }
+
+    /**
+     * 解析 `FundMNAssetAllocation`（移动端资产配置）里的**基金投资占净值比** `JJ`。
+     *
+     * 联接基金只持有目标 ETF 一只基金，`JJ` 就是「持有目标 ETF 的比例」（实测
+     * 000961 2026-09-30 = 90.23、110020 = 91.x），二次穿透用它缩放目标 ETF 的持仓占比。
+     *
+     * 取 `FSRQ`（报告期）最新的一行；字段缺失 / 非数字 / 越界（≤0 或 >100）一律返回 null，
+     * 由调用方按「未取得」处理并标注，绝不默默按 100% 计。纯解析、不抛异常：
+     * 这只是展示精度的增强，不能因为它把整份持仓快照打挂。
+     */
+    fun parseFundInvestmentRatio(json: String): Double? {
+        if (json.isBlank()) return null
+        val root = try {
+            JSONObject(json)
+        } catch (e: Exception) {
+            return null
+        }
+        val rows = root.optJSONArray("Datas") ?: return null
+        var latestDate = ""
+        var latestRatio: Double? = null
+        for (index in 0 until rows.length()) {
+            val row = rows.optJSONObject(index) ?: continue
+            val date = row.optString("FSRQ", "").trim()
+            if (latestRatio != null && date <= latestDate) continue
+            val value = readPercent(row, "JJ") ?: continue
+            if (!value.isFinite() || value <= 0.0 || value > MAX_RATIO_PERCENT) continue
+            latestDate = date
+            latestRatio = value
+        }
+        return latestRatio
     }
 }

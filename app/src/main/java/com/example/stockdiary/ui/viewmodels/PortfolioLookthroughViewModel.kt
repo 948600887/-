@@ -234,9 +234,13 @@ class PortfolioLookthroughViewModel(
                 LookthroughSymbolNormalizer.normalizeFund(it.symbol) to it.totalValueCny
             }
             // 独立任务 + 轮次校验：新一轮刷新会 cancel 它并 ++round，旧轮结果不再回写。
+            // 指数权重对账：只取「全量快照」的基金，最多 3 只，全链路失败静默跳过。
+            // 用**未做联接替换/缩放**的 snapshots：对账比的是「基金披露的持仓 vs 指数权重」，
+            // 联接基金被换成目标 ETF 后再按持有比例缩放，比出来的偏差没有意义；
+            // 它自己的档案快照覆盖率只有 2%，本来就会被 coverage 门槛跳过。
             indexCheckJob?.cancel()
             indexCheckJob = viewModelScope.launch {
-                val checks = IndexWeightCheckRunner.run(mergedSnapshots, marketValueByKey)
+                val checks = IndexWeightCheckRunner.run(snapshots, marketValueByKey)
                 if (checks.isNotEmpty() && currentRound == round) {
                     _uiState.update { it.copy(indexWeightChecks = checks) }
                 }

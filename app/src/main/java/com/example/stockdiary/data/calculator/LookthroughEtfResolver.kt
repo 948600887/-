@@ -2,6 +2,7 @@ package com.example.stockdiary.data.calculator
 
 import com.example.stockdiary.common.Result
 import com.example.stockdiary.network.FundHoldingParser
+import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.StockCodeManager
 
 /**
@@ -28,8 +29,20 @@ import com.example.stockdiary.utils.StockCodeManager
  * ## 只穿一层
  *
  * 目标 ETF 自己的 `ETFCODE` 一律忽略——不递归、不再发起第三次请求。
+ *
+ * ## 按「持有目标 ETF 的比例」缩放（2026-12-19）
+ *
+ * 联接基金不是 100% 持有目标 ETF：还有 2%~4% 的现金 / 直接股票。真实敞口应是
+ * `本基金市值 × 持有 ETF 占净值比 × ETF 内个股权重`。比例来自
+ * `FundMNAssetAllocation.JJ`（见 `FundHoldingParser.parseFundInvestmentRatio`），
+ * 随快照一起缓存 / 落盘（[FundHoldingParser.Snapshot.etfRatioPercent]）。
+ *
+ * 拿不到比例时**不缩放**（等价于按 100%），但会在 [Path.etfRatioPercent] 留 null，
+ * 由计算层在穿透说明里明写「未取得持有比例，按目标 ETF 100% 持仓估算」，并记 WARN。
  */
 object LookthroughEtfResolver {
+
+    private const val TAG = "LookthroughEtf"
 
     /** 前十大合计不超过该值（百分数值）才视为「几乎只持有目标 ETF」。 */
     const val FEEDER_TOP10_MAX_PERCENT = 20.0
@@ -41,6 +54,13 @@ object LookthroughEtfResolver {
     data class Path(
         val etfCode: String,
         val etfName: String,
+        /**
+         * 这只联接基金持有目标 ETF 的占净值比（百分数值）。
+         *
+         * `null` = 未取得：目标 ETF 的持仓占比**没有缩放**（等价按 100% 计），
+         * 计算层必须在文案里标注，不允许静默。
+         */
+        val etfRatioPercent: Double? = null,
         /**
          * 非空 = 没拿到目标 ETF 的可用持仓，已**回落**到本基金自己的前十大。
          * 值为给用户看的原因（请求失败 / 代码无法识别 / 超出上限 / 目标也没披露）。
@@ -140,10 +160,23 @@ object LookthroughEtfResolver {
                         )
                     }
                     else -> {
-                        out[key] = target
+                        val ratio = own.etfRatioPercent.takeIf {
+                            it > 0.0 && it <= FundHoldingParser.MAX_RATIO_PERCENT
+                        }
+                        out[key] = if (ratio == null) {
+                            AppLogger.w(
+                                "联接基金未取得目标 ETF 持有比例，二次穿透不缩放: $key → $code" +
+                                    "（${own.etfName.ifBlank { own.etfCode }}）",
+                                TAG
+                            )
+                            target
+                        } else {
+                            scaleByEtfRatio(target, ratio)
+                        }
                         paths[key] = Path(
                             etfCode = code,
                             etfName = own.etfName.ifBlank { target.etfName },
+                            etfRatioPercent = ratio,
                             fallbackReason = null
                         )
                     }
@@ -151,5 +184,24 @@ object LookthroughEtfResolver {
             }
         }
         return Resolution(out, paths)
+    }
+
+    /**
+     * 按「持有目标 ETF 的比例」缩放目标 ETF 的持仓占比。
+     *
+     * 必须返回**副本**：目标 ETF 的快照可能同时被用户直接持有、或被多只联接共用，
+     * 原地改会污染其它路径的敞口。缩放后 `ratioPercent` 就是「对这只联接基金净值的贡献」，
+     * 计算层继续用「基金市值 × ratioPercent / 100」即得真实敞口；覆盖率同步缩放。
+     */
+    private fun scaleByEtfRatio(
+        target: FundHoldingParser.Snapshot,
+        ratioPercent: Double
+    ): FundHoldingParser.Snapshot {
+        val factor = ratioPercent / 100.0
+        if (factor >= 1.0) return target
+        return target.copy(
+            stocks = target.stocks.map { it.copy(ratioPercent = it.ratioPercent * factor) },
+            coveragePercent = target.coveragePercent * factor
+        )
     }
 }

@@ -24,7 +24,17 @@ class IndexWeightCheckRunnerTest {
     ) = FundHoldingParser.Snapshot(
         fundCode = code,
         reportDate = "2026-06-30",
-        stocks = emptyList(),
+        // 有持仓才可能参与对账：空表快照（档案明确无持仓）2026-12-19 起不再占名额。
+        stocks = listOf(
+            FundHoldingParser.StockHolding(
+                code = "600519",
+                name = "贵州茅台",
+                ratioPercent = 3.09,
+                exchange = "1",
+                indexCode = "",
+                industry = "食品饮料"
+            )
+        ),
         bondCount = 0,
         fofCount = 0,
         source = source
@@ -84,7 +94,9 @@ class IndexWeightCheckRunnerTest {
         IndexWeightCheckRunner.run(
             snapshots = mapOf(
                 "sh510300" to snapshot("510300", FundHoldingParser.SOURCE_ARCHIVE_QUARTER),
-                "sz159915" to snapshot("159915", FundHoldingParser.SOURCE_MOBILE)
+                "sz159915" to snapshot("159915", FundHoldingParser.SOURCE_MOBILE),
+                // 全量来源但档案明确无持仓（空表）：没有可比对的持仓，不占 3 个名额
+                "sh511990" to snapshot("511990").copy(stocks = emptyList())
             )
         ) { code ->
             asked += code

@@ -186,6 +186,17 @@ object FundHoldingAPI : FundHoldingLoader {
     }
 
     /**
+     * 联接基金「持有目标 ETF 占净值比」的取数点（移动端 `FundMNAssetAllocation` 的 `JJ`）。
+     *
+     * 只在确认是联接（`ETFCODE` 非空）时才问，返回 null = 未取得。取不到 **不影响** 持仓快照，
+     * 二次穿透会退回不缩放并在说明里标注原因（产品裁决 2026-12-19）。
+     */
+    @Volatile
+    internal var allocationFetcher: suspend (String) -> Double? = { code ->
+        fetchFundInvestmentRatio(code)
+    }
+
+    /**
      * 时钟注入点：默认系统时间。单测用它推进「冷却到期」而不真的等 60s。
      *
      * 只影响 TTL / 熔断冷却判定，不参与报文内容。
@@ -370,6 +381,7 @@ object FundHoldingAPI : FundHoldingLoader {
         holdingSource = { code -> fetchFromNetwork(code) }
         archiveFetcher = { code, year, month, bond -> fetchArchive(code, year, month, bond) }
         mobileFetcher = { code -> fetchFromMobile(code) }
+        allocationFetcher = { code -> fetchFundInvestmentRatio(code) }
         nowProvider = { System.currentTimeMillis() }
         failureWindow.reset()
         gate.reset()
@@ -434,16 +446,21 @@ object FundHoldingAPI : FundHoldingLoader {
      *    `jjcc` 是空表（实测 511010 年报 12 只债券、5KB），不补这一步会被误判成抓取失败。
      * 3. 仍然没有 → 回落移动端 [fetchFromMobile]（旧接口保留，不删）。
      *
-     * 覆盖率低于 [LOW_COVERAGE_FEEDER_PROBE] 时额外问一次移动端，只为补 `ETFCODE`
-     * /`ETFSHORTNAME`：联接基金在档案接口里的股票行只有 0.4%~1.9%，没有 ETFCODE
-     * 就无法二次穿透（[LookthroughEtfResolver] 的判据），这一份快照本身照常使用。
+     * 覆盖率低于 [LOW_COVERAGE_FEEDER_PROBE] 时额外问一次移动端，补 `ETFCODE`
+     * /`ETFSHORTNAME`，再问一次资产配置补「持有目标 ETF 的比例」`JJ`：联接基金在档案
+     * 接口里的股票行只有 0.4%~1.9%，没有 ETFCODE 就无法二次穿透（[LookthroughEtfResolver]
+     * 的判据），没有比例就只能不缩放（会在穿透说明里标注），这一份快照本身照常使用。
      *
-     * ## 「空表」不等于失败
+     * ## 「空表」不等于失败，也不再回落移动端（2026-12-19 产品裁决）
      *
-     * 货币 ETF 的 `jjcc` 是空表（实测 511990 返回 50 字节空 content），此时会继续问
-     * `zqcc`（实测 10 行存款类持仓）；只有两张表都空才回落移动端。空表本身不抛异常、
-     * 不计熔断——`SOURCE_ARCHIVE_EMPTY` 是给「档案明确返回空表」预留的来源标识，
-     * 当前实现仍以移动端快照收尾（见 HANDOFF 2026-12-19 的待确认项）。
+     * 货币 ETF 的 `jjcc` 是空表（实测 511990 返回 50 字节空 content），此时先问 `zqcc`
+     * （实测 10 行存款/债券类持仓）；**两张表都明确为空**时按成功快照返回（无报告期、
+     * 无持仓，来源沿用档案全量），由计算层归为「无股票持仓」。不再回落移动端——那会把
+     * 同一只基金显示成「尚未披露」，覆盖率卡还会把它算进「前十大」。
+     * 空表不抛异常、不计熔断。
+     *
+     * 注意区分「本期还没披露」：只要接口回了任一报告期（只是与本次请求期不匹配），
+     * 就不算空表，仍然回落移动端，避免把「新基金还没到披露日」冒充成「无持仓」。
      *
      * ## 流量闸（2026-12-19 线上 514 事故）
      *
@@ -459,6 +476,9 @@ object FundHoldingAPI : FundHoldingLoader {
         val archiveAllowed = numericFcode && FundArchiveTrafficGate.canUseArchive(code)
         var archiveThrottled = numericFcode && !archiveAllowed
         var archiveError: Exception? = null
+        // 档案接口是否**真的回了报告期**（哪怕本期不匹配）。用于区分「两张表明确为空」
+        // 与「本期还没披露、但接口有别的期」——后者必须继续问移动端，不能冒充空表。
+        var archiveReturnedPeriods = false
 
         if (archiveAllowed) {
             val plan = archivePlan(nowProvider())
@@ -501,6 +521,7 @@ object FundHoldingAPI : FundHoldingLoader {
                     archiveError = e
                     continue
                 }
+                if (periods.isNotEmpty()) archiveReturnedPeriods = true
                 val best = FundArchivesParser.pickForQuery(periods, query.year, query.month)
                     ?: continue
                 val snapshot = snapshotOf(code, best, query.source)
@@ -551,6 +572,22 @@ object FundHoldingAPI : FundHoldingLoader {
                     )
                 }
             }
+
+            // 股票表、债券表都**明确为空**（货币 / 纯债类确实没有股票持仓）：按成功快照返回，
+            // 不再回落移动端（2026-12-19 产品裁决）。移动端只会给前十大 / 债券，反而会把
+            // 「无股票持仓」显示成「尚未披露」，覆盖率卡也会把它错算进「前十大」。
+            // 来源沿用档案全量，由快照「无持仓」把状态归为「无股票持仓」。
+            if (!archiveThrottled && archiveError == null && !archiveReturnedPeriods) {
+                return FundHoldingParser.Snapshot(
+                    fundCode = code,
+                    reportDate = "",
+                    stocks = emptyList(),
+                    bondCount = 0,
+                    fofCount = 0,
+                    coveragePercent = 0.0,
+                    source = plan.first().source
+                )
+            }
         }
 
         val mobile = try {
@@ -572,7 +609,10 @@ object FundHoldingAPI : FundHoldingLoader {
         } catch (e: Exception) {
             throw archiveError ?: e
         }
-        return if (archiveThrottled) mobile.copy(archiveThrottled = true) else mobile
+        return withFeederRatio(
+            if (archiveThrottled) mobile.copy(archiveThrottled = true) else mobile,
+            code
+        )
     }
 
     /**
@@ -590,7 +630,10 @@ object FundHoldingAPI : FundHoldingLoader {
             if (mobile.etfCode.isBlank()) {
                 snapshot
             } else {
-                snapshot.copy(etfCode = mobile.etfCode, etfName = mobile.etfName)
+                withFeederRatio(
+                    snapshot.copy(etfCode = mobile.etfCode, etfName = mobile.etfName),
+                    code
+                )
             }
         } catch (e: CancellationException) {
             throw e
@@ -598,6 +641,40 @@ object FundHoldingAPI : FundHoldingLoader {
             AppLogger.v("补 ETFCODE 失败（不影响本次快照）: $code ${e.message}", TAG)
             snapshot
         }
+    }
+
+    /**
+     * 给联接基金补「持有目标 ETF 的比例」（`FundMNAssetAllocation.JJ`）。
+     *
+     * 只在**疑似联接**（有目标 ETF 代码 + 自己前十大很低）时才问，避免给普通基金白发请求。
+     * 取不到就原样返回、记一行 WARN——二次穿透层据此**不缩放**并在说明里标注
+     * 「未取得持有比例，按目标 ETF 100% 持仓估算」，绝不静默把 100% 当成真实比例。
+     */
+    private suspend fun withFeederRatio(
+        snapshot: FundHoldingParser.Snapshot,
+        code: String
+    ): FundHoldingParser.Snapshot {
+        if (snapshot.etfCode.isBlank() || snapshot.etfRatioPercent > 0.0) return snapshot
+        if (snapshot.coveragePercent > LOW_COVERAGE_FEEDER_PROBE) return snapshot
+        val ratio = try {
+            allocationFetcher(code)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.v("取联接基金持有目标 ETF 比例失败: $code ${e.message}", TAG)
+            null
+        }
+        if (ratio == null || !ratio.isFinite() || ratio <= 0.0 ||
+            ratio > FundHoldingParser.MAX_RATIO_PERCENT
+        ) {
+            AppLogger.w(
+                "联接基金未取得目标 ETF 持有比例，二次穿透不缩放: $code " +
+                    "（${snapshot.etfName.ifBlank { snapshot.etfCode }}）",
+                TAG
+            )
+            return snapshot
+        }
+        return snapshot.copy(etfRatioPercent = ratio)
     }
 
     /** 档案接口一个报告期的解析结果 → 快照。 */
@@ -720,6 +797,37 @@ object FundHoldingAPI : FundHoldingLoader {
                     FundHoldingParser.FailureKind.SOURCE
                 )
             return FundHoldingParser.parse(body, code)
+        }
+    }
+
+    /**
+     * 联接基金持有目标 ETF 的占净值比（移动端 `FundMNAssetAllocation` 的 `JJ`）。
+     *
+     * 纯增强：任何失败（HTTP 非 2xx / 空体 / 字段缺失）都返回 null，由调用方按「未取得」
+     * 处理并标注，不影响持仓快照本身。响应约 1KB，只对疑似联接的基金请求。
+     */
+    private suspend fun fetchFundInvestmentRatio(code: String): Double? {
+        val fcode = requestFcode(code)
+        val url = APIEndpoints.Eastmoney.MOBILE_BASE_URL +
+            APIEndpoints.Eastmoney.FUND_ASSET_ALLOCATION_PATH +
+            "?FCODE=$fcode&deviceid=Wap&plat=Wap&product=EFund&version=2.0.0"
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("User-Agent", APIEndpoints.Headers.MOBILE_UA)
+            .addHeader("Referer", APIEndpoints.Headers.EASTMONEY_REFERER)
+            .build()
+        return try {
+            val response = client.newCall(request).execute()
+            response.use {
+                if (!it.isSuccessful) return null
+                val body = ResponseBodyLimits.readTextLimited(it.body) ?: return null
+                FundHoldingParser.parseFundInvestmentRatio(body)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.v("资产配置接口失败: $fcode ${e.message}", TAG)
+            null
         }
     }
 }

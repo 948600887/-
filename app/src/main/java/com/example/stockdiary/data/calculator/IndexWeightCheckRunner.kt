@@ -35,7 +35,7 @@ internal object IndexWeightCheckRunner {
     const val MAX_CHECKS = 3
 
     /**
-     * @param snapshots 基金归一键 → 合并后的快照
+     * @param snapshots 基金归一键 → 合并后的快照（调用方传**未做联接替换**的那份）
      * @param marketValueByKey 基金归一键 → 基金市值（CNY），用于「市值大优先」
      * @param resolve 取数注入点（单测替换成假映射），默认走 [CsiIndexApi]
      */
@@ -45,7 +45,8 @@ internal object IndexWeightCheckRunner {
         resolve: suspend (String) -> CsiIndexApi.Resolution? = { CsiIndexApi.resolve(it) }
     ): List<IndexWeightReconciler.Check> = withContext(Dispatchers.IO) {
         val targets = snapshots.entries
-            .filter { (_, snapshot) -> snapshot.isFullHoldings }
+            // 空表快照（档案明确无持仓）没有可比对的持仓，别占掉 3 个名额。
+            .filter { (_, snapshot) -> snapshot.isFullHoldings && snapshot.hasHoldings }
             .sortedWith(
                 compareByDescending<Map.Entry<String, FundHoldingParser.Snapshot>> {
                     isOnExchange(it.key)

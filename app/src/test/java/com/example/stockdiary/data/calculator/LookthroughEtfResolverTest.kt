@@ -21,6 +21,7 @@ class LookthroughEtfResolverTest {
         rows: List<Pair<String, Double>> = emptyList(),
         etfCode: String = "",
         etfName: String = "",
+        etfRatioPercent: Double = 0.0,
         reportDate: String = "2026-06-30"
     ) = FundHoldingParser.Snapshot(
         fundCode = code,
@@ -39,6 +40,7 @@ class LookthroughEtfResolverTest {
         fofCount = 0,
         etfCode = etfCode,
         etfName = etfName,
+        etfRatioPercent = etfRatioPercent,
         fetchedAt = 0L
     )
 
@@ -114,6 +116,44 @@ class LookthroughEtfResolverTest {
 
         assertEquals(listOf("515080"), calls)
         assertEquals(etf, resolution.snapshots["fund_001"])
+    }
+
+    @Test
+    fun `按持有目标ETF的比例缩放持仓占比`() = runBlocking {
+        val etf = snapshot("515080", listOf("600519" to 10.0, "000858" to 5.0))
+            .copy(coveragePercent = 15.0)
+        val own = snapshot(
+            "001", listOf("600519" to 2.0),
+            etfCode = "515080", etfName = "中证500ETF", etfRatioPercent = 90.0
+        )
+
+        val resolution = LookthroughEtfResolver.resolve(linkedMapOf("fund_001" to own)) {
+            Result.success(etf)
+        }
+
+        val scaled = resolution.snapshots.getValue("fund_001")
+        // 10% × 90% / 5% × 90% = 9% / 4.5%：联接到 ETF 的 10% 现金不再被算成股票敞口
+        assertEquals(9.0, scaled.validStocks.first { it.code == "600519" }.ratioPercent, 1e-9)
+        assertEquals(4.5, scaled.validStocks.first { it.code == "000858" }.ratioPercent, 1e-9)
+        assertEquals(13.5, scaled.coveragePercent, 1e-9)
+        assertEquals(90.0, resolution.paths.getValue("fund_001").etfRatioPercent!!, 1e-9)
+        // 目标 ETF 的快照可能被直接持有 / 多只联接共用：必须返回副本，不能就地改
+        assertEquals(10.0, etf.stocks.first().ratioPercent, 1e-9)
+    }
+
+    @Test
+    fun `比例未取得时不缩放且路径留空供标注`() = runBlocking {
+        val etf = snapshot("515080", listOf("600519" to 10.0))
+        val own = snapshot("001", listOf("600519" to 2.0), etfCode = "515080")
+
+        val resolution = LookthroughEtfResolver.resolve(linkedMapOf("fund_001" to own)) {
+            Result.success(etf)
+        }
+
+        // 拿不到比例就按目标 ETF 100% 持仓估算，路径留 null 让计算层标注原因
+        assertEquals(etf, resolution.snapshots.getValue("fund_001"))
+        assertNull(resolution.paths.getValue("fund_001").etfRatioPercent)
+        assertNull(resolution.paths.getValue("fund_001").fallbackReason)
     }
 
     @Test

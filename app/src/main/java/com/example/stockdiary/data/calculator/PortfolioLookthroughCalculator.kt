@@ -72,6 +72,14 @@ object PortfolioLookthroughCalculator {
         /** 披露了（有报告期）但前十大为空。 */
         NOT_DISCLOSED("尚未披露"),
 
+        /**
+         * 档案接口两张表都明确为空：货币 / 纯债类确实没有股票持仓。
+         *
+         * 与「尚未披露」区分：这不是没拿到，也不是还没披露，而是**确认没有股票敞口**。
+         * 2026-12-19 起不再回落移动端，直接由档案空表快照得到这个状态。
+         */
+        NO_STOCK_HOLDINGS("无股票持仓"),
+
         /** 接口返回空且无报告期：与「代码失效」同形，无法判断。 */
         UNKNOWN("无法判断"),
 
@@ -434,7 +442,7 @@ object PortfolioLookthroughCalculator {
             etfFallbackFundCount = penetrationPaths.count { (_, path) -> path.isFallback },
             compositions = compositions.values.toList(),
             sourceSummary = buildSourceSummary(snapshots),
-            fullHoldingsFundCount = snapshots.values.count { it.isFullHoldings },
+            fullHoldingsFundCount = snapshots.values.count { it.isFullHoldings && it.hasHoldings },
             throttledFallbackCount = snapshots.values.count {
                 it.source == FundHoldingParser.SOURCE_MOBILE && it.archiveThrottled
             }
@@ -450,12 +458,21 @@ object PortfolioLookthroughCalculator {
         snapshots: Map<String, FundHoldingParser.Snapshot>
     ): String {
         if (snapshots.isEmpty()) return "—"
-        val counts = snapshots.values.groupingBy { it.source }.eachCount()
+        // 档案空表（无股票 / 债券持仓）不再有自己的来源常量：按**快照内容**单列一档，
+        // 否则它们会被算进「全量」，覆盖率卡与状态标签（无股票持仓）对不上。
+        // 移动端空快照仍留在「前十大」档，与本轮口径无关。
+        val archiveEmpty = snapshots.values.count {
+            it.source != FundHoldingParser.SOURCE_MOBILE && !it.hasHoldings
+        }
+        val counts = snapshots.values
+            .filter { it.hasHoldings || it.source == FundHoldingParser.SOURCE_MOBILE }
+            .groupingBy { it.source }
+            .eachCount()
         val parts = ArrayList<String>(5)
         counts[FundHoldingParser.SOURCE_ARCHIVE_FULL]?.let { parts += "全量 $it 只" }
         counts[FundHoldingParser.SOURCE_ARCHIVE_QUARTER]?.let { parts += "季报明细 $it 只" }
         counts[FundHoldingParser.SOURCE_ARCHIVE_BOND]?.let { parts += "债券 $it 只" }
-        counts[FundHoldingParser.SOURCE_ARCHIVE_EMPTY]?.let { parts += "无股票持仓 $it 只" }
+        if (archiveEmpty > 0) parts += "无股票持仓 $archiveEmpty 只"
         counts[FundHoldingParser.SOURCE_MOBILE]?.let { mobile ->
             // 「限流回落」并进前十大这一档，而不是单独一档：它的口径同样是前十大，
             // 区别只在「为什么退回前十大」——不标出来会被当成数据源本来就这么全。
@@ -472,7 +489,6 @@ object PortfolioLookthroughCalculator {
             FundHoldingParser.SOURCE_ARCHIVE_FULL,
             FundHoldingParser.SOURCE_ARCHIVE_QUARTER,
             FundHoldingParser.SOURCE_ARCHIVE_BOND,
-            FundHoldingParser.SOURCE_ARCHIVE_EMPTY,
             FundHoldingParser.SOURCE_MOBILE
         )
         val others = counts.filterKeys { it !in known }.values.sum()
@@ -512,7 +528,8 @@ object PortfolioLookthroughCalculator {
             }
             if (path != null) {
                 return LookthroughStatus.VIA_ETF to
-                    "经目标 ETF ${path.etfName.ifBlank { path.etfCode }.ifBlank { "目标 ETF" }} 穿透"
+                    "经目标 ETF ${path.etfName.ifBlank { path.etfCode }.ifBlank { "目标 ETF" }} 穿透" +
+                    etfScaleSuffix(path)
             }
             return LookthroughStatus.PENETRATED to ""
         }
@@ -521,6 +538,12 @@ object PortfolioLookthroughCalculator {
         if (path != null && path.isFallback) {
             return LookthroughStatus.FETCH_FAILED to
                 "目标 ETF ${path.etfName.ifBlank { path.etfCode }.ifBlank { "目标 ETF" }} 抓取失败（${path.fallbackReason}），且本基金无股票前十大"
+        }
+
+        // 档案接口两张表都明确为空（见 FundHoldingAPI.fetchFromNetwork）：
+        // 这是「确认无股票持仓」，不是「尚未披露」。移动端空快照（031567 形态）不在此列。
+        if (snapshot.source != FundHoldingParser.SOURCE_MOBILE && !snapshot.hasHoldings) {
+            return LookthroughStatus.NO_STOCK_HOLDINGS to "档案接口返回空表：无股票 / 债券持仓"
         }
 
         val stockRatio = snapshot.stocks.sumOf {
@@ -640,7 +663,23 @@ object PortfolioLookthroughCalculator {
     private fun penetrationNote(path: LookthroughEtfResolver.Path?): String? = when {
         path == null -> null
         path.isFallback -> "目标 ETF ${path.etfName.ifBlank { path.etfCode }.ifBlank { "目标 ETF" }} 未取到，回落本基金前十大"
-        else -> "经目标 ETF ${path.etfName.ifBlank { path.etfCode }.ifBlank { "目标 ETF" }} 穿透"
+        else -> "经目标 ETF ${path.etfName.ifBlank { path.etfCode }.ifBlank { "目标 ETF" }} 穿透" +
+            etfScaleSuffix(path)
+    }
+
+    /**
+     * 二次穿透的缩放说明：**必须**把「有没有拿到持有比例」写出来。
+     *
+     * 拿不到时按目标 ETF 100% 持仓估算（不缩放），这里明写「未取得」——
+     * 否则用户会把「含 2%~4% 现金的高估敞口」当成精确值（产品裁决 2026-12-19）。
+     */
+    private fun etfScaleSuffix(path: LookthroughEtfResolver.Path): String {
+        val ratio = path.etfRatioPercent
+        return if (ratio == null) {
+            "（未取得持有比例，按目标 ETF 100% 持仓估算）"
+        } else {
+            "（按持有目标 ETF ${formatPercent(ratio)} 缩放）"
+        }
     }
 
     private fun isReit(fundName: String): Boolean = fundName.contains("REIT", ignoreCase = true)

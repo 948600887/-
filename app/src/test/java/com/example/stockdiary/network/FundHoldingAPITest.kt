@@ -28,6 +28,8 @@ class FundHoldingAPITest {
     @Before
     fun setUp() {
         FundHoldingAPI.resetForTesting()
+        // 默认「未取得持有比例」：避免单测真的去问资产配置接口（生产走真实网络）。
+        FundHoldingAPI.allocationFetcher = { null }
     }
 
     @After
@@ -201,6 +203,23 @@ class FundHoldingAPITest {
         // 但股票行与来源仍取档案接口那份。
         assertEquals("510300", snap.etfCode)
         assertEquals(FundHoldingParser.SOURCE_ARCHIVE_FULL, snap.source)
+        // 默认注入点是「未取得比例」：保持 0，由穿透层按不缩放处理并标注
+        assertEquals(0.0, snap.etfRatioPercent, 1e-6)
+    }
+
+    @Test
+    fun `联接基金补上持有目标ETF的比例`() = runBlocking {
+        FundHoldingAPI.nowProvider = { at("2026-12-19T10:00:00+08:00") }
+        FundHoldingAPI.archiveFetcher = { _, _, _, bond -> if (bond) EMPTY_BODY else ARCHIVE_BODY }
+        FundHoldingAPI.mobileFetcher = { code ->
+            snapshot(code).copy(etfCode = "510300", etfName = "沪深300ETF")
+        }
+        FundHoldingAPI.allocationFetcher = { 88.5 }
+
+        val snap = FundHoldingAPI.getHoldings("sh510300").getOrNull()!!
+
+        assertEquals("510300", snap.etfCode)
+        assertEquals(88.5, snap.etfRatioPercent, 1e-6)
     }
 
     @Test
@@ -209,18 +228,7 @@ class FundHoldingAPITest {
         // 接口只回「别的期」的一块（真实响应里未披露期只回其它期的前十大）。
         FundHoldingAPI.nowProvider = { at("2026-12-19T10:00:00+08:00") }
         FundHoldingAPI.archiveFetcher = { _, _, _, bond ->
-            if (bond) {
-                EMPTY_BODY
-            } else {
-                // 只有 2026-03-31 这一期，不是本次请求的 2026-06 / 2026-09
-                "var apidata={ content:\"<div class='box'><div class='boxitem w790'>" +
-                    "<h4 class='t'><label class='left'>测试基金</label>" +
-                    "<label class='right lab2 xq505'>截止至：<font class='px12'>2026-03-31</font></label></h4>" +
-                    "<table class='w782 comm tzxq'><tbody>" +
-                    "<tr><td>1</td><td>600519</td><td>贵州茅台</td><td></td><td></td><td></td>" +
-                    "<td>3.09%</td><td>1.00</td><td>100.00</td></tr>" +
-                    "</tbody></table></div></div>\",arryear:[2026],curyear:2026};"
-            }
+            if (bond) EMPTY_BODY else NON_MATCHING_PERIOD_BODY
         }
         var mobileCalls = 0
         FundHoldingAPI.mobileFetcher = { code ->
@@ -275,7 +283,9 @@ class FundHoldingAPITest {
     }
 
     @Test
-    fun `档案空表回落移动端且不计失败`() = runBlocking {
+    fun `档案空表不再回落移动端_直接按无股票持仓出快照`() = runBlocking {
+        // 2026-12-19 产品裁决：货币 / 纯债类两张表都空时，移动端只会给前十大，
+        // 反而把它显示成「尚未披露」、覆盖率卡还算进「前十大」。
         FundHoldingAPI.archiveFetcher = { _, _, _, _ -> EMPTY_BODY }
         var mobileCalls = 0
         FundHoldingAPI.mobileFetcher = { code ->
@@ -283,12 +293,13 @@ class FundHoldingAPITest {
             snapshot(code).copy(reportDate = "STUB")
         }
 
-        val outcome = FundHoldingAPI.getHoldings("fund_511990")
+        val snap = FundHoldingAPI.getHoldings("fund_511990").getOrNull()!!
 
-        assertTrue(outcome.isSuccess)
-        assertEquals(FundHoldingParser.SOURCE_MOBILE, outcome.getOrNull()!!.source)
-        assertEquals("STUB", outcome.getOrNull()!!.reportDate)
-        assertEquals(1, mobileCalls)
+        assertEquals(0, mobileCalls)
+        assertEquals(FundHoldingParser.SOURCE_ARCHIVE_FULL, snap.source)
+        assertEquals("", snap.reportDate)
+        assertFalse(snap.hasHoldings)
+        assertFalse(snap.archiveThrottled)
         // 空表不是源级失败：不喂熔断
         assertEquals(0, FundHoldingAPI.failureCount())
     }
@@ -445,14 +456,19 @@ class FundHoldingAPITest {
     }
 
     @Test
-    fun `未限流时移动端回落不标记archiveThrottled`() = runBlocking {
-        // 档案空表（货币 ETF 形态）：回落是「源里就没有」，不是「被限流」
-        FundHoldingAPI.archiveFetcher = { _, _, _, _ -> EMPTY_BODY }
-        FundHoldingAPI.mobileFetcher = { code -> snapshot(code) }
+    fun `本期未披露但接口有别的期时仍回落移动端_且不标记限流`() = runBlocking {
+        // 不能把「新基金还没到披露日」当成「无股票持仓」：接口只要回了任一报告期
+        // （哪怕与请求期不匹配），就必须回落移动端，而不是冒充空表。
+        FundHoldingAPI.nowProvider = { at("2026-12-19T10:00:00+08:00") }
+        FundHoldingAPI.archiveFetcher = { _, _, _, bond ->
+            if (bond) EMPTY_BODY else NON_MATCHING_PERIOD_BODY
+        }
+        FundHoldingAPI.mobileFetcher = { code -> snapshot(code).copy(reportDate = "2026-09-30") }
 
         val snap = FundHoldingAPI.getHoldings("fund_511990").getOrNull()!!
 
         assertEquals(FundHoldingParser.SOURCE_MOBILE, snap.source)
+        assertEquals("2026-09-30", snap.reportDate)
         assertFalse(snap.archiveThrottled)
         assertEquals(0, FundArchiveTrafficGate.throttleCount())
     }
@@ -481,5 +497,14 @@ class FundHoldingAPITest {
             "</tbody></table></div></div>\",arryear:[2026],curyear:2026};"
 
         const val EMPTY_BODY = "var apidata={ content:\"\",arryear:[2026],curyear:2026};"
+
+        /** 只有 2026-03-31 一期（与 12 月计划请求的 2026-06 / 2026-09 都不匹配）。 */
+        const val NON_MATCHING_PERIOD_BODY = "var apidata={ content:\"<div class='box'><div class='boxitem w790'>" +
+            "<h4 class='t'><label class='left'>测试基金</label>" +
+            "<label class='right lab2 xq505'>截止至：<font class='px12'>2026-03-31</font></label></h4>" +
+            "<table class='w782 comm tzxq'><tbody>" +
+            "<tr><td>1</td><td>600519</td><td>贵州茅台</td><td></td><td></td><td></td>" +
+            "<td>3.09%</td><td>1.00</td><td>100.00</td></tr>" +
+            "</tbody></table></div></div>\",arryear:[2026],curyear:2026};"
     }
 }

@@ -45,6 +45,43 @@ class FundHoldingParserTest {
     """.trimIndent()
 
     @Test
+    fun `资产配置解析取最新一期的基金投资占净值比`() {
+        // 实测 FundMNAssetAllocation 结构（000961，2026-12-19）：Datas 按报告期倒序，JJ 是百分数值
+        val json = """
+            {"Datas":[
+              {"FSRQ":"2026-09-30","GP":"2.72","ZQ":"--","HB":"6.89","QT":"0.16","JJ":"90.23"},
+              {"FSRQ":"2026-06-30","GP":"2.27","ZQ":"--","HB":"5.94","QT":"0","JJ":"91.79"}
+            ],"ErrCode":0,"Success":true}
+        """.trimIndent()
+
+        assertEquals(90.23, FundHoldingParser.parseFundInvestmentRatio(json)!!, 1e-9)
+
+        // 乱序时按 FSRQ 取最新，而不是按数组顺序
+        val shuffled = json.replace("\"2026-09-30\"", "\"TMP\"")
+            .replace("\"2026-06-30\"", "\"2026-09-30\"")
+            .replace("\"TMP\"", "\"2026-06-30\"")
+        assertEquals(91.79, FundHoldingParser.parseFundInvestmentRatio(shuffled)!!, 1e-9)
+    }
+
+    @Test
+    fun `资产配置缺失或非法时返回null_不按100%冒充`() {
+        assertEquals(null, FundHoldingParser.parseFundInvestmentRatio(""))
+        assertEquals(null, FundHoldingParser.parseFundInvestmentRatio("not-json"))
+        assertEquals(
+            null,
+            FundHoldingParser.parseFundInvestmentRatio(
+                """{"Datas":[{"FSRQ":"2026-09-30","JJ":"--"}]}"""
+            )
+        )
+        assertEquals(
+            null,
+            FundHoldingParser.parseFundInvestmentRatio(
+                """{"Datas":[{"FSRQ":"2026-09-30","JJ":"120"}]}"""
+            )
+        )
+    }
+
+    @Test
     fun `成功解析 报告期 股票代码 名称 占比 行业 与债券FOF条数`() {
         val snapshot = FundHoldingParser.parse(successJson, "110022")
 

@@ -421,6 +421,7 @@ class PortfolioLookthroughCalculatorTest {
                 "fund_012345" to LookthroughEtfResolver.Path(
                     etfCode = "515080",
                     etfName = "中证500ETF",
+                    etfRatioPercent = 90.0,
                     fallbackReason = null
                 )
             )
@@ -429,7 +430,10 @@ class PortfolioLookthroughCalculatorTest {
         assertEquals(1, result.etfPenetratedFundCount)
         assertEquals(0, result.etfFallbackFundCount)
         val source = result.exposures.single().sources.single()
-        assertEquals("经目标 ETF 中证500ETF 穿透", source.penetrationNote)
+        assertEquals(
+            "经目标 ETF 中证500ETF 穿透（按持有目标 ETF 90.0% 缩放）",
+            source.penetrationNote
+        )
         assertEquals("2026-06-30", result.reportDateRange)
     }
 
@@ -608,6 +612,64 @@ class PortfolioLookthroughCalculatorTest {
         assertEquals("目标 ETF 中证500ETF 未取到，回落本基金前十大", fromFallback.penetrationNote)
         // 另一只基金没有 Path，来源行不得出现任何「目标 ETF」文案
         assertEquals(null, fromNormal.penetrationNote)
+    }
+
+    @Test
+    fun `档案空表按无股票持仓归因且不计入全量`() {
+        val emptyArchive = snapshot("110022", "")
+            .copy(source = FundHoldingParser.SOURCE_ARCHIVE_FULL)
+
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(fundA),
+            snapshots = mapOf("fund_110022" to emptyArchive)
+        )
+
+        val row = result.unpenetrated.single()
+        assertEquals(
+            PortfolioLookthroughCalculator.LookthroughStatus.NO_STOCK_HOLDINGS,
+            row.status
+        )
+        assertEquals("档案接口返回空表：无股票 / 债券持仓", row.reason)
+        // 覆盖率卡：空表单列「无股票持仓」，不能再被算进「全量」
+        assertEquals("无股票持仓 1 只", result.sourceSummary)
+        assertEquals(0, result.fullHoldingsFundCount)
+        assertTrue(result.exposures.isEmpty())
+    }
+
+    @Test
+    fun `二次穿透说明带持有比例_未取得时明确标注按100%估算`() {
+        val scaled = snapshot("110022", "2026-06-30", Triple("600519", "贵州茅台", 8.96))
+        val withRatio = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(fundA),
+            snapshots = mapOf("fund_110022" to scaled),
+            penetrationPaths = mapOf(
+                "fund_110022" to LookthroughEtfResolver.Path(
+                    etfCode = "510300",
+                    etfName = "沪深300ETF",
+                    etfRatioPercent = 90.0
+                )
+            )
+        )
+        assertEquals(
+            "经目标 ETF 沪深300ETF 穿透（按持有目标 ETF 90.0% 缩放）",
+            withRatio.exposures.single().sources.single().penetrationNote
+        )
+
+        val noRatio = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(fundA),
+            snapshots = mapOf("fund_110022" to scaled),
+            penetrationPaths = mapOf(
+                "fund_110022" to LookthroughEtfResolver.Path(
+                    etfCode = "510300",
+                    etfName = "沪深300ETF"
+                )
+            )
+        )
+        // 拿不到比例时「不缩放」必须在来源行里说出来，不能静默按 100%
+        assertEquals(
+            "经目标 ETF 沪深300ETF 穿透（未取得持有比例，按目标 ETF 100% 持仓估算）",
+            noRatio.exposures.single().sources.single().penetrationNote
+        )
     }
 
     @Test

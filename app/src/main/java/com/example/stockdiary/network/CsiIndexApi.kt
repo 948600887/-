@@ -27,6 +27,10 @@ import org.jsoup.Jsoup
  * - 深证/国证系指数（399xxx）在中证权重目录是 404，映射不到就自然降级为「没有提示」；
  * - 权重与映射结果都是**纯内存缓存 7 天**，与持仓缓存同一套淘汰 / 清空注册表机制，
  *   不落库、不参与快照与净资产。
+ * - **失败也缓存**（[NEGATIVE_TTL_MS]，1 小时）：映射不到 / 权重 404 是稳定结果，
+ *   不缓存的话每次冷启动都会为同样几只为对账重复打 9~12 次请求（2026-12-19 产品裁决）。
+ * - 指数名匹配**不退化**到「搜索首条」：宁可这轮不给结论，也不能把沪深300的持仓
+ *   拿去和中证500的权重比偏差（张冠李戴比没有提示更糟，2026-12-19 产品裁决）。
  */
 internal object CsiIndexApi {
 
@@ -37,6 +41,9 @@ internal object CsiIndexApi {
 
     /** 7 天：权重文件是上月末口径，映射关系更是季度级才变。 */
     private const val CACHE_TTL_MS = 7L * 24 * 60 * 60 * 1000
+
+    /** 失败结果的负缓存：1 小时。既挡住「每次冷启动重打」，又不会把临时故障锁一周。 */
+    private const val NEGATIVE_TTL_MS = 60L * 60 * 1000
 
     /** 单个权重文件上限：实测 231KB（中证1000），留 8MB 余量防脏响应。 */
     private const val MAX_WEIGHT_BYTES = 8 * 1024 * 1024
@@ -64,9 +71,12 @@ internal object CsiIndexApi {
     /** 命中缓存的结果包装：`ref == null` 表示「已确认查不到」，避免反复打档案页。 */
     private data class RefSlot(val ref: IndexRef?)
 
+    /** 权重缓存包装：`table == null` = 已确认下载 / 解析失败（负缓存）。 */
+    private data class WeightSlot(val table: CsiWeightXlsParser.WeightTable?)
+
     private val client = NetworkClient.fundClient
     private val refCache = BoundedTtlCache<String, RefSlot>(CACHE_MAX)
-    private val weightCache = BoundedTtlCache<String, CsiWeightXlsParser.WeightTable>(CACHE_MAX)
+    private val weightCache = BoundedTtlCache<String, WeightSlot>(CACHE_MAX)
 
     init {
         PriceCacheClearRegistry.register("csi-index") {
@@ -89,11 +99,15 @@ internal object CsiIndexApi {
         return Resolution(code, ref, table)
     }
 
-    /** 名称 → 指数代码；结果为 null 时也会被负缓存，避免每次进页面都打一次档案页。 */
+    /** 名称 → 指数代码；失败（含「没有跟踪标的」）按 [NEGATIVE_TTL_MS] 负缓存，不反复回源。 */
     private suspend fun indexRef(fundCode: String): IndexRef? {
         val now = nowProvider()
         val cached = refCache.get(fundCode)
-        if (cached != null && now - cached.timestamp < CACHE_TTL_MS) return cached.value.ref
+        if (cached != null) {
+            // 成功缓 7 天，失败只缓 1 小时：失败可能是临时的，不该锁一周。
+            val ttl = if (cached.value.ref == null) NEGATIVE_TTL_MS else CACHE_TTL_MS
+            if (now - cached.timestamp < ttl) return cached.value.ref
+        }
 
         val target = trackingTarget(fundCode)
         val ref = target?.let { lookupIndex(it) }
@@ -113,7 +127,13 @@ internal object CsiIndexApi {
         return value.ifBlank { null }
     }
 
-    /** 名字换代码：先精确匹配，再「包含」匹配，最后退化成搜索首条。 */
+    /**
+     * 名字换代码：只接受**精确匹配**或「指数名包含候选名」。
+     *
+     * 匹配不到就返回 null（这轮对账跳过），**不再退化成搜索首条**：中证模糊搜索对
+     * 「中证A500」「沪深300」这类名字会返回一串相近指数，取首条可能把持仓拿去和
+     * 另一个指数的权重比偏差——错误提示比没有提示更糟（2026-12-19 产品裁决）。
+     */
     private suspend fun lookupIndex(name: String): IndexRef? {
         val candidates = listOf(
             name,
@@ -127,9 +147,17 @@ internal object CsiIndexApi {
             val body = fetchText(url) ?: continue
             val list = parseIndexList(body)
             if (list.isEmpty()) continue
-            return list.firstOrNull { it.indexName == candidate }
-                ?: list.firstOrNull { it.indexName.contains(candidate.removeSuffix("指数")) }
-                ?: list.first()
+            val exact = list.firstOrNull { it.indexName == candidate }
+            if (exact != null) return exact
+            val contains = list.firstOrNull {
+                it.indexName.contains(candidate.removeSuffix("指数"))
+            }
+            if (contains != null) return contains
+            AppLogger.v(
+                "指数名匹配不到（不给结论，跳过对账）: $candidate → " +
+                    list.joinToString { "${it.indexCode}:${it.indexName}" },
+                TAG
+            )
         }
         return null
     }
@@ -151,11 +179,14 @@ internal object CsiIndexApi {
         return out
     }
 
-    /** 指数代码 → 权重表；404 / 旧域名 403 / 解析失败都返回 null。 */
+    /** 指数代码 → 权重表；404 / 旧域名 403 / 解析失败都返回 null，并做负缓存。 */
     private suspend fun weights(indexCode: String): CsiWeightXlsParser.WeightTable? {
         val now = nowProvider()
         val cached = weightCache.get(indexCode)
-        if (cached != null && now - cached.timestamp < CACHE_TTL_MS) return cached.value
+        if (cached != null) {
+            val ttl = if (cached.value.table == null) NEGATIVE_TTL_MS else CACHE_TTL_MS
+            if (now - cached.timestamp < ttl) return cached.value.table
+        }
 
         val url = "${APIEndpoints.Csindex.WEIGHT_BASE_URL}/${indexCode}closeweight.xls"
         val bytes = try {
@@ -163,15 +194,17 @@ internal object CsiIndexApi {
         } catch (e: Exception) {
             AppLogger.v("指数权重下载失败: $indexCode ${e.message}", TAG)
             null
-        } ?: return null
-        val table = try {
-            CsiWeightXlsParser.parse(bytes)
-        } catch (e: Exception) {
-            AppLogger.v("指数权重解析失败: $indexCode ${e.message}", TAG)
-            null
-        } ?: return null
-
-        weightCache.put(indexCode, table, now)
+        }
+        val table = bytes?.let {
+            try {
+                CsiWeightXlsParser.parse(it)
+            } catch (e: Exception) {
+                AppLogger.v("指数权重解析失败: $indexCode ${e.message}", TAG)
+                null
+            }
+        }
+        // 失败也入缓存（1 小时）：否则每次冷启动都会为同一个 404 再打一次。
+        weightCache.put(indexCode, WeightSlot(table), now)
         weightCache.trim(now - CACHE_TTL_MS)
         return table
     }

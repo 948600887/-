@@ -22,6 +22,14 @@ object APIEndpoints {
         /** 基金持仓明细端点，拼在 [MOBILE_BASE_URL] 之后，FCODE=基金代码。 */
         const val FUND_HOLDINGS_PATH = "/FundMNewApi/FundMNInverstPosition"
         /**
+         * 基金资产配置端点（移动端），拼在 [MOBILE_BASE_URL] 之后。
+         *
+         * 返回近若干期的 `GP`（股票）/`ZQ`（债券）/`HB`（现金）/`QT`（其他）/`JJ`
+         * （基金投资）占净值比，**都是百分数值**。联接基金只投目标 ETF 一只基金，
+         * `JJ` 就是二次穿透需要的「持有目标 ETF 的比例」（实测 000961 = 90.23）。
+         */
+        const val FUND_ASSET_ALLOCATION_PATH = "/FundMNewApi/FundMNAssetAllocation"
+        /**
          * 基金档案持仓端点（网页端），拼在 [BASE_URL] 之后。
          *
          * 参数：`type=jjcc`（股票）/ `type=zqcc`（债券）、`code`、`topline=10`、

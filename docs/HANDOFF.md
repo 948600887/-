@@ -43,7 +43,17 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-19 15:20 · 持仓穿透数据源三阶段升级已提交）
+## 当前状态（2026-12-19 15:36）
+
+- **出包基线 `8c6b7b3`**（2026-12-19 15:36）：`releases/GoldVault-1.0.0-release-arm64-v8a-8c6b7b3.apk`，**26,968,474 B**，SHA-256 `a0b11530b6d4de9e00f6da68766674c00ada61136c093c74c2a6ebbd86b4ee57`。含 `a4dc8b8` 之后 **6 笔**（均已 push，出包时 ahead=0）：`d0a2fd2` 修 ETFCODE 空值误回落与覆盖率卡对账缺口、`989060e` 持仓源改走网页端全量接口（覆盖率 22%→95%）、`300e1be` 归一键支持东财 marketid 跨境代码（105.NVDA / 116.00700）、`36ba471` 中证指数权重偏差对账（仅提示、不覆盖实际持仓），另 2 笔交接文档。
+- 门禁 **2636 例 / 0 失败 / 0 错误 / 0 跳过 / 239 XML**（15:28 本轮实跑，239 个 XML 全部本轮生成；比上午 a4dc8b8 的 2610 多 26 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` + `GATE PASSED`（第十六次误报）。
+- 校验：v3 签名 / `zipalign -c -P 4` / 仅 arm64-v8a / 两 dex DEFLATED / `resources.arsc` STORED 全过。
+- **⚠️ 与上午包 `a4dc8b8` 体积完全相同（26,968,474 B）**，别据此判没重打。区分靠：SHA（`23874b76…` → `a0b11530…`）；classes2.dex 独有 `closeweight.xls` / `ccmx_` / `覆盖指数权重` / `仅提示、不覆盖实际持仓`（旧包全 MISSING）；结构计数 methods 61926→62066、classes 16187→16230、strings 64421→64623、file_size +43,328 B。
+- 出包前 `git status -sb` 无 ahead（6 笔此前已 push），满足 AGENTS.md。
+- `releases/` 只留此包，旧 `a4dc8b8` 与 `*.idsig` 已删（已授权）。
+- **待真机复测**（本批首次进包）：网页端全量持仓源覆盖率 95%、跨境 marketid 归一键、中证权重偏差对账（仅提示）；QA 备注 `bj` 分支缺测试。
+
+## 历史状态（2026-12-19 15:20 · 持仓穿透数据源三阶段升级已提交）
 
 - **三笔提交**：`989060e` 持仓源改走网页端全量接口 / `300e1be` 归一键支持东财 marketid 跨境代码 / `36ba471` 中证指数权重偏差对账。三条都是**只读旁路**：纯内存缓存、不落库、不改 Room 版本、不参与快照与净资产；二次穿透仍只一层。
 - **为什么**：移动端 `FundMNInverstPosition` 只给季报前十大，宽基 ETF 覆盖率 9.2%~22.5%。换成网页端 `FundArchivesDatas.aspx?type=jjcc` 后，半年报/年报给全部持仓（实测 510300 339 行 95.9%、510500 534 行 95.2%、512480 99.6%、159915 99.96%），季报也给明细行（510300 40 行 28.0%、510500 78 行 19.5%）。

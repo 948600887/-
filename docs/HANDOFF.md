@@ -43,7 +43,17 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-18 14:37 · 真机全挂修复已出包）
+## 当前状态（2026-12-19 11:56）
+
+- **出包基线 `a4dc8b8`**（2026-12-19 11:56）：`releases/GoldVault-1.0.0-release-arm64-v8a-a4dc8b8.apk`，**26,968,474 B**，SHA-256 `23874b765f3ddcd5c1101f423c399788879db0f0ee12b73c101be90f344314f4`。含 `f604ab7` 之后 **8 笔**（均已 push，出包时 ahead=0）：`6df2cab` 快照 A 链路拆 15:00 闸门、`5677cd5` 场内基金剥 `sh/sz/bj` + 合法未披露归未披露、`3bc4891` 穿透口径/熔断/归一键/请求码收敛（审查 P0-P2）、`2096711` ETF 联接二次穿透 + 债券 FOF 占比 + 状态分型，另 4 笔交接文档。
+- 门禁 **2610 例 / 0 失败 / 0 错误 / 0 跳过 / 235 XML**（11:49 本轮实跑，235 个 XML 全部本轮生成；比 12-18 的 2564 多 46 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` + `GATE PASSED`（第十五次误报）。
+- 校验：v3 签名 / `zipalign -c -P 4` / 仅 arm64-v8a / 两 dex DEFLATED / `resources.arsc` STORED 全过。
+- **进包证据**：新包 classes2.dex 独有 `未取到、已回落自身前十大`（旧包 MISSING），旧包 `未披露前十大股票持仓` 在新包消失（文案被替换）；结构计数 classes2.dex methods 61860→61926、classes 16171→16187、strings 64273→64421、file_size +26400 B。包体积比旧包大 16,384 B（非等体积包）。
+- **口径覆盖**：12-18 梦瑶曾说「不用出包」，本轮明确「出包」覆盖之；出包前 `git status -sb` 无 ahead（8 笔此前已 push），满足 AGENTS.md。
+- `releases/` 只留此包，旧 `f604ab7` 与 `*.idsig` 已删（已授权）。
+- **待真机复测**：`5677cd5` + `6df2cab` + 穿透三项首次进包；QA 备注 `bj` 分支缺测试、债基 stocks 空仍用旧文案（本包已改为多分支）。
+
+## 历史状态（2026-12-18 14:37 · 真机全挂修复已出包）
 
 - **出包基线 `f604ab7`（2026-12-18 14:37）**：`releases/GoldVault-1.0.0-release-arm64-v8a-f604ab7.apk`，**26,952,090 B**（与上一包体积完全相同，别据此判没重打），SHA-256 `dfa1cbfb08157dd8a373f3a28610d0d0bebf826f48eaec9e7924f598da1d45a6`。含 `5662128` 之后 3 笔（`483ff1f` 出包文档 / `1042642` 真机全挂修复 / `f604ab7` 交接文档）。门禁 2564 例 / 0 失败 / 232 XML 全本轮。v3 签名 / zipalign / 仅 arm64-v8a / 两 dex DEFLATED / arsc STORED 全过。**进包判据**：新包 classes*.dex 含手机 UA 串 `Pixel 7`、旧包 `5662128` 无（SHA `3bbcf34a…`→`dfa1cbfb…`）。releases 只留此包，旧包已删。推送：`git push` 后本地=远端=`f604ab7`、无 ahead。
 - **真机 bug 修复 `1042642`**：梦瑶 14:01 真机截图 + 14:03 诊断日志显示穿透页 109 只基金**全部抓取失败**。日志每条都是 `Success=false ErrCode=61136403`，且基金码是 `fund_012350` 带前缀形态。定位两个叠加根因（均在取数边界）：

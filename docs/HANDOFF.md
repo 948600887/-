@@ -11,7 +11,6 @@
 |---|---|---|---|
 | 小伍 | 12-13 13:38 | `PortfolioScreen.kt`、`AssetCards.kt`、`PortfolioGroupingTest.kt` | 持仓页「抵押」行并入同币种普通行（只改展示），代码已提交 `7dcfb193`；交接记录见下方 13:38 条，无后续改动则 4 小时后自动过期 |
 | 小伍 | 12-13 17:35 | `SettingsScreen.kt`、`SettingsViewModel.kt`、`SettingsUiState.kt`、`SettingsViewModelFactory.kt`、`settings/components/DataSourceKeyDialog.kt`、`SkillCredentialsManager.kt`、`ApiKeyMask.kt`、`EastmoneySkillApi.kt`、`StockDiaryApplication.kt`、`AppContainer.kt` | 设置页「数据源」分组：扶摇/妙想 Key 输入、掩码、清除；妙想用户 Key 优先、空则回落 BuildConfig |
-| 小伍 | 12-19 18:20 | `network/FundArchiveTrafficGate.kt`、`network/FundHoldingAPI.kt`、`network/FundHoldingParser.kt`、`data/calculator/PortfolioLookthroughCalculator.kt`、`data/calculator/IndexWeightCheckRunner.kt`、`ui/viewmodels/PortfolioLookthroughViewModel.kt`、`ui/screens/PortfolioLookthroughScreen.kt` | 修 12-19 线上 514/主线程对账：档案令牌桶 + 514 熔断 + 限流回落标记；对账切 IO；候选场内优先 + 市值降序；逐只 INFO 日志 |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
@@ -44,7 +43,16 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-19 15:36）
+## 当前状态（2026-12-19 18:35）
+
+- **本轮修线上 514 与主线程对账**：`edf7203` 档案接口流量闸（4 次/秒令牌桶 + 514 全局停用 10 分钟 + 单只负缓存 60 分钟 + 514 独立计数）、`75bb425` 对账切 IO / 候选场内优先 + 市值降序 / 逐只 INFO 日志。门禁 **2649 例 / 0 失败 / 0 错误 / 0 跳过 / 241 XML**（比 15:28 的 2636 多 13 例）。
+- 514 根因：109 只 × 2~3 个报告期候选 ÷ 6 路并发，5 秒打了 273 次 `FundArchivesDatas.aspx`，被东财按 IP 返回 514（0B），当天没有一次档案 200。现在同一轮里见到一次 514 就整轮改用移动端，不再逐只重试。
+- 覆盖率卡「数据来源」拆成「前十大 N 只（其中 M 只因档案限流回落）」，页面另起一行「稍后重试可改善」，不再把限流和真的只有前十大混成一个数。
+- 对账 P0：`IndexWeightCheckRunner` 入口自带 `withContext(Dispatchers.IO)`，修掉 jbgk_* 三条 `NetworkOnMainThreadException`；候选 = 场内 sh/sz 优先 + 基金市值降序，仍只取 3 只。
+- 日志：每只基金一条 INFO（source/reportDate/coverage/costMs/fallback，release 也落盘）；二次穿透回落 WARN 带 `fundKey → etfCode` 与 `fallbackReason`。
+- **已知取舍与待真机复测**：档案请求被限速到 4 次/秒，109 只一轮的档案阶段会明显变长（估算 30~60s，移动端回落后取数更短）；514 熔断 10 分钟到期后能否恢复全量、以及覆盖率卡「限流回落」数量是否与日志一致，需真机确认。
+
+## 历史状态（2026-12-19 15:36 · 出包 8c6b7b3）
 
 - **出包基线 `8c6b7b3`**（2026-12-19 15:36）：`releases/GoldVault-1.0.0-release-arm64-v8a-8c6b7b3.apk`，**26,968,474 B**，SHA-256 `a0b11530b6d4de9e00f6da68766674c00ada61136c093c74c2a6ebbd86b4ee57`。含 `a4dc8b8` 之后 **6 笔**（均已 push，出包时 ahead=0）：`d0a2fd2` 修 ETFCODE 空值误回落与覆盖率卡对账缺口、`989060e` 持仓源改走网页端全量接口（覆盖率 22%→95%）、`300e1be` 归一键支持东财 marketid 跨境代码（105.NVDA / 116.00700）、`36ba471` 中证指数权重偏差对账（仅提示、不覆盖实际持仓），另 2 笔交接文档。
 - 门禁 **2636 例 / 0 失败 / 0 错误 / 0 跳过 / 239 XML**（15:28 本轮实跑，239 个 XML 全部本轮生成；比上午 a4dc8b8 的 2610 多 26 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` + `GATE PASSED`（第十六次误报）。

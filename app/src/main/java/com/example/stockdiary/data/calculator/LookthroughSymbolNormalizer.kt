@@ -19,15 +19,35 @@ object LookthroughSymbolNormalizer {
         value.length == 6 && value.all { it.isDigit() }
 
     /**
+     * 东财 marketid（`105.NVDA` 里的 `105`）→ 命名空间的分组。
+     *
+     * 取值来自东财行情统一码 `//quote.eastmoney.com/unify/r/<marketid>.<code>`：
+     * - `0` 深市、`1` 沪市（A 股 / 场内基金）：剥掉 marketid 后仍走
+     *   [StockCodeManager.normalizeSymbol]，与用户自持的 `sz300308` / `sh600519` 同键；
+     * - `116` / `128` 港股：落 `hk` + 5 位补零；
+     * - `105` / `106` / `107` 美股（NASDAQ / NYSE / AMEX）：落 `us` + 大写 ticker。
+     *
+     * 其它 marketid 不硬猜，交给**代码本体的形态**兜底（6 位数字 → A 股号段、
+     * 1~5 位数字 → 港股、纯字母 → 美股），仍然不落进 A 股的 6 位键空间。
+     */
+    private val MARKET_ID_HK = setOf("116", "128")
+
+    /**
      * 标的归一。
      *
      * @param code 报文里的 GPDM（股票）或资产 symbol
-     * @param exchange 报文里的 NEWTEXCH，仅用于非 A 股的市场提示
+     * @param exchange 报文里的 NEWTEXCH / 东财 marketid，仅用于非 A 股的市场提示
      * @return 归一键；空白输入返回空串，调用方据此跳过该行
      */
     fun normalizeUnderlying(code: String?, exchange: String? = null): String {
         val raw = code?.trim().orEmpty()
         if (raw.isEmpty()) return ""
+
+        // 东财 marketid 形态（`105.NVDA` / `116.00700` / `1.600519`）：必须先于号段/
+        // 前缀分支处理。跨境 ETF 的半年报就是这种形态，不识别会整行落成
+        // `105.NVDA` 这种带点的伪键——既合不上用户自持的 `usNVDA`，也会让同一只
+        // 标的在两张报表里分成两行。
+        normalizeMarketScoped(raw)?.let { return it }
 
         // 6 位纯数字：A 股 / ETF / 场内基金。
         //
@@ -61,6 +81,47 @@ object LookthroughSymbolNormalizer {
         // QDII 报文中美股 ticker 是纯字母短码，复用 StockCodeManager 的美股归一口径。
         if (StockCodeManager.isUsSymbol(raw)) return StockCodeManager.toUsSymbol(raw)
         return raw.uppercase()
+    }
+
+    /**
+     * 东财 `marketid.code` 形态的归一；不是该形态返回 null（交回既有分支）。
+     *
+     * 三个出口互斥、且都在**独立命名空间**里：
+     * - 代码本体 6 位纯数字 → 复用 [StockCodeManager.normalizeSymbol] 的沪/深/京号段口径，
+     *   与 A 股、场内基金、自持资产完全同键（`1.600519` 与 `600519` 都是 `sh600519`）；
+     * - marketid ∈ [MARKET_ID_HK] 或本体 1~5 位数字 → `hk` + 5 位补零；
+     * - 本体是纯字母 ticker → `us` + 大写（`105.NVDA` 与裸 `NVDA` 都是 `usNVDA`）。
+     *
+     * 关键约束：**绝不把美股 / 港股落进 `sh`/`sz`/`bj`/`fund_` 键空间**。A 股六位键
+     * 是持仓页与价格缓存的既有口径，一旦被跨境代码污染，同一键会指向两个标的、
+     * 敞口被错误相加，且不会报错。
+     */
+    private fun normalizeMarketScoped(raw: String): String? {
+        val dot = raw.indexOf('.')
+        if (dot <= 0 || dot == raw.length - 1) return null
+        val marketId = raw.substring(0, dot)
+        if (marketId.length > 3 || !marketId.all { it.isDigit() }) return null
+        val body = raw.substring(dot + 1).trim()
+        if (body.isEmpty()) return null
+
+        if (isSixDigits(body)) return StockCodeManager.normalizeSymbol(body)
+        // 港股代码本体一定是 1~5 位纯数字（`116.00700` / `128.700`）；美股的 ticker
+        // 是字母，两者不会撞。
+        hkKey(body)?.let { return it }
+        if (StockCodeManager.isUsSymbol(body)) return StockCodeManager.toUsSymbol(body)
+        // marketid 认不出、本体也不是港股/美股形态：原样大写，保持「不合并、不猜」。
+        return raw.uppercase()
+    }
+
+    /**
+     * 港股形态 → `hk` + 5 位补零；不是港股形态返回 null。
+     *
+     * 与 [normalizeHk] 的区别：这条只认「代码本体」，不看交易所提示（marketid 已在
+     * 调用方判过）；本体必须 1~5 位纯数字。
+     */
+    private fun hkKey(body: String): String? {
+        if (body.length !in 1..5 || !body.all { it.isDigit() }) return null
+        return "hk" + body.padStart(5, '0')
     }
 
     /**

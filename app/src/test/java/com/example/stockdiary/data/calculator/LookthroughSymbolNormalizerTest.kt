@@ -1,6 +1,7 @@
 package com.example.stockdiary.data.calculator
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Test
 
 /**
@@ -60,6 +61,47 @@ class LookthroughSymbolNormalizerTest {
         assertEquals("场外基金", LookthroughSymbolNormalizer.marketOf("fund_110022"))
         assertEquals("港股", LookthroughSymbolNormalizer.marketOf("hk00700"))
         assertEquals("可转债·沪", LookthroughSymbolNormalizer.marketOf("sh110059"))
+    }
+
+    @Test
+    fun `东财 marketid 代码落独立命名空间`() {
+        // 美股：105/106/107 + ticker → us 前缀；与裸 ticker 同键（基金持有 = 用户自持）
+        assertEquals("usNVDA", LookthroughSymbolNormalizer.normalizeUnderlying("105.NVDA"))
+        assertEquals("usAAPL", LookthroughSymbolNormalizer.normalizeUnderlying("105.AAPL"))
+        assertEquals("usNVDA", LookthroughSymbolNormalizer.normalizeUnderlying("NVDA"))
+        assertEquals("usBABA", LookthroughSymbolNormalizer.normalizeUnderlying("106.BABA"))
+        // 港股：116/128 + 数字 → hk 前缀；与既有港股键一致
+        assertEquals("hk00700", LookthroughSymbolNormalizer.normalizeUnderlying("116.00700"))
+        assertEquals("hk00700", LookthroughSymbolNormalizer.normalizeUnderlying("128.700"))
+        assertEquals("hk00700", LookthroughSymbolNormalizer.normalizeUnderlying("700"))
+        // 沪深：marketid 只是行情前缀，剥掉后必须与 A 股自持同键
+        assertEquals("sh600519", LookthroughSymbolNormalizer.normalizeUnderlying("1.600519"))
+        assertEquals("sz300308", LookthroughSymbolNormalizer.normalizeUnderlying("0.300308"))
+    }
+
+    @Test
+    fun `marketid 归并不污染 A 股六位键_反方向同样成立`() {
+        // A 股六位绝不落 us/hk
+        assertEquals("sh600519", LookthroughSymbolNormalizer.normalizeUnderlying("600519"))
+        assertEquals("sz000001", LookthroughSymbolNormalizer.normalizeUnderlying("000001"))
+        assertFalse(LookthroughSymbolNormalizer.normalizeUnderlying("600519").startsWith("us"))
+        assertFalse(LookthroughSymbolNormalizer.normalizeUnderlying("000001").startsWith("hk"))
+        // 美股 / 港股绝不落 sh/sz/bj/fund_
+        assertFalse(LookthroughSymbolNormalizer.normalizeUnderlying("NVDA").startsWith("sh"))
+        assertFalse(LookthroughSymbolNormalizer.normalizeUnderlying("105.NVDA").startsWith("sz"))
+        assertFalse(LookthroughSymbolNormalizer.normalizeUnderlying("116.00700").startsWith("fund_"))
+        // 归一键幂等：再喂回来不会二次加前缀
+        assertEquals("usNVDA", LookthroughSymbolNormalizer.normalizeUnderlying("usNVDA"))
+        assertEquals("hk00700", LookthroughSymbolNormalizer.normalizeUnderlying("hk00700"))
+        assertEquals("sh600519", LookthroughSymbolNormalizer.normalizeUnderlying("sh600519"))
+        // 认不出的 marketid 不硬猜成 A 股
+        assertEquals("90.BK0475", LookthroughSymbolNormalizer.normalizeUnderlying("90.bk0475"))
+    }
+
+    @Test
+    fun `跨境归一键的市场标签`() {
+        assertEquals("美股", LookthroughSymbolNormalizer.marketOf("usNVDA"))
+        assertEquals("港股", LookthroughSymbolNormalizer.marketOf("hk00700"))
     }
 
     @Test

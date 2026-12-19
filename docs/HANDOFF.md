@@ -230,6 +230,13 @@
 
 ## 最近交接
 
+### 2026-12-19 12:40 · 小伍（本机）— 修「目标 ETF null」误回落与覆盖率卡 42.7% 缺口
+
+- **为什么**：12-19 的包上，82 只非联接基金被标「目标 ETF 未取到、已回落」，文案里还出现字面量 null；覆盖率卡「前十大敞口 + 未穿透」比基金市值少 ¥75,241.90（42.7%），无法解释。
+- **根因（证据）**：指定的 `goldvault_diagnostics_20261219_121223_068.txt` 本机没有；同目录只有 `goldvault_diagnostics_20261219_121023_575.txt`（9.9MB，12:11 导出，覆盖 12:03 抓取）。用它定位：①`Select-String "2026-12-19 12:0.*FundHolding"` 为空——82 条回落**一次目标请求都没发**，不是抓取失败；②旧 `FundHoldingParser` 用 `datas.optString("ETFCODE","")`，Android 的 org.json 对 `"ETFCODE": null` 返回字面量 `"null"`（JVM 上的 JSON-java 返回 fallback，所以单测暴露不了，真机才炸）；③旧 `LookthroughEtfResolver.isFeeder` 只判 `isBlank()`，旧 `resolve` 对「代码无法识别」无条件建 fallback Path → 假回落 + 覆盖卡计数虚高；④缺口 = 176,348.83 − 35,334.57 − 65,772.36 = 75,241.90 = 已穿透基金市值 − 前十大敞口，即这些债基「前十大之外的仓位」，旧 UI 只显示两个桶，看起来像漏算。
+- **坑（文件:行）**：`FundHoldingParser.kt:152` 用 `readText` 把 JSON null / 字符串 `"null"` 归一为空；`LookthroughEtfResolver.kt:67` 联接判定追加「目标代码必须是 6 位数字」，空值/无效直接按非联接（不建 Path、不请求、不计回落），并删掉旧的「代码无法识别」fallback 分支；`PortfolioLookthroughCalculator.kt:186` 新增 `penetratedFundMarketValueCny / beyondTop10ValueCny / unpenetratedValueCny / reconciliationGapCny`，三项恒等于基金市值；UI 覆盖率卡新增「其中：同一基金前十大之外 ¥X」，未穿透行标注口径。
+- **验证**：`bash tools/check_gate.sh` 全绿 `GATE PASSED` / `GATE_EXIT=0`，**2613 例 / 失败 0 / 错误 0 / 跳过 0 / 235 XML**（含 `check_collab`）；定向 3 个测试类先过（`LookthroughEtfResolverTest` 9、`PortfolioLookthroughCalculatorTest` 22、`FundHoldingParserTest` 12）。2 笔提交（代码+测试 / 交接），**已 push**。真机复验：①不再出现「目标 ETF null」；②「N 只回落」与实际目标 ETF 失败数一致；③覆盖率卡三项相加 = 基金市值；④非联接基金的来源行不出现「目标 ETF」字样。
+
 ### 2026-12-18 19:44 · 小伍（本机）— 持仓穿透三项：ETF 联接二次穿透 / 债券 FOF 占比 / 状态分型
 
 - **为什么**：联接基金 90%+ 净值投在目标 ETF 上，只看自己的前十大等于把基金当空仓，而接口里的 `ETFCODE` 被直接丢弃；债券 / FOF 只数条数不出口径，纯债、二级债、可转债、FOF 没法区分；「抓失败」「未披露」「代码无效」「REIT / 商品 QDII」全挤在一条「未披露前十大」里，用户分不清是没数据还是坏了。用户确认「按照你的想法优化」，三项一起做。

@@ -11,6 +11,7 @@
 |---|---|---|---|
 | 小伍 | 12-13 13:38 | `PortfolioScreen.kt`、`AssetCards.kt`、`PortfolioGroupingTest.kt` | 持仓页「抵押」行并入同币种普通行（只改展示），代码已提交 `7dcfb193`；交接记录见下方 13:38 条，无后续改动则 4 小时后自动过期 |
 | 小伍 | 12-13 17:35 | `SettingsScreen.kt`、`SettingsViewModel.kt`、`SettingsUiState.kt`、`SettingsViewModelFactory.kt`、`settings/components/DataSourceKeyDialog.kt`、`SkillCredentialsManager.kt`、`ApiKeyMask.kt`、`EastmoneySkillApi.kt`、`StockDiaryApplication.kt`、`AppContainer.kt` | 设置页「数据源」分组：扶摇/妙想 Key 输入、掩码、清除；妙想用户 Key 优先、空则回落 BuildConfig |
+| 小伍 | 12-19 23:20 | `data/sync/SyncSnapshotPolicy.kt`、`ui/viewmodels/TwoPhaseRefreshRunner.kt`、`data/sync/SnapshotWorker.kt`、`StartupOrchestrator.kt`、`data/prefs/SnapshotFloorPointStore.kt`、`SyncSnapshotWriteGuardTest.kt`、`FloorSnapshotPolicyTest.kt` | 手动刷新即落点（空组合除外）+ 每日保底点（21:40 后当天完全没点时补一个，可区分、不置收盘完成标记） |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
@@ -43,7 +44,19 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-19 22:56）
+## 当前状态（2026-12-19 23:49 · 手动刷新即落点 + 每日保底点）
+
+- **口径（用户 2026-12-19 二次明确）**：核心诉求是「每天不能缺点」，微小误差可接受（长期记录，毛刺会被时间抹平）。
+- **手动刷新**（首页顶栏 / 持仓页顶栏 → `TwoPhaseRefreshRunner`）：带 `SnapshotWriteOrigin.MANUAL_REFRESH`，只要不是空组合一律落点——截断 / 全跳过 / 失败率过半都放行；**手动修正保护保留**（用户还在确认是否也要覆盖）。自动链路（默认 `AUTO`）一行未放宽。
+- **每日保底点** `saveFloorSnapshotIfDayEmpty`：`FLOOR_SNAPSHOT_TIME`（21:40）之后当天仍**一个点都没有**时才补，忽略完整性判据（截断 / 基金 T-1 都照补）。
+  - 触发点：`SnapshotWorker` 的四个「放弃」分支（夜间补刷失败/不完整的**最后一次**重试、最近全量不完整、兜底跳过、手改跳过）+ 冷启动 `fillMissingSnapshots` 末尾。21:40 之前的 Worker 重试**不补**，把机会留给真正的收盘点。
+  - 标记：`SnapshotFloorPointStore`（SP，不加 DB 列——A7 锁 v18）；任何后续写入（收盘覆盖 / 历史页重存 / 手改）都会 `clear`，因此「日期在集合里」== 当前这行是保底点。
+  - 不碰收盘完成标记（`shouldMarkCloseRefreshComplete` 只看 21:30 补偿轮自己的结果）；只补「当天完全没点」，一天最多一次，非交易日同样不会无节制造等值点。
+- **与收盘点怎么区分**：数据层看 `SnapshotFloorPointStore.dates`；日志是单独一条 WARN「已补当日保底点（非收盘点口径）」，收盘点是「全量刷新后已刷新当日快照」。UI 暂未加角标（要串 HistoryVM → 历史页/日历），待用户决定。
+- **验证**：完整门禁全绿 **2689 例 / 0 失败 / 0 错误 / 0 跳过 / 244 XML**（22:50 的 2678 例 +11）。
+- **只能真机验**：OPPO 上 WorkManager 21:40 是否真的会跑（保底点主要就是给被压掉的场景兜底）；周末保底点的净资产与手算是否一致。
+
+## 历史状态（2026-12-19 22:56 · 出包 `ef5d1d6`）
 
 - **出包基线 `ef5d1d6`**（2026-12-19 22:56）：`releases/GoldVault-1.0.0-release-arm64-v8a-ef5d1d6.apk`，**26,984,858 B**，SHA-256 `d1742b0924d89e5b3cbaf48f93cbac1bdb848a55d3f6a6e486cb79f0c9ed70ff`。含 `562fbbd` 之后 **5 笔**（均已 push，出包时 ahead=0）：`7835a9f` 持仓快照落盘 + 有效期按披露期 + 抓取去重与对账移出首屏、`df4f1cc` 修档案报告期错配/闸与落盘并发、刷新按钮不再静默失效、`4766a9f` 落地穿透 5 条产品裁决（空表/比例缩放/限流落盘/负缓存/不猜指数），另 2 笔交接文档。
 - 门禁 **2678 例 / 0 失败 / 0 错误 / 0 跳过 / 243 XML**（22:50 本轮实跑，243 个 XML 全部本轮生成；比 19:55 的 562fbbd 多 29 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` + `GATE PASSED`（第十八次误报）。

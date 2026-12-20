@@ -62,6 +62,14 @@ object LookthroughEtfResolver {
          */
         val etfRatioPercent: Double? = null,
         /**
+         * 目标 ETF 快照的来源（`FundHoldingParser.SOURCE_*`）。
+         *
+         * 计算层据此在穿透说明里标出目标 ETF 自己是「全量」还是「仅前十大」——
+         * 目标 ETF 也只有前十大时，二次穿透后的敞口依然不完整，不标会被误读成全量口径
+         * （2026-12-20 文案修正）。`null` = 来源未知（旧数据 / 单测手构路径）。
+         */
+        val targetSource: String? = null,
+        /**
          * 非空 = 没拿到目标 ETF 的可用持仓，已**回落**到本基金自己的前十大。
          * 值为给用户看的原因（请求失败 / 代码无法识别 / 超出上限 / 目标也没披露）。
          */
@@ -177,6 +185,7 @@ object LookthroughEtfResolver {
                             etfCode = code,
                             etfName = own.etfName.ifBlank { target.etfName },
                             etfRatioPercent = ratio,
+                            targetSource = target.source,
                             fallbackReason = null
                         )
                     }

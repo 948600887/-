@@ -20,9 +20,16 @@ import java.time.ZoneId
  * - 季报明细（3/31、6/30、9/30、12/31）：留到**下一份定期报告**的披露截止日
  *   （下一份依次是半年报 8/31、三季报 10/31、年报次年 3/31、一季报次年 4/30）——
  *   也就是说 2026 三季报的快照一直用到 2027-03-31 年报披露，而不是 10 月底就作废；
- * - 债券 / 空表快照走的是档案接口的**全量期**请求，按全量口径；
+ * - 债券 / 空表快照走的是档案接口的**全量期**请求；空表（货币 / 纯债）按全量口径，
+ *   债券表（zqcc）只给前十大，按短 TTL（见下）；
  * - 移动端前十大（覆盖率 9%~22%，只是低覆盖兜底）仍按 [CacheConfig.FUND_HOLDING_TTL_MS]
  *   6 小时——它随时可能被下一份更全的数据取代，不该按季度锁死。
+ * - **因 514 限流回落的前十大**（`archiveThrottled=true`）只留 [THROTTLED_TTL_MS] 20 分钟：
+ *   它是「这一轮打不开档案」的临时产物，不是数据源本来只有前十大。按 6 小时锁死会让
+ *   一次限流把 107 只基金固化成前十大（2026-12-19 真机事故，2026-12-20 修正）。
+ * - **`archive_bond`（zqcc 债券表）同样按 6 小时短 TTL**：zqcc 只给前十大债券，
+ *   不是完整持仓；旧口径按「下一份全量报告」算，会把 2026-09-30 的债券快照留到
+ *   2027-09-01，等于一年不刷新。
  *
  * ## 边界
  *
@@ -33,6 +40,14 @@ import java.time.ZoneId
 internal object FundHoldingTtlPolicy {
 
     private val ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
+
+    /**
+     * 限流回落前十大 / 债券前十大（zqcc）的有效期：20 分钟。
+     *
+     * 取 10~30 分钟区间中段：短到一次限流不会把快照锁成 6 小时，长到同一页面反复
+     * 进出不会把同一批基金反复打一遍（闸门 1 次/秒，重抓 109 只要近 2 分钟）。
+     */
+    const val THROTTLED_TTL_MS = 20 * 60 * 1000L
 
     /** 报告期缺失时的兜底：全量 7 天。 */
     private const val FALLBACK_FULL_MS = CacheConfig.FUND_ARCHIVE_FULL_TTL_MS
@@ -54,6 +69,16 @@ internal object FundHoldingTtlPolicy {
      */
     fun validUntil(snapshot: FundHoldingParser.Snapshot, fetchedAt: Long): Long {
         if (snapshot.source == FundHoldingParser.SOURCE_MOBILE) {
+            // 限流回落是临时产物，只留 20 分钟；真正的前十大兜底仍 6 小时。
+            val ttl = if (snapshot.archiveThrottled) {
+                THROTTLED_TTL_MS
+            } else {
+                CacheConfig.FUND_HOLDING_TTL_MS
+            }
+            return fetchedAt + ttl
+        }
+        // zqcc 只给前十大债券，不是完整持仓：同样按短 TTL，不按下一份全量报告锁死。
+        if (snapshot.source == FundHoldingParser.SOURCE_ARCHIVE_BOND) {
             return fetchedAt + CacheConfig.FUND_HOLDING_TTL_MS
         }
         val reportDate = parseReportDate(snapshot.reportDate)
@@ -63,7 +88,7 @@ internal object FundHoldingTtlPolicy {
             // 季报：下一份季报（三个月后的季末）
             disclosureDeadline(reportDate.plusMonths(3))
         } else {
-            // 全量 / 债券 / 空表：下一份**全量**报告（半年报 ↔ 年报）
+            // 全量 / 空表：下一份**全量**报告（半年报 ↔ 年报）
             disclosureDeadline(nextFullReportPeriod(reportDate))
         }
         // 截止日当天仍有效，次日 0 点失效。
@@ -111,10 +136,10 @@ internal object FundHoldingTtlPolicy {
         }
     }
 
-    private fun fallbackMs(source: String): Long =
-        if (source == FundHoldingParser.SOURCE_ARCHIVE_QUARTER) {
-            FALLBACK_QUARTER_MS
-        } else {
-            FALLBACK_FULL_MS
-        }
+    private fun fallbackMs(source: String): Long = when (source) {
+        FundHoldingParser.SOURCE_ARCHIVE_QUARTER -> FALLBACK_QUARTER_MS
+        // 债券（zqcc）也是前十大口径，报告期缺失时按 6 小时，不按全量 7 天。
+        FundHoldingParser.SOURCE_ARCHIVE_BOND -> CacheConfig.FUND_HOLDING_TTL_MS
+        else -> FALLBACK_FULL_MS
+    }
 }

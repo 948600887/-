@@ -10,6 +10,7 @@ import com.example.stockdiary.data.calculator.IndexWeightReconciler
 import com.example.stockdiary.data.calculator.LookthroughEtfResolver
 import com.example.stockdiary.data.calculator.LookthroughSymbolNormalizer
 import com.example.stockdiary.data.calculator.PortfolioLookthroughCalculator
+import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.di.AppContainer
 import com.example.stockdiary.network.FundHoldingLoader
@@ -20,11 +21,8 @@ import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.utils.totalValueCny
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -61,17 +59,35 @@ class PortfolioLookthroughViewModel(
          *
          * 最多 3 条（场内 ETF 优先 + 基金市值降序，见 [IndexWeightCheckRunner]），取不到就是空列表。
          */
-        val indexWeightChecks: List<IndexWeightReconciler.Check> = emptyList()
+        val indexWeightChecks: List<IndexWeightReconciler.Check> = emptyList(),
+        /**
+         * 增量补抓进度：已补 / 共 / 待补。UI 用它显示「已补 30/109，稍后继续」，
+         * 不让人以为页面卡住或数据已经全了。
+         */
+        val progress: FetchProgress? = null
+    )
+
+    /** 一轮增量补抓的进度快照。 */
+    data class FetchProgress(
+        /** 已有有效快照（缓存 + 本轮抓到）的基金数。 */
+        val filled: Int,
+        /** 参与补抓的基金总数（代码形态合法的基金）。 */
+        val total: Int,
+        /** 本轮没轮到、下一轮继续的基金数。 */
+        val pending: Int
     )
 
     /**
-     * 穿透页并发上限：6 路。
+     * 一轮增量补抓最多补多少只（2026-12-20）。
      *
-     * 单只响应大小随数据源变化很大——移动端前十大约 2KB，网页端半年报全量
-     * 150~250KB（实测 510500 为 241KB）。6 路同时在途约 1.5MB，仍远低于单份
-     * 响应的 16MB 上限，也不会像同步主链那样与其它任务抢信号量。
+     * 109 只整批回源在 1 次/秒的闸门下要近 2 分钟，首屏等不起。改成每轮只补一批，
+     * 依靠落盘的 `fetchedAt` 断点续跑：下一轮（再次进页面 / 点刷新）先补最久没更新的，
+     * 失败的下轮自然重试。15 只 ≈ 15~20 秒，不阻塞首屏。
      */
-    private val fetchConcurrency = 6
+    private val roundBatchSize = 15
+
+    /** 补抓之间的固定间隔：与档案流量闸的 1 次/秒同量级，杜绝批脉冲。 */
+    private val fetchIntervalMs = 900L
 
     /** 当前刷新任务：连点刷新时只允许一轮在跑。 */
     private var refreshJob: Job? = null
@@ -100,11 +116,20 @@ class PortfolioLookthroughViewModel(
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
 
     init {
-        // 纯内存缓存随进程重启清空：进页面第一次抓是预期行为，不需要 UI 特别提示。
+        // 进页面先把落盘 / 内存里的有效快照摆出来，再增量补一批（不整批回源、不静默等待）。
         refresh(forceRefresh = false)
     }
 
-    /** 手动刷新按钮：绕过 TTL 重新回源。 */
+    /**
+     * 刷新：**先摆缓存、再按市值降序增量补一批**（2026-12-20）。
+     *
+     * 旧实现是 `chunked(6) + awaitAll` 整批回源：档案阶段 4 次/秒、移动端回落完全不过闸，
+     * 真机上就是 10~20 次/秒的批脉冲，直接把东财打到 514。现在：
+     * 1. `cacheOnly=true` 把仍有效的快照一次读回（磁盘 / 内存），立刻出首屏；
+     * 2. 没快照的基金按市值降序、每轮只补 [roundBatchSize] 只，固定间隔 [fetchIntervalMs]；
+     * 3. 靠快照自己的 `fetchedAt` 断点续跑：手动刷新从最久没更新的开始，失败的下轮再来；
+     * 4. 进度写进 [UiState.progress]，UI 显示「已补 X/Y，稍后继续」，不静默等待。
+     */
     fun refresh(forceRefresh: Boolean = false) {
         // 连点/并发刷新保护：抓取阶段一次只跑一轮，避免两轮并发写同一份 UiState、
         // 也避免对同一批基金重复回源。
@@ -113,8 +138,11 @@ class PortfolioLookthroughViewModel(
         // 对账只是提示性旁路）。不取消就会让刷新按钮在可点状态下静默无效。
         indexCheckJob?.cancel()
         val currentRound = ++round
+        // 手动刷新：**按轮**解除档案闸的熔断遮挡与负缓存一次。每只基金都调会把刚撞上的
+        // 514 立刻抹掉，整批又会轮流撞墙；而完全不解除则刷新是死键。
+        if (forceRefresh) holdingLoader.onManualRefresh()
         refreshJob = viewModelScope.launch(exceptionHandler) {
-            _uiState.update { it.copy(isLoading = true, error = null) }
+            _uiState.update { it.copy(isLoading = true, error = null, progress = null) }
             val assets = assetRepository.getAllAssets().first()
             val funds = assets.filter { asset ->
                 asset.type == AssetType.FUND && !asset.symbol.isNullOrBlank()
@@ -122,8 +150,17 @@ class PortfolioLookthroughViewModel(
                 // 同一只基金可能分散在多个账户：按归一键去重后再抓，否则会对同一只基金
                 // 并发发两次请求（计算层本来就按归一键合并，抓取层没理由不去重）。
                 .distinctBy { asset -> LookthroughSymbolNormalizer.normalizeFund(asset.symbol) }
+            // 市值降序：增量补抓优先补「最影响结果」的那批。
+            // 形态就不是 6 位基金代码的不参与补抓（接口对它们也是 Success=true + 全空），
+            // 计算层照旧归「代码无效」，不进待补抓。
+            val ordered = funds
+                .filter { LookthroughSymbolNormalizer.isValidFundCode(it.symbol) }
+                .sortedByDescending { it.totalValueCny }
+            val keyOf = ordered.associateWith {
+                LookthroughSymbolNormalizer.normalizeFund(it.symbol)
+            }
 
-            // 批内并发写：必须用线程安全容器，LinkedHashMap 在这里会丢条目。
+            // 抓取结果用线程安全容器：二次穿透与索引对账会在后续协程里读。
             val snapshots = ConcurrentHashMap<String, FundHoldingParser.Snapshot>()
             // 请求码（6 位）→ 本轮已抓到的快照：二次穿透时若目标 ETF 用户自己也持有，
             // 直接复用，不再回源（否则 fund_515080 与 515080 会各打一次）。
@@ -132,59 +169,135 @@ class PortfolioLookthroughViewModel(
             val failures = ConcurrentHashMap<String, String>()
             val failedNames = Collections.synchronizedList(ArrayList<String>())
 
-            funds.chunked(fetchConcurrency).forEach { batch ->
-                coroutineScope {
-                    batch.map { fund ->
-                        async(Dispatchers.IO) {
-                            val key = LookthroughSymbolNormalizer.normalizeFund(fund.symbol)
-                            // 形态就不是 6 位基金代码：不发请求，计算层归「代码无效」。
-                            // 这类代码接口也会返回 Success=true + 全空，无法与未披露区分，
-                            // 本地形态检查是唯一可靠的信号。
-                            if (!LookthroughSymbolNormalizer.isValidFundCode(fund.symbol)) {
-                                return@async
-                            }
-                            try {
-                                val startedAt = System.currentTimeMillis()
-                                val outcome = holdingLoader.getHoldings(key, forceRefresh)
-                                val snapshot = outcome.getOrNull()
-                                if (snapshot != null) {
-                                    snapshots[key] = snapshot
-                                    StockCodeManager.fundRequestCode(fund.symbol)
-                                        .takeIf { it.isNotEmpty() }
-                                        ?.let { knownByRequestCode[it] = snapshot }
-                                    // 每只基金一条 INFO：release 包也落盘（AppLogger.i 不按 debug 过滤），
-                                    // 复盘中「这只为什么只有前十大 / 为什么慢」只看这一行。
-                                    AppLogger.i(
-                                        "持仓 ${fund.symbol} key=$key source=${snapshot.source} " +
-                                            "reportDate=${snapshot.reportDate.ifEmpty { "-" }} " +
-                                            "coverage=${String.format(Locale.US, "%.1f", snapshot.coveragePercent)}% " +
-                                            "costMs=${System.currentTimeMillis() - startedAt} " +
-                                            "fallback=${snapshot.archiveThrottled}",
-                                        "LookthroughVM"
-                                    )
-                                } else {
-                                    val reason = outcome.exceptionOrNull()?.message ?: "未知错误"
-                                    failures[key] = reason
-                                    failedNames += fund.name
-                                    AppLogger.w(
-                                        "持仓失败 ${fund.symbol} key=$key " +
-                                            "costMs=${System.currentTimeMillis() - startedAt} 原因=$reason",
-                                        "LookthroughVM"
-                                    )
-                                }
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: Exception) {
-                                failures[key] = e.message ?: "未知错误"
-                                failedNames += fund.name
-                                AppLogger.w("基金持仓抓取异常: $key ${e.message}", "LookthroughVM")
-                            }
-                        }
-                    }.awaitAll()
+            fun errorText(): String? = if (failedNames.isEmpty()) {
+                null
+            } else {
+                val preview = failedNames.take(3).joinToString("、")
+                val more = if (failedNames.size > 3) " 等 ${failedNames.size} 只" else ""
+                "$preview$more 持仓抓取失败，已列入未穿透列表"
+            }
+
+            fun publish(
+                activeSnapshots: Map<String, FundHoldingParser.Snapshot>,
+                pendingKeys: Set<String>,
+                paths: Map<String, LookthroughEtfResolver.Path>,
+                loading: Boolean
+            ) {
+                val result = PortfolioLookthroughCalculator.calculate(
+                    assets = assets,
+                    snapshots = activeSnapshots,
+                    failureReasons = failures,
+                    penetrationPaths = paths,
+                    pendingKeys = pendingKeys
+                )
+                _uiState.update {
+                    it.copy(
+                        isLoading = loading,
+                        result = result,
+                        error = errorText(),
+                        fetchedAt = activeSnapshots.values
+                            .maxOfOrNull { snapshot -> snapshot.fetchedAt },
+                        cachedFundCount = activeSnapshots.values
+                            .count { snapshot -> snapshot.isFromCache },
+                        indexWeightChecks = if (loading) it.indexWeightChecks else emptyList(),
+                        progress = FetchProgress(
+                            filled = activeSnapshots.size,
+                            total = ordered.size,
+                            pending = pendingKeys.size
+                        )
+                    )
                 }
             }
 
-            // 二次穿透：ETF 联接基金换成目标 ETF 的持仓（只一层、按目标代码去重、失败回落）。
+            // 1) 先读缓存（绝不出网）：有有效快照的基金立刻上屏，首屏不必等网络。
+            val missing = ArrayList<Asset>()
+            ordered.forEach { fund ->
+                val key = keyOf.getValue(fund)
+                val cached = holdingLoader.getHoldings(key, cacheOnly = true).getOrNull()
+                if (cached != null) {
+                    snapshots[key] = cached
+                    StockCodeManager.fundRequestCode(fund.symbol)
+                        .takeIf { it.isNotEmpty() }
+                        ?.let { knownByRequestCode[it] = cached }
+                } else {
+                    missing += fund
+                }
+            }
+            val missingKeys = missing.map { keyOf.getValue(it) }.toSet()
+            publish(snapshots, missingKeys, emptyMap(), loading = true)
+
+            // 2) 增量补一批：
+            // - 普通进入页面：只补「没有有效快照」的，市值降序；
+            // - 手动刷新：所有基金参与，按 `fetchedAt` 从旧到新轮转，实现断点续跑
+            //   （否则每轮都刷市值最大的那 15 只，后面的永远轮不到）。
+            val batch = if (forceRefresh) {
+                ordered.sortedWith(
+                    // 限流回落的最优先重试（它们本来就是「本可以更全」的那批），
+                    // 其余按 fetchedAt 从旧到新轮转，实现断点续跑。
+                    compareBy<Asset> { fund ->
+                        if (snapshots[keyOf.getValue(fund)]?.archiveThrottled == true) 0 else 1
+                    }.thenBy { fund ->
+                        snapshots[keyOf.getValue(fund)]?.fetchedAt ?: 0L
+                    }.thenByDescending { it.totalValueCny }
+                )
+            } else {
+                missing
+            }.take(roundBatchSize)
+
+            val attempted = HashSet<String>(batch.size)
+            batch.forEachIndexed { index, fund ->
+                if (index > 0) delay(fetchIntervalMs)
+                val key = keyOf.getValue(fund)
+                attempted += key
+                try {
+                    val startedAt = System.currentTimeMillis()
+                    val outcome = holdingLoader.getHoldings(key, forceRefresh)
+                    val snapshot = outcome.getOrNull()
+                    if (snapshot != null) {
+                        snapshots[key] = snapshot
+                        StockCodeManager.fundRequestCode(fund.symbol)
+                            .takeIf { it.isNotEmpty() }
+                            ?.let { knownByRequestCode[it] = snapshot }
+                        // 每只基金一条 INFO：release 包也落盘（AppLogger.i 不按 debug 过滤），
+                        // 复盘中「这只为什么只有前十大 / 为什么慢」只看这一行。
+                        AppLogger.i(
+                            "持仓 ${fund.symbol} key=$key source=${snapshot.source} " +
+                                "reportDate=${snapshot.reportDate.ifEmpty { "-" }} " +
+                                "coverage=${String.format(Locale.US, "%.1f", snapshot.coveragePercent)}% " +
+                                "costMs=${System.currentTimeMillis() - startedAt} " +
+                                "fallback=${snapshot.archiveThrottled}",
+                            "LookthroughVM"
+                        )
+                    } else {
+                        val reason = outcome.exceptionOrNull()?.message ?: "未知错误"
+                        failures[key] = reason
+                        failedNames += fund.name
+                        AppLogger.w(
+                            "持仓失败 ${fund.symbol} key=$key " +
+                                "costMs=${System.currentTimeMillis() - startedAt} 原因=$reason",
+                            "LookthroughVM"
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    failures[key] = e.message ?: "未知错误"
+                    failedNames += fund.name
+                    AppLogger.w("基金持仓抓取异常: $key ${e.message}", "LookthroughVM")
+                }
+                // 每补一只就推进度，不让用户盯着不动的进度条。
+                _uiState.update {
+                    it.copy(
+                        progress = FetchProgress(
+                            filled = snapshots.size,
+                            total = ordered.size,
+                            pending = (ordered.size - snapshots.size).coerceAtLeast(0)
+                        )
+                    )
+                }
+            }
+
+            // 3) 二次穿透：ETF 联接基金换成目标 ETF 的持仓（只一层、按目标代码去重、失败回落）。
             // 目标 ETF 的失败不算「这只联接基金抓取失败」，只在来源行上标注回落原因。
             val resolution = LookthroughEtfResolver.resolve(
                 direct = LinkedHashMap(snapshots),
@@ -203,33 +316,11 @@ class PortfolioLookthroughViewModel(
                 }
             }
 
-            val result = PortfolioLookthroughCalculator.calculate(
-                assets = assets,
-                snapshots = mergedSnapshots,
-                failureReasons = failures,
-                penetrationPaths = resolution.paths
-            )
-            val error = if (failedNames.isEmpty()) {
-                null
-            } else {
-                val preview = failedNames.take(3).joinToString("、")
-                val more = if (failedNames.size > 3) " 等 ${failedNames.size} 只" else ""
-                "$preview$more 持仓抓取失败，已列入未穿透列表"
-            }
-            // 指数权重对账：只取「全量快照」的基金，最多 3 只，全链路失败静默跳过。
-            // 它是提示性的旁路，不能因为对账失败影响主结果，也不该占首屏：
-            // 先出结果（isLoading=false），再异步回填 checks（对账本身就是 3 只 × 3~4 个请求）。
-            // 取数全是阻塞式 OkHttp，线程切换收口在 IndexWeightCheckRunner 入口（Dispatchers.IO）。
-            _uiState.update {
-                it.copy(
-                    isLoading = false,
-                    result = result,
-                    error = error,
-                    fetchedAt = mergedSnapshots.values.maxOfOrNull { snapshot -> snapshot.fetchedAt },
-                    cachedFundCount = mergedSnapshots.values.count { snapshot -> snapshot.isFromCache },
-                    indexWeightChecks = emptyList()
-                )
-            }
+            // 待补抓 = 没有快照、且本轮**没被尝试**的基金；尝试过但失败的进未穿透（带原因）。
+            val pendingKeys = ordered.map { keyOf.getValue(it) }
+                .filter { !snapshots.containsKey(it) && it !in attempted }
+                .toSet()
+            publish(mergedSnapshots, pendingKeys, resolution.paths, loading = false)
             val marketValueByKey = funds.associate {
                 LookthroughSymbolNormalizer.normalizeFund(it.symbol) to it.totalValueCny
             }

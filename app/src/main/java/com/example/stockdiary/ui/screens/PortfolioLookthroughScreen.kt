@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.stockdiary.data.calculator.IndexWeightReconciler
 import com.example.stockdiary.data.calculator.PortfolioLookthroughCalculator
+import com.example.stockdiary.network.FundHoldingTtlPolicy
 import com.example.stockdiary.ui.theme.AppTheme
 import com.example.stockdiary.ui.viewmodels.PortfolioLookthroughViewModel
 import java.time.Instant
@@ -111,6 +112,20 @@ fun PortfolioLookthroughScreen(
             if (uiState.isLoading) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
+            // 增量补抓提示：不让用户以为「页面坏了 / 数据已经全了」。
+            uiState.progress?.let { progress ->
+                val suffix = if (progress.pending > 0) {
+                    "，剩余 ${progress.pending} 只稍后继续（点刷新可接着补）"
+                } else {
+                    ""
+                }
+                Text(
+                    "已补 ${progress.filled}/${progress.total}$suffix",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppTheme.colors.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                )
+            }
 
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
@@ -136,6 +151,9 @@ fun PortfolioLookthroughScreen(
                         etfFallbackCount = result.etfFallbackFundCount,
                         sourceSummary = result.sourceSummary,
                         throttledFallbackCount = result.throttledFallbackCount,
+                        throttledRetryAtMillis = result.throttledRetryAtMillis,
+                        pendingFundCount = result.pendingFundCount,
+                        pendingValue = result.pendingValueCny,
                         indexWeightChecks = uiState.indexWeightChecks
                     )
                 }
@@ -202,6 +220,9 @@ private fun CoverageCard(
     etfFallbackCount: Int,
     sourceSummary: String,
     throttledFallbackCount: Int,
+    throttledRetryAtMillis: Long?,
+    pendingFundCount: Int,
+    pendingValue: Double,
     indexWeightChecks: List<IndexWeightReconciler.Check>
 ) {
     Card(
@@ -209,18 +230,31 @@ private fun CoverageCard(
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("覆盖情况", style = MaterialTheme.typography.titleMedium, color = AppTheme.colors.onSurface)
-            Text("已穿透 $penetrated / 共 $total 只基金", style = MaterialTheme.typography.bodyMedium)
+            // 「已穿透 48 / 共 109」会被误读成 61 只抓失败：分母里本来就有 59 只债基/货基
+            // 没有股票行。改成两个互不冲突的口径（2026-12-20 文案修正）。
+            Text("有股票敞口 $penetrated 只 · 共 $total 只基金", style = MaterialTheme.typography.bodyMedium)
             Text("报告期：$reportDateRange", style = MaterialTheme.typography.bodyMedium)
             Text(
-                "数据来源：$sourceSummary",
+                "快照来源：$sourceSummary",
                 style = MaterialTheme.typography.bodySmall,
                 color = AppTheme.colors.onSurfaceVariant
             )
             if (throttledFallbackCount > 0) {
-                // 限流回落是本可以更全的那部分：告诉用户「重试可改善」，
-                // 别让档案接口的 514 被理解成「这只基金本来就只有前十大」。
+                // 限流回落是短 TTL 的临时产物，直接写「预计何时重试」，
+                // 不再用「稍后重试可改善」这种与实际行为对不上的话。
+                val retryText = throttledRetryAtMillis
+                    ?.let { "预计 ${formatFetchTime(it)} 后自动重试" }
+                    ?: "约 ${FundHoldingTtlPolicy.THROTTLED_TTL_MS / 60_000} 分钟后自动重试"
                 Text(
-                    "其中 $throttledFallbackCount 只因档案接口限流回落前十大（稍后重试可改善）",
+                    "其中 $throttledFallbackCount 只因档案接口限流回落前十大（$retryText）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppTheme.colors.onSurfaceVariant
+                )
+            }
+            if (pendingFundCount > 0) {
+                Text(
+                    "本轮未补抓 $pendingFundCount 只（¥${formatAmount(pendingValue)}）：已按市值降序增量补抓，" +
+                        "点刷新继续",
                     style = MaterialTheme.typography.bodySmall,
                     color = AppTheme.colors.onSurfaceVariant
                 )

@@ -78,12 +78,13 @@ class FundHoldingDiskStoreTest {
     }
 
     @Test
-    fun `限流标记随快照落盘_重启后仍能提示可重试`() {
+    fun `限流标记字段仍可序列化_但API层不再写这类快照`() {
         store.save("fund_110022", snapshot("110022").copy(archiveThrottled = true))
 
         val loaded = store.loadAll().getValue("fund_110022")
 
-        // 它是这份数据的属性（不是当轮状态）：重启后覆盖率卡仍要显示「因限流回落」。
+        // 存储层保留字段只为兼容旧文件（v2 及更早曾把它当跨进程属性）；
+        // 2026-12-20 起 FundHoldingAPI 不把限流回落快照写盘，读回时也直接跳过。
         assertTrue(loaded.archiveThrottled)
         assertEquals(90.23, loaded.etfRatioPercent, 1e-6)
     }

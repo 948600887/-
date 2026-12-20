@@ -3,6 +3,7 @@ package com.example.stockdiary.data.calculator
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.network.FundHoldingParser
+import com.example.stockdiary.network.FundHoldingTtlPolicy
 import com.example.stockdiary.utils.totalValueCny
 import java.util.Locale
 
@@ -195,10 +196,24 @@ object PortfolioLookthroughCalculator {
         /**
          * 其中「档案接口被 514 限流、回落移动端前十大」的基金数。
          *
-         * 与「本来就只有前十大」分开：前者是**本可以更全**、重试即可改善的口径，
+         * 与「本来就只有前十大」分开：前者是**本可以更全**、短 TTL 后自动重试的口径，
          * 后者是数据源就到这里。覆盖率卡把它并进「数据来源」一行。
          */
-        val throttledFallbackCount: Int = 0
+        val throttledFallbackCount: Int = 0,
+        /**
+         * 限流回落快照最早何时过期（epoch ms）；UI 用它显示具体重试时间，不再写
+         * 「稍后重试可改善」这种和实际行为对不上的话。
+         */
+        val throttledRetryAtMillis: Long? = null,
+        /**
+         * 本轮增量补抓没轮到的基金数（无快照，下一轮接着补）。
+         *
+         * 与「抓取失败」分开：它们没被尝试，不该出现在未穿透列表里吓人；
+         * 金额仍计入 [pendingValueCny]，对账恒等式才不会被打破。
+         */
+        val pendingFundCount: Int = 0,
+        /** 待补抓基金的市值合计（CNY）。 */
+        val pendingValueCny: Double = 0.0
     ) {
         /** 前十大敞口 ÷ 基金总市值；基金市值为 0 时返回 null（UI 不显示比例）。 */
         val coverageRatio: Double?
@@ -225,16 +240,17 @@ object PortfolioLookthroughCalculator {
             get() = (penetratedFundMarketValueCny - indirectExposureCny).coerceAtLeast(0.0)
 
         /**
-         * 对账缺口：`基金市值 − 前十大敞口 − 前十大之外 − 未穿透`。
+         * 对账缺口：`基金市值 − 间接敞口 − 未披露明细 − 未穿透 − 待补抓`。
          *
-         * 正常应恒为 0；非 0 说明有基金既没进敞口也没进未穿透（统计漏算），
+         * 正常应恒为 0；非 0 说明有基金既没进敞口也没进未穿透 / 待补抓（统计漏算），
          * 单测把它钉死，避免下次再出现无法解释的差额。
          */
         val reconciliationGapCny: Double
             get() = fundMarketValueCny -
                 indirectExposureCny -
                 beyondTop10ValueCny -
-                unpenetratedValueCny
+                unpenetratedValueCny -
+                pendingValueCny
 
         companion object {
             val EMPTY = Result(
@@ -294,12 +310,15 @@ object PortfolioLookthroughCalculator {
      * @param failureReasons key = 基金归一键，value = 抓取失败原因（写进未穿透列表）；
      *   只有失败的基金才放进来，成功但无持仓的基金由快照自身归因
      * @param penetrationPaths key = 基金归一键，value = 二次穿透路径（成功或回落）
+     * @param pendingKeys 本轮增量补抓没轮到的基金归一键：它们**未尝试**、不是失败，
+     *   只计入待补抓数量与市值，不进未穿透列表。
      */
     fun calculate(
         assets: List<Asset>,
         snapshots: Map<String, FundHoldingParser.Snapshot>,
         failureReasons: Map<String, String> = emptyMap(),
-        penetrationPaths: Map<String, LookthroughEtfResolver.Path> = emptyMap()
+        penetrationPaths: Map<String, LookthroughEtfResolver.Path> = emptyMap(),
+        pendingKeys: Set<String> = emptySet()
     ): Result {
         val funds = assets.filter { asset ->
             asset.type == AssetType.FUND && !asset.symbol.isNullOrBlank()
@@ -313,6 +332,11 @@ object PortfolioLookthroughCalculator {
         val compositions = LinkedHashMap<String, FundComposition>()
         var fundMarketValueTotal = 0.0
         var indirectExposureTotal = 0.0
+        // 待补抓：没有快照、且本轮没轮到。金额必须单列，否则对账恒等式会出现缺口。
+        // 只按归一键计数（同一基金多账户持有时仍算一只），金额按账户累加。
+        var pendingFundCount = 0
+        var pendingValue = 0.0
+        val pendingSeen = HashSet<String>()
         // 真正产出了敞口的基金市值：它减去间接敞口就是「前十大之外」的剩余仓位，
         // 用于把「敞口 + 未穿透 < 基金市值」的缺口显式解释掉。
         var penetratedFundValue = 0.0
@@ -345,6 +369,11 @@ object PortfolioLookthroughCalculator {
             }
 
             when {
+                // 本轮增量补抓没轮到：不当作失败，也不进未穿透列表；金额单列待补抓。
+                snapshot == null && fundKey in pendingKeys -> {
+                    if (pendingSeen.add(fundKey)) pendingFundCount += 1
+                    pendingValue += marketValue
+                }
                 snapshot == null -> {
                     val (status, reason) = describe(fund.name, fund.symbol, null, failureReasons[fundKey], path)
                     markUnpenetrated(fundKey, fund.name, marketValue, reason, status)
@@ -445,7 +474,12 @@ object PortfolioLookthroughCalculator {
             fullHoldingsFundCount = snapshots.values.count { it.isFullHoldings && it.hasHoldings },
             throttledFallbackCount = snapshots.values.count {
                 it.source == FundHoldingParser.SOURCE_MOBILE && it.archiveThrottled
-            }
+            },
+            throttledRetryAtMillis = snapshots.values
+                .filter { it.source == FundHoldingParser.SOURCE_MOBILE && it.archiveThrottled }
+                .minOfOrNull { it.fetchedAt + FundHoldingTtlPolicy.THROTTLED_TTL_MS },
+            pendingFundCount = pendingFundCount,
+            pendingValueCny = pendingValue
         )
     }
 
@@ -529,7 +563,7 @@ object PortfolioLookthroughCalculator {
             if (path != null) {
                 return LookthroughStatus.VIA_ETF to
                     "经目标 ETF ${path.etfName.ifBlank { path.etfCode }.ifBlank { "目标 ETF" }} 穿透" +
-                    etfScaleSuffix(path)
+                    etfScaleSuffix(path) + targetSourceSuffix(path)
             }
             return LookthroughStatus.PENETRATED to ""
         }
@@ -664,7 +698,25 @@ object PortfolioLookthroughCalculator {
         path == null -> null
         path.isFallback -> "目标 ETF ${path.etfName.ifBlank { path.etfCode }.ifBlank { "目标 ETF" }} 未取到，回落本基金前十大"
         else -> "经目标 ETF ${path.etfName.ifBlank { path.etfCode }.ifBlank { "目标 ETF" }} 穿透" +
-            etfScaleSuffix(path)
+            etfScaleSuffix(path) + targetSourceSuffix(path)
+    }
+
+    /**
+     * 目标 ETF 自身的快照口径：全量 / 季报明细 / 仅前十大。
+     *
+     * 目标 ETF 也只有前十大时，二次穿透后的金额仍然只是「前十大 × 持有比例」，
+     * 不标出来用户会以为已经穿了全量。来源未知（旧路径 / 手构 Path）不追加，避免文案漂移。
+     */
+    private fun targetSourceSuffix(path: LookthroughEtfResolver.Path): String {
+        val label = when (path.targetSource) {
+            null -> return ""
+            FundHoldingParser.SOURCE_ARCHIVE_FULL -> "全量"
+            FundHoldingParser.SOURCE_ARCHIVE_QUARTER -> "季报明细"
+            FundHoldingParser.SOURCE_ARCHIVE_BOND -> "债券"
+            FundHoldingParser.SOURCE_MOBILE -> "仅前十大"
+            else -> "来源未知"
+        }
+        return "（目标 ETF $label）"
     }
 
     /**

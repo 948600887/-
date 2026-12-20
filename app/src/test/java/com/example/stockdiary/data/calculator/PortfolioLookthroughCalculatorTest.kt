@@ -3,6 +3,7 @@ package com.example.stockdiary.data.calculator
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.network.FundHoldingParser
+import com.example.stockdiary.network.FundHoldingTtlPolicy
 import com.example.stockdiary.utils.ExchangeRateManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -701,5 +702,66 @@ class PortfolioLookthroughCalculatorTest {
         assertEquals(0, result.throttledFallbackCount)
         // 两份快照都回落移动端（默认来源），但都不是「被限流」→ 不带限流文案
         assertEquals("前十大 2 只", result.sourceSummary)
+    }
+
+    @Test
+    fun `限流回落给出具体重试时刻`() {
+        val fetchedAt = 1_700_000_000_000L
+        val throttled = snapshotA.copy(
+            source = FundHoldingParser.SOURCE_MOBILE,
+            archiveThrottled = true,
+            fetchedAt = fetchedAt
+        )
+
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(fundA),
+            snapshots = mapOf("fund_110022" to throttled)
+        )
+
+        assertEquals(
+            fetchedAt + FundHoldingTtlPolicy.THROTTLED_TTL_MS,
+            result.throttledRetryAtMillis
+        )
+    }
+
+    @Test
+    fun `待补抓单独计数_不冒充失败且不破坏对账`() {
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(fundA, fundB),
+            snapshots = mapOf("fund_110022" to snapshotA),
+            pendingKeys = setOf("fund_000961")
+        )
+
+        assertEquals(1, result.pendingFundCount)
+        assertEquals(200.0, result.pendingValueCny, 1e-6)
+        // 没轮到的基金不进未穿透列表（它不是失败，下一轮会补）
+        assertTrue(result.unpenetrated.none { it.fundSymbol == "fund_000961" })
+        assertEquals(0.0, result.reconciliationGapCny, 1e-6)
+        assertEquals(1, result.penetratedFundCount)
+        assertEquals(2, result.totalFundCount)
+    }
+
+    @Test
+    fun `二次穿透说明标注目标ETF是仅前十大`() {
+        val scaled = snapshot("110022", "2026-06-30", Triple("600519", "贵州茅台", 8.96))
+
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(fundA),
+            snapshots = mapOf("fund_110022" to scaled),
+            penetrationPaths = mapOf(
+                "fund_110022" to LookthroughEtfResolver.Path(
+                    etfCode = "510300",
+                    etfName = "沪深300ETF",
+                    etfRatioPercent = 90.0,
+                    targetSource = FundHoldingParser.SOURCE_MOBILE
+                )
+            )
+        )
+
+        // 目标 ETF 自己也只有前十大时必须标出来，否则会被误读成「已穿全量」
+        assertEquals(
+            "经目标 ETF 沪深300ETF 穿透（按持有目标 ETF 90.0% 缩放）（目标 ETF 仅前十大）",
+            result.exposures.single().sources.single().penetrationNote
+        )
     }
 }

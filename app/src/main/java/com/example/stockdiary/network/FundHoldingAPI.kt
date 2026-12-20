@@ -29,16 +29,21 @@ import java.util.concurrent.ConcurrentHashMap
  * 改为一只一个 JSON 落在 `filesDir/lookthrough/holdings/`（[FundHoldingDiskStore]），
  * 进程被杀后下次启动直接读回，不再「每次打开 App 都整批重抓」。
  *
- * ## 缓存与新鲜度（2026-12-19 起按披露期）
+ * ## 缓存与新鲜度（2026-12-19 起按披露期，2026-12-20 补限流口径）
  *
  * - key = 基金代码，value = [FundHoldingParser.Snapshot]（含报告期 + 抓取时刻 + 来源）；
  * - 有效期由 [FundHoldingTtlPolicy] 判：全量留到下一份全量报告的披露截止日、
- *   季报留到下一季报的截止日、移动端前十大仍 6 小时。**不按天算**；
+ *   季报留到下一季报的截止日、移动端前十大 6 小时；
+ * - **因档案 514 限流回落的前十大只留 20 分钟**，且**不落盘为可用快照**——它是临时产物，
+ *   不能跨进程把一次限流固化成 6 小时的前十大；
+ * - `archive_bond`（zqcc）只给前十大债券，按 6 小时短 TTL，不按下一份全量报告锁一年；
  * - 上限 160 只（109 只基金 + 最多 32 个目标 ETF + 余量），超限时 [BoundedTtlCache.trim]
  *   只按写入时间淘汰——不再把「仍有 7 天/一个季度有效」的快照按 6 小时清掉；
  * - 磁盘层只存持仓构成，读回时用快照自己的 `fetchedAt` 判新鲜度；格式版本不符或
- *   文件损坏则删除该文件、静默回源；
- * - `forceRefresh=true` 跳过新鲜度判定直接回源，手动刷新按钮走这条路。
+ *   文件损坏则删除该文件、静默回源；限流回落快照即使旧版本已写盘，读回时也直接跳过；
+ * - `forceRefresh=true` 跳过新鲜度判定直接回源，手动刷新按钮走这条路；一轮刷新的开头由
+ *   [onManualRefresh] 解除档案闸的熔断遮挡与负缓存，否则刷新是死键；
+ * - `cacheOnly=true` 只读缓存、绝不回源，供编排层先把首屏摆出来再增量补抓。
  *
  * ## 熔断是**本链路自己**的，但口径与净值源对齐
  *
@@ -55,7 +60,23 @@ import java.util.concurrent.ConcurrentHashMap
  * 库里 3 只异常代码就能把整页永久禁用、刷新按钮也救不回。
  */
 interface FundHoldingLoader {
-    suspend fun getHoldings(fundCode: String, forceRefresh: Boolean = false): Result<FundHoldingParser.Snapshot>
+    /**
+     * @param cacheOnly true = **只读缓存、绝不回源**；没有仍有效的快照就返回失败。
+     *   编排层用它先把落盘 / 内存里的数据摆上首屏，再按增量补抓。
+     */
+    suspend fun getHoldings(
+        fundCode: String,
+        forceRefresh: Boolean = false,
+        cacheOnly: Boolean = false
+    ): Result<FundHoldingParser.Snapshot>
+
+    /**
+     * 用户手动刷新（`forceRefresh=true`）**开头**调一次：清掉档案闸的熔断遮挡与负缓存。
+     *
+     * 必须由编排层按「轮」调用，不能每只基金调一次——后者会把刚撞上的 514 立刻抹掉，
+     * 整批 109 只又会轮流去撞墙（2026-12-20）。
+     */
+    fun onManualRefresh() {}
 }
 
 object FundHoldingAPI : FundHoldingLoader {
@@ -206,7 +227,8 @@ object FundHoldingAPI : FundHoldingLoader {
 
     override suspend fun getHoldings(
         fundCode: String,
-        forceRefresh: Boolean
+        forceRefresh: Boolean,
+        cacheOnly: Boolean
     ): Result<FundHoldingParser.Snapshot> = withContext(Dispatchers.IO) {
         val code = fundCode.trim()
         if (code.isEmpty()) {
@@ -218,10 +240,18 @@ object FundHoldingAPI : FundHoldingLoader {
 
         val now = nowProvider()
         val cached = cache.get(code)
-        if (!forceRefresh && cached != null &&
+        val fresh = cached != null &&
             FundHoldingTtlPolicy.isFresh(cached.value, cached.timestamp, now)
-        ) {
-            return@withContext Result.success(cached.value.copy(isFromCache = true))
+        if (cacheOnly) {
+            // 首屏只摆已有数据：没有仍有效的快照就明确失败，绝不偷偷回源。
+            return@withContext if (fresh) {
+                Result.success(cached!!.value.copy(isFromCache = true))
+            } else {
+                Result.failure(IllegalStateException("持仓缓存未命中（只读模式）：$code"))
+            }
+        }
+        if (!forceRefresh && fresh) {
+            return@withContext Result.success(cached!!.value.copy(isFromCache = true))
         }
 
         // 并发去重：多账户持有同一只基金（或刷新与首抓撞车）只发一次请求。
@@ -241,6 +271,17 @@ object FundHoldingAPI : FundHoldingLoader {
         } finally {
             inFlight.remove(code, mine)
         }
+    }
+
+    /**
+     * 手动刷新的一轮开始处调一次：解除 [FundArchiveTrafficGate] 的 514 熔断遮挡与负缓存。
+     *
+     * 不解除的话手动刷新是**死键**——点了刷新还是走移动端、又写回一份前十大，
+     * 把短 TTL 重新计时（越刷越坏）。**不清缓存**：限流快照仍先摆着，由编排层按
+     * 「限流优先」排进本轮补抓，刷新过程中页面不会突然空掉。
+     */
+    override fun onManualRefresh() {
+        FundArchiveTrafficGate.resetForManualRefresh()
     }
 
     /** 真正回源 + 写缓存 + 落盘；熔断闸在这一段内处理。 */
@@ -275,7 +316,12 @@ object FundHoldingAPI : FundHoldingLoader {
                 // （那会把仍有 7 天/一个季度有效的全量快照清掉）。
                 cache.trim(Long.MIN_VALUE)
                 // 落盘只存持仓构成；写失败不影响本次结果（内部已吞异常并记 WARN）。
-                diskStore?.save(code, snapshot)
+                // **限流回落快照不落盘**：它是「本轮打不开档案」的临时产物，落盘后重启
+                // 会被当可用数据（磁盘没有内存里那份 20 分钟 TTL 的上下文）。重启即重抓，
+                // 让下一轮有机会拿到全量（2026-12-20 线上 107 只被固化成前十大的修正）。
+                if (!snapshot.archiveThrottled) {
+                    diskStore?.save(code, snapshot)
+                }
             } else {
                 // 抓取期间用户清过缓存：结果照常返回本次页面，但不回填，避免「清完又有」。
                 AppLogger.i("持仓缓存已在本轮抓取期间清空，$code 的快照不写回", TAG)
@@ -313,6 +359,9 @@ object FundHoldingAPI : FundHoldingLoader {
                 emptyMap()
             }
             loaded.forEach { (key, snapshot) ->
+                // 限流回落快照**不跨进程**视为有效：旧版本可能已把它写盘，这里读回后
+                // 直接跳过（不删文件，成功回源时会覆盖）。否则重启后又是 107 只前十大。
+                if (snapshot.archiveThrottled) return@forEach
                 // 不用「先 get 再 put」：并发抓取刚写入的新快照不该被磁盘里的旧副本覆盖。
                 cache.putIfAbsent(key, snapshot, snapshot.fetchedAt)
             }
@@ -464,7 +513,7 @@ object FundHoldingAPI : FundHoldingLoader {
      *
      * ## 流量闸（2026-12-19 线上 514 事故）
      *
-     * 每次 `archiveFetcher` 前都过 [FundArchiveTrafficGate]：先取令牌（4 次/秒），
+     * 每次 `archiveFetcher` 前都过 [FundArchiveTrafficGate]：先取令牌（1 次/秒、桶容量 1），
      * 再判熔断 / 负缓存。见到一次 514 就 `markThrottled` 并**当轮立刻停手**，
      * 后面的基金不再打档案，直接回落移动端且快照标 `archiveThrottled=true`。
      */
@@ -491,7 +540,7 @@ object FundHoldingAPI : FundHoldingLoader {
                 val body = try {
                     FundArchiveTrafficGate.acquire()
                     // 排队等令牌期间，并发里的另一只基金可能已经撞上 514：这时不能再发，
-                    // 否则「见到 514 就当轮停手」会被在途的 6 路各自漏掉一次。
+                    // 否则「见到 514 就当轮停手」会被在途请求各自漏掉一次。
                     if (!FundArchiveTrafficGate.canUseArchive(code)) {
                         archiveThrottled = true
                         null
@@ -768,8 +817,14 @@ object FundHoldingAPI : FundHoldingLoader {
         }
     }
 
-    /** 移动端回落：只带 UA + Referer，不额外塞 Accept / Accept-Encoding（主链路口径不动）。 */
+    /**
+     * 移动端回落：只带 UA + Referer，不额外塞 Accept / Accept-Encoding（主链路口径不动）。
+     *
+     * **同样过 [FundArchiveTrafficGate]**：它和档案接口同域名，回落批也不允许 10~20 次/秒
+     * 的瞬时脉冲（2026-12-19 真机事故的直接诱因之一）。
+     */
     private suspend fun fetchFromMobile(code: String): FundHoldingParser.Snapshot {
+        FundArchiveTrafficGate.acquire()
         val fcode = requestFcode(code)
         val url = APIEndpoints.Eastmoney.MOBILE_BASE_URL +
             APIEndpoints.Eastmoney.FUND_HOLDINGS_PATH +
@@ -807,6 +862,8 @@ object FundHoldingAPI : FundHoldingLoader {
      * 处理并标注，不影响持仓快照本身。响应约 1KB，只对疑似联接的基金请求。
      */
     private suspend fun fetchFundInvestmentRatio(code: String): Double? {
+        // 资产配置接口同样是东财移动端：过同一只令牌桶，不额外开一条不受限的旁路。
+        FundArchiveTrafficGate.acquire()
         val fcode = requestFcode(code)
         val url = APIEndpoints.Eastmoney.MOBILE_BASE_URL +
             APIEndpoints.Eastmoney.FUND_ASSET_ALLOCATION_PATH +

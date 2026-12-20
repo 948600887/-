@@ -6,7 +6,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /**
- * 网页端档案接口（`FundArchivesDatas.aspx`）的**全局流量闸**。
+ * 东财基金接口（档案 `FundArchivesDatas.aspx` + 移动端 `FundMNInverstPosition`）的
+ * **全局流量闸**。
  *
  * ## 为什么需要它（2026-12-19 线上事故）
  *
@@ -14,23 +15,26 @@ import kotlinx.coroutines.sync.withLock
  * 反爬：15:59:51.903~15:59:56.924 全是 `514 GET ... (0B)`，当天没有一次档案 200。
  * 514 属于「继续打只会更糟」的源级拒绝，必须**立即停手**，而不是每只基金都重试一遍。
  *
- * ## 四道闸
+ * ## 四道闸（2026-12-20 收紧）
  *
- * 1. **令牌桶 4 次/秒**（[PERMITS_PER_SECOND]）：跨基金共享，超速就挂起等令牌；
- * 2. **514 熔断 10 分钟**（[BLOCK_MS]）：一旦见到 514，本轮及之后 10 分钟内所有基金
- *    直接跳过档案、走移动端回落——[canUseArchive] 就是给编排层判这个的；
- * 3. **单只基金负缓存 60 分钟**（[NEGATIVE_TTL_MS]）：被 514 拒过的那只基金在负缓存
- *    有效期内不再打档案，少一次注定失败的请求；
- * 4. **514 独立计数**（[throttleCount]）：只有档案 **200** 才清零（[markArchiveOk]），
- *    移动端回落成功**不清零**——否则「限流」和「这只基金没数据」会混成同一个数。
+ * 1. **令牌桶 1 次/秒、桶容量 1**（[PERMITS_PER_SECOND]）：档案与移动端回落**共用**
+ *    这只桶，串行 + 匀速，不再允许瞬间并出 4 个（那正是 514 的触发条件）；
+ * 2. **514 熔断 45 分钟**（[BLOCK_MS]）：源的真实惩罚是小时级，10 分钟解禁后整批再冲
+ *    只会二次撞墙。熔断期内所有基金直接跳过档案、走移动端回落——[canUseArchive]
+ *    就是给编排层判这个的；
+ * 3. **单只基金负缓存 45 分钟**（[NEGATIVE_TTL_MS]）：与熔断**同量级**。若负缓存比熔断
+ *    长，解禁后上一轮那几只仍被跳过，可用集合会一轮轮单调缩小；
+ * 4. **514 计数分「本轮 / 进程累计」**（[roundThrottleCount] / [throttleCount]）：
+ *    进程累计**只增不减**（档案 200 也不清零），否则日志会系统性低估跳闸次数；
+ *    本轮计数在档案 200 或手动刷新时归零。
  *
  * 状态全在内存，进程重启即清零；不落库、不参与快照与净资产。
  * 时间与等待都可注入（[nowProvider] / [sleeper]），单测不真的等。
  *
  * ## 并发（2026-12-19 补）
  *
- * 这些状态**不是**只被一个协程访问：穿透页 6 路并发抓取，每只基金都会调
- * [canUseArchive] / [markArchiveOk]，撞上 514 的还会调 [markThrottled]。因此：
+ * 这些状态**不是**只被一个协程访问：编排层虽然已收成单路，但档案/移动端回落/补
+ * ETFCODE 仍可能由不同协程交错调用。因此：
  * - 简单标量（熔断截止、514 计数）用 `@Volatile` 保证可见性；
  * - 负缓存 `LinkedHashMap` 不是线程安全的，读写与 [trimNegative] 的遍历全部收进
  *   [lock]；`markThrottled` 遍历时另一个线程 `remove` 会抛
@@ -44,17 +48,22 @@ internal object FundArchiveTrafficGate {
     /** 档案接口的业务拒绝码：不是标准限流码，东财用它表示「请求过密」。 */
     const val THROTTLE_HTTP_CODE = 514
 
-    /** 令牌桶速率：每秒放行 4 次（与 6 路并发配合，约 250ms 一次请求）。 */
-    const val PERMITS_PER_SECOND = 4.0
+    /** 令牌桶速率：每秒 1 次。档案与移动端回落共用（2026-12-20 从 4 收紧）。 */
+    const val PERMITS_PER_SECOND = 1.0
 
-    /** 桶容量：允许 4 次突发，之后按 [PERMITS_PER_SECOND] 匀速放行。 */
-    private const val BURST_CAPACITY = 4.0
+    /** 桶容量：只留 1 枚，禁止瞬间并出多个请求（2026-12-20 从 4 收紧）。 */
+    private const val BURST_CAPACITY = 1.0
 
-    /** 514 后的档案停用时长：10 分钟。 */
-    const val BLOCK_MS = 10 * 60 * 1000L
+    /** 514 后的档案停用时长：45 分钟（源的真实惩罚是小时级，10 分钟不够）。 */
+    const val BLOCK_MS = 45 * 60 * 1000L
 
-    /** 单只基金被 514 拒后的负缓存时长：60 分钟。 */
-    const val NEGATIVE_TTL_MS = 60 * 60 * 1000L
+    /**
+     * 单只基金被 514 拒后的负缓存时长：45 分钟，与 [BLOCK_MS] **同量级同起点**。
+     *
+     * 两者同时到期，解禁后上一轮被拒的基金不会被继续跳过；若负缓存更长，
+     * 每轮都会「全局解禁但上一轮那几只仍不可用」，可用集合单调缩小。
+     */
+    const val NEGATIVE_TTL_MS = BLOCK_MS
 
     /** 负缓存上限：覆盖当前 109 只规模并留余量，超限按写入时间淘汰最旧。 */
     private const val MAX_NEGATIVE = 256
@@ -75,6 +84,11 @@ internal object FundArchiveTrafficGate {
 
     @Volatile
     private var throttleCountValue = 0
+
+    /** 本轮 514 次数：档案 200 / 手动刷新时归零，只用于日志看清「这波打了几次」。 */
+    @Volatile
+    private var roundThrottleCountValue = 0
+
     private val negativeUntil = LinkedHashMap<String, Long>()
 
     /** 时钟注入点：只影响令牌补充与熔断判定，单测用它推进时间。 */
@@ -96,11 +110,15 @@ internal object FundArchiveTrafficGate {
     fun blockedUntil(): Long = blockedUntilMillis
 
     /**
-     * 514 独立计数：看见一次 514 加一，档案 200 才清零。
+     * 514 **进程累计**计数：只增不减，档案 200 也不清零。
      *
-     * **移动端回落成功不清零**：那只是「这只基金改用前十大」，源被限流的事实没变。
+     * 旧实现见到 200 就归零，日志里的「累计 N 次」永远只反映最后一次 200 之后的一小段，
+     * 系统性低估跳闸次数（2026-12-20 修正）。要看「这波」用 [roundThrottleCount]。
      */
     fun throttleCount(): Int = throttleCountValue
+
+    /** 本轮 514 次数：档案 200 或手动刷新后归零，仅用于日志区分「本轮 / 累计」。 */
+    fun roundThrottleCount(): Int = roundThrottleCountValue
 
     /**
      * 这只基金现在能不能打档案接口：熔断期内、或命中它自己的 514 负缓存，都不行。
@@ -140,32 +158,58 @@ internal object FundArchiveTrafficGate {
         }
     }
 
-    /** 见到 514：熔断 10 分钟 + 该基金负缓存 60 分钟 + 独立计数 +1。 */
+    /** 见到 514：熔断 45 分钟 + 该基金负缓存 45 分钟 + 本轮/累计计数各 +1。 */
     fun markThrottled(code: String) {
         val now = nowProvider()
         synchronized(lock) {
             throttleCountValue += 1
+            roundThrottleCountValue += 1
             blockedUntilMillis = now + BLOCK_MS
             negativeUntil[code] = now + NEGATIVE_TTL_MS
             trimNegative(now)
             AppLogger.w(
                 "档案接口 HTTP $THROTTLE_HTTP_CODE，停用档案 ${BLOCK_MS / 60_000} 分钟，" +
-                    "本轮回落移动端: code=$code 累计 ${throttleCountValue} 次",
+                    "本轮回落移动端: code=$code 本轮第 $roundThrottleCountValue 次 / " +
+                    "进程累计 $throttleCountValue 次",
                 TAG
             )
         }
     }
 
     /**
-     * 档案接口返回 200：清零 514 计数并解除该基金的负缓存。
+     * 档案接口返回 200：清掉本轮 514 计数并解除该基金的负缓存。
      *
+     * **进程累计计数不清零**：那是跳闸历史，不是当前状态；清零会让日志低估。
      * **不动熔断截止时刻**：514 之后仍可能有在途请求返回 200，若顺手解开熔断，
      * 其余基金就会接着打——「当轮立即停用」等于没做。等 [BLOCK_MS] 自然到期。
      */
     fun markArchiveOk(code: String) {
         synchronized(lock) {
-            throttleCountValue = 0
+            roundThrottleCountValue = 0
             negativeUntil.remove(code)
+        }
+    }
+
+    /**
+     * 用户手动刷新入口：解除熔断遮挡与全部负缓存，本轮计数归零。
+     *
+     * 只由 `FundHoldingAPI.onManualRefresh()` 在**一轮刷新的开头**调一次——
+     * 每只基金各调一次会把「刚撞上的 514」立刻抹掉，整批 109 只又会轮流去撞墙。
+     * 进程累计 514 次数故意保留，便于复盘「这个进程一共被限流几次」。
+     */
+    fun resetForManualRefresh() {
+        val now = nowProvider()
+        synchronized(lock) {
+            val wasBlocked = now < blockedUntilMillis
+            blockedUntilMillis = 0L
+            negativeUntil.clear()
+            roundThrottleCountValue = 0
+            if (wasBlocked) {
+                AppLogger.i(
+                    "手动刷新解除档案限流遮挡（进程累计 514 $throttleCountValue 次），本轮重新试探档案",
+                    TAG
+                )
+            }
         }
     }
 
@@ -173,6 +217,7 @@ internal object FundArchiveTrafficGate {
     fun resetForTesting() {
         synchronized(lock) {
             throttleCountValue = 0
+            roundThrottleCountValue = 0
             blockedUntilMillis = 0L
             negativeUntil.clear()
         }

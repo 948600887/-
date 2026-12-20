@@ -1,15 +1,16 @@
 package com.example.stockdiary.network
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.ZonedDateTime
 
 /**
- * 持仓有效期按**披露周期**判定（2026-12-19 口径修正）。
+ * 持仓有效期按**披露周期**判定（2026-12-19 口径修正，2026-12-20 补限流/债券短 TTL）。
  *
- * 钉住四组边界：半年报/年报各自管到下一份全量报告的披露截止日、季报管到下一季报、
- * 移动端仍 6 小时、报告期缺失时退回旧的 7 天/1 天。
+ * 钉住五组边界：半年报/年报各自管到下一份全量报告的披露截止日、季报管到下一季报、
+ * 移动端仍 6 小时、限流回落只留 20 分钟、债券（zqcc）与报告期缺失时退回短 TTL。
  */
 class FundHoldingTtlPolicyTest {
 
@@ -64,11 +65,28 @@ class FundHoldingTtlPolicyTest {
     }
 
     @Test
-    fun `债券与全量同口径`() {
-        val bond = snapshot(FundHoldingParser.SOURCE_ARCHIVE_BOND, "2026-06-30")
-        val fetchedAt = at("2026-06-30T10:00:00+08:00")
-        assertTrue(FundHoldingTtlPolicy.isFresh(bond, fetchedAt, at("2027-03-31T23:00:00+08:00")))
-        assertFalse(FundHoldingTtlPolicy.isFresh(bond, fetchedAt, at("2027-04-01T00:00:00+08:00")))
+    fun `债券只给前十大_按六小时短TTL`() {
+        // zqcc 只给前十大债券，不是完整持仓；旧口径按「下一份全量报告」会把
+        // 2026-09-30 的债券快照留到 2027-09-01（一年），2026-12-20 起改为 6 小时。
+        val bond = snapshot(FundHoldingParser.SOURCE_ARCHIVE_BOND, "2026-09-30")
+        val fetchedAt = at("2026-12-20T10:00:00+08:00")
+        assertTrue(FundHoldingTtlPolicy.isFresh(bond, fetchedAt, at("2026-12-20T15:59:00+08:00")))
+        assertFalse(FundHoldingTtlPolicy.isFresh(bond, fetchedAt, at("2026-12-20T16:01:00+08:00")))
+    }
+
+    @Test
+    fun `限流回落的移动端前十大只留二十分钟`() {
+        val throttled = snapshot(FundHoldingParser.SOURCE_MOBILE, "2026-09-30")
+            .copy(archiveThrottled = true)
+        val fetchedAt = at("2026-12-20T10:00:00+08:00")
+
+        // 真正的移动端兜底仍 6 小时；限流回落是临时产物，只留 20 分钟。
+        assertTrue(FundHoldingTtlPolicy.isFresh(throttled, fetchedAt, at("2026-12-20T10:19:00+08:00")))
+        assertFalse(FundHoldingTtlPolicy.isFresh(throttled, fetchedAt, at("2026-12-20T10:21:00+08:00")))
+        assertEquals(
+            20 * 60 * 1000L,
+            FundHoldingTtlPolicy.validUntil(throttled, fetchedAt) - fetchedAt
+        )
     }
 
     @Test

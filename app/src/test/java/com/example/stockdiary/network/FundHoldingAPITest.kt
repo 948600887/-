@@ -25,11 +25,17 @@ import java.nio.file.Files
  */
 class FundHoldingAPITest {
 
+    private var gateNow = 1_000_000L
+
     @Before
     fun setUp() {
         FundHoldingAPI.resetForTesting()
         // 默认「未取得持有比例」：避免单测真的去问资产配置接口（生产走真实网络）。
         FundHoldingAPI.allocationFetcher = { null }
+        // 令牌桶已收紧到 1 次/秒：用假时钟推进，避免每个多报告期用例真的等 1 秒。
+        gateNow = 1_000_000L
+        FundArchiveTrafficGate.nowProvider = { gateNow }
+        FundArchiveTrafficGate.sleeper = { ms -> gateNow += ms }
     }
 
     @After
@@ -471,6 +477,74 @@ class FundHoldingAPITest {
         assertEquals("2026-09-30", snap.reportDate)
         assertFalse(snap.archiveThrottled)
         assertEquals(0, FundArchiveTrafficGate.throttleCount())
+    }
+
+    @Test
+    fun `手动刷新前解除档案限流遮挡与负缓存_进程累计保留`() = runBlocking {
+        FundArchiveTrafficGate.markThrottled("fund_110022")
+        assertFalse(FundArchiveTrafficGate.canUseArchive("fund_110022"))
+        assertFalse(FundArchiveTrafficGate.canUseArchive("fund_110022")) // 负缓存命中
+        assertEquals(1, FundArchiveTrafficGate.throttleCount())
+
+        FundHoldingAPI.onManualRefresh()
+
+        // 遮挡与负缓存都解除：手动刷新不会再被上一轮的 514 挡住（否则就是死键）
+        assertTrue(FundArchiveTrafficGate.canUseArchive("fund_110022"))
+        // 进程累计是复盘用的历史，不清零
+        assertEquals(1, FundArchiveTrafficGate.throttleCount())
+        assertEquals(0, FundArchiveTrafficGate.roundThrottleCount())
+    }
+
+    @Test
+    fun `只读缓存命中不改变回源次数`() = runBlocking {
+        var calls = 0
+        FundHoldingAPI.holdingSource = { code ->
+            calls++
+            snapshot(code)
+        }
+
+        FundHoldingAPI.getHoldings("fund_110022")
+        val cached = FundHoldingAPI.getHoldings("fund_110022", cacheOnly = true)
+
+        assertTrue(cached.isSuccess)
+        assertTrue(cached.getOrNull()!!.isFromCache)
+        assertEquals(1, calls)
+
+        // 缓存里没有的代码：只读模式必须直接失败，绝不偷偷回源
+        assertTrue(FundHoldingAPI.getHoldings("fund_110033", cacheOnly = true).isError)
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun `限流回落快照不落盘_重启后重新回源`() = runBlocking {
+        val root = Files.createTempDirectory("lookthrough-throttled").toFile()
+        try {
+            FundHoldingAPI.init(FundHoldingDiskStore(root))
+            FundHoldingAPI.archiveFetcher = { _, _, _, _ ->
+                throw FundArchiveTrafficGate.ThrottledException("档案源 HTTP 514")
+            }
+            var mobileCalls = 0
+            FundHoldingAPI.mobileFetcher = { code ->
+                mobileCalls++
+                snapshot(code)
+            }
+
+            val first = FundHoldingAPI.getHoldings("sh510300").getOrNull()!!
+            assertTrue(first.archiveThrottled)
+            assertEquals(1, mobileCalls)
+            // 临时产物不落盘：否则重启会把它当成 6 小时有效的前十大快照
+            assertEquals(0, FundHoldingDiskStore(root).fileCount())
+
+            // 模拟进程重启：内存清空、磁盘保留（这里磁盘本来就没有）
+            FundHoldingAPI.clearMemoryForTesting()
+            FundHoldingAPI.init(FundHoldingDiskStore(root))
+
+            val again = FundHoldingAPI.getHoldings("sh510300").getOrNull()!!
+            assertTrue(again.archiveThrottled)
+            assertEquals(2, mobileCalls)
+        } finally {
+            root.deleteRecursively()
+        }
     }
 
     private companion object {

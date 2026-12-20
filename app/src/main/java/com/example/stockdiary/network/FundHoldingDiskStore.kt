@@ -23,8 +23,10 @@ import java.io.File
  *   （静默回源），绝不因为一个坏文件让整页打不开；
  * - 只存「持仓构成」：来源、报告期、持仓行、ETF 代码、联接持有目标 ETF 的比例、
  *   抓取时刻与 `archiveThrottled`。**不存** `isFromCache`（纯内存态）；
- *   `archiveThrottled` 是「这份数据因 514 限流只能用前十大」的属性，必须跟着快照跨进程
- *   （2026-12-19 产品裁决），否则重启后覆盖率卡会漏掉「稍后重试可改善」的提示。
+ *   `archiveThrottled` 字段仍保留序列化能力，但 [FundHoldingAPI] **不再把限流回落快照写盘**
+ *   （2026-12-20）：它是 20 分钟短 TTL 的临时产物，落盘后重启就脱离 TTL 上下文，会把
+ *   一次 514 固化成「这只基金本来只有前十大」。旧版本已写盘的这类文件，读回时由
+ *   [FundHoldingAPI] 跳过。
  *
  * 有效期判定不在这里：[FundHoldingAPI] 读回时用快照自己的 `fetchedAt` + 报告期，
  * 交给 [FundHoldingTtlPolicy] 按披露窗口判，避免「磁盘层按天、内存层按季」两套口径。
@@ -125,8 +127,7 @@ internal class FundHoldingDiskStore(filesDir: File) {
             .put("fetchedAt", snapshot.fetchedAt)
             .put("coveragePercent", snapshot.coveragePercent)
             .put("source", snapshot.source)
-            // 「因档案限流回落」是这份快照的属性，不是当轮状态：跟着快照落盘，
-            // 重启后只要还在 6 小时 TTL 内，覆盖率卡仍要提示「稍后重试可改善」。
+            // 字段保留只为兼容旧文件；新写入不会来自限流回落快照（API 层已跳过）。
             .put("archiveThrottled", snapshot.archiveThrottled)
     }
 

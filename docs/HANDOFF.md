@@ -9,10 +9,12 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
-| 小伍 | 12-13 13:38 | `PortfolioScreen.kt`、`AssetCards.kt`、`PortfolioGroupingTest.kt` | 持仓页「抵押」行并入同币种普通行（只改展示），代码已提交 `7dcfb193`；交接记录见下方 13:38 条，无后续改动则 4 小时后自动过期 |
-| 小伍 | 12-13 17:35 | `SettingsScreen.kt`、`SettingsViewModel.kt`、`SettingsUiState.kt`、`SettingsViewModelFactory.kt`、`settings/components/DataSourceKeyDialog.kt`、`SkillCredentialsManager.kt`、`ApiKeyMask.kt`、`EastmoneySkillApi.kt`、`StockDiaryApplication.kt`、`AppContainer.kt` | 设置页「数据源」分组：扶摇/妙想 Key 输入、掩码、清除；妙想用户 Key 优先、空则回落 BuildConfig |
+| _(空，无在途认领)_ | — | — | 开工写一行、收工删自己那行；超过 4 小时视为已收工 |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
+
+- **2026-12-20 00:50** 依据用户裁决「全部修复」（全仓复查 H1/H2/M2/M3/M4/L1/L2/L3），用户已授权（2026-12-20）。涉及 AI-B 单主清单内的 `data/repository/AssetRepository.kt`（`tools/check_collab.py` CHAIN_AI_B 按整文件判定）。
+  **范围**：`AssetRepository.deleteAllData()` **只加一行**——`SnapshotFloorPointStore.getInstance(context).clearAll()`（快照行清空后保底点身份同步清空，M2 清理路径 ②）；不碰修复段、并发常量、OkHttp 头、DB 版本。其余改动都在本机链路（快照 / 调度 / 交接脚本）。实施后请 AI-B 复审，保留回滚权。
 
 - **2026-12-19 23:50** 依据用户裁决，用户已授权（2026-12-19）：删除手改保护全链路（原话「我改了份额就记录啊，刷新的是价格又不是份额，价格就按刷新后的来」+「手改标记本身…成为死代码，一并删掉，不要留『已废弃但仍写入』的残留」）。涉及 AI-B 单主清单内的 `data/repository/AssetRepository.kt` 与 `SnapshotRepository.kt`、`SyncSnapshotPolicy.kt`（`tools/check_collab.py` 按整文件判定）。
   **范围**：`AssetRepository.kt` **只删不加**——`import SnapshotManualAdjustmentStore`、`clearAll()` 里清手改标记的一行、`isSnapshotManuallyAdjusted` 纯委托门面；不碰修复段（`repairLdDirtySymbols` / `repairOtcSymbolForms` / `repairDuplicateSnapshots` 及执行器）、并发常量、OkHttp 头、DB 版本。实施后请 AI-B 复审，保留回滚权。
@@ -46,19 +48,23 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-20 00:05 · 手改保护作废 + 手动刷新即落点 + 每日保底点）
+## 当前状态（2026-12-20 01:00 · 手改保护作废 + 手动刷新即落点 + 每日保底点 v2）
 
-- **口径（用户 2026-12-19 裁决，连续三次收口）**：
+- **口径（用户 2026-12-19 裁决，连续三次收口；12-20 追加复查修复）**：
   1. 「每天不能缺点」，微小误差可接受（长期记录，毛刺会被时间抹平）；
   2. 手动刷新是显式操作，只要不是空组合一律落点（截断 / 全跳过 / 失败率过半都不拦）；
   3. **「当天手改就不落点」整套逻辑作废**——原话「我改了份额就记录啊，刷新的是价格又不是份额，价格就按刷新后的来」。所以**改份额记份额，刷新只改价格**：快照金额 = 用户当前份额/持仓 × 刷新后的价格。
 - **手改标记已整体删除**：`SnapshotManualAdjustmentStore` 文件删除；四处读取（`SyncSnapshotPolicy` 手动刷新与导入入口、`SnapshotWorker`、`StartupOrchestrator`）全拆，`CloseRefreshPolicy.KEEP_MANUAL_ADJUSTMENT` 枚举分支删除，`AssetRepository.isSnapshotManuallyAdjusted` 门面与 `AssetRepository.clearAll` / `SettingsViewModel` 恢复复位 / `HistoryViewModel` → 历史页「手动修正」角标（列表行 + 趋势图详情卡）一并清掉。**`replaceSnapshotForDate` 保持原样**（指定日期显式重存，不属于刷新）。
-- **保留的闸门**：截断 / 全跳过 / 失败率过半仍拦自动链路（默认 `SnapshotWriteOrigin.AUTO`）；手动刷新整体跳过完整性判定；空组合 / 未知币种仍拒写。
-- **每日保底点** `saveFloorSnapshotIfDayEmpty`：`FLOOR_SNAPSHOT_TIME`（21:40）之后当天仍**一个点都没有**时才补，忽略完整性判据。
-  - 触发点：`SnapshotWorker` 的四个放弃分支（夜间补刷失败/不完整的**最后一次**重试、最近全量不完整、兜底跳过）+ 冷启动 `fillMissingSnapshots` 末尾。21:40 之前的 Worker 重试不补。
-  - 标记：`SnapshotFloorPointStore`（SP，不加 DB 列——A7 锁 v18）；任何后续写入都会 `clear`，因此「日期在集合里」== 当前这行是保底点；不碰「今晚已完成」标记。历史页/日历**不加**保底点角标（用户已确认）。
-- **验证**：完整门禁全绿 **2687 例 / 0 失败 / 0 错误 / 0 跳过 / 244 XML**（22:50 的 2678 例：+11 保底点/手动刷新，−3 手改保护用例，+1 手改后金额口径）。钉住的行为：手改后刷新照常落点且金额 = 编辑后份额 × 刷新价、自动链路全跳过不落、手动刷新截断/失败率/全跳过落点、默认来源不放宽、保底点 6 例。
-- **只能真机验**：OPPO 上 WorkManager 21:40 是否真的会跑；周末保底点净资产与手算是否一致；手改后立刻下拉/刷新，历史页当天金额变化符合「份额 × 新价」。
+- **保留的闸门**：截断 / 全跳过 / 失败率过半仍拦自动链路（默认 `SnapshotWriteOrigin.AUTO`）；手动刷新整体跳过完整性判定；空组合拒写；**未知币种一律不落点**（不做 1:1 兜底，`createSnapshot` 抛异常并写清资产名 + 代码 + 币种；先校验后删行，所以不会留下半截快照）。
+- **每日保底点 v2** `saveFloorSnapshotIfDayEmpty`：`FLOOR_SNAPSHOT_TIME`（21:40）之后当天仍**一个点都没有**时才补，忽略完整性判据。
+  - **可被真收盘点覆盖（H2）**：收盘判据收口到唯一的 `isClosePointSnapshot(snapshot, today, floorPointDates)` —— 日期是今天 + timestamp ≥ 15:00 + **该日不在 `SnapshotFloorPointStore`**。`SnapshotWorker` 与冷启动都用它，保底点因此不会被当成「今天已有收盘点」而挡住后续写入；真收盘点落下时 `createSnapshot` 会清掉保底标记。
+  - **时刻自取（M4）**：生产入口不接收 `now`，内部 `nowShanghai()`；「21:39 启动、21:45 放弃」仍会补。单测走 `saveFloorSnapshotAt(now=...)`。
+  - **取消轮也补（H1）**：冷启动 `CancellationException` 分支在 `NonCancellable` 里补，显式传 `FloorSnapshotTrigger.COLD_START_CANCELLED`；`Failed` 也显式传该 trigger。落下的仍是保底点身份，不是收盘点。`StartupSteps.kt` 的「取消不写」注释已同步成「不写收盘点，但补保底点是刻意取舍」。
+  - 触发点与标记：`SnapshotWorker` 四个放弃分支 + 冷启动 `fillMissingSnapshots` 末尾；SP 标记 `SnapshotFloorPointStore`（不加 DB 列，A7 锁 v18）；不碰「今晚已完成」标记；历史页/日历不加角标（用户已确认）。
+  - **清理路径**：`SnapshotRepository.deleteSnapshotsByDate`、`AssetRepository.deleteAllData`、备份恢复 `resetInMemoryStateAfterRestore`（并清升级残留的旧 `snapshot_manual_adjustment_prefs.xml`，冷启动也会清）。
+- **调度（L1）**：`SnapshotScheduler` 由 `ExistingPeriodicWorkPolicy.UPDATE` 改为 `KEEP`，避免每次进前台重排把当晚 21:40 失败后的 `Result.retry()` 静默取消；代价是排程时间常量变更要等下一次重建才生效。
+- **验证**：见提交正文（完整门禁）。钉住：保底点不算收盘点 / 保底点存在时落点层仍 REPLACE / 收盘写入清保底标记 / 取消轮补点且打标记 / 21:39 不补 21:45 补 / 未知币种不落且不删旧行 / 手改后刷新照常落点且金额 = 编辑后份额 × 刷新价。
+- **只能真机验**：OPPO 上 WorkManager 21:40 是否真的会跑；周末保底点净资产与手算是否一致；保底点次日被真收盘点覆盖后的历史曲线是否平滑。
 
 ## 历史状态（2026-12-19 22:56 · 出包 `ef5d1d6`）
 

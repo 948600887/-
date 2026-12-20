@@ -8,6 +8,8 @@ import com.example.stockdiary.network.EastmoneySkillApi
 import com.example.stockdiary.network.FundAPI
 import com.example.stockdiary.network.FundHoldingAPI
 import com.example.stockdiary.network.FundHoldingDiskStore
+import com.example.stockdiary.network.Sp500ProxyApi
+import com.example.stockdiary.network.Sp500ProxyDiskStore
 import com.example.stockdiary.network.UnifiedPriceService
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.CrashRecoveryManager
@@ -77,6 +79,9 @@ class StockDiaryApplication : Application() {
         // 持仓快照落盘（一只一个 JSON）：进程被杀后下次打开直接读回，有效期按披露期判。
         // 未注入时 FundHoldingAPI 自动降级为纯内存，不会 NPE；不碰 Room、不改库版本。
         FundHoldingAPI.init(FundHoldingDiskStore(filesDir))
+        // 标普500 代理权重（IVV 持仓 csv）落盘：冷启动 / 断网时仍能展示，7 天后强制回源。
+        // 同样不碰 Room、不改库版本；未注入时自动降级为纯内存。
+        Sp500ProxyApi.init(Sp500ProxyDiskStore(filesDir))
         // 崩溃处理必须挂在 Application 级：只在 MainActivity 初始化时，启动早期崩溃无人记录。
         // GlobalExceptionHandler.initialize 有 isInitialized 幂等保护，MainActivity 重复调用无副作用。
         // 崩溃详情（含完整堆栈）由 handler 内部直接 recordCrash，这里不需要再传 onCrash。

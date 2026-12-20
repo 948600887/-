@@ -4,6 +4,7 @@ import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.network.FundHoldingParser
 import com.example.stockdiary.network.FundHoldingTtlPolicy
+import com.example.stockdiary.network.Sp500ProxyApi
 import com.example.stockdiary.utils.totalValueCny
 import java.util.Locale
 
@@ -164,6 +165,21 @@ object PortfolioLookthroughCalculator {
             }
     }
 
+    /**
+     * 代理权重（IVV）里的一只成分股。
+     *
+     * 只用于「标普500（代理权重）」一行的展开明细，**不**并入 [Result.exposures]：
+     * 并入后会和用户自持的同名股票混成一键，且 501 行会淹没整页（产品口径要求单列一行）。
+     */
+    data class ProxyHolding(
+        val ticker: String,
+        val name: String,
+        /** 代理权重（百分数值，IVV 的 `Market Weight`，合计 98.17 不是 100）。 */
+        val weightPercent: Double,
+        /** 该成分按用户持有的代理市值折算出的敞口（CNY）。 */
+        val exposureCny: Double
+    )
+
     /** 页面一次性需要的全部派生结果。 */
     data class Result(
         val exposures: List<UnderlyingExposure>,
@@ -213,7 +229,24 @@ object PortfolioLookthroughCalculator {
          */
         val pendingFundCount: Int = 0,
         /** 待补抓基金的市值合计（CNY）。 */
-        val pendingValueCny: Double = 0.0
+        val pendingValueCny: Double = 0.0,
+        /**
+         * 标普500 代理（币安代币化 SPY / SPYB）的市值合计（CNY）。
+         *
+         * 与基金那组字段**完全独立**：不并入 [fundMarketValueCny]，也不并入
+         * [indirectExposureCny]。两者相加才是对账分母（2026-12-20 口径）。
+         */
+        val proxyMarketValueCny: Double = 0.0,
+        /** 代理市值 × 代理权重合计（IVV 的 Market Weight 合计）折算出的敞口（CNY）。 */
+        val proxyExposureCny: Double = 0.0,
+        /** 权重表文件里的 `Fund Holdings as of`（yyyy-MM-dd）；没有可用权重时为空串。 */
+        val proxyAsOf: String = "",
+        /** 权重来源标签（当前固定 `IVV`）。 */
+        val proxySource: String = "",
+        /** 代理权重表覆盖的权重合计（百分数值，实测 98.17；不是 100）。 */
+        val proxyCoveragePercent: Double = 0.0,
+        /** 代理成分明细（按权重降序），UI 只展开前 20 大。 */
+        val proxyHoldings: List<ProxyHolding> = emptyList()
     ) {
         /** 前十大敞口 ÷ 基金总市值；基金市值为 0 时返回 null（UI 不显示比例）。 */
         val coverageRatio: Double?
@@ -228,29 +261,40 @@ object PortfolioLookthroughCalculator {
             get() = unpenetrated.sumOf { it.marketValueCny }
 
         /**
-         * 已穿透基金里、持仓明细之外的剩余仓位（CNY）。
+         * 已穿透基金里、持仓明细之外的剩余仓位（CNY）+ 代理权重未覆盖的部分（CNY）。
          *
-         * 口径随数据源升级而变（2026-12-19）：从前只算「前十大之外」，现在是「这份
-         * 快照未覆盖的部分」——半年报/年报全量约 1%~5%，季报明细约 70%~80%。
-         * 剩下的钱不是算丢了，只是这份报告期没披露到具体标的。不单独列出来，
-         * 覆盖率卡就会出现「敞口 + 未穿透 < 基金市值」的缺口
-         * （2026-12-19 线上 82 只债基约 ¥75k 被误当缺口）。
+         * 口径随数据源升级而变（2026-12-19 / 2026-12-20）：
+         * - 基金侧：这份快照未覆盖的部分（半年报/年报全量约 1%~5%，季报明细约 70%~80%）。
+         *   剩下的钱不是算丢了，只是这份报告期没披露到具体标的；
+         * - 代理侧：IVV 权重合计只有 98.17%（现金 / 期货 / 权证 / 带空格 ticker 不进代理表），
+         *   权重取不到时整笔代理市值都算在这里。
+         *
+         * **不再 coerceAtLeast(0)**：若基金占比合计异常（>100%）导致间接敞口超过已穿透基金
+         * 市值，这里会出现负值——那正是要暴露的统计异常，不能钳成 0 静默吞掉。
+         * 基金侧已由 [MAX_TOTAL_RATIO_PERCENT] 把这类快照整只归入未穿透，正常数据不会为负。
          */
         val beyondTop10ValueCny: Double
-            get() = (penetratedFundMarketValueCny - indirectExposureCny).coerceAtLeast(0.0)
+            get() = (penetratedFundMarketValueCny - indirectExposureCny) +
+                (proxyMarketValueCny - proxyExposureCny)
 
         /**
-         * 对账缺口：`基金市值 − 间接敞口 − 未披露明细 − 未穿透 − 待补抓`。
+         * 对账缺口：`基金市值 + 代理市值 − 间接敞口 − 代理敞口 − 未披露明细 − 未穿透 − 待补抓`。
          *
          * 正常应恒为 0；非 0 说明有基金既没进敞口也没进未穿透 / 待补抓（统计漏算），
-         * 单测把它钉死，避免下次再出现无法解释的差额。
+         * 单测把它钉死（含代理口径），避免下次再出现无法解释的差额。
          */
         val reconciliationGapCny: Double
-            get() = fundMarketValueCny -
+            get() = fundMarketValueCny +
+                proxyMarketValueCny -
                 indirectExposureCny -
+                proxyExposureCny -
                 beyondTop10ValueCny -
                 unpenetratedValueCny -
                 pendingValueCny
+
+        /** 代理权重表里前 20 大的权重合计（百分数值，用于「覆盖约 47.7%」的说明）。 */
+        val proxyTop20CoveragePercent: Double
+            get() = proxyHoldings.take(20).sumOf { it.weightPercent }
 
         companion object {
             val EMPTY = Result(
@@ -274,6 +318,16 @@ object PortfolioLookthroughCalculator {
 
     /** 股票占比超过这个值（%）才把债券基金算「二级债 / 偏债」而不是纯债。 */
     private const val SECONDARY_BOND_STOCK_MIN_PERCENT = 5.0
+
+    /**
+     * 单只基金占比合计上限（%）。
+     *
+     * 每行 JZBL 已在 [FundHoldingParser.MAX_RATIO_PERCENT] 限过 (0, 100]，但多行相加
+     * 仍可能 > 100（报文异常 / 缓存串期）。超过它就整只归未穿透：否则间接敞口会大于
+     * 基金市值，覆盖率 > 100%，「前十大之外」的残差也会变成负数。
+     * 留 1e-6 容差给浮点求和。
+     */
+    private const val MAX_TOTAL_RATIO_PERCENT = 100.0
 
     private val COMMODITY_NAME_KEYWORDS = listOf(
         "黄金", "白银", "原油", "商品", "豆粕", "天然气", "能源化工"
@@ -312,13 +366,16 @@ object PortfolioLookthroughCalculator {
      * @param penetrationPaths key = 基金归一键，value = 二次穿透路径（成功或回落）
      * @param pendingKeys 本轮增量补抓没轮到的基金归一键：它们**未尝试**、不是失败，
      *   只计入待补抓数量与市值，不进未穿透列表。
+     * @param proxySnapshot 标普500 代理权重（IVV）快照；null = 还没取到 / 取数失败。
+     *   代理市值照样进分母，权重缺失的部分由「未披露明细」解释，不静默抹成 0。
      */
     fun calculate(
         assets: List<Asset>,
         snapshots: Map<String, FundHoldingParser.Snapshot>,
         failureReasons: Map<String, String> = emptyMap(),
         penetrationPaths: Map<String, LookthroughEtfResolver.Path> = emptyMap(),
-        pendingKeys: Set<String> = emptySet()
+        pendingKeys: Set<String> = emptySet(),
+        proxySnapshot: Sp500ProxyApi.Snapshot? = null
     ): Result {
         val funds = assets.filter { asset ->
             asset.type == AssetType.FUND && !asset.symbol.isNullOrBlank()
@@ -386,6 +443,14 @@ object PortfolioLookthroughCalculator {
                 validRows.isEmpty() -> {
                     val (status, reason) = describe(fund.name, fund.symbol, snapshot, failureReasons[fundKey], path)
                     markUnpenetrated(fundKey, fund.name, marketValue, reason, status)
+                }
+                validRows.sumOf { it.ratioPercent } > MAX_TOTAL_RATIO_PERCENT + 1e-6 -> {
+                    // 多行相加 > 100%：整只归未穿透，保证间接敞口 ≤ 基金市值、覆盖率 ≤ 100%。
+                    // 不能 clamp 敞口，也不能让「前十大之外」出现负数后被静默吞掉。
+                    markUnpenetrated(
+                        fundKey, fund.name, marketValue, "持仓占比合计异常（>100%）",
+                        LookthroughStatus.UNKNOWN
+                    )
                 }
                 else -> {
                     penetratedKeys += fundKey
@@ -458,6 +523,15 @@ object PortfolioLookthroughCalculator {
         // penetratedKeys 与 unpenetrated；这里以「已穿透」为准，不把 0 值噪声重复列出。
         val unpenetratedList = unpenetrated.values.filter { it.fundSymbol !in penetratedKeys }
 
+        // 标普500 代理（币安 SPY / SPYB）：市值单列，不进基金口径；敞口 = 代理市值 ×
+        // IVV 权重合计。权重取不到时敞口为 0，整笔市值落在「未披露明细」，对账仍为 0。
+        val proxyMarketValue = assets
+            .filter { Sp500ProxyTarget.isProxyAsset(it) }
+            .sumOf { it.totalValueCny }
+        val proxyHoldings = proxySnapshot?.holdings.orEmpty()
+        val proxyCoveragePercent = proxyHoldings.sumOf { it.weightPercent }
+        val proxyExposure = proxyMarketValue * (proxyCoveragePercent / 100.0)
+
         return Result(
             exposures = exposures,
             unpenetrated = unpenetratedList,
@@ -479,7 +553,20 @@ object PortfolioLookthroughCalculator {
                 .filter { it.source == FundHoldingParser.SOURCE_MOBILE && it.archiveThrottled }
                 .minOfOrNull { it.fetchedAt + FundHoldingTtlPolicy.THROTTLED_TTL_MS },
             pendingFundCount = pendingFundCount,
-            pendingValueCny = pendingValue
+            pendingValueCny = pendingValue,
+            proxyMarketValueCny = proxyMarketValue,
+            proxyExposureCny = proxyExposure,
+            proxyAsOf = proxySnapshot?.asOfDate.orEmpty(),
+            proxySource = proxySnapshot?.source.orEmpty(),
+            proxyCoveragePercent = proxyCoveragePercent,
+            proxyHoldings = proxyHoldings.map { holding ->
+                ProxyHolding(
+                    ticker = holding.ticker,
+                    name = holding.name,
+                    weightPercent = holding.weightPercent,
+                    exposureCny = proxyMarketValue * (holding.weightPercent / 100.0)
+                )
+            }.sortedByDescending { it.weightPercent }
         )
     }
 

@@ -1,0 +1,223 @@
+package com.example.stockdiary.network
+
+import com.example.stockdiary.common.APIEndpoints
+import com.example.stockdiary.common.PriceCacheClearRegistry
+import com.example.stockdiary.utils.AppLogger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.Request
+
+/**
+ * 标普500 **代理权重**的取数入口：iShares Core S&P 500 ETF（IVV）持仓 csv。
+ *
+ * ## 链路（2026-12-20 实测）
+ *
+ * `https://www.ishares.com/us/products/239726/ishares-core-s-p-500-etf/latest-holdings.csv`
+ * → 200 / 约 96KB / `text/plain` / 无需登录。**旧的 `.ajax?fileType=csv` 端点已失效，别用**。
+ * 不用 SPY 的 xlsx：仓库的 `CsiWeightXlsParser` 只认老式 xls，xlsx 要另写 zip+XML，
+ * 而 IVV 与 SPY 权重实测平均只差 0.004pp，代理口径足够。
+ *
+ * ## 缓存与失效
+ *
+ * - 内存 24 小时：权重表一天只变一次，页面反复进出不必回源；
+ * - 解析 / 下载失败**负缓存 1 小时**：挡掉「每次进页面都重打」，又不把临时故障锁一周；
+ * - 落盘时把 `asOfDate` 一起存；磁盘文件超过 7 天强制回源，避免长期展示过期口径；
+ * - 手动刷新（[load] 的 `forceRefresh=true`）绕过内存 / 负缓存，直接回源一次。
+ *
+ * ## 失败必须可见
+ *
+ * [Outcome.failureReason] 永远不为 null 地表达「为什么没有可用权重」；有旧快照时
+ * 返回旧快照**并**带上原因，由页面写明「更新失败，仍用 {asOf} 数据」。绝不静默返回
+ * 空表当成「权重为 0」——那会把代理市值从敞口里凭空抹掉。
+ *
+ * 只读、不参与快照 / 净资产；与持仓缓存同一套清空注册表。
+ */
+object Sp500ProxyApi {
+
+    private const val TAG = "Sp500ProxyApi"
+
+    /** 权重来源标签（展示用）：iShares Core S&P 500 ETF 的 ticker。 */
+    const val SOURCE_LABEL = "IVV"
+
+    /** 实测可用端点；旧 `.ajax?fileType=csv` 已失效，不要改回去。 */
+    const val HOLDINGS_URL =
+        "https://www.ishares.com/us/products/239726/ishares-core-s-p-500-etf/latest-holdings.csv"
+
+    /** 内存缓存 24 小时。 */
+    private const val CACHE_TTL_MS = 24L * 60 * 60 * 1000
+
+    /** 失败负缓存 1 小时。 */
+    private const val NEGATIVE_TTL_MS = 60L * 60 * 1000
+
+    /** 磁盘快照最长复用 7 天，超过就强制回源。 */
+    private const val DISK_MAX_AGE_MS = 7L * 24 * 60 * 60 * 1000
+
+    /** 响应体上限：实测 96KB，4MB 只用来挡脏响应。 */
+    private const val MAX_BODY_BYTES = 4L * 1024 * 1024
+
+    /** 一次可用的权重快照。 */
+    data class Snapshot(
+        val holdings: List<Sp500HoldingsCsvParser.Holding>,
+        /** 文件里的 `Fund Holdings as of`（yyyy-MM-dd）——展示日期只认它。 */
+        val asOfDate: String,
+        /** 抓取时刻（epoch ms），只用于磁盘 7 天失效判定，不用于展示。 */
+        val fetchedAt: Long,
+        val source: String = SOURCE_LABEL,
+        val fromCache: Boolean = false
+    )
+
+    /**
+     * 取数结果。
+     *
+     * @param snapshot 可用快照；null = 完全没有可用权重（页面必须显示 [failureReason]）
+     * @param failureReason 失败 / 降级原因；成功且非降级时为 null
+     */
+    data class Outcome(
+        val snapshot: Snapshot?,
+        val failureReason: String? = null
+    )
+
+    private data class CacheEntry(val snapshot: Snapshot, val storedAtMillis: Long)
+
+    private data class NegativeEntry(val atMillis: Long, val reason: String)
+
+    private val client = NetworkClient.defaultClient
+    private val mutex = Mutex()
+
+    @Volatile
+    private var cache: CacheEntry? = null
+
+    @Volatile
+    private var negative: NegativeEntry? = null
+
+    @Volatile
+    private var diskStore: Sp500ProxyDiskStore? = null
+
+    /** 取数注入点（单测替换成假 csv，生产永不改写）。 */
+    @Volatile
+    internal var textFetcher: suspend (String) -> String? = { url -> httpText(url) }
+
+    /** 时钟注入点：TTL / 7 天失效判定。 */
+    @Volatile
+    internal var nowProvider: () -> Long = { System.currentTimeMillis() }
+
+    init {
+        PriceCacheClearRegistry.register("sp500-proxy") { clearCache() }
+    }
+
+    /** 注入磁盘层（Application 启动时调用一次）；传 null 可关闭落盘（单测复位）。 */
+    internal fun init(store: Sp500ProxyDiskStore?) {
+        diskStore = store
+    }
+
+    /**
+     * 取权重表。
+     *
+     * @param forceRefresh true = 手动刷新：绕过内存 / 负缓存与磁盘有效期，直接回源；
+     *   回源失败时仍返回磁盘旧快照并把失败原因写进 [Outcome.failureReason]。
+     */
+    suspend fun load(forceRefresh: Boolean = false): Outcome = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val now = nowProvider()
+
+            if (!forceRefresh) {
+                cache?.let { entry ->
+                    if (now - entry.storedAtMillis in 0 until CACHE_TTL_MS) {
+                        return@withLock Outcome(entry.snapshot.copy(fromCache = true), null)
+                    }
+                }
+            }
+
+            // 磁盘旧快照：7 天内直接复用；超过 7 天只留作「回源失败时的兜底 + 可见降级」。
+            var stale: Snapshot? = null
+            diskStore?.load()?.let { disk ->
+                stale = disk
+                if (!forceRefresh && now - disk.fetchedAt in 0 until DISK_MAX_AGE_MS) {
+                    cache = CacheEntry(disk, now)
+                    return@withLock Outcome(disk.copy(fromCache = true), null)
+                }
+            }
+
+            if (!forceRefresh) {
+                negative?.let { entry ->
+                    if (now - entry.atMillis in 0 until NEGATIVE_TTL_MS) {
+                        return@withLock Outcome(null, entry.reason)
+                    }
+                }
+            }
+
+            val text = try {
+                textFetcher(HOLDINGS_URL)
+            } catch (e: Exception) {
+                AppLogger.w("标普500代理权重下载异常: ${e.message}", TAG)
+                null
+            }
+            val table = text?.let { body ->
+                try {
+                    Sp500HoldingsCsvParser.parse(body)
+                } catch (e: Exception) {
+                    AppLogger.w("标普500代理权重解析异常: ${e.message}", TAG)
+                    null
+                }
+            }
+
+            if (table == null) {
+                val reason = if (text == null) {
+                    "代理权重下载失败（网络异常或非 200 响应）"
+                } else {
+                    "代理权重解析失败（表头 / 数据格式不符）"
+                }
+                negative = NegativeEntry(now, reason)
+                AppLogger.w("标普500代理权重不可用: $reason", TAG)
+                val fallback = stale?.copy(fromCache = true)
+                return@withLock Outcome(
+                    snapshot = fallback,
+                    failureReason = if (fallback != null) "更新失败：$reason" else reason
+                )
+            }
+
+            val snapshot = Snapshot(
+                holdings = table.holdings,
+                asOfDate = table.asOfDate,
+                fetchedAt = now,
+                source = SOURCE_LABEL,
+                fromCache = false
+            )
+            cache = CacheEntry(snapshot, now)
+            negative = null
+            diskStore?.save(snapshot)
+            Outcome(snapshot, null)
+        }
+    }
+
+    /** 清空内存缓存与磁盘快照（「清空缓存」联动）。 */
+    fun clearCache() {
+        cache = null
+        negative = null
+        diskStore?.clear()
+    }
+
+    private fun httpText(url: String): String? {
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT)
+            .addHeader("Referer", "https://www.ishares.com/")
+            .build()
+        val response = client.newCall(request).execute()
+        response.use {
+            if (!it.isSuccessful) return null
+            return ResponseBodyLimits.readTextLimited(it.body, MAX_BODY_BYTES)
+        }
+    }
+
+    /** 单测专用：恢复出厂取数点与缓存。 */
+    internal fun resetForTesting() {
+        textFetcher = { url -> httpText(url) }
+        nowProvider = { System.currentTimeMillis() }
+        cache = null
+        negative = null
+        diskStore = null
+    }
+}

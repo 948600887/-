@@ -10,11 +10,13 @@ import com.example.stockdiary.data.calculator.IndexWeightReconciler
 import com.example.stockdiary.data.calculator.LookthroughEtfResolver
 import com.example.stockdiary.data.calculator.LookthroughSymbolNormalizer
 import com.example.stockdiary.data.calculator.PortfolioLookthroughCalculator
+import com.example.stockdiary.data.calculator.Sp500ProxyTarget
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.di.AppContainer
 import com.example.stockdiary.network.FundHoldingLoader
 import com.example.stockdiary.network.FundHoldingParser
+import com.example.stockdiary.network.Sp500ProxyApi
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.StockCodeManager
@@ -64,7 +66,15 @@ class PortfolioLookthroughViewModel(
          * 增量补抓进度：已补 / 共 / 待补。UI 用它显示「已补 30/109，稍后继续」，
          * 不让人以为页面卡住或数据已经全了。
          */
-        val progress: FetchProgress? = null
+        val progress: FetchProgress? = null,
+        /**
+         * 标普500 代理权重是否正在异步回填（首屏之后才发起，不阻塞首屏）。
+         */
+        val proxyLoading: Boolean = false,
+        /** 代理权重取数失败 / 降级原因；null = 正常。失败时页面必须显示出来，不能当 0。 */
+        val proxyFailure: String? = null,
+        /** 代理行是否展开（前 20 大）。 */
+        val proxyExpanded: Boolean = false
     )
 
     /** 一轮增量补抓的进度快照。 */
@@ -102,6 +112,15 @@ class PortfolioLookthroughViewModel(
      */
     private var indexCheckJob: Job? = null
 
+    /**
+     * 标普500 代理权重（IVV）的独立回填任务。
+     *
+     * 与 [indexCheckJob] 同因：权重是 96KB 的外部文件，必须**首屏之后**再取；挂在
+     * 刷新主任务上会把「刷新按钮可点但静默无效」的窗口拉长。新一轮刷新会取消它，
+     * 结果按 [round] 校验后回写。
+     */
+    private var proxyJob: Job? = null
+
     /** 轮次号：只允许最新一轮的对账写回 UiState，避免旧轮结果覆盖新结果。 */
     private var round = 0
 
@@ -137,6 +156,7 @@ class PortfolioLookthroughViewModel(
         // 上一轮只剩「指数权重对账」在跑时不阻塞新刷新：取消它即可（首屏早已展示，
         // 对账只是提示性旁路）。不取消就会让刷新按钮在可点状态下静默无效。
         indexCheckJob?.cancel()
+        proxyJob?.cancel()
         val currentRound = ++round
         // 手动刷新：**按轮**解除档案闸的熔断遮挡与负缓存一次。每只基金都调会把刚撞上的
         // 514 立刻抹掉，整批又会轮流撞墙；而完全不解除则刷新是死键。
@@ -336,6 +356,35 @@ class PortfolioLookthroughViewModel(
                     _uiState.update { it.copy(indexWeightChecks = checks) }
                 }
             }
+
+            // 标普500 代理权重：只有真的持有代币化 SPY / SPYB 才回源（没有就不白打 96KB）。
+            // 首屏已经 publish 完，这里才发起；结果回来再跑一次纯计算回填。
+            val hasProxy = assets.any { Sp500ProxyTarget.isProxyAsset(it) }
+            if (hasProxy) {
+                _uiState.update { it.copy(proxyLoading = true, proxyFailure = null) }
+                proxyJob?.cancel()
+                proxyJob = viewModelScope.launch {
+                    val outcome = Sp500ProxyApi.load(forceRefresh)
+                    if (currentRound != round) return@launch
+                    val withProxy = PortfolioLookthroughCalculator.calculate(
+                        assets = assets,
+                        snapshots = mergedSnapshots,
+                        failureReasons = failures,
+                        penetrationPaths = resolution.paths,
+                        pendingKeys = pendingKeys,
+                        proxySnapshot = outcome.snapshot
+                    )
+                    _uiState.update {
+                        it.copy(
+                            result = withProxy,
+                            proxyLoading = false,
+                            proxyFailure = outcome.failureReason
+                        )
+                    }
+                }
+            } else {
+                _uiState.update { it.copy(proxyLoading = false, proxyFailure = null) }
+            }
         }
     }
 
@@ -349,6 +398,11 @@ class PortfolioLookthroughViewModel(
             }
             state.copy(expandedKeys = next)
         }
+    }
+
+    /** 展开 / 收起「标普500（代理权重）」的前 20 大。 */
+    fun toggleProxyExpanded() {
+        _uiState.update { it.copy(proxyExpanded = !it.proxyExpanded) }
     }
 
     companion object {

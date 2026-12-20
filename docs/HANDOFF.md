@@ -393,6 +393,18 @@
 
 ## 最近交接
 
+### 2026-12-20 23:30 · 小伍（本机）— 持仓穿透新增「标普500 指数代理穿透」（B+ 路线）
+
+- **为什么**：币安持有的 SPY（0.0145 份 ≈ ¥70.7）与 SPYB 是代币化美股，库里是 `CRYPTO`；`PortfolioLookthroughCalculator.calculate()` 只收 `FUND` / `STOCK`，这笔钱既进不了分母也进不了敞口，穿透页上根本不存在。用户批准按推荐路线（B+）做：代理权重 + 单列一行，不改取价主链路、不碰 DB。
+- **口径（新，独立一组字段，不借用基金四项）**：`Result` 新增 `proxyMarketValueCny / proxyExposureCny / proxyAsOf / proxySource`（另有 `proxyCoveragePercent` 与 `proxyHoldings` 供展开）。对账恒等式扩成 `fundMarketValueCny + proxyMarketValueCny = indirect + proxyExposure + beyondTop10 + unpenetrated + pending`，单测钉死；`beyondTop10ValueCny` 现在 = 基金披露外残差 + 代理权重未覆盖残差，**去掉了 `coerceAtLeast(0)`**——占比合计 > 100% 的快照整只归未穿透（`持仓占比合计异常（>100%）`），覆盖率不再可能 > 100%。代理权重取不到时市值仍在分母、敞口为 0、整笔落「未披露明细」，绝不静默抹成 0。
+- **识别**：新增 `Sp500ProxyTarget`，复用 `UnifiedPriceService.tokenizedUsStockCode`（SPY / SPYB / SPYBUSDT → `usSPY`）；`SPYUSDT`（裸 ticker + USDT 永续形态）与 BTC 等其它加密资产不纳入口径，QQQ / AAPL 等代币化美股也不是标普500 代理。
+- **取数（仿 CsiIndexApi）**：`Sp500ProxyApi` 用 `https://www.ishares.com/us/products/239726/ishares-core-s-p-500-etf/latest-holdings.csv`（2026-12-20 实测 200 / 96,557B / text/plain / 免登录；旧的 `.ajax?fileType=csv` 已失效，别用）。内存 24h、失败负缓存 1h、手动刷新绕过缓存；落盘 `Sp500ProxyDiskStore` 把 `asOfDate` 一起存，磁盘超过 7 天强制回源；回源失败若有旧快照则返回旧数据 + `failureReason`，页面显示「代理权重降级 / 不可用」。
+- **解析**：`Sp500HoldingsCsvParser` 按表头文字定位（Ticker / Type / Market Weight），只取 `Type == EQUITY`、权重只用 `Market Weight`（不用含期货名义的 `Notional Weight`）；权重非数值行丢弃（SYY / HOLX 重复行）；按 ticker 去重；`BRK B` / `BF B` 带空格无法归一 → 丢弃并记数量与日志；asOf 取文件里的 `Fund Holdings as of` 转 `yyyy-MM-dd`。实测 505 行 EQUITY → 503 条数值行（GOOG/GOOGL、FOX/FOXA、NWS/NWSA 双类股都保留）→ 丢 2 个带空格 ticker = 501 只、权重合计 98.17%（原始 503 只合计 99.87%，**不假设 100**）；权重合计 > 100 直接判解析失败。
+- **UI**：穿透页覆盖率卡下方单列一行「标普500（代理权重，IVV，{asOf}）」，可展开前 20 大（原始表约 47.7%，丢 BRK B/BF B 后约 46%），明写「代理权重，非指数官方权重」；不拆 505 行。取数在首屏 `publish(loading=false)` 之后由独立 `proxyJob` 回填（与 `indexCheckJob` 同模式，按 `round` 校验），不与刷新按钮的 `refreshJob.isActive` 保护打架；只有真的持有代币化 SPY 才回源，没持仓不白打 96KB。
+- **坑**：①表头检测不能只看首列是 `Ticker`（列序换了会整表判失败），要同时出现 Ticker/Type/Market Weight；②`beyondTop10` 去掉 clamp 后，异常数据会以负值暴露而不是被钳成 0，属于预期行为；③JVM 单测里 `Limit`/`MAX_TOTAL_RATIO_PERCENT` 的 1e-6 容差是为了浮点求和。
+- **验证**：完整 `bash tools/check_gate.sh` 全绿 **GATE PASSED / GATE_EXIT=0，2720 例 / 失败 0 / 错误 0 / 跳过 0 / 247 XML**；新增 `Sp500HoldingsCsvParserTest` 5 例、`Sp500ProxyApiTest` 7 例、`Sp500ProxyTargetTest` 3 例，`PortfolioLookthroughCalculatorTest` 增 5 例。未动 DB（仍 v18，无迁移）、未动取价主链路。
+- **待真机验证（重点）**：①手机网络（移动 / 家宽）能否直连 `ishares.com`——若被墙 / 被反爬，页面只会显示「代理权重不可用」而不会崩；②首次进穿透页首屏是否不被 96KB 下载拖慢；③展开前 20 大是否显示 asOf 且金额与「代理持仓 × 权重」一致；④手动刷新是否触发权重回源（日志 `Sp500ProxyApi`）。
+
 ### 2026-12-20 16:40 · 小伍（本机）— 持仓穿透：抓取编排与缓存 / 限速口径收敛（限流止血）
 
 - **为什么**：档案接口 514 后回落移动端前十大被当全量快照落盘、按 6 小时锁死，真机 109 只里 107 只固化成前十大；手动刷新不重置流量闸，越刷越坏；移动端回落完全不过闸，6 路批脉冲 10~20 次/秒；文案把「有股票敞口 48」与「前十大 107」两个分母混写。用户批准「全部优化」。

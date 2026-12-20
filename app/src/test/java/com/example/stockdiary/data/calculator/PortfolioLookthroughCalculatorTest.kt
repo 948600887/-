@@ -4,6 +4,8 @@ import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.network.FundHoldingParser
 import com.example.stockdiary.network.FundHoldingTtlPolicy
+import com.example.stockdiary.network.Sp500HoldingsCsvParser
+import com.example.stockdiary.network.Sp500ProxyApi
 import com.example.stockdiary.utils.ExchangeRateManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -763,5 +765,141 @@ class PortfolioLookthroughCalculatorTest {
             "经目标 ETF 沪深300ETF 穿透（按持有目标 ETF 90.0% 缩放）（目标 ETF 仅前十大）",
             result.exposures.single().sources.single().penetrationNote
         )
+    }
+
+    // ---------------------------------------------------------------- 标普500 代理
+
+    private fun crypto(id: Long, symbol: String, balance: Double, price: Double) = Asset(
+        id = id,
+        name = symbol,
+        type = AssetType.CRYPTO,
+        symbol = symbol,
+        account = "币安",
+        balance = balance,
+        currentPrice = price,
+        currency = "CNY"
+    )
+
+    private fun proxySnapshot(vararg rows: Pair<String, Double>) = Sp500ProxyApi.Snapshot(
+        holdings = rows.map { (ticker, weight) ->
+            Sp500HoldingsCsvParser.Holding(ticker = ticker, name = ticker, weightPercent = weight)
+        }.sortedByDescending { it.weightPercent },
+        asOfDate = "2026-12-18",
+        fetchedAt = 0L
+    )
+
+    @Test
+    fun `标普500代理市值单列_敞口按代理权重折算且恒等式成立`() {
+        val spy = crypto(50, "SPY", balance = 0.0145, price = 7000.0) // 市值 101.5
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(fundA, spy),
+            snapshots = mapOf("fund_110022" to snapshotA),
+            proxySnapshot = proxySnapshot("AAPL" to 60.0, "NVDA" to 39.87)
+        )
+
+        assertEquals(101.5, result.proxyMarketValueCny, 1e-6)
+        assertEquals(101.5 * 0.9987, result.proxyExposureCny, 1e-6)
+        assertEquals(99.87, result.proxyCoveragePercent, 1e-9)
+        assertEquals("2026-12-18", result.proxyAsOf)
+        assertEquals("IVV", result.proxySource)
+        // 代理明细按权重降序，敞口 = 代理市值 × 权重
+        assertEquals("AAPL", result.proxyHoldings.first().ticker)
+        assertEquals(101.5 * 0.60, result.proxyHoldings.first().exposureCny, 1e-6)
+
+        // 基金口径不受代理影响：代理不并入 indirectExposure，也不进基金市值
+        assertEquals(200.0, result.fundMarketValueCny, 1e-6)
+        assertEquals(34.34, result.indirectExposureCny, 1e-6)
+        assertEquals(34.34 / 200.0, result.coverageRatio!!, 1e-9)
+
+        // 恒等式：基金市值 + 代理市值 = 间接 + 代理 + 未披露明细 + 未穿透 + 待补抓
+        assertEquals(
+            result.fundMarketValueCny + result.proxyMarketValueCny,
+            result.indirectExposureCny + result.proxyExposureCny +
+                result.beyondTop10ValueCny + result.unpenetratedValueCny + result.pendingValueCny,
+            1e-6
+        )
+        assertEquals(0.0, result.reconciliationGapCny, 1e-6)
+        // 不足 100% 的部分（0.13%）必须落在未披露明细里，不能凭空消失
+        assertEquals(
+            (200.0 - 34.34) + 101.5 * 0.0013,
+            result.beyondTop10ValueCny,
+            1e-6
+        )
+    }
+
+    @Test
+    fun `SPY与SPYB归同一代理_其它加密资产不纳入口径`() {
+        val spy = crypto(51, "SPY", balance = 1.0, price = 100.0)
+        val spyb = crypto(52, "SPYBUSDT", balance = 1.0, price = 50.0)
+        val btc = crypto(53, "BTC", balance = 1.0, price = 10_000.0)
+
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(spy, spyb, btc),
+            snapshots = emptyMap(),
+            proxySnapshot = proxySnapshot("AAPL" to 7.79)
+        )
+
+        assertEquals(150.0, result.proxyMarketValueCny, 1e-6)
+        assertEquals(150.0 * 0.0779, result.proxyExposureCny, 1e-6)
+        // 加密资产不是基金，也不进敞口列表；BTC 更不算标普500 代理
+        assertEquals(0, result.totalFundCount)
+        assertTrue(result.exposures.isEmpty())
+        assertEquals(0.0, result.reconciliationGapCny, 1e-6)
+    }
+
+    @Test
+    fun `代理权重取不到时市值计入未披露明细而不是零`() {
+        val spy = crypto(54, "SPY", balance = 1.0, price = 100.0)
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(spy),
+            snapshots = emptyMap(),
+            proxySnapshot = null
+        )
+
+        assertEquals(100.0, result.proxyMarketValueCny, 1e-6)
+        assertEquals(0.0, result.proxyExposureCny, 1e-6)
+        assertTrue(result.proxyHoldings.isEmpty())
+        // 整笔代理市值都在「未披露明细」，对账仍为 0（不是静默清零）
+        assertEquals(100.0, result.beyondTop10ValueCny, 1e-6)
+        assertEquals(0.0, result.reconciliationGapCny, 1e-6)
+    }
+
+    @Test
+    fun `基金占比合计超过100时整只归未穿透_覆盖率不会超过100`() {
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(fundA),
+            snapshots = mapOf(
+                "fund_110022" to snapshot(
+                    "110022", "2026-06-30",
+                    Triple("600519", "贵州茅台", 60.0),
+                    Triple("000858", "五粮液", 60.0)
+                )
+            )
+        )
+
+        assertTrue(result.exposures.isEmpty())
+        assertEquals("持仓占比合计异常（>100%）", result.unpenetrated.single().reason)
+        assertEquals(0.0, result.indirectExposureCny, 1e-6)
+        assertTrue((result.coverageRatio ?: 0.0) <= 1.0)
+        assertEquals(200.0, result.unpenetratedValueCny, 1e-6)
+        assertEquals(0.0, result.reconciliationGapCny, 1e-6)
+    }
+
+    @Test
+    fun `代理前20大覆盖按权重合计给出且不拆分整表`() {
+        val rows = (1..21).map { index ->
+            "TICK$index" to if (index <= 20) 2.0 else 1.0
+        }.toTypedArray()
+        val spy = crypto(55, "SPY", balance = 1.0, price = 100.0)
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(spy),
+            snapshots = emptyMap(),
+            proxySnapshot = proxySnapshot(*rows)
+        )
+
+        assertEquals(41.0, result.proxyCoveragePercent, 1e-9)
+        assertEquals(40.0, result.proxyTop20CoveragePercent, 1e-9)
+        assertEquals(21, result.proxyHoldings.size)
+        assertEquals(0.0, result.reconciliationGapCny, 1e-6)
     }
 }

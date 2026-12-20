@@ -168,6 +168,25 @@ fun PortfolioLookthroughScreen(
                     }
                 }
 
+                // 标普500 代理：单列一行（不拆 501 行），权重取首屏之后异步回填。
+                if (result.proxyMarketValueCny > 0.0) {
+                    item {
+                        Sp500ProxyCard(
+                            marketValue = result.proxyMarketValueCny,
+                            exposure = result.proxyExposureCny,
+                            asOf = result.proxyAsOf,
+                            source = result.proxySource,
+                            coveragePercent = result.proxyCoveragePercent,
+                            top20Percent = result.proxyTop20CoveragePercent,
+                            holdings = result.proxyHoldings,
+                            loading = uiState.proxyLoading,
+                            failure = uiState.proxyFailure,
+                            expanded = uiState.proxyExpanded,
+                            onToggle = { viewModel.toggleProxyExpanded() }
+                        )
+                    }
+                }
+
                 if (!uiState.isLoading && result.exposures.isEmpty()) {
                     item {
                         Text(
@@ -278,7 +297,7 @@ private fun CoverageCard(
                 // 报告期只披露基金净值的一部分（全量约 95%、季报明细约 20%~28%，
                 // 前十大 9%~22%），剩余仓位不列出来就会被当成「算丢了」。
                 Text(
-                    "其中：同一基金未披露明细 ¥${formatAmount(beyondTop10Value)}",
+                    "其中：未披露明细 ¥${formatAmount(beyondTop10Value)}（同一基金披露之外 + 代理权重未覆盖）",
                     style = MaterialTheme.typography.bodySmall,
                     color = AppTheme.colors.onSurfaceVariant
                 )
@@ -392,8 +411,122 @@ private fun ExposureCard(
     }
 }
 
-/** 债券 / FOF 基金的构成：占比不再只数条数，纯债、二级债、可转债、FOF 各有自己的画像。 */
+/**
+ * 标普500（代理权重）单行卡片：权重来自 IVV 持仓表，**不是指数官方权重**。
+ *
+ * 不拆 501 行，只把前 20 大放进展开区（覆盖约 47%）。权重取不到时敞口显示 `—`
+ * 并写明原因——代理市值仍在对账口径里，不能当成 0 静默抹掉。
+ */
 @Composable
+private fun Sp500ProxyCard(
+    marketValue: Double,
+    exposure: Double,
+    asOf: String,
+    source: String,
+    coveragePercent: Double,
+    top20Percent: Double,
+    holdings: List<PortfolioLookthroughCalculator.ProxyHolding>,
+    loading: Boolean,
+    failure: String?,
+    expanded: Boolean,
+    onToggle: () -> Unit
+) {
+    val title = if (asOf.isNotEmpty() && source.isNotEmpty()) {
+        "标普500（代理权重，$source，$asOf）"
+    } else {
+        "标普500（代理权重）"
+    }
+    Card(
+        colors = CardDefaults.cardColors(containerColor = AppTheme.colors.surfaceContainer),
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onToggle)
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        title,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = AppTheme.colors.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        "代理权重，非指数官方权重",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AppTheme.colors.onSurfaceVariant
+                    )
+                }
+                Text(
+                    if (holdings.isEmpty()) "—" else "¥${formatAmount(exposure)}",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = AppTheme.colors.primary
+                )
+                Icon(
+                    imageVector = if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                    contentDescription = if (expanded) "收起代理明细" else "展开代理明细",
+                    tint = AppTheme.colors.onSurfaceVariant
+                )
+            }
+
+            Text(
+                "代理持仓 ¥${formatAmount(marketValue)}" +
+                    if (holdings.isEmpty()) "" else " · 权重覆盖 " +
+                    String.format(Locale.CHINA, "%.1f", coveragePercent) + "%",
+                style = MaterialTheme.typography.bodySmall,
+                color = AppTheme.colors.onSurfaceVariant
+            )
+            if (loading) {
+                Text(
+                    "代理权重获取中…",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppTheme.colors.onSurfaceVariant
+                )
+            }
+            failure?.let { reason ->
+                Text(
+                    if (holdings.isEmpty()) "代理权重不可用：$reason" else "代理权重降级：$reason",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+                if (holdings.isEmpty()) {
+                    Text(
+                        "代理持仓市值已计入「未披露明细」，不当作 0；刷新可重试",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AppTheme.colors.onSurfaceVariant
+                    )
+                }
+            }
+            if (holdings.isNotEmpty()) {
+                Text(
+                    "前 20 大覆盖 " + String.format(Locale.CHINA, "%.1f", top20Percent) + "%" +
+                        "（代理表合计 ${String.format(Locale.CHINA, "%.2f", coveragePercent)}%，不足 100% 的部分计入未披露明细）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppTheme.colors.onSurfaceVariant
+                )
+            }
+
+            if (expanded) {
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                Text(
+                    "前 20 大成分（按代理权重）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = AppTheme.colors.onSurface
+                )
+                holdings.take(20).forEach { holding ->
+                    Text(
+                        "${holding.ticker} · ${holding.name} · " +
+                            String.format(Locale.CHINA, "%.2f", holding.weightPercent) + "%" +
+                            " · ¥${formatAmount(holding.exposureCny)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AppTheme.colors.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 债券 / FOF 基金的构成：占比不再只数条数，纯债、二级债、可转债、FOF 各有自己的画像。 */@Composable
 private fun FundCompositionCard(compositions: List<PortfolioLookthroughCalculator.FundComposition>) {
     Card(colors = CardDefaults.cardColors(containerColor = AppTheme.colors.surfaceContainer)) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

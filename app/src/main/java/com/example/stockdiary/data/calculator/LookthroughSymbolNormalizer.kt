@@ -156,6 +156,48 @@ object LookthroughSymbolNormalizer {
     }
 
     /**
+     * 穿透层的基金归一键映射：**LOF 场内外同码按 6 位请求码合并**。
+     *
+     * 同一只 LOF 可能同时以 `fund_501312`（场外份额）与 `sh501312`（场内份额）出现在
+     * 资产表里，[normalizeFund] 会给出两个键，导致穿透页产出两条未穿透行、抓取层也发
+     * 两次请求。这里只改**穿透层的归并与展示键**，资产落库口径完全不动。
+     *
+     * 合并规则：
+     * - 剥出 6 位请求码后相同的基金视为同一只；
+     * - 组内只要有 `sh/sz/bj` 前缀的键就用它（保留场内优先的对账排序与展示形态），
+     *   否则沿用第一个归一键；
+     * - 形态不是 6 位数字的输入原样保留，不参与合并。
+     *
+     * @return 归一键 → 合并后的归一键；未命中的键调用方按原值使用
+     */
+    fun canonicalFundKeys(fundCodes: Collection<String?>): Map<String, String> {
+        val grouped = LinkedHashMap<String, MutableList<String>>()
+        val passthrough = ArrayList<String>()
+        fundCodes.forEach { raw ->
+            val normalized = normalizeFund(raw)
+            if (normalized.isEmpty()) return@forEach
+            val code = StockCodeManager.fundRequestCode(normalized)
+            if (isSixDigits(code)) {
+                val keys = grouped.getOrPut(code) { mutableListOf() }
+                if (normalized !in keys) keys += normalized
+            } else {
+                passthrough += normalized
+            }
+        }
+        val out = HashMap<String, String>(grouped.size + passthrough.size)
+        grouped.forEach { (_, keys) ->
+            val canonical = keys.firstOrNull { it.isOnExchangeKey() } ?: keys.first()
+            keys.forEach { out[it] = canonical }
+        }
+        passthrough.forEach { out.putIfAbsent(it, it) }
+        return out
+    }
+
+    /** 场内键（`sh` / `sz` / `bj` 前缀）；与 [IndexWeightCheckRunner] 的场内优先同口径。 */
+    private fun String.isOnExchangeKey(): Boolean =
+        startsWith("sh") || startsWith("sz") || startsWith("bj")
+
+    /**
      * 基金代码是否可请求：剥掉 `fund_` / 市场前缀后必须是 6 位纯数字。
      *
      * 这是「代码无效」唯一可靠的本地信号——接口对不存在的代码也返回

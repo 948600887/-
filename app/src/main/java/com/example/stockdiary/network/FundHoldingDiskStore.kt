@@ -124,6 +124,9 @@ internal class FundHoldingDiskStore(filesDir: File) {
             .put("etfCode", snapshot.etfCode)
             .put("etfName", snapshot.etfName)
             .put("etfRatioPercent", snapshot.etfRatioPercent)
+            .put("fundType", snapshot.fundType)
+            .put("indexCode", snapshot.indexCode)
+            .put("fundInvestmentPercent", snapshot.fundInvestmentPercent)
             .put("fetchedAt", snapshot.fetchedAt)
             .put("coveragePercent", snapshot.coveragePercent)
             .put("source", snapshot.source)
@@ -158,6 +161,9 @@ internal class FundHoldingDiskStore(filesDir: File) {
             etfCode = body.optString("etfCode"),
             etfName = body.optString("etfName"),
             etfRatioPercent = body.optDouble("etfRatioPercent", 0.0),
+            fundType = body.optString("fundType"),
+            indexCode = body.optString("indexCode"),
+            fundInvestmentPercent = body.optDouble("fundInvestmentPercent", 0.0),
             fetchedAt = body.optLong("fetchedAt", 0L),
             coveragePercent = body.optDouble("coveragePercent", 0.0),
             source = body.optString("source").ifBlank { FundHoldingParser.SOURCE_MOBILE },
@@ -184,8 +190,12 @@ internal class FundHoldingDiskStore(filesDir: File) {
          * v2（2026-12-19）：新增 `etfRatioPercent`（联接基金持有目标 ETF 的比例）。
          * 旧快照读回后比例为 0 = 未取得，会一直走「不缩放」口径直到下次回源——
          * 而全量快照 TTL 长达半年，等于这次修复对老用户永远不生效，因此必须换代重抓一次。
+         *
+         * v3（2026-12-20）：新增 `fundType` / `indexCode` / `fundInvestmentPercent`
+         * （指数/联接与 QDII 基金中基金的归因依据）。同上：旧全量快照会一直缺画像，
+         * 必须换代重抓一次，否则新状态对老用户永远不生效。
          */
-        const val VERSION = 2
+        const val VERSION = 3
 
         /** 单文件上限：全量快照约 500 行、实测 20~30KB，8MB 只用来挡脏文件。 */
         const val MAX_FILE_BYTES = 8L * 1024 * 1024

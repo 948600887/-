@@ -70,6 +70,18 @@ object FundArchivesParser {
     }
 
     /**
+     * 股票档案的解析结果：报告期明细 + **接口是否回过报告期块**。
+     *
+     * 两者必须分开：`015299`（华夏纳指100联接）的 `jjcc` 有报告期块，但行全是 0.00%
+     * 打新行，逐行丢弃后 [periods] 为空——这不等于「接口没回报告期」，更不等于
+     * 「确认无股票敞口」。调用方用 [sawReportPeriods] 决定是否回落移动端。
+     */
+    data class StockArchive(
+        val periods: List<Period>,
+        val sawReportPeriods: Boolean
+    )
+
+    /**
      * 解析股票持仓（`type=jjcc`）。
      *
      * 业务层失败（响应不是档案格式、`content` 缺失）抛
@@ -77,11 +89,14 @@ object FundArchivesParser {
      * **不是**失败 —— 债券 ETF / 货币 ETF 的股票持仓就是空表（实测 511010 / 511990），
      * 返回空列表由调用方决定是否改问 `zqcc`。
      */
-    fun parseStockArchive(raw: String, fundCode: String): List<Period> = parse(raw, fundCode)
+    fun parseStockArchive(raw: String, fundCode: String): StockArchive {
+        val parsed = parse(raw, fundCode)
+        return StockArchive(parsed.periods, parsed.sawReportPeriods)
+    }
 
     /** 解析债券持仓（`type=zqcc`）：只统计行数与占比合计，不产出股票行。 */
     fun parseBondArchive(raw: String, fundCode: String): Period? {
-        val periods = parse(raw, fundCode, bondOnly = true)
+        val periods = parse(raw, fundCode, bondOnly = true).periods
         return pickBest(periods)
     }
 
@@ -125,11 +140,17 @@ object FundArchivesParser {
         return pickBest(matched)
     }
 
+    /** 内部解析结果：报告期明细 + 是否出现过带日期的报告期块。 */
+    private data class Parsed(
+        val periods: List<Period>,
+        val sawReportPeriods: Boolean
+    )
+
     private fun parse(
         raw: String,
         fundCode: String,
         bondOnly: Boolean = false
-    ): List<Period> {
+    ): Parsed {
         if (raw.isBlank()) {
             throw FundHoldingParser.FundHoldingParseException(
                 "档案响应为空: fundCode=$fundCode",
@@ -137,25 +158,33 @@ object FundArchivesParser {
             )
         }
         val content = extractContent(raw, fundCode)
-        if (content.isBlank()) return emptyList()
+        if (content.isBlank()) return Parsed(emptyList(), sawReportPeriods = false)
 
         val document = Jsoup.parse("<html><body>$content</body></html>")
         val blocks = document.select("div.boxitem")
         val periods = ArrayList<Period>(blocks.size)
         if (blocks.isNotEmpty()) {
-            blocks.forEach { block -> parseBlock(block, fundCode, bondOnly)?.let(periods::add) }
-            return periods
+            var sawReportPeriods = false
+            blocks.forEach { block ->
+                if (block.selectFirst("font.px12")?.text()?.trim()?.isNotEmpty() == true) {
+                    sawReportPeriods = true
+                }
+                parseBlock(block, fundCode, bondOnly)?.let(periods::add)
+            }
+            return Parsed(periods, sawReportPeriods)
         }
         // 兜底：没有 .boxitem 包装时按 table 逐个解析，日期取表格前最近的 font.px12。
+        var sawReportPeriods = false
         document.select("table").forEach { table ->
             val date = table.previousElementSiblings()
                 .firstOrNull { it.selectFirst("font.px12") != null }
                 ?.selectFirst("font.px12")?.text()?.trim()
                 ?: table.parent()?.selectFirst("font.px12")?.text()?.trim()
                 ?: ""
+            if (date.isNotEmpty()) sawReportPeriods = true
             parseTable(table, date, fundCode, bondOnly)?.let(periods::add)
         }
-        return periods
+        return Parsed(periods, sawReportPeriods)
     }
 
     private fun parseBlock(

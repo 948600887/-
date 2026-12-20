@@ -49,6 +49,19 @@ object FundNavParser {
     private const val MONEY_FUND_UNIT_NAV = 1.0
 
     /**
+     * 基金画像：类型文案 `FTYPE` 与跟踪指数代码 `INDEXCODE`。
+     *
+     * 只服务穿透页的状态归因（指数/联接、QDII 基金中基金），**不参与**净值解析与计价。
+     * 两个字段都可能缺失：无跟踪指数的主动基金 `INDEXCODE` 实测为 `--`。
+     */
+    data class FundMeta(
+        val fundType: String,
+        val indexCode: String
+    ) {
+        val isUsable: Boolean get() = fundType.isNotEmpty() || indexCode.isNotEmpty()
+    }
+
+    /**
      * 解析 `FundMNBasicInformation` 的响应。
      *
      * 任一环节不成立都返回 null（调用方据此回退到 legacy 数据源），
@@ -146,6 +159,40 @@ object FundNavParser {
             millionCopiesIncome = null,
             cumulativeNav = cumulativeNav
         )
+    }
+
+    /**
+     * 只解析基金画像（`FTYPE` / `INDEXCODE`），不做净值字段校验。
+     *
+     * 穿透层只对「没有可用股票行」的基金补这一次请求，用它替代名称启发式：
+     * - `FTYPE = 指数型-海外股票` + `INDEXCODE = NDX100 / HSTECH` → 指数/联接；
+     * - `FTYPE` 含 `QDII` 且 `INDEXCODE` 为空 → QDII 基金中基金。
+     *
+     * 报文不是 JSON / 业务报错 / `Datas` 缺失一律返回 null；`"--"`、字面量 `"null"`
+     * 与空串都按「没有该字段」处理（东财的无值占位符）。
+     */
+    fun parseMeta(json: String): FundMeta? {
+        if (json.isBlank()) return null
+        val root = try {
+            JSONObject(json)
+        } catch (e: Exception) {
+            return null
+        }
+        if (hasBusinessError(root)) return null
+        val datas = root.optJSONObject("Datas") ?: return null
+        val meta = FundMeta(
+            fundType = readMetaText(datas, "FTYPE"),
+            indexCode = readMetaText(datas, "INDEXCODE")
+        )
+        return meta.takeIf { it.isUsable }
+    }
+
+    /** 读画像字段：JSON null、`"null"`、`"--"` 一律当空。 */
+    private fun readMetaText(obj: JSONObject, key: String): String {
+        val raw = obj.opt(key) ?: return ""
+        if (raw == JSONObject.NULL) return ""
+        val text = raw.toString().trim()
+        return if (text == "--" || text.equals("null", ignoreCase = true)) "" else text
     }
 
     /**

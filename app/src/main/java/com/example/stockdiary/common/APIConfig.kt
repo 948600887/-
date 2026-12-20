@@ -22,6 +22,14 @@ object APIEndpoints {
         /** 基金持仓明细端点，拼在 [MOBILE_BASE_URL] 之后，FCODE=基金代码。 */
         const val FUND_HOLDINGS_PATH = "/FundMNewApi/FundMNInverstPosition"
         /**
+         * 基金基本信息端点（移动端），拼在 [MOBILE_BASE_URL] 之后。
+         *
+         * 净值链路本来就请求它；`Datas.FTYPE`（如「指数型-海外股票」/「QDII-普通股票」）
+         * 与 `Datas.INDEXCODE`（如 `NDX100` / `HSTECH`，无跟踪指数时为 `--`）是穿透层
+         * 区分「指数/联接」「QDII 基金中基金」的依据（2026-12-20）。
+         */
+        const val FUND_BASIC_INFO_PATH = "/FundMNewApi/FundMNBasicInformation"
+        /**
          * 基金资产配置端点（移动端），拼在 [MOBILE_BASE_URL] 之后。
          *
          * 返回近若干期的 `GP`（股票）/`ZQ`（债券）/`HB`（现金）/`QT`（其他）/`JJ`

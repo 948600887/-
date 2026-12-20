@@ -395,6 +395,42 @@ class FundNavParserTest {
         assertNull(info!!.cumulativeNav)
     }
 
+    @Test
+    fun `基金画像解析FTYPE与INDEXCODE_占位符归一为空`() {
+        val indexFund = """
+            {"Datas":{"FCODE":"015299","SHORTNAME":"华夏纳斯达克100ETF发起式联接(QDII)A",
+            "FTYPE":"指数型-海外股票","INDEXCODE":"NDX100","INDEXNAME":"纳斯达克100指数",
+            "FSRQ":"2026-12-17","DWJZ":"1.8951"}}
+        """.trimIndent()
+        val meta = FundNavParser.parseMeta(indexFund)
+        assertNotNull(meta)
+        assertEquals("指数型-海外股票", meta!!.fundType)
+        assertEquals("NDX100", meta.indexCode)
+
+        // 无跟踪指数的主动 QDII：INDEXCODE 实测为 "--"，必须归一为空串
+        val activeQdii = """
+            {"Datas":{"FCODE":"501312","SHORTNAME":"华宝海外科技股票(QDII-LOF)A",
+            "FTYPE":"QDII-普通股票","INDEXCODE":"--","INDEXNAME":"--",
+            "FSRQ":"2026-12-17","DWJZ":"2.1473"}}
+        """.trimIndent()
+        val active = FundNavParser.parseMeta(activeQdii)
+        assertNotNull(active)
+        assertEquals("QDII-普通股票", active!!.fundType)
+        assertEquals("", active.indexCode)
+    }
+
+    @Test
+    fun `基金画像缺字段或业务报错返回null`() {
+        assertNull(FundNavParser.parseMeta(""))
+        assertNull(FundNavParser.parseMeta("{\"Datas\":null,\"ErrCode\":0}"))
+        assertNull(FundNavParser.parseMeta("{\"Datas\":{\"FTYPE\":\"--\",\"INDEXCODE\":\"--\"}}"))
+        assertNull(
+            FundNavParser.parseMeta(
+                "{\"Datas\":{\"FTYPE\":\"股票型\"},\"ErrCode\":61136403}"
+            )
+        )
+    }
+
     // ==================== 辅助 ====================
 
     /** 只替换 DWJZ 的报文，用来测各种「净值字段不正常」的情况。 */

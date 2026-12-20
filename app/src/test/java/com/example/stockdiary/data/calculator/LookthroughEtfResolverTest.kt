@@ -64,6 +64,30 @@ class LookthroughEtfResolverTest {
     }
 
     @Test
+    fun `零股票行的联接也走二次穿透并按持有比例缩放`() = runBlocking {
+        // 015299 / 012349 形态：自己只有 0% 打新行、zqcc 一两条国债，股票行合计为 0。
+        // 旧编排把它们掐在二次穿透之前，计算层只能归成纯债；现在必须能换成目标 ETF。
+        val own = snapshot(
+            "015299", emptyList(),
+            etfCode = "513300", etfName = "纳斯达克ETF华夏", etfRatioPercent = 91.68
+        )
+        val etf = snapshot("513300", listOf("NVDA" to 8.14, "AAPL" to 7.18))
+
+        val resolution = LookthroughEtfResolver.resolve(linkedMapOf("fund_015299" to own)) { code ->
+            assertEquals("513300", code)
+            Result.success(etf)
+        }
+
+        assertTrue(LookthroughEtfResolver.isFeeder(own))
+        val path = resolution.paths.getValue("fund_015299")
+        assertNull(path.fallbackReason)
+        assertEquals(91.68, path.etfRatioPercent!!, 1e-6)
+        val scaled = resolution.snapshots.getValue("fund_015299")
+        assertEquals(8.14 * 0.9168, scaled.stocks[0].ratioPercent, 1e-6)
+        assertEquals(7.18 * 0.9168, scaled.stocks[1].ratioPercent, 1e-6)
+    }
+
+    @Test
     fun `同一目标ETF的多只联接只请求一次`() = runBlocking {
         val calls = mutableListOf<String>()
         val etf = snapshot("515080", listOf("600519" to 10.0))

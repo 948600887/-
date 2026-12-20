@@ -393,6 +393,21 @@
 
 ## 最近交接
 
+### 2026-12-20 23:45 · 小伍（本机）— 持仓穿透：零股票行联接 / QDII-FOF / 纯债判定收敛
+
+- **为什么**：穿透页把 `015299`（华夏纳指100联接）判成「纯债基金」且文案写「未给出占比」，但它其实从 `zqcc` 拿到 1 条 3.03% 国债、且明明可二次穿透到 513300；`501312` / `501225` 是 QDII-FOF（季报基金投资 93%~95%、ETFCODE 为空），又不是抓取失败。根因是 `FundHoldingAPI` 只有「股票档案有行」那条路会补 `ETFCODE` / 联接比例，`zqcc` 与「两张表都空」两条早退分支直接 return；同时「0% 行被丢弃」被 `periods.isEmpty()` 误当成「确认无股票敞口」。用户批准「全部优化」。
+- **口径（本轮六条）**：
+  1. `zqcc` 与「两张表都空」分支在 return 前走 `enrichNoStockSnapshot`（`withFeederInfo` → `withFeederRatio` → `withFundProfile` → `withFundInvestment`），允许零股票行的联接进入 `LookthroughEtfResolver` 走 `VIA_ETF`。
+  2. `FundArchivesParser.parseStockArchive` 改为返回 `StockArchive(periods, sawReportPeriods)`；`FundHoldingAPI` 用「接口是否回过带日期的报告期块」决定回落移动端，不再用 `periods.isEmpty()` 断言无股票敞口。
+  3. `describe()` 的「按条数归因」只在债券占比与 FOF 占比**都为 0** 时启用；有占比就显示真实占比。`015299` 形态落到「债券 3.0%（无股票前十大）」+ `UNKNOWN`，不再硬标纯债；`bondCount=8` 的旧用例保留。
+  4. 新增 `QDII_FOF`（「QDII 基金中基金（不支持穿透）」），文案「持有海外基金/ETF 约 X%，底层未公开」；判据 = `ETFCODE` 空 + 无股票/债券行 + `JJ≥60`，或 `FTYPE` 含 QDII 且无指数代码。市值仍进未穿透。
+  5. 新增 `INDEX_FEEDER`（「指数/联接」）：用净值链路本来就返回的 `FTYPE` / `INDEXCODE`（`FundMNBasicInformation`），命中「指数型-海外股票 + NDX100/HSTECH」即归此类，不再落到债券档。快照新增 `fundType` / `indexCode` / `fundInvestmentPercent` 三个字段，只在零股票行时补抓。
+  6. LOF 场内外同码在**穿透层**按 6 位代码合并（`LookthroughSymbolNormalizer.canonicalFundKeys`，组内优先保留 sh/sz 前缀）；`fund_501312` 与 `sh501312` 只抓一次、只出一条未穿透行，资产落库口径未动。
+- **对账**：`reconciliationGapCny` 口径未变（基金市值 + 代理市值 = 间接 + 代理 + 未披露明细 + 未穿透 + 待补抓），新增的 QDII-FOF / 指数联接仍整笔进未穿透，恒等式用例继续为 0。
+- **坑（文件）**：`FundHoldingAPI.kt` 的 `withFundProfile` 只在债券 <15% / FOF <60% 且零股票行时问画像，避免给已能定性的纯债多打请求；`withFundInvestment` 只对「无股票无债券无 FOF 明细且无 ETFCODE」问 `JJ`，货币 / 债券型直接跳过。`FundHoldingDiskStore` 版本升到 v3（新增三个字段），旧文件整体丢弃回源，否则全量快照会一直缺画像。`PortfolioLookthroughViewModel` 的 `keyOf` 改为先建全量映射再 `distinctBy`，否则合并后的基金会在 `ordered` 里重复。移动端回落路径**不要**再走 `withFeederInfo`（会重复请求移动端）。
+- **验证**：定向 7 个测试类先过（`FundArchivesParserTest` 8 / `FundHoldingAPITest` 26 / `FundHoldingDiskStoreTest` 7 / `FundNavParserTest` 25 / `PortfolioLookthroughCalculatorTest` 38 / `LookthroughSymbolNormalizerTest` 10 / `LookthroughEtfResolverTest` 12）；完整 `bash tools/check_gate.sh` 结果见提交正文。未动 DB（仍 v18，无迁移）、未动取价主链路。
+- **待真机验证**：①补请求后整批耗时与 514 触发率（零股票行基金现在会多打移动端 ETFCODE / 画像 / 资产配置各一次）；②联接按 `JJ` 缩放后的敞口是否与季报「基金投资占比」吻合；③`QDII-FOF` 状态在 109 只里的分布，是否误伤真债基 / 货基；④`015299` / `012349` / `013402` 是否显示「经目标 ETF 穿透」而不是纯债；⑤`501312` / `501225` 是否显示「QDII 基金中基金（不支持穿透）」；⑥同一 LOF 的场内外两份份额是否只剩一条未穿透行。
+
 ### 2026-12-20 23:30 · 小伍（本机）— 持仓穿透新增「标普500 指数代理穿透」（B+ 路线）
 
 - **为什么**：币安持有的 SPY（0.0145 份 ≈ ¥70.7）与 SPYB 是代币化美股，库里是 `CRYPTO`；`PortfolioLookthroughCalculator.calculate()` 只收 `FUND` / `STOCK`，这笔钱既进不了分母也进不了敞口，穿透页上根本不存在。用户批准按推荐路线（B+）做：代理权重 + 单列一行，不改取价主链路、不碰 DB。

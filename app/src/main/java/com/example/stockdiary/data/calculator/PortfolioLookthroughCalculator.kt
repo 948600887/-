@@ -71,6 +71,22 @@ object PortfolioLookthroughCalculator {
         /** 商品类 QDII（黄金 / 原油 / 豆粕等）。 */
         COMMODITY_QDII("商品类 QDII"),
 
+        /**
+         * QDII 基金中基金：持有海外基金 / ETF，但季报不公开底层持仓，无法再穿透。
+         *
+         * 与国内 FOF 区分：底层在境外、披露口径不同（季报「权益投资」为 `-`，
+         * 基金投资 93%~95%），页面上不应显示成「纯债」或「尚未披露」。
+         */
+        QDII_FOF("QDII 基金中基金（不支持穿透）"),
+
+        /**
+         * 指数型海外股票 / 联接基金：FTYPE 与 INDEXCODE 已确认是指数产品，
+         * 但目标 ETF 没取到、自己又没有股票前十大。
+         *
+         * 不能因为债券表里有一两条国债就落到「纯债」（015299 形态）。
+         */
+        INDEX_FEEDER("指数/联接"),
+
         /** 披露了（有报告期）但前十大为空。 */
         NOT_DISCLOSED("尚未披露"),
 
@@ -319,6 +335,12 @@ object PortfolioLookthroughCalculator {
     /** 股票占比超过这个值（%）才把债券基金算「二级债 / 偏债」而不是纯债。 */
     private const val SECONDARY_BOND_STOCK_MIN_PERCENT = 5.0
 
+    /** 基金投资占比达到这个值（%）且没有目标 ETF 代码时，按 QDII 基金中基金归因。 */
+    private const val QDII_FOF_MIN_FUND_INVESTMENT_PERCENT = 60.0
+
+    /** 指数型海外股票里，能确认是「境外指数联接」的跟踪代码。 */
+    private val OVERSEAS_INDEX_CODES = setOf("NDX100", "HSTECH")
+
     /**
      * 单只基金占比合计上限（%）。
      *
@@ -380,6 +402,12 @@ object PortfolioLookthroughCalculator {
         val funds = assets.filter { asset ->
             asset.type == AssetType.FUND && !asset.symbol.isNullOrBlank()
         }
+        // LOF 场内外同码（`fund_501312` / `sh501312`）在穿透层合并成同一个键：
+        // 否则同一只基金会产出两条未穿透行、抓取层也会打两次请求。资产落库口径不动，
+        // 这里只影响本页的归并与展示键。
+        val canonicalFundKeys = LookthroughSymbolNormalizer.canonicalFundKeys(
+            funds.map { it.symbol }
+        )
         val accumulators = LinkedHashMap<String, Accumulator>()
         // 未穿透按**归一键**聚合：同一只基金分两个账户持有时只应出现一行、市值相加，
         // 否则「未穿透基金」列表会按账户重复，金额也分散在两行里看不出总量。
@@ -408,7 +436,8 @@ object PortfolioLookthroughCalculator {
         }
 
         funds.forEach { fund ->
-            val fundKey = LookthroughSymbolNormalizer.normalizeFund(fund.symbol)
+            val normalizedKey = LookthroughSymbolNormalizer.normalizeFund(fund.symbol)
+            val fundKey = canonicalFundKeys[normalizedKey] ?: normalizedKey
             if (fundKey.isEmpty()) return@forEach
             totalFundKeys += fundKey
             // 基金市值统一走 totalValueCny：基金币种可能是 USD/HKD（添加/编辑表单可改、
@@ -661,6 +690,34 @@ object PortfolioLookthroughCalculator {
                 "目标 ETF ${path.etfName.ifBlank { path.etfCode }.ifBlank { "目标 ETF" }} 抓取失败（${path.fallbackReason}），且本基金无股票前十大"
         }
 
+        // 名称已经能确认是 REIT / 商品 QDII 的，先按名称归因：
+        // 它们的 `FTYPE` 也可能含 QDII 且没有跟踪指数代码，不能因此被 QDII-FOF 抢走。
+        if (isReit(fundName)) {
+            return LookthroughStatus.REIT to "无股票前十大"
+        }
+        if (isCommodity(fundName)) {
+            return LookthroughStatus.COMMODITY_QDII to "无股票前十大"
+        }
+
+        // QDII 基金中基金：季报只给「基金投资 93%~95%」，底层持仓不公开。
+        // 必须在「档案空表」之前判：它本来就没有股票 / 债券行，否则会被归成
+        // 「无股票持仓」，用户看不出这是 QDII-FOF（501312 / 501225 形态）。
+        if (isQdiiFundOfFunds(snapshot)) {
+            return LookthroughStatus.QDII_FOF to qdiiFofReason(snapshot)
+        }
+
+        // 指数型海外股票：FTYPE + INDEXCODE 已能确认是指数产品，只是目标 ETF 没取到。
+        // 不能因为债券表残留 3% 国债就落到「纯债基金」（015299 / 013402 形态）。
+        if (isOverseasIndexFeeder(snapshot)) {
+            val targetBit = if (snapshot.etfCode.isNotBlank()) {
+                "联接目标未取到"
+            } else {
+                "股票前十大未披露"
+            }
+            return LookthroughStatus.INDEX_FEEDER to
+                "${snapshot.fundType} · 跟踪 ${snapshot.indexCode}，$targetBit（底层未公开）"
+        }
+
         // 档案接口两张表都明确为空（见 FundHoldingAPI.fetchFromNetwork）：
         // 这是「确认无股票持仓」，不是「尚未披露」。移动端空快照（031567 形态）不在此列。
         if (snapshot.source != FundHoldingParser.SOURCE_MOBILE && !snapshot.hasHoldings) {
@@ -675,12 +732,6 @@ object PortfolioLookthroughCalculator {
         val profile = profileOf(fundName, stockRatio, bondRatio, fofRatio)
         val composition = compositionText(stockRatio, bondRatio, fofRatio)
 
-        if (isReit(fundName)) {
-            return LookthroughStatus.REIT to "无股票前十大"
-        }
-        if (isCommodity(fundName)) {
-            return LookthroughStatus.COMMODITY_QDII to "无股票前十大"
-        }
         when (profile) {
             FundProfile.CONVERTIBLE_BOND -> return LookthroughStatus.CONVERTIBLE_BOND to
                 "$composition（无股票前十大）"
@@ -693,8 +744,15 @@ object PortfolioLookthroughCalculator {
             else -> Unit
         }
 
-        // 报文没给 ZJZBL（字段变更 / 老版本缓存）时退回按条数归因：
-        // 有债券或 FOF 行就说明「披露了别的持仓」，不能冒充「未披露股票」。
+        // 有占比但没达到画像门槛（例如联接基金残留 3.03% 国债）：按真实占比写清楚，
+        // 不能退回「未给出占比」，也不能因为「有债券行」就硬标纯债。
+        if (bondRatio > 0.0 || fofRatio > 0.0) {
+            return LookthroughStatus.UNKNOWN to "$composition（无股票前十大）"
+        }
+
+        // 只有债券占比与 FOF 占比**都为 0** 时，才退回按条数归因：
+        // 报文没给 ZJZBL（字段变更 / 老版本缓存）时需要它区分「披露了别的持仓」
+        // 与「未披露股票」。现有的 `bondCount=8 → 纯债` 用例保留。
         if (snapshot.bondCount > 0 || snapshot.fofCount > 0) {
             return when {
                 snapshot.bondCount > 0 && snapshot.fofCount > 0 -> LookthroughStatus.PURE_BOND to
@@ -721,6 +779,49 @@ object PortfolioLookthroughCalculator {
         } else {
             LookthroughStatus.UNKNOWN to "接口返回空，可能尚未披露或代码已失效"
         }
+    }
+
+    /**
+     * 是否 QDII 基金中基金（底层不公开、无法再穿透）。
+     *
+     * 两条判据取或（2026-12-20 产品口径）：
+     * 1. 没有目标 ETF 代码 + 没有股票 / 债券 / FOF 明细行 + 基金投资占比 ≥60%；
+     * 2. `FTYPE` 含 QDII 且没有跟踪指数代码（`501312` = `QDII-普通股票` + `INDEXCODE=--`）。
+     *
+     * 只对**零股票行**生效；QDII 债基（有债券行）仍走债券归因。
+     */
+    private fun isQdiiFundOfFunds(snapshot: FundHoldingParser.Snapshot): Boolean {
+        if (snapshot.validStocks.isNotEmpty()) return false
+        if (snapshot.bondCount > 0) return false
+        val noDetailRows = snapshot.fofCount == 0
+        val byInvestmentRatio = snapshot.etfCode.isBlank() &&
+            noDetailRows &&
+            snapshot.fundInvestmentPercent >= QDII_FOF_MIN_FUND_INVESTMENT_PERCENT
+        val byFundType = snapshot.fundType.contains("QDII", ignoreCase = true) &&
+            snapshot.indexCode.isBlank()
+        return byInvestmentRatio || byFundType
+    }
+
+    /** QDII-FOF 文案：有基金投资占比时写出来，没有就只说明底层未公开。 */
+    private fun qdiiFofReason(snapshot: FundHoldingParser.Snapshot): String {
+        val ratio = snapshot.fundInvestmentPercent
+        return if (ratio > 0.0) {
+            "持有海外基金/ETF 约 ${formatPercent(ratio)}，底层未公开"
+        } else {
+            "持有海外基金/ETF，底层未公开"
+        }
+    }
+
+    /**
+     * 是否「指数型海外股票」且能确认是境外指数（`NDX100` / `HSTECH`）。
+     *
+     * 用净值链路本来就返回的 `FTYPE` / `INDEXCODE`，不再靠名称里有没有「指数」猜。
+     * 命中后即使是零股票行也不落到债券档，而是归「指数/联接」。
+     */
+    private fun isOverseasIndexFeeder(snapshot: FundHoldingParser.Snapshot): Boolean {
+        val type = snapshot.fundType
+        if (!type.contains("指数型") || !type.contains("海外")) return false
+        return snapshot.indexCode.uppercase(Locale.ROOT) in OVERSEAS_INDEX_CODES
     }
 
     /**

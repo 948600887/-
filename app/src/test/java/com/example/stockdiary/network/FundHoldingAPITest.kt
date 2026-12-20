@@ -30,8 +30,9 @@ class FundHoldingAPITest {
     @Before
     fun setUp() {
         FundHoldingAPI.resetForTesting()
-        // 默认「未取得持有比例」：避免单测真的去问资产配置接口（生产走真实网络）。
+        // 默认「未取得持有比例 / 画像」：避免单测真的去问移动端接口（生产走真实网络）。
         FundHoldingAPI.allocationFetcher = { null }
+        FundHoldingAPI.profileFetcher = { null }
         // 令牌桶已收紧到 1 次/秒：用假时钟推进，避免每个多报告期用例真的等 1 秒。
         gateNow = 1_000_000L
         FundArchiveTrafficGate.nowProvider = { gateNow }
@@ -289,9 +290,11 @@ class FundHoldingAPITest {
     }
 
     @Test
-    fun `档案空表不再回落移动端_直接按无股票持仓出快照`() = runBlocking {
+    fun `档案空表仍按无股票持仓出快照_移动端只用于补ETFCODE`() = runBlocking {
         // 2026-12-19 产品裁决：货币 / 纯债类两张表都空时，移动端只会给前十大，
         // 反而把它显示成「尚未披露」、覆盖率卡还算进「前十大」。
+        // 2026-12-20：空表也要问一次移动端只为拿 ETFCODE（零股票行的联接），
+        // 但**不用**它的持仓 / 报告期覆盖空表快照。
         FundHoldingAPI.archiveFetcher = { _, _, _, _ -> EMPTY_BODY }
         var mobileCalls = 0
         FundHoldingAPI.mobileFetcher = { code ->
@@ -301,7 +304,7 @@ class FundHoldingAPITest {
 
         val snap = FundHoldingAPI.getHoldings("fund_511990").getOrNull()!!
 
-        assertEquals(0, mobileCalls)
+        assertEquals(1, mobileCalls)
         assertEquals(FundHoldingParser.SOURCE_ARCHIVE_FULL, snap.source)
         assertEquals("", snap.reportDate)
         assertFalse(snap.hasHoldings)
@@ -324,7 +327,97 @@ class FundHoldingAPITest {
         assertEquals(FundHoldingParser.SOURCE_ARCHIVE_BOND, snap.source)
         assertEquals(2, snap.bondCount)
         assertEquals(48.38, snap.bondRatioPercent, 0.001)
-        assertEquals(0, mobileCalls)
+        // 零股票行也要补一次 ETFCODE：不补的话 015299 这类联接会被误判成纯债。
+        assertEquals(1, mobileCalls)
+        assertEquals("", snap.etfCode)
+    }
+
+    @Test
+    fun `债券早退分支补上ETFCODE与联接比例_不再掐断二次穿透`() = runBlocking {
+        // 015299 形态：jjcc 只有 0% 打新行（被丢弃）→ 转 zqcc 拿到 1 条国债 3.03%。
+        // 旧实现这里直接 return，ETFCODE / 联接比例全丢，计算层只能归成纯债。
+        FundHoldingAPI.nowProvider = { at("2026-12-19T10:00:00+08:00") }
+        FundHoldingAPI.archiveFetcher = { _, _, _, bond ->
+            if (bond) LOW_RATIO_BOND_BODY else ZERO_RATIO_BODY
+        }
+        FundHoldingAPI.mobileFetcher = { code ->
+            snapshot(code).copy(
+                stocks = emptyList(),
+                reportDate = "2026-09-30",
+                etfCode = "513300",
+                etfName = "纳斯达克ETF华夏"
+            )
+        }
+        FundHoldingAPI.allocationFetcher = { 91.68 }
+
+        val snap = FundHoldingAPI.getHoldings("fund_015299").getOrNull()!!
+
+        assertEquals(FundHoldingParser.SOURCE_ARCHIVE_BOND, snap.source)
+        assertEquals(1, snap.bondCount)
+        assertEquals(3.03, snap.bondRatioPercent, 0.001)
+        // 零股票行照样带着目标 ETF 与持有比例返回，LookthroughEtfResolver 才能走 VIA_ETF
+        assertEquals("513300", snap.etfCode)
+        assertEquals("纳斯达克ETF华夏", snap.etfName)
+        assertEquals(91.68, snap.etfRatioPercent, 1e-6)
+    }
+
+    @Test
+    fun `两张表都空时同样补上ETFCODE`() = runBlocking {
+        FundHoldingAPI.nowProvider = { at("2026-12-19T10:00:00+08:00") }
+        FundHoldingAPI.archiveFetcher = { _, _, _, _ -> EMPTY_BODY }
+        FundHoldingAPI.mobileFetcher = { code ->
+            snapshot(code).copy(stocks = emptyList(), etfCode = "520920", etfName = "恒生科技ETF")
+        }
+        FundHoldingAPI.allocationFetcher = { 92.0 }
+
+        val snap = FundHoldingAPI.getHoldings("fund_012349").getOrNull()!!
+
+        assertFalse(snap.hasHoldings)
+        assertEquals("520920", snap.etfCode)
+        assertEquals(92.0, snap.etfRatioPercent, 1e-6)
+    }
+
+    @Test
+    fun `报告期块存在但全是0%行时仍回落移动端`() = runBlocking {
+        // 不能用「periods 为空」断言「确认无股票敞口」：015299 的 jjcc 有报告期块，
+        // 只是行全是 0.00% 被丢弃。必须回落移动端，让它有机会补 ETFCODE。
+        FundHoldingAPI.nowProvider = { at("2026-12-19T10:00:00+08:00") }
+        FundHoldingAPI.archiveFetcher = { _, _, _, bond ->
+            if (bond) EMPTY_BODY else ZERO_RATIO_BODY
+        }
+        var mobileCalls = 0
+        FundHoldingAPI.mobileFetcher = { code ->
+            mobileCalls++
+            snapshot(code).copy(
+                stocks = emptyList(),
+                reportDate = "2026-09-30",
+                etfCode = "513300"
+            )
+        }
+
+        val snap = FundHoldingAPI.getHoldings("fund_015299").getOrNull()!!
+
+        assertEquals(1, mobileCalls)
+        assertEquals(FundHoldingParser.SOURCE_MOBILE, snap.source)
+        assertEquals("513300", snap.etfCode)
+    }
+
+    @Test
+    fun `QDII基金中基金补上基金投资占比`() = runBlocking {
+        // 501312 形态：jjcc / zqcc 全空、ETFCODE=null，季报基金投资 94.67%。
+        FundHoldingAPI.nowProvider = { at("2026-12-19T10:00:00+08:00") }
+        FundHoldingAPI.archiveFetcher = { _, _, _, _ -> EMPTY_BODY }
+        FundHoldingAPI.mobileFetcher = { code ->
+            snapshot(code).copy(stocks = emptyList(), etfCode = "", etfName = "")
+        }
+        FundHoldingAPI.profileFetcher = { FundNavParser.FundMeta("QDII-普通股票", "") }
+        FundHoldingAPI.allocationFetcher = { 94.67 }
+
+        val snap = FundHoldingAPI.getHoldings("fund_501312").getOrNull()!!
+
+        assertEquals("QDII-普通股票", snap.fundType)
+        assertEquals("", snap.indexCode)
+        assertEquals(94.67, snap.fundInvestmentPercent, 1e-6)
     }
 
     @Test
@@ -571,6 +664,26 @@ class FundHoldingAPITest {
             "</tbody></table></div></div>\",arryear:[2026],curyear:2026};"
 
         const val EMPTY_BODY = "var apidata={ content:\"\",arryear:[2026],curyear:2026};"
+
+        /** 015299 形态：报告期块存在，但行全是 0.00% 打新行，解析器逐行丢弃。 */
+        const val ZERO_RATIO_BODY = "var apidata={ content:\"<div class='box'><div class='boxitem w790'>" +
+            "<h4 class='t'><label class='left'>华夏纳斯达克100ETF发起式联接(QDII)A</label>" +
+            "<label class='right lab2 xq505'>截止至：<font class='px12'>2026-06-30</font></label></h4>" +
+            "<table class='w782 comm tzxq'><tbody>" +
+            "<tr><td>1</td><td>920162</td><td class='tol'>莫森泰克</td>" +
+            "<td class='tor'>0.00%</td><td class='tor'>0.01</td><td class='tor'>0.10</td></tr>" +
+            "<tr><td>2</td><td>920157</td><td class='tol'>宇特光电</td>" +
+            "<td class='tor'>0.00%</td><td class='tor'>0.01</td><td class='tor'>0.10</td></tr>" +
+            "</tbody></table></div></div>\",arryear:[2026],curyear:2026};"
+
+        /** 联接基金的 zqcc：只有一条 3.03% 国债。 */
+        const val LOW_RATIO_BOND_BODY = "var apidata={ content:\"<div class='box'><div class='boxitem w790'>" +
+            "<h4 class='t'><label class='left'>华夏纳斯达克100ETF发起式联接(QDII)A</label>" +
+            "<label class='right lab2 xq505'>截止至：<font class='px12'>2026-06-30</font></label></h4>" +
+            "<table class='w782 comm tzxq'><tbody>" +
+            "<tr><td>1</td><td>250016</td><td class='tol'>25附息国债16</td>" +
+            "<td class='tor'>3.03%</td><td class='tor'>9,927.00</td></tr>" +
+            "</tbody></table></div></div>\",arryear:[2026],curyear:2026};"
 
         /** 只有 2026-03-31 一期（与 12 月计划请求的 2026-06 / 2026-09 都不匹配）。 */
         const val NON_MATCHING_PERIOD_BODY = "var apidata={ content:\"<div class='box'><div class='boxitem w790'>" +

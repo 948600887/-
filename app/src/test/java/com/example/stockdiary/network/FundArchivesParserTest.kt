@@ -1,6 +1,7 @@
 package com.example.stockdiary.network
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -23,8 +24,10 @@ class FundArchivesParserTest {
 
     @Test
     fun `A股全量解析_行数与覆盖率按合法占比累加`() {
-        val periods = FundArchivesParser.parseStockArchive(A_SHARE, "510300")
+        val archive = FundArchivesParser.parseStockArchive(A_SHARE, "510300")
+        val periods = archive.periods
 
+        assertTrue(archive.sawReportPeriods)
         assertEquals(1, periods.size)
         val period = periods.first()
         assertEquals("2026-06-30", period.reportDate)
@@ -41,7 +44,7 @@ class FundArchivesParserTest {
 
     @Test
     fun `跨境ETF解析_美股ticker与marketid105`() {
-        val period = FundArchivesParser.parseStockArchive(QDII, "513100").first()
+        val period = FundArchivesParser.parseStockArchive(QDII, "513100").periods.first()
 
         assertEquals(2, period.stocks.size)
         assertEquals("NVDA", period.stocks[0].code)
@@ -52,7 +55,7 @@ class FundArchivesParserTest {
 
     @Test
     fun `多报告期取覆盖率更高的那份`() {
-        val periods = FundArchivesParser.parseStockArchive(MULTI_PERIOD, "510500")
+        val periods = FundArchivesParser.parseStockArchive(MULTI_PERIOD, "510500").periods
         assertEquals(2, periods.size)
 
         val best = FundArchivesParser.pickBest(periods)
@@ -64,7 +67,7 @@ class FundArchivesParserTest {
 
     @Test
     fun `请求期缺失时不得把其它期的前十大当全量`() {
-        val periods = FundArchivesParser.parseStockArchive(MULTI_PERIOD, "510500")
+        val periods = FundArchivesParser.parseStockArchive(MULTI_PERIOD, "510500").periods
 
         // 2026-12 年报还没披露：接口只回其它期的前十大，必须判「这一期没有数据」
         assertNull(FundArchivesParser.pickForQuery(periods, 2026, 12))
@@ -87,9 +90,22 @@ class FundArchivesParserTest {
 
     @Test
     fun `空content是空表不是错误`() {
-        assertTrue(FundArchivesParser.parseStockArchive(EMPTY, "511990").isEmpty())
+        val archive = FundArchivesParser.parseStockArchive(EMPTY, "511990")
+        assertTrue(archive.periods.isEmpty())
+        assertFalse(archive.sawReportPeriods)
         assertNull(FundArchivesParser.parseBondArchive(EMPTY, "511990"))
         assertNull(FundArchivesParser.pickBest(emptyList()))
+    }
+
+    @Test
+    fun `报告期块存在但行全是0%时_仍算回过报告期`() {
+        // 015299 形态：jjcc 有「截止至 2026-06-30」的报告期块，但两行都是 0.00% 打新行，
+        // 逐行丢弃后 periods 为空。必须能和「content 为空」区分开，否则会被误判成
+        // 「确认无股票敞口」而不回落移动端。
+        val archive = FundArchivesParser.parseStockArchive(ZERO_RATIO_ROWS, "015299")
+
+        assertTrue(archive.periods.isEmpty())
+        assertTrue(archive.sawReportPeriods)
     }
 
     @Test(expected = FundHoldingParser.FundHoldingParseException::class)
@@ -159,5 +175,16 @@ class FundArchivesParserTest {
             "</tbody></table></div></div>\",arryear:[2025],curyear:2025};"
 
         const val EMPTY = "var apidata={ content:\"\",arryear:[2025],curyear:2025};"
+
+        /** 015299 形态：报告期块存在，但两行都是 0.00% 打新行。 */
+        const val ZERO_RATIO_ROWS = "var apidata={ content:\"<div class='box'><div class='boxitem w790'>" +
+            "<h4 class='t'><label class='left'>华夏纳斯达克100ETF发起式联接(QDII)A</label>" +
+            "<label class='right lab2 xq505'>截止至：<font class='px12'>2026-06-30</font></label></h4>" +
+            "<table class='w782 comm tzxq'><tbody>" +
+            "<tr><td>1</td><td>920162</td><td class='tol'>莫森泰克</td>" +
+            "<td class='tor'>0.00%</td><td class='tor'>0.01</td><td class='tor'>0.10</td></tr>" +
+            "<tr><td>2</td><td>920157</td><td class='tol'>宇特光电</td>" +
+            "<td class='tor'>0.00%</td><td class='tor'>0.01</td><td class='tor'>0.10</td></tr>" +
+            "</tbody></table></div></div>\",arryear:[2026],curyear:2026};"
     }
 }

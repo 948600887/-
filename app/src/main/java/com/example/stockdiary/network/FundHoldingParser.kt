@@ -103,6 +103,22 @@ object FundHoldingParser {
          * 不静默按 100% 冒充已缩放。
          */
         val etfRatioPercent: Double = 0.0,
+        /**
+         * 基金类型文案（移动端基本信息的 `FTYPE`，如「指数型-海外股票」「QDII-普通股票」）。
+         *
+         * 只在**没有可用股票行**时补抓一次（`FundHoldingAPI.withFundProfile`），
+         * 用于替代名称启发式判断「指数/联接」「QDII 基金中基金」。空串 = 未取得。
+         */
+        val fundType: String = "",
+        /** 跟踪指数代码（`INDEXCODE`，如 `NDX100` / `HSTECH`）；无跟踪指数时为空串。 */
+        val indexCode: String = "",
+        /**
+         * 基金投资占净值比（移动端资产配置的 `JJ`，百分数值）。
+         *
+         * 与 [fofRatioPercent] 分开：后者是 `fundfofs` 明细行的合计，QDII 基金中基金
+         * 的明细不公开、只有这个总占比（实测 501312 2026-09-30 = 94.67）。
+         */
+        val fundInvestmentPercent: Double = 0.0,
         val fetchedAt: Long = System.currentTimeMillis(),
         /** 由 [FundHoldingAPI] 在命中内存缓存时置 true，解析器本身恒为 false。 */
         val isFromCache: Boolean = false,

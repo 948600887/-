@@ -167,18 +167,23 @@ class PortfolioLookthroughViewModel(
             val funds = assets.filter { asset ->
                 asset.type == AssetType.FUND && !asset.symbol.isNullOrBlank()
             }
-                // 同一只基金可能分散在多个账户：按归一键去重后再抓，否则会对同一只基金
-                // 并发发两次请求（计算层本来就按归一键合并，抓取层没理由不去重）。
-                .distinctBy { asset -> LookthroughSymbolNormalizer.normalizeFund(asset.symbol) }
+            // LOF 场内外同码（`fund_501312` / `sh501312`）在穿透层合并成同一个键：
+            // 同一只基金分两个账户 / 两种份额形态持有时只应抓一次、只出一条未穿透行。
+            // 计算层用同一份映射，保证快照键能对上资产。
+            val canonicalKeys = LookthroughSymbolNormalizer.canonicalFundKeys(
+                funds.map { it.symbol }
+            )
+            val keyOf = funds.associateWith { asset ->
+                val normalized = LookthroughSymbolNormalizer.normalizeFund(asset.symbol)
+                canonicalKeys[normalized] ?: normalized
+            }
             // 市值降序：增量补抓优先补「最影响结果」的那批。
             // 形态就不是 6 位基金代码的不参与补抓（接口对它们也是 Success=true + 全空），
             // 计算层照旧归「代码无效」，不进待补抓。
             val ordered = funds
                 .filter { LookthroughSymbolNormalizer.isValidFundCode(it.symbol) }
                 .sortedByDescending { it.totalValueCny }
-            val keyOf = ordered.associateWith {
-                LookthroughSymbolNormalizer.normalizeFund(it.symbol)
-            }
+                .distinctBy { asset -> keyOf.getValue(asset) }
 
             // 抓取结果用线程安全容器：二次穿透与索引对账会在后续协程里读。
             val snapshots = ConcurrentHashMap<String, FundHoldingParser.Snapshot>()
@@ -341,8 +346,11 @@ class PortfolioLookthroughViewModel(
                 .filter { !snapshots.containsKey(it) && it !in attempted }
                 .toSet()
             publish(mergedSnapshots, pendingKeys, resolution.paths, loading = false)
-            val marketValueByKey = funds.associate {
-                LookthroughSymbolNormalizer.normalizeFund(it.symbol) to it.totalValueCny
+            // 同一归一键可能对应多个账户 / 场内外两份份额：市值必须相加，不能后者覆盖前者。
+            val marketValueByKey = HashMap<String, Double>()
+            funds.forEach { asset ->
+                val key = keyOf.getValue(asset)
+                marketValueByKey[key] = (marketValueByKey[key] ?: 0.0) + asset.totalValueCny
             }
             // 独立任务 + 轮次校验：新一轮刷新会 cancel 它并 ++round，旧轮结果不再回写。
             // 指数权重对账：只取「全量快照」的基金，最多 3 只，全链路失败静默跳过。

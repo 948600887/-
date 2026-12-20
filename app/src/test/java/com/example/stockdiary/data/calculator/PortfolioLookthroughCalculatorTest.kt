@@ -73,7 +73,10 @@ class PortfolioLookthroughCalculatorTest {
         bondRatio: Double = 0.0,
         fofRatio: Double = 0.0,
         etfCode: String = "",
-        etfName: String = ""
+        etfName: String = "",
+        fundType: String = "",
+        indexCode: String = "",
+        fundInvestmentPercent: Double = 0.0
     ) = FundHoldingParser.Snapshot(
         fundCode = code,
         reportDate = reportDate,
@@ -93,6 +96,9 @@ class PortfolioLookthroughCalculatorTest {
         fofRatioPercent = fofRatio,
         etfCode = etfCode,
         etfName = etfName,
+        fundType = fundType,
+        indexCode = indexCode,
+        fundInvestmentPercent = fundInvestmentPercent,
         fetchedAt = 0L
     )
 
@@ -360,6 +366,103 @@ class PortfolioLookthroughCalculatorTest {
             PortfolioLookthroughCalculator.LookthroughStatus.PURE_BOND,
             result.unpenetrated.single().status
         )
+    }
+
+    @Test
+    fun `有占比但未达纯债门槛时显示真实占比而不是未给出占比`() {
+        // 015299 形态：jjcc 全是 0% 打新行，zqcc 只有 1 条国债 3.03%。
+        // 旧实现按条数兜底成「纯债基金」且文案写「未给出占比」；现在有占比就按占比写。
+        val feederLike = fund(22, "fund_015299", "华夏纳斯达克100ETF发起式联接(QDII)A", 200.0, 2.0)
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(feederLike),
+            snapshots = mapOf(
+                "fund_015299" to snapshot(
+                    "015299", "2026-06-30", bondCount = 1, bondRatio = 3.03
+                )
+            )
+        )
+
+        val row = result.unpenetrated.single()
+        assertEquals("债券 3.0%（无股票前十大）", row.reason)
+        assertEquals(PortfolioLookthroughCalculator.LookthroughStatus.UNKNOWN, row.status)
+        // 与「纯债基金」区分开：3% 债券不足以定性
+        assertTrue(row.status != PortfolioLookthroughCalculator.LookthroughStatus.PURE_BOND)
+    }
+
+    @Test
+    fun `QDII基金中基金按基金投资占比归因且市值仍进未穿透`() {
+        val qdiiFof = fund(23, "fund_501312", "华宝海外科技股票(QDII-LOF)A", 100.0, 2.1473)
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(qdiiFof),
+            snapshots = mapOf(
+                "fund_501312" to snapshot(
+                    "501312", "2026-09-30",
+                    fundType = "QDII-普通股票",
+                    fundInvestmentPercent = 94.67
+                ).copy(source = FundHoldingParser.SOURCE_ARCHIVE_FULL)
+            )
+        )
+
+        val row = result.unpenetrated.single()
+        assertEquals(
+            PortfolioLookthroughCalculator.LookthroughStatus.QDII_FOF,
+            row.status
+        )
+        assertEquals("持有海外基金/ETF 约 94.7%，底层未公开", row.reason)
+        assertEquals(214.73, result.unpenetratedValueCny, 1e-6)
+        // 对账恒等式不变：未穿透市值把这只基金完整解释掉
+        assertEquals(0.0, result.reconciliationGapCny, 1e-6)
+        assertTrue(result.exposures.isEmpty())
+    }
+
+    @Test
+    fun `指数型海外股票命中NDX100时归指数联接而不是债券`() {
+        val indexFeeder = fund(24, "fund_015299", "华夏纳斯达克100ETF发起式联接(QDII)A", 200.0, 2.0)
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(indexFeeder),
+            snapshots = mapOf(
+                "fund_015299" to snapshot(
+                    "015299", "2026-06-30",
+                    bondCount = 1, bondRatio = 3.03,
+                    etfCode = "513300",
+                    fundType = "指数型-海外股票",
+                    indexCode = "NDX100"
+                ).copy(source = FundHoldingParser.SOURCE_ARCHIVE_BOND)
+            )
+        )
+
+        val row = result.unpenetrated.single()
+        assertEquals(
+            PortfolioLookthroughCalculator.LookthroughStatus.INDEX_FEEDER,
+            row.status
+        )
+        assertTrue(row.reason.contains("NDX100"))
+        assertTrue(row.reason.contains("联接目标未取到"))
+    }
+
+    @Test
+    fun `LOF场内外同码在穿透层合并成一条未穿透行`() {
+        // 同一只 501312 既以场外份额 fund_501312、又以场内 sh501312 出现在资产表里：
+        // 穿透层必须按 6 位代码合并，只产出一条未穿透行，市值相加。
+        val otc = fund(25, "fund_501312", "华宝海外科技(QDII-LOF)A", 100.0, 1.0)
+        val exchange = fund(26, "sh501312", "华宝海外科技(QDII-LOF)A", 50.0, 2.0)
+        val lofSnapshot = snapshot(
+            "501312", "2026-09-30",
+            fundType = "QDII-普通股票",
+            fundInvestmentPercent = 94.67
+        ).copy(source = FundHoldingParser.SOURCE_ARCHIVE_FULL)
+
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(otc, exchange),
+            snapshots = mapOf("sh501312" to lofSnapshot)
+        )
+
+        assertEquals(1, result.unpenetrated.size)
+        val row = result.unpenetrated.single()
+        assertEquals("sh501312", row.fundSymbol)
+        assertEquals(200.0, row.marketValueCny, 1e-6)
+        assertEquals(1, result.totalFundCount)
+        assertEquals(0.0, result.reconciliationGapCny, 1e-6)
     }
 
     @Test

@@ -19,6 +19,10 @@ import com.example.stockdiary.utils.StockCodeManager
  * 同时满足两条才算联接：`Datas.ETFCODE` 非空 + 自己前十大合计 ≤ [FEEDER_TOP10_MAX_PERCENT]。
  * 只看 ETFCODE 不够：少数 FOF 也会带 ETFCODE，但自己有完整前十大，这种不该被替换。
  *
+ * 2026-12-20：`015299` 这类联接的 `jjcc` 只有 0.00% 打新行、`zqcc` 只有一两条国债，
+ * 「零股票行」同样必须能进本层——[com.example.stockdiary.network.FundHoldingAPI] 的两条早退分支现在会补
+ * `ETFCODE` / 联接比例后再返回，否则它们会被误判成纯债。
+ *
  * ## 请求量护栏
  *
  * - 多个联接基金指向同一只 ETF 时**只请求一次**（按目标代码去重）；

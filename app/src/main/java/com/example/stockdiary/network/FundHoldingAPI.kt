@@ -45,6 +45,14 @@ import java.util.concurrent.ConcurrentHashMap
  *   [onManualRefresh] 解除档案闸的熔断遮挡与负缓存，否则刷新是死键；
  * - `cacheOnly=true` 只读缓存、绝不回源，供编排层先把首屏摆出来再增量补抓。
  *
+ * ## 零股票行的联接也要能二次穿透（2026-12-20）
+ *
+ * `015299` / `012349` 的季报 `jjcc` 只有 0.00% 打新行（逐行丢弃），`zqcc` 只有一两条国债；
+ * 旧实现在 `zqcc` 分支和「两张表都空」分支直接 return，`ETFCODE` / 联接比例全部丢失，
+ * 二次穿透被掐断，最后被误判成纯债。现在两条分支都走 [enrichNoStockSnapshot]：
+ * 先补 `ETFCODE` / 持有目标 ETF 比例，再补 `FTYPE` / `INDEXCODE` 画像与基金投资占比 `JJ`。
+ * 每一步都是纯增强，任何补抓失败都退回原快照。
+ *
  * ## 熔断是**本链路自己**的，但口径与净值源对齐
  *
  * 连续失败计数 / 进程级禁用闸都是本对象独有的实例，**不与净值源
@@ -116,6 +124,16 @@ object FundHoldingAPI : FundHoldingLoader {
      * 为了不让 network 层反向依赖 calculator 层；两处漂移由单测钉住）。
      */
     private const val LOW_COVERAGE_FEEDER_PROBE = 20.0
+
+    /**
+     * 债券 / FOF 占比已经达到画像门槛时，不再为「类型文案」多打一次基本信息请求。
+     *
+     * 15.0 / 60.0 与 `PortfolioLookthroughCalculator` 的 `BOND_PROFILE_MIN_PERCENT` /
+     * `FOF_PROFILE_MIN_PERCENT` 同口径（此处不复用常量是为了不让 network 层反向依赖
+     * calculator 层）；两处漂移由单测钉住。
+     */
+    private const val PROFILE_PROBE_MAX_BOND_PERCENT = 15.0
+    private const val PROFILE_PROBE_MAX_FOF_PERCENT = 60.0
 
     private val client = NetworkClient.fundClient
     private val cache = BoundedTtlCache<String, FundHoldingParser.Snapshot>(MAX_ENTRIES)
@@ -215,6 +233,18 @@ object FundHoldingAPI : FundHoldingLoader {
     @Volatile
     internal var allocationFetcher: suspend (String) -> Double? = { code ->
         fetchFundInvestmentRatio(code)
+    }
+
+    /**
+     * 基金画像（`FTYPE` / `INDEXCODE`）的取数点。
+     *
+     * 净值链路本来就返回这两个字段（`FundMNBasicInformation`），这里只在**没有可用股票行**
+     * 的基金上补问一次，用于替代名称启发式判断「指数/联接」「QDII 基金中基金」。
+     * 失败返回 null，不影响持仓快照本身。单测注入假源即可钉死归因路径。
+     */
+    @Volatile
+    internal var profileFetcher: suspend (String) -> FundNavParser.FundMeta? = { code ->
+        fetchFundProfile(code)
     }
 
     /**
@@ -431,6 +461,7 @@ object FundHoldingAPI : FundHoldingLoader {
         archiveFetcher = { code, year, month, bond -> fetchArchive(code, year, month, bond) }
         mobileFetcher = { code -> fetchFromMobile(code) }
         allocationFetcher = { code -> fetchFundInvestmentRatio(code) }
+        profileFetcher = { code -> fetchFundProfile(code) }
         nowProvider = { System.currentTimeMillis() }
         failureWindow.reset()
         gate.reset()
@@ -562,7 +593,7 @@ object FundHoldingAPI : FundHoldingLoader {
                 if (body == null) break
                 // 档案返回 200：清零 514 计数（移动端回落成功**不**清零）。
                 FundArchiveTrafficGate.markArchiveOk(code)
-                val periods = try {
+                val parsed = try {
                     FundArchivesParser.parseStockArchive(body, code)
                 } catch (e: CancellationException) {
                     throw e
@@ -570,9 +601,14 @@ object FundHoldingAPI : FundHoldingLoader {
                     archiveError = e
                     continue
                 }
-                if (periods.isNotEmpty()) archiveReturnedPeriods = true
-                val best = FundArchivesParser.pickForQuery(periods, query.year, query.month)
-                    ?: continue
+                // 只要接口回过**带日期的报告期块**就算「回过报告期」——哪怕所有行都是
+                // 0.00% 打新行、被逐行丢弃后 periods 为空（015299 形态）。
+                // 用 periods.isEmpty() 判断「两张表明确为空」会把这种情况误判成
+                // 「确认无股票敞口」。
+                if (parsed.sawReportPeriods) archiveReturnedPeriods = true
+                val best = FundArchivesParser.pickForQuery(
+                    parsed.periods, query.year, query.month
+                ) ?: continue
                 val snapshot = snapshotOf(code, best, query.source)
                 return withFeederInfo(snapshot, code)
             }
@@ -608,7 +644,10 @@ object FundHoldingAPI : FundHoldingLoader {
                     null
                 }
                 if (bond != null && bond.bondCount > 0) {
-                    return FundHoldingParser.Snapshot(
+                    // 债券表也是「零股票行」：同样要补 ETFCODE / 联接比例，
+                    // 否则 015299 这类「jjcc 只有 0% 打新行、zqcc 有一两条国债」的联接
+                    // 会被掐断二次穿透，落成纯债。比例取不到时按不缩放处理并标注。
+                    val bondSnapshot = FundHoldingParser.Snapshot(
                         fundCode = code,
                         reportDate = bond.reportDate,
                         stocks = emptyList(),
@@ -619,6 +658,7 @@ object FundHoldingAPI : FundHoldingLoader {
                         coveragePercent = 0.0,
                         source = FundHoldingParser.SOURCE_ARCHIVE_BOND
                     )
+                    return enrichNoStockSnapshot(bondSnapshot, code)
                 }
             }
 
@@ -626,8 +666,12 @@ object FundHoldingAPI : FundHoldingLoader {
             // 不再回落移动端（2026-12-19 产品裁决）。移动端只会给前十大 / 债券，反而会把
             // 「无股票持仓」显示成「尚未披露」，覆盖率卡也会把它错算进「前十大」。
             // 来源沿用档案全量，由快照「无持仓」把状态归为「无股票持仓」。
+            //
+            // 2026-12-20：判据从 `periods.isEmpty()` 换成「接口是否回过报告期块」。
+            // 0.00% 打新行被丢弃后 periods 也是空的，那不是「明确为空」，必须继续
+            // 回落移动端，否则又会把「有披露但全是 0%」冒充成「确认无股票敞口」。
             if (!archiveThrottled && archiveError == null && !archiveReturnedPeriods) {
-                return FundHoldingParser.Snapshot(
+                val emptySnapshot = FundHoldingParser.Snapshot(
                     fundCode = code,
                     reportDate = "",
                     stocks = emptyList(),
@@ -636,6 +680,9 @@ object FundHoldingAPI : FundHoldingLoader {
                     coveragePercent = 0.0,
                     source = plan.first().source
                 )
+                // 空表同样可能是「联接基金只是没有股票前十大」：补 ETFCODE 让
+                // LookthroughEtfResolver 有机会走 VIA_ETF；取不到就走原有状态归因。
+                return enrichNoStockSnapshot(emptySnapshot, code)
             }
         }
 
@@ -658,10 +705,97 @@ object FundHoldingAPI : FundHoldingLoader {
         } catch (e: Exception) {
             throw archiveError ?: e
         }
-        return withFeederRatio(
-            if (archiveThrottled) mobile.copy(archiveThrottled = true) else mobile,
-            code
-        )
+        val mobileSnapshot = if (archiveThrottled) mobile.copy(archiveThrottled = true) else mobile
+        // 移动端快照自己已经带 ETFCODE，不能再走 withFeederInfo——那会重复请求一次移动端。
+        val withRatio = withFeederRatio(mobileSnapshot, code)
+        // 限流回落时不再补画像 / 基金投资占比：那会把 514 窗口里的请求量再放大一倍。
+        return if (archiveThrottled) {
+            withRatio
+        } else {
+            withFundInvestment(withFundProfile(withRatio, code), code)
+        }
+    }
+
+    /**
+     * 「零股票行」快照的统一补全：ETFCODE → 联接比例 → 基金画像 → 基金投资占比。
+     *
+     * 2026-12-20：`zqcc` 与「两张表都空」两条早退分支以前直接 return，导致
+     * `015299 → 513300`、`012349 → 520920`、`013402 → 513180` 这类「自己只披露了
+     * 0%~3% 债券 / 打新行」的联接拿不到 `ETFCODE`，二次穿透被掐断，最后被误判成纯债。
+     * 现在两条分支都走这里，允许「零股票行」的联接快照进入 [LookthroughEtfResolver]。
+     *
+     * 每一步都是纯增强：任何一次补抓失败都只退回原快照，不影响持仓构成本身。
+     */
+    private suspend fun enrichNoStockSnapshot(
+        snapshot: FundHoldingParser.Snapshot,
+        code: String
+    ): FundHoldingParser.Snapshot {
+        val withFeeder = withFeederInfo(snapshot, code)
+        // withFeederInfo 只在拿到 ETFCODE 时才顺手取比例；这里再显式兜一次，
+        // 让「快照本来就有 ETFCODE、只是缺比例」的旧缓存也能补全（取到就跳过）。
+        val withRatio = withFeederRatio(withFeeder, code)
+        return withFundInvestment(withFundProfile(withRatio, code), code)
+    }
+
+    /**
+     * 补基金画像（`FTYPE` / `INDEXCODE`）：只在**没有可用股票行**且占比还不足以定性的
+     * 基金上问一次，替代「名称里有没有 REIT / 黄金」这类启发式。
+     *
+     * 债券占比已 ≥15% 或 FOF 占比已 ≥60% 时画像不会改变归因结论，直接跳过——
+     * 这条门槛正是为了不让「已经能判定的纯债 / FOF」再多付一次请求。
+     */
+    private suspend fun withFundProfile(
+        snapshot: FundHoldingParser.Snapshot,
+        code: String
+    ): FundHoldingParser.Snapshot {
+        if (snapshot.fundType.isNotBlank() || snapshot.indexCode.isNotBlank()) return snapshot
+        if (snapshot.validStocks.isNotEmpty()) return snapshot
+        if (snapshot.bondRatioPercent >= PROFILE_PROBE_MAX_BOND_PERCENT) return snapshot
+        if (snapshot.fofRatioPercent >= PROFILE_PROBE_MAX_FOF_PERCENT) return snapshot
+        val meta = try {
+            profileFetcher(code)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.v("补基金画像失败（不影响本次快照）: $code ${e.message}", TAG)
+            null
+        }
+        if (meta == null || !meta.isUsable) return snapshot
+        return snapshot.copy(fundType = meta.fundType, indexCode = meta.indexCode)
+    }
+
+    /**
+     * 补「基金投资占净值比」（`FundMNAssetAllocation.JJ`），用于 QDII 基金中基金的展示。
+     *
+     * 只在「无股票、无债券、无 FOF 明细、也没有目标 ETF 代码」时问：这正是
+     * `501312`（华宝海外科技 QDII-FOF，季报基金投资 94.67%、底层不公开）的形态。
+     * 已经明确是货币 / 债券型时跳过——JJ 不会改变它们的归因，不值得多打一次请求。
+     */
+    private suspend fun withFundInvestment(
+        snapshot: FundHoldingParser.Snapshot,
+        code: String
+    ): FundHoldingParser.Snapshot {
+        if (snapshot.fundInvestmentPercent > 0.0) return snapshot
+        if (snapshot.validStocks.isNotEmpty()) return snapshot
+        if (snapshot.bondCount > 0 || snapshot.fofCount > 0) return snapshot
+        if (snapshot.etfCode.isNotBlank()) return snapshot
+        if (snapshot.fundType.contains("货币") || snapshot.fundType.contains("债券")) {
+            return snapshot
+        }
+        val ratio = try {
+            allocationFetcher(code)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.v("取基金投资占比失败: $code ${e.message}", TAG)
+            null
+        }
+        if (ratio == null || !ratio.isFinite() || ratio <= 0.0 ||
+            ratio > FundHoldingParser.MAX_RATIO_PERCENT
+        ) {
+            return snapshot
+        }
+        return snapshot.copy(fundInvestmentPercent = ratio)
     }
 
     /**
@@ -884,6 +1018,40 @@ object FundHoldingAPI : FundHoldingLoader {
             throw e
         } catch (e: Exception) {
             AppLogger.v("资产配置接口失败: $fcode ${e.message}", TAG)
+            null
+        }
+    }
+
+    /**
+     * 基金画像（`FTYPE` / `INDEXCODE`）：与净值链路同一个移动端端点，只取两个字段。
+     *
+     * 纯增强：任何失败（HTTP 非 2xx / 空体 / 字段缺失）都返回 null，由调用方按
+     * 「画像未取得」退回既有归因；不抛异常、不计熔断。响应约 2~3KB，且只在
+     * 「没有可用股票行」的基金上按持仓 TTL 抓一次。
+     */
+    private suspend fun fetchFundProfile(code: String): FundNavParser.FundMeta? {
+        FundArchiveTrafficGate.acquire()
+        val fcode = requestFcode(code)
+        val url = APIEndpoints.Eastmoney.MOBILE_BASE_URL +
+            APIEndpoints.Eastmoney.FUND_BASIC_INFO_PATH +
+            "?FCODE=$fcode&deviceid=Wap&plat=Wap&product=EFund&version=2.0.0"
+        AppLogger.v(AppLogger.sanitizeForLog("GET $url"), TAG)
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("User-Agent", APIEndpoints.Headers.MOBILE_UA)
+            .addHeader("Referer", APIEndpoints.Headers.EASTMONEY_REFERER)
+            .build()
+        return try {
+            val response = client.newCall(request).execute()
+            response.use {
+                if (!it.isSuccessful) return null
+                val body = ResponseBodyLimits.readTextLimited(it.body) ?: return null
+                FundNavParser.parseMeta(body)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.v("基金画像接口失败: $fcode ${e.message}", TAG)
             null
         }
     }

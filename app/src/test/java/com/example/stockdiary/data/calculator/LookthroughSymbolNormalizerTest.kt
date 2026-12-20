@@ -54,6 +54,21 @@ class LookthroughSymbolNormalizerTest {
     }
 
     @Test
+    fun `LOF场内外同码在穿透层合并成同一个键`() {
+        val keys = LookthroughSymbolNormalizer.canonicalFundKeys(
+            listOf("fund_501312", "sh501312", "fund_110022", "159915")
+        )
+
+        // 同码合并，且组内优先保留场内前缀（IndexWeightCheckRunner 的场内优先依赖它）
+        assertEquals("sh501312", keys["fund_501312"])
+        assertEquals("sh501312", keys["sh501312"])
+        // 6 位纯数字输入先经 normalizeFund，落成 sz159915 后原样保留
+        assertEquals("sz159915", keys["sz159915"])
+        // 不同代码不合并
+        assertEquals("fund_110022", keys["fund_110022"])
+    }
+
+    @Test
     fun `市场标签复用 classifyCode 口径`() {
         assertEquals("A股·沪", LookthroughSymbolNormalizer.marketOf("sh600519"))
         assertEquals("A股·深", LookthroughSymbolNormalizer.marketOf("sz000858"))

@@ -48,6 +48,9 @@ class FundHoldingDiskStoreTest {
         etfCode = "510300",
         etfName = "沪深300ETF",
         etfRatioPercent = 90.23,
+        fundType = "指数型-海外股票",
+        indexCode = "NDX100",
+        fundInvestmentPercent = 94.67,
         fetchedAt = 1_766_000_000_000L,
         coveragePercent = 6.65,
         source = source
@@ -72,6 +75,9 @@ class FundHoldingDiskStoreTest {
         assertEquals(3.0, full.fofRatioPercent, 1e-6)
         assertEquals("510300", full.etfCode)
         assertEquals(90.23, full.etfRatioPercent, 1e-6)
+        assertEquals("指数型-海外股票", full.fundType)
+        assertEquals("NDX100", full.indexCode)
+        assertEquals(94.67, full.fundInvestmentPercent, 1e-6)
         assertEquals(1_766_000_000_000L, full.fetchedAt)
         assertEquals(6.65, full.coveragePercent, 1e-6)
         assertEquals(FundHoldingParser.SOURCE_ARCHIVE_FULL, full.source)
@@ -107,7 +113,7 @@ class FundHoldingDiskStoreTest {
     fun `版本号不符的文件被丢弃`() {
         store.save("fund_110022", snapshot("110022"))
         val file = File(root, "lookthrough/holdings/fund_110022.json")
-        file.writeText(file.readText().replace("\"v\":2", "\"v\":999"))
+        file.writeText(file.readText().replace("\"v\":3", "\"v\":999"))
 
         assertTrue(store.loadAll().isEmpty())
         assertFalse(file.exists())

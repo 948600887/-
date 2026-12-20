@@ -48,7 +48,17 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-20 15:05）
+## 当前状态（2026-12-20 22:14）
+
+- **出包基线 `bbf75e9`**（2026-12-20 22:14）：`releases/GoldVault-1.0.0-release-arm64-v8a-bbf75e9.apk`，**26,984,858 B**，SHA-256 `6acd4cd271e76e1025cb2d8bb7f015b8edde8f43bb52c0c0e94eabe7e3120160`。含 `86c80b0` 之后 **2 笔**（均已 push，出包时 ahead=0）：`e4cb32ca` 限流回落改短缓存 + 增量补抓 + 共用 1 次/秒流量闸，另 1 笔交接文档。
+- 门禁 **2700 例 / 0 失败 / 0 错误 / 0 跳过 / 244 XML**（22:08 本轮实跑，244 个 XML 全部本轮生成；比下午 86c80b0 的 2693 多 7 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` + `GATE PASSED`（第二十次误报）。
+- 校验：v3 签名 / `zipalign -c -P 4` / 仅 arm64-v8a / 两 dex DEFLATED / `resources.arsc` STORED 全过。
+- **⚠️ 与下午包 `86c80b0` 体积完全相同（26,984,858 B）**，别据此判没重打。区分靠：SHA（`e4e2da92…` → `6acd4cd2…`）；classes2.dex 独有 `手动刷新解除档案限流遮挡` / `本轮未补抓` / `增量补抓，` / `点刷新继续` / `本轮第`（旧包全 MISSING，`FundHoldingTtlPolicy` 旧包已有不可用）；结构计数 methods 62158→62170、classes 16259→16264、strings 64770→64807、file_size +9,364 B。
+- 出包前 `git status -sb` 无 ahead（2 笔此前已 push），满足 AGENTS.md。
+- `releases/` 只留此包，旧 `86c80b0` 与 `*.idsig` 已删（已授权）。
+- **待真机复测**（本批首次进包）：限流回落短缓存、增量补抓、共用 1 次/秒流量闸、手动刷新解除限流遮挡。QA 备注 `bj` 分支缺测试。
+
+## 历史状态（2026-12-20 15:05）
 
 - **出包基线 `86c80b0`**（2026-12-20 15:05）：`releases/GoldVault-1.0.0-release-arm64-v8a-86c80b0.apk`，**26,984,858 B**，SHA-256 `e4e2da9244b3153247d9e4582fa79fd1d21742ca3ee0dcc38159ee1fd7f05f47`。含 `ef5d1d6` 之后 **6 笔**（均已 push，出包时 ahead=0）：`c1fc2ad` 手动刷新一律落点 + 每日保底点（21:40 后当天无点才补）、`f32befb` 手改保护整体作废（改份额记份额，刷新只改价格）、`494fbba` 保底点不冒充收盘点 + 取消轮补点 + 未知币种不落点，另 3 笔交接文档。
 - 门禁 **2693 例 / 0 失败 / 0 错误 / 0 跳过 / 244 XML**（14:59 本轮实跑，244 个 XML 全部本轮生成；比昨晚 ef5d1d6 的 2678 多 15 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` + `GATE PASSED`（第十九次误报）。

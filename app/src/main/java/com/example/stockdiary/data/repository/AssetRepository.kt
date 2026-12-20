@@ -18,6 +18,7 @@ import com.example.stockdiary.database.TransactionType
 import com.example.stockdiary.data.contract.PendingPriceWrite
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
 import com.example.stockdiary.data.prefs.QuoteAsOfStore
+import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
 import com.example.stockdiary.data.sync.AssetSyncFailureStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -345,6 +346,9 @@ class AssetRepository private constructor(
         }
         // as-of 日期同样指向已不存在的持仓，留着只会在重新录入同代码时误判「今天有收盘价」
         quoteAsOfStore.clearAll()
+        // 快照行清空了，保底点身份也必须一起清（M2 清理路径 ②）：否则下次同一天补点时，
+        // 日期还在集合里就会被当成「已有保底点/非收盘点」，实际库中一行都没有。
+        SnapshotFloorPointStore.getInstance(context).clearAll()
     }
     
     suspend fun getAssetsByTypes(types: List<AssetType>): List<Asset> {

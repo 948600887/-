@@ -3,6 +3,7 @@ package com.example.stockdiary.data.sync
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.common.TradingCalendar
 import com.example.stockdiary.database.Asset
+import com.example.stockdiary.database.AssetSnapshot
 import com.example.stockdiary.utils.StockCodeManager
 import java.time.Duration
 import java.time.LocalDate
@@ -316,8 +317,34 @@ internal fun describeColdStartSnapshotSkip(reason: ColdStartSnapshotSkipReason):
     ColdStartSnapshotSkipReason.NO_QUOTE_AT_CLOSE -> "组合里有行情资产，但没有达到收盘口径的已同步行情价"
 }
 
-/** 冷启动落点层要不要覆盖今日快照的原因（供日志归因与单测，与准入层共用一套口径） */
-internal enum class TodaySnapshotReplaceReason {
+/**
+ * 「今天是否已有真正的收盘点」的**唯一**判据（H2 收口）。
+ *
+ * 三个条件缺一不可：日期是今天、timestamp 已过当日 15:00、**且这一行不是保底点**。
+ *
+ * 为什么必须排除保底点：保底点是 21:40 之后「当天零点」时用当时可用数据强补的，
+ * 它的 timestamp 同样 ≥ 15:00，若按时间戳判就会被当成收盘点，于是真正的收盘数据
+ * （21:30 补偿、次日冷启动补刷）再也覆盖不进来——当天永久停在保底点那次快照上。
+ * 保底点身份由 [com.example.stockdiary.data.prefs.SnapshotFloorPointStore] 记录，
+ * 任何后续写入都会清掉标记，所以这里读到的集合就是「当前哪几行是保底点」。
+ *
+ * 调用方：`SnapshotWorker` 的 21:40 兜底、`StartupOrchestrator` 的冷启动补点。
+ * 两处都把这个结果传给 [coldStartSnapshotSkipReason] / [todaySnapshotReplaceReason]，
+ * 不要再各自重写一遍时间戳判断（此前就有两份，H2 就是两份漂移出来的）。
+ */
+internal fun isClosePointSnapshot(
+    snapshot: AssetSnapshot?,
+    today: LocalDate,
+    floorPointDates: Set<String>
+): Boolean {
+    if (snapshot == null) return false
+    val todayKey = today.toString()
+    return snapshot.date == todayKey &&
+        snapshot.timestamp >= closeTimeMillis(today) &&
+        todayKey !in floorPointDates
+}
+
+/** 冷启动落点层要不要覆盖今日快照的原因（供日志归因与单测，与准入层共用一套口径） */internal enum class TodaySnapshotReplaceReason {
     /** 覆盖/补建今日一条（昨日点只补今天，绝不逐日回填） */
     REPLACE,
     /** 今日已有 15:00 后的收盘点：不重复覆盖 */

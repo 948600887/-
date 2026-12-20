@@ -220,8 +220,13 @@ internal class ColdStartCatchUpGate(
  *
  * ① 顺序：补刷在前、补快照在后（反了会把隔夜净值固化成当日点，用户实测差 ¥382 那类错）；
  * ② 取消安全：`finally` + `NonCancellable` —— 已判定可写的本地收尾要跑完；
- * ③ 取消不落点：`CancellationException` 话时 outcome 保持 [ColdStartRefreshOutcome.Cancelled]，
- *    完整性判定据此拒绝写入（价格逐条增量落库，取消时库里是「部分新价 + 部分旧价」）；
+ * ③ 取消不写**收盘点**：`CancellationException` 时 outcome 保持
+ *    [ColdStartRefreshOutcome.Cancelled]，完整性判定据此拒绝写入（价格逐条增量落库，
+ *    取消时库里是「部分新价 + 部分旧价」）。
+ *    **但保底点例外（2026-12-19 用户口径）**：`fillMissingSnapshots` 在 `NonCancellable`
+ *    里补一个带 `SnapshotFloorPointStore` 标记的保底点——宁可有点、误差可被时间抹平；
+ *    它不会冒充收盘点（收盘判据 `isClosePointSnapshot` 会排除保底点），后续真收盘点可覆盖。
+ *    这是刻意取舍，不要把「取消不落点」理解成「取消一个字节都不写」；
  * ④ 守卫回滚：被取消时把一次性闸门放开，下次进前台还能重试（P2-4）。
  *
  * 现在 refresh / fill 都是构造参数，测试可以注入两个「只记名字 + 可抛指定异常」的 lambda，
@@ -229,7 +234,8 @@ internal class ColdStartCatchUpGate(
  *
  * ## 语义必须逐字保留（改这里等于改线上行为）
  *
- * - `outcome` **默认值即 Cancelled**：refresh 抛任何异常时它保持未赋值，`finally` 里据此不落点；
+ * - `outcome` **默认值即 Cancelled**：refresh 抛任何异常时它保持未赋值，`finally` 里据此
+ *   拒绝写**收盘点**（保底点另行按用户口径补，见 ③）；
  * - `finally` 里用 `withContext(NonCancellable)`：Job 已取消时会立刻再抛，不加就写不完收尾；
  * - **不在这里加 catch**：取消要原样向上传播（项目铁律），普通异常同理由调用方/日志承担。
  *

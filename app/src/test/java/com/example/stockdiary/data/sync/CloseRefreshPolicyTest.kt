@@ -2,6 +2,7 @@ package com.example.stockdiary.data.sync
 
 import com.example.stockdiary.data.contract.SyncStrategy
 import com.example.stockdiary.database.Asset
+import com.example.stockdiary.database.AssetSnapshot
 import com.example.stockdiary.database.AssetType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -505,6 +506,61 @@ class CloseRefreshPolicyTest {
     // ---------- 冷启动落点层：今日午间价快照能否被收盘价覆盖 ----------
 
     private val today = LocalDate.parse("2026-11-30")
+
+    @Test
+    fun `保底点不算今日收盘点_真收盘点仍可覆盖`() {
+        // H2：保底点 timestamp 也在 15:00 后，但身份是「当天零点时强补」，
+        // 若算成收盘点，21:40 之后真正的收盘数据就再也覆盖不进来。
+        val day = LocalDate.of(2026, 12, 5)
+        val closeTs = closeTimeMillis(day) + 60_000
+        val row = AssetSnapshot(
+            date = day.toString(),
+            timestamp = closeTs,
+            totalAssets = 100.0,
+            totalLiabilities = 0.0,
+            netAssets = 100.0
+        )
+
+        assertTrue(isClosePointSnapshot(row, day, emptySet()))
+        assertFalse(
+            "保底点必须被排除，否则真收盘点永远覆盖不进来",
+            isClosePointSnapshot(row, day, setOf(day.toString()))
+        )
+        // 午间价点（15:00 前）仍不算收盘点
+        assertFalse(
+            isClosePointSnapshot(row.copy(timestamp = closeTs - 4 * 60 * 60_000), day, emptySet())
+        )
+        // 昨天的收盘点不算今天
+        assertFalse(
+            isClosePointSnapshot(row.copy(date = day.minusDays(1).toString()), day, emptySet())
+        )
+        assertFalse(isClosePointSnapshot(null, day, emptySet()))
+    }
+
+    @Test
+    fun `保底点存在时_落点层仍判 REPLACE`() {
+        // 上一条的「落点层」推论：isClosePointSnapshot=false → replaceReason=REPLACE
+        // → 冷启动/兜底会继续写，而不是 KEEP_CLOSE_SNAPSHOT 把真收盘点挡在门外。
+        val day = LocalDate.of(2026, 12, 5)
+        val floorPointRow = AssetSnapshot(
+            date = day.toString(),
+            timestamp = closeTimeMillis(day) + 60_000,
+            totalAssets = 100.0,
+            totalLiabilities = 0.0,
+            netAssets = 100.0
+        )
+        val closeExists = isClosePointSnapshot(
+            snapshot = floorPointRow,
+            today = day,
+            floorPointDates = setOf(day.toString())
+        )
+
+        assertFalse(closeExists)
+        assertEquals(
+            TodaySnapshotReplaceReason.REPLACE,
+            todaySnapshotReplaceReason(latestDate = day, today = day, closeSnapshotExistsToday = closeExists)
+        )
+    }
 
     private fun replaceReason(
         latest: String,

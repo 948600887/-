@@ -12,6 +12,7 @@ import com.example.stockdiary.data.backup.BackupManager
 import com.example.stockdiary.data.backup.BackupSummary
 import com.example.stockdiary.data.backup.InvalidBackupException
 import com.example.stockdiary.data.backup.UnsupportedBackupVersionException
+import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.prefs.DashboardPreferences
 import com.example.stockdiary.data.prefs.DashboardPreferencesManager
@@ -680,6 +681,11 @@ class SettingsViewModel(
         // A4：旧备份可能带着历史脏形态，而当前安装的修复守卫早已置位。清掉后下一轮
         // 启动会按既定顺序重跑全部一次性修复；这里只开门、不在此处直接修，幂等无副作用。
         safelyReset("一次性修复守卫") { assetRepository.resetRepairGuards() }
+        // 保底点身份跟着快照走：备份里的快照行换进来后，旧日期的集合再留着就会把
+        // 新库里的真收盘点误判成保底点（M2 清理路径 ③）。
+        safelyReset("保底点标记") { SnapshotFloorPointStore.getInstance(appContext).clearAll() }
+        // 升级残留（12-19 已删的手改保护）在恢复备份后同样清一次。
+        SnapshotFloorPointStore.purgeLegacyManualAdjustmentPrefs(appContext)
     }
 
     private suspend fun safelyReset(label: String, block: suspend () -> Unit) {

@@ -62,16 +62,18 @@ class FloorSnapshotPolicyTest {
     private fun floorAt(
         now: LocalDateTime,
         existing: AssetSnapshot?,
-        created: AssetSnapshot? = snapshot(now.toLocalDate().toString(), 0L)
+        created: AssetSnapshot? = snapshot(now.toLocalDate().toString(), 0L),
+        trigger: FloorSnapshotTrigger = FloorSnapshotTrigger.WORKER_GIVE_UP
     ) = runBlocking {
         coEvery { snapshotRepository.getSnapshotByDate(any()) } returns existing
         coEvery { repository.createSnapshot(any()) } returns created
-        saveFloorSnapshotIfDayEmpty(
+        saveFloorSnapshotAt(
+            now = now,
             context = context,
             repository = repository,
             snapshotRepository = snapshotRepository,
             tag = "test",
-            now = now
+            trigger = trigger
         )
     }
 
@@ -145,5 +147,38 @@ class FloorSnapshotPolicyTest {
 
         assertFalse(saved)
         verify(exactly = 0) { floorStore.mark(any()) }
+    }
+
+    @Test
+    fun `起点21点39_放弃时刻21点45_仍补`() {
+        // M4：判定必须用「放弃这一刻」的时间。Worker 可能在 21:39 启动、21:45 才走到
+        // 我的放弃分支；若沿用开头捕获的 now 会得出「还没到 21:40」而整天缺点。
+        // 生产入口 saveFloorSnapshotIfDayEmpty 不自带 now，内部 nowShanghai()，
+        // 这个用例用可注入版本模拟「放弃时刻」。
+        assertFalse(
+            "21:39 那一刻不补，把机会留给 21:40 兜底",
+            floorAt(now = LocalDateTime.of(2026, 12, 5, 21, 39), existing = null)
+        )
+        val savedAtGiveUp = floorAt(
+            now = LocalDateTime.of(2026, 12, 5, 21, 45),
+            existing = null
+        )
+
+        assertTrue("放弃时刻已过 21:40，必须补", savedAtGiveUp)
+        coVerify(exactly = 1) { repository.createSnapshot("2026-12-05") }
+    }
+
+    @Test
+    fun `取消轮也补_但仍以保底点身份落`() {
+        // H1：冷启动被取消/失败时仍补保底点（用户口径：宁可有点），
+        // 身份必须是保底点——store 打标记，后续真收盘点才能覆盖它。
+        val saved = floorAt(
+            now = LocalDateTime.of(2026, 12, 6, 22, 10),
+            existing = null,
+            trigger = FloorSnapshotTrigger.COLD_START_CANCELLED
+        )
+
+        assertTrue(saved)
+        verify(exactly = 1) { floorStore.mark("2026-12-06") }
     }
 }

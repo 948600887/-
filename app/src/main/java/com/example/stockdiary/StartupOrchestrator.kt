@@ -3,12 +3,14 @@ package com.example.stockdiary
 import android.content.Context
 import com.example.stockdiary.common.TradingCalendar
 import com.example.stockdiary.data.export.DataExporter
+import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
 import com.example.stockdiary.data.sync.ColdStartCatchUpChain
 import com.example.stockdiary.data.sync.ColdStartCatchUpGate
 import com.example.stockdiary.data.sync.ColdStartRefreshOutcome
 import com.example.stockdiary.data.sync.ColdStartSnapshotRoute
 import com.example.stockdiary.data.sync.ColdStartSnapshotWriteGate
 import com.example.stockdiary.data.sync.DividendPrefetchScheduler
+import com.example.stockdiary.data.sync.FloorSnapshotTrigger
 import com.example.stockdiary.data.sync.PriceSyncCoordinator
 import com.example.stockdiary.data.sync.PriceSyncRequest
 import com.example.stockdiary.data.sync.PriceSyncScheduler
@@ -20,6 +22,7 @@ import com.example.stockdiary.data.sync.SyncResult
 import com.example.stockdiary.data.sync.TodaySnapshotReplaceReason
 import com.example.stockdiary.data.sync.closeTimeMillis
 import com.example.stockdiary.data.sync.coldStartSnapshotRoute
+import com.example.stockdiary.data.sync.isClosePointSnapshot
 import com.example.stockdiary.data.sync.isSnapshotGateOpen
 import com.example.stockdiary.data.sync.launchStartupPlans
 import com.example.stockdiary.data.sync.nowShanghai
@@ -36,8 +39,10 @@ import com.example.stockdiary.utils.GlobalExceptionHandler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.temporal.ChronoUnit
@@ -284,6 +289,9 @@ class StartupOrchestrator(
      */
     private suspend fun fillMissingSnapshots(outcome: ColdStartRefreshOutcome) {
         try {
+            // 升级残留清理（M2）：旧版「手动修正」偏好文件已无人读取，每次冷启动顺手删掉。
+            // 幂等、失败只记日志，不参与下面的任何判定。
+            SnapshotFloorPointStore.purgeLegacyManualAdjustmentPrefs(appContext)
             // 冷启动 / 兜底链路自己的 15:00 收盘闸门（刷新 / 导入入口 12-18 起已全时段
             // 落点，不再共用这道闸门）：15:00 之前不补今日点。否则早上打开 App 就会把
             // 隔夜价 / 午间价固化成当日净值，历史页一整天都是假点。
@@ -327,14 +335,31 @@ class StartupOrchestrator(
             // 放在所有分支之后：门禁没过 / LEGACY 判定不写 / 已经写了点，都由
             // saveFloorSnapshotIfDayEmpty 自己按「当天有没有点 + 是否已过 21:40」再判一次，
             // 因此不会覆盖收盘点，也不会在非交易日无节制造等值点。
+            // H1：Failed 也显式走这条（不能靠「恰好没提前 return」偶然成立）。
             saveFloorSnapshotIfDayEmpty(
                 context = appContext,
                 repository = container.assetRepository,
                 snapshotRepository = container.snapshotRepository,
                 tag = "StockDiaryApplication",
-                now = now
+                trigger = if (outcome is ColdStartRefreshOutcome.Failed) {
+                    FloorSnapshotTrigger.COLD_START_CANCELLED
+                } else {
+                    FloorSnapshotTrigger.COLD_START_NO_WRITE
+                }
             )
         } catch (e: CancellationException) {
+            // H1：补刷被取消也要补保底点（用户口径：宁可有点，误差可被时间抹平）。
+            // 这里的协程已取消，普通 suspend 调用会立刻抛 CancellationException，
+            // 所以必须放在 NonCancellable 里，且只以保底点身份落（store 会打标记）。
+            withContext(NonCancellable) {
+                saveFloorSnapshotIfDayEmpty(
+                    context = appContext,
+                    repository = container.assetRepository,
+                    snapshotRepository = container.snapshotRepository,
+                    tag = "StockDiaryApplication",
+                    trigger = FloorSnapshotTrigger.COLD_START_CANCELLED
+                )
+            }
             throw e
         } catch (e: Exception) {
             AppLogger.e("补全快照失败: ${e.message}", e, "StockDiaryApplication")
@@ -365,12 +390,15 @@ class StartupOrchestrator(
         // 只读最新一条快照（按 timestamp DESC LIMIT 1），而不是把整张快照表都 load 进内存
         // —— 冷启动时这张表可能已有数百行，只为拿「最后一条日期」而全表读取纯属浪费。
         val latestSnapshot = snapshotRepository.getLatestSnapshot()
-        // 与 SnapshotWorker 完全同一口径：只有「今天 15:00 之后落下的点」才算今日已有收盘点；
-        // 午休价落下的旧点不算，允许收盘后被真正的收盘价覆盖。
+        // 与 SnapshotWorker 完全同一口径（H2 收口）：只有「今天 15:00 之后落下的点」才算
+        // 今日已有收盘点，且**保底点不算**——它 timestamp 也在 15:00 后，但身份是强补点，
+        // 真正的收盘数据必须还能覆盖它。午休价落下的旧点同样不算。
         val today = now.toLocalDate()
-        val closeSnapshotExistsToday = latestSnapshot != null &&
-            latestSnapshot.date == today.toString() &&
-            latestSnapshot.timestamp >= closeTimeMillis(today)
+        val closeSnapshotExistsToday = isClosePointSnapshot(
+            snapshot = latestSnapshot,
+            today = today,
+            floorPointDates = SnapshotFloorPointStore.getInstance(appContext).dates.value
+        )
         // 落点路由（M1）：本轮补刷完成时交给 saveTodaySnapshotIfEligible，
         // 它没有 close-exists 拦截，能用今晚的新净值覆盖 15:10 兜底点；
         // 未补刷时仍走原「收盘点/未来日期」判定。

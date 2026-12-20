@@ -170,14 +170,24 @@ class SnapshotRepository private constructor(
                 }
                 // 未知币种一旦落库，历史里就会固化一份按 1:1 猜出来的假账。
                 // 保存前整体拒绝（手动保存会把这个异常原文弹给用户；自动快照只记日志），
-                // 绝不按 1:1 估算后写入。
-                val unknownCurrencies = assets
-                    .map { it.currency.uppercase() }
-                    .filterNot { ExchangeRateManager.isKnownCurrency(it) }
-                    .distinct()
-                if (unknownCurrencies.isNotEmpty()) {
+                // 绝不按 1:1 估算后写入。日志/异常都必须写清**哪只资产 × 哪个币种**，
+                // 否则用户只知道「有币种没汇率」，得逐个资产翻。
+                val unknownAssets = assets
+                    .filterNot { ExchangeRateManager.isKnownCurrency((it.currency ?: "").uppercase()) }
+                if (unknownAssets.isNotEmpty()) {
+                    val detail = unknownAssets.joinToString("、") { asset ->
+                        "${asset.name}(代码=${asset.symbol?.ifBlank { "无" } ?: "无"}, 币种=${asset.currency ?: "空"})"
+                    }
+                    val currencies = unknownAssets
+                        .map { (it.currency ?: "空").uppercase() }
+                        .distinct()
+                    AppLogger.e(
+                        "未知币种拒绝落点（不写半截快照）: $date，资产: $detail；" +
+                            "币种: ${currencies.joinToString("、")}",
+                        tag = "SnapshotRepository"
+                    )
                     throw IllegalStateException(
-                        "币种 ${unknownCurrencies.joinToString("、")} 没有可用汇率，" +
+                        "币种 ${currencies.joinToString("、")} 没有可用汇率（$detail），" +
                             "请先在设置中确认币种或改为人民币"
                     )
                 }
@@ -271,6 +281,9 @@ class SnapshotRepository private constructor(
 
     suspend fun deleteSnapshotsByDate(date: String) {
         snapshotDao.deleteSnapshotsByDate(date)
+        // 行没了，保底点身份也必须一起消失：否则下次同一天再补保底点会因「已是保底点」
+        // 被排除在收盘点之外，而库里其实一行都没有（M2 清理路径 ①）。
+        SnapshotFloorPointStore.getInstance(context).clear(date)
     }
 
     companion object {

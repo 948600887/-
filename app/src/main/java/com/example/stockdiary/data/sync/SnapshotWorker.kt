@@ -1,6 +1,7 @@
 package com.example.stockdiary.data.sync
 
 import com.example.stockdiary.common.DateFormats
+import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.repository.SnapshotRepository
 import android.content.Context
@@ -46,13 +47,14 @@ class SnapshotWorker(
             val snapshotRepository = SnapshotRepository.getInstance(applicationContext)
             // 每日保底点：本次兜底若最终没写点，且当天仍一个点都没有，就补一个（一天最多一次）。
             // 只在「放弃」分支调用——21:40 之后的 Worker 重试仍要保留给出真正收盘点的机会。
+            // M4：这里**不传 now**，让判定取「放弃这一刻」的时间（doWork 可能在 21:39 启动）。
             val floor: suspend () -> Unit = {
                 saveFloorSnapshotIfDayEmpty(
                     context = applicationContext,
                     repository = repository,
                     snapshotRepository = snapshotRepository,
                     tag = "SnapshotWorker",
-                    now = now
+                    trigger = FloorSnapshotTrigger.WORKER_GIVE_UP
                 )
             }
             val prefs = PriceSyncPreferencesManager.getInstance(applicationContext)
@@ -125,9 +127,13 @@ class SnapshotWorker(
             val latestSnapshot = snapshotRepository.getLatestSnapshot()
             // 「今天已有收盘点」而不是「今天已有任意快照」：旧版午休价落下的点
             // （timestamp 早于 15:00）必须允许被今天收盘后的值覆盖。
-            val closeSnapshotExistsToday = latestSnapshot != null &&
-                latestSnapshot.date == today &&
-                latestSnapshot.timestamp >= closeTimeMillis(todayDate)
+            // H2：保底点也不算收盘点（timestamp 虽 ≥15:00，但它是强补的），
+            // 否则 21:40 之后真正的收盘数据再也覆盖不进来。判据只此一份，见 isClosePointSnapshot。
+            val closeSnapshotExistsToday = isClosePointSnapshot(
+                snapshot = latestSnapshot,
+                today = todayDate,
+                floorPointDates = SnapshotFloorPointStore.getInstance(applicationContext).dates.value
+            )
 
             // 与冷启动完全同一道准入，但把跳过原因拆成互斥的一条，排障时不用再猜
             // 是闸门没开、价格没到、还是今天已经有收盘点。

@@ -35,9 +35,15 @@ object SnapshotScheduler {
             .addTag(SnapshotWorker.WORK_NAME)
             .build()
 
+        // L1：原来用 UPDATE —— 每次进前台/改设置都会重排任务，把当晚 21:40 失败后的
+        // `Result.retry()` 一起取消掉，下一次机会直接跳到明天，保底点也就无从补起。
+        // 改用 KEEP：已排队的任务（含处于 backoff 的 retry）原样保留，只有当前没有
+        // 该 unique work 时才新建。
+        // 取舍：时间参数只有 21:40 一个常量，改排程需要随版本升级——升级后旧任务仍是
+        // 旧的 initialDelay，直到它跑完一次再按新版本重建；换来的是「当晚重试不被静默吃掉」。
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(
             SnapshotWorker.WORK_NAME,
-            ExistingPeriodicWorkPolicy.UPDATE,
+            ExistingPeriodicWorkPolicy.KEEP,
             request
         )
 

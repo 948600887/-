@@ -403,6 +403,15 @@ def check_c1(root: str, files: list[str], now: datetime) -> RuleResult:
             continue
         if ai.casefold() == (me or "").casefold():
             inspected += 1
+            # L2：自己的过期认领也给 WARN（不 FAIL）——规矩是「收工删自己那行」，
+            # 以前自己那行直接 continue，忘了删也没人提醒，表会越积越脏。
+            own_start = parse_claim_time(row["start_raw"], now)
+            if own_start is not None and now - own_start > timedelta(hours=CLAIM_TTL_HOURS):
+                hours = (now - own_start).total_seconds() / 3600
+                result.warn(
+                    f"你自己的认领行已过期但没删：{ai}（开始于 {own_start:%m-%d %H:%M}，"
+                    f"已 {hours:.1f} 小时）——收工后请删掉「当前认领」里这一行"
+                )
             continue  # 自己那行不算冲突
         inspected += 1
         start = parse_claim_time(row["start_raw"], now)

@@ -6,6 +6,7 @@ import com.example.stockdiary.data.calculator.SnapshotAnalyzer
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
 import com.example.stockdiary.data.sync.SyncResult
+import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
 import com.example.stockdiary.data.sync.TodaySnapshotReplaceReason
 import com.example.stockdiary.data.sync.saveTodaySnapshotIfEligible
 import com.example.stockdiary.data.sync.shouldCreateColdStartSnapshot
@@ -54,7 +55,8 @@ import java.util.concurrent.Executor
  * 覆盖的怀疑点（对应任务第 2/3/5/6 条）：
  * - 覆盖链端到端：10:30 盘中点 → 16:00 `saveTodaySnapshotIfEligible` → normalizeForDisplay 只剩收盘点；
  * - 12-18 后：10:00 刷新入口全时段落点，快照内容 = 当时市值（不再被 15:00 闸门跳过）；
- * - 自动路径**零** `SnapshotManualAdjustmentStore.mark`（否则收盘点被永久挡住）；
+ * - 自动路径零「手动修正」标记写入（该标记已随 12-19 手改保护作废整体删除，
+ *   保底点身份改由 `SnapshotFloorPointStore` 记录，且任何后续写入都会清掉）；
  * - 完整性 / 时间戳两道保护仍在；
  * - `date` 由注入的 now 推导（跨零点按北京时间，且不再读 `MarketClock.todayKey()`）。
  */
@@ -282,6 +284,59 @@ class SnapshotIntradayOverlayQaTest {
                 closeSnapshotExistsToday = closeSnapshotExistsToday
             )
         )
+    }
+
+    // -------------------------------------------------------------- 未知币种 / 保底点身份
+
+    @Test
+    fun `未知币种_不落点_不写半截快照`() = runBlocking {
+        // 已有当天旧点：如果实现是「先删再校验」，这条会被误删（半截写入）。
+        val store = MultiRowSnapshotStore().also { it.install(snapshotDao) }
+        val existing = AssetSnapshot(
+            date = sunday,
+            timestamp = 1L,
+            totalAssets = 888.0,
+            totalLiabilities = 0.0,
+            netAssets = 888.0
+        )
+        store.seed(existing)
+        every { ExchangeRateManager.isKnownCurrency("XYZ") } returns false
+        coEvery { assetDao.getAllAssets() } returns flowOf(
+            listOf(
+                Asset(
+                    name = "测试股票",
+                    type = AssetType.STOCK,
+                    symbol = "600000",
+                    account = "测试账户",
+                    balance = 10.0,
+                    currentPrice = 1.0,
+                    currency = "XYZ"
+                )
+            )
+        )
+
+        val error = runCatching { repository().createSnapshot(sunday) }.exceptionOrNull()
+
+        assertTrue("未知币种必须拒绝落点（不做 1:1 兜底）", error is IllegalStateException)
+        assertTrue("异常里要写清币种: ${error?.message}", error?.message?.contains("XYZ") == true)
+        assertTrue("异常里要写清是哪只资产: ${error?.message}", error?.message?.contains("测试股票") == true)
+        assertEquals("不能先删当天旧行", 0, store.deleteCount)
+        assertEquals("不能插入半截快照", 0, store.insertCount)
+        assertEquals("当天旧点原样保留", 888.0, store.rows.single().netAssets, 1e-6)
+    }
+
+    @Test
+    fun `收盘点写入后_清掉当天保底点标记`() = runBlocking {
+        // H2 的另一半：保底点被真正的收盘点覆盖后，标记必须消失，
+        // 否则下一次 isClosePointSnapshot 还会把这条真收盘点当成「没有收盘点」。
+        MultiRowSnapshotStore().also { it.install(snapshotDao) }
+        val floorStore = mockk<SnapshotFloorPointStore>(relaxed = true)
+        mockkObject(SnapshotFloorPointStore)
+        every { SnapshotFloorPointStore.getInstance(any()) } returns floorStore
+
+        repository().createSnapshot(sunday)
+
+        verify(exactly = 1) { floorStore.clear(sunday) }
     }
 
     // -------------------------------------------------------------- 辅助

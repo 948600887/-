@@ -48,7 +48,17 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-20 01:00 · 手改保护作废 + 手动刷新即落点 + 每日保底点 v2）
+## 当前状态（2026-12-20 15:05）
+
+- **出包基线 `86c80b0`**（2026-12-20 15:05）：`releases/GoldVault-1.0.0-release-arm64-v8a-86c80b0.apk`，**26,984,858 B**，SHA-256 `e4e2da9244b3153247d9e4582fa79fd1d21742ca3ee0dcc38159ee1fd7f05f47`。含 `ef5d1d6` 之后 **6 笔**（均已 push，出包时 ahead=0）：`c1fc2ad` 手动刷新一律落点 + 每日保底点（21:40 后当天无点才补）、`f32befb` 手改保护整体作废（改份额记份额，刷新只改价格）、`494fbba` 保底点不冒充收盘点 + 取消轮补点 + 未知币种不落点，另 3 笔交接文档。
+- 门禁 **2693 例 / 0 失败 / 0 错误 / 0 跳过 / 244 XML**（14:59 本轮实跑，244 个 XML 全部本轮生成；比昨晚 ef5d1d6 的 2678 多 15 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` + `GATE PASSED`（第十九次误报）。
+- 校验：v3 签名 / `zipalign -c -P 4` / 仅 arm64-v8a / 两 dex DEFLATED / `resources.arsc` STORED 全过。
+- **⚠️ 与昨晚包 `ef5d1d6` 体积完全相同（26,984,858 B）**，别据此判没重打。区分靠：SHA（`d1742b09…` → `e4e2da92…`）；classes2.dex 独有 `SnapshotFloorPointStore` / `snapshot_floor_point_prefs` / `21:40兜底放弃` / `已补当日保底点` / `未知币种拒绝落点` / `保底点标记` / `floor_point_dates`（旧包全 MISSING）；结构计数 methods 62136→62158、classes 16253→16259、strings 64733→64770、file_size +6,480 B。
+- 出包前 `git status -sb` 无 ahead（6 笔此前已 push），满足 AGENTS.md。
+- `releases/` 只留此包，旧 `ef5d1d6` 与 `*.idsig` 已删（已授权）。
+- **待真机复测**（本批首次进包）：手动刷新即落点 + 每日保底点 v2、手改保护作废、保底点不冒充收盘点/未知币种拒绝落点。QA 备注 `bj` 分支缺测试。
+
+## 历史状态（2026-12-20 01:00 · 手改保护作废 + 手动刷新即落点 + 每日保底点 v2）
 
 - **口径（用户 2026-12-19 裁决，连续三次收口；12-20 追加复查修复）**：
   1. 「每天不能缺点」，微小误差可接受（长期记录，毛刺会被时间抹平）；

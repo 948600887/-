@@ -48,7 +48,18 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-20 22:14）
+## 当前状态（2026-12-21 08:05）
+
+- **出包基线 `9d07950`**（2026-12-21 08:05）：`releases/GoldVault-1.0.0-release-arm64-v8a-9d07950.apk`，**27,001,242 B**，SHA-256 `c68a29d45cdb65f9a056af4113823449403ff47ea8247f53e418cc8f5fc822b2`。含 `bbf75e9` 之后 **2 笔**（均已 push，出包时 ahead=0）：`6bc8aedb` 标普500 指数代理穿透（IVV 代理权重，独立口径）、`9d07950` 修复零股票行联接误判纯债与 QDII-FOF 归因。
+- 门禁 **2733 例 / 0 失败 / 0 错误 / 0 跳过 / 247 XML**（12-20 23:52 本轮实跑，247 个 XML 全部本轮生成；比 bbf75e9 的 2700 多 33 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` + `GATE PASSED`（第二十一次误报）。
+- **构建中断重跑**：12-20 23:59 那次构建卡在 `lintVitalAnalyzeRelease` 被中断（日志无 `BUILD SUCCESSFUL`，unsigned.apk 仍是旧产物），无残留 gradle 进程；12-21 08:02 重跑成功（3m40s）。门禁结果可复用（代码零差异）。
+- 校验：v3 签名 / `zipalign -c -P 4` / 仅 arm64-v8a / 两 dex DEFLATED / `resources.arsc` STORED 全过。
+- **进包证据**：新包 classes2.dex 独有 `Sp500ProxyApi` / `Sp500ProxyDisk` / `IVV` / `QDII 基金中基金（不支持穿透）` / `丢弃带空格 ticker` / `底层未公开` / `Market Weight`（旧包全 MISSING）；结构计数 methods 62170→62276、classes 16264→16298、strings 64807→64980、file_size +39,028 B。包体积比旧包大 16,384 B（**结束连续五包等体积**）。
+- 出包前 `git status -sb` 无 ahead（2 笔此前已 push），满足 AGENTS.md。
+- `releases/` 只留此包，旧 `bbf75e9` 与 `*.idsig` 已删（已授权）。
+- **待真机复测**（本批首次进包）：标普500 IVV 代理权重穿透、零股票行联接不误判纯债、QDII-FOF 归因。QA 备注 `bj` 分支缺测试。
+
+## 历史状态（2026-12-20 22:14）
 
 - **出包基线 `bbf75e9`**（2026-12-20 22:14）：`releases/GoldVault-1.0.0-release-arm64-v8a-bbf75e9.apk`，**26,984,858 B**，SHA-256 `6acd4cd271e76e1025cb2d8bb7f015b8edde8f43bb52c0c0e94eabe7e3120160`。含 `86c80b0` 之后 **2 笔**（均已 push，出包时 ahead=0）：`e4cb32ca` 限流回落改短缓存 + 增量补抓 + 共用 1 次/秒流量闸，另 1 笔交接文档。
 - 门禁 **2700 例 / 0 失败 / 0 错误 / 0 跳过 / 244 XML**（22:08 本轮实跑，244 个 XML 全部本轮生成；比下午 86c80b0 的 2693 多 7 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` + `GATE PASSED`（第二十次误报）。

@@ -1,17 +1,31 @@
 package com.example.stockdiary.ui.screens
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Refresh
@@ -24,14 +38,29 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -40,6 +69,7 @@ import com.example.stockdiary.data.calculator.PortfolioLookthroughCalculator
 import com.example.stockdiary.network.FundHoldingTtlPolicy
 import com.example.stockdiary.ui.theme.AppTheme
 import com.example.stockdiary.ui.viewmodels.PortfolioLookthroughViewModel
+import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -66,6 +96,10 @@ private fun formatFetchTime(epochMillis: Long): String = try {
  * 只读派生视图：不改资产、不回写快照、不改总资产口径。
  * 顶部卡把「覆盖率 + 报告期 + 未穿透市值 + 免责声明」一次说清，
  * 主体按标的敞口降序；点开一行看来源基金明细与自持金额。
+ *
+ * 主列表约 600 行（110 只基金的个股敞口 + IVV 501 只代理成分按金额降序混排），
+ * 所以顶部有搜索框（按代码 / 名称即时过滤）、右侧有可拖动的快速滚动条。
+ * 两者都**只改可见行与滚动位置**：排序、来源标注、代理与实盘的合并、覆盖率与四项对账一律不动。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -79,6 +113,20 @@ fun PortfolioLookthroughScreen(
     // 每次进入都先出缓存、再静默补一批：VM 挂在 Activity 上不会随页面销毁，
     // 只靠 init 的话返回再进入会直接显示旧结果（2026-12-21）。
     LaunchedEffect(Unit) { viewModel.onEnter() }
+
+    // 搜索词只活在本页（旋转后保留）：不进 VM、不回写结果，清空即恢复全部。
+    var query by rememberSaveable { mutableStateOf("") }
+    // 过滤保持原有顺序（金额降序），不重排、不分组、不动来源行。
+    val visibleExposures = remember(result.exposures, query) {
+        filterLookthroughExposures(result.exposures, query)
+    }
+    val listState = rememberLazyListState()
+    // 过滤条件一变就回顶部：否则会停在旧列表的深位置，看起来像「一条都没筛到」。
+    LaunchedEffect(query) { listState.scrollToItem(0) }
+    // 主列表前面还有几张卡（覆盖率 / 错误 / 空态）；滚动条按下标跳转要把它们算进去。
+    val firstExposureIndex = 1 +
+        (if (uiState.error != null) 1 else 0) +
+        (if (!uiState.isLoading && result.exposures.isEmpty()) 1 else 0)
 
     Scaffold(
         modifier = modifier,
@@ -136,64 +184,302 @@ fun PortfolioLookthroughScreen(
                 )
             }
 
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                    horizontal = 16.dp,
-                    vertical = 12.dp
-                ),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+            // 顶部搜索框：输入即生效（不点按钮），清空即恢复全部；空结果提示在列表尾部。
+            LookthroughSearchField(
+                query = query,
+                onQueryChange = { query = it },
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+            )
+
+            // 主列表 + 右侧快速滚动条。滚动条按「下标」跳转，所以主列表必须是
+            // LazyColumn（带稳定 key）——`Column + verticalScroll` 没有可寻址的项。
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    // 右侧多留 8dp 给滚动条轨道：它不压在卡片上，卡片的展开箭头照常可点。
+                    contentPadding = PaddingValues(
+                        start = 16.dp,
+                        end = 24.dp,
+                        top = 12.dp,
+                        bottom = 12.dp
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    item {
+                        CoverageCard(
+                            result = result,
+                            fetchedAt = uiState.fetchedAt,
+                            cachedCount = uiState.cachedFundCount,
+                            proxyLoading = uiState.proxyLoading,
+                            proxyFailure = uiState.proxyFailure,
+                            indexWeightChecks = uiState.indexWeightChecks
+                        )
+                    }
+
+                    uiState.error?.let { message ->
+                        item {
+                            Text(
+                                text = message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+
+                    if (!uiState.isLoading && result.exposures.isEmpty()) {
+                        item {
+                            Text(
+                                text = "暂无可穿透的基金持仓",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = AppTheme.colors.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 24.dp)
+                            )
+                        }
+                    }
+
+                    items(items = visibleExposures, key = { it.key }) { exposure ->
+                        ExposureCard(
+                            exposure = exposure,
+                            expanded = exposure.key in uiState.expandedKeys,
+                            onToggle = { viewModel.toggleExpanded(exposure.key) }
+                        )
+                    }
+
+                    // 空结果提示：只说明「筛不到」，不改「暂无可穿透的基金持仓」那条口径。
+                    if (query.isNotBlank() && visibleExposures.isEmpty() && result.exposures.isNotEmpty()) {
+                        item {
+                            Text(
+                                text = "没有匹配的标的，清空搜索可恢复全部",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = AppTheme.colors.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 24.dp)
+                            )
+                        }
+                    }
+
+                    if (result.compositions.isNotEmpty()) {
+                        item {
+                            FundCompositionCard(compositions = result.compositions)
+                        }
+                    }
+
+                    if (result.unpenetrated.isNotEmpty()) {
+                        item {
+                            UnpenetratedCard(funds = result.unpenetrated)
+                        }
+                    }
+                }
+
+                ExposureFastScrollBar(
+                    listState = listState,
+                    exposures = visibleExposures,
+                    firstExposureIndex = firstExposureIndex,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 顶部搜索框：按股票代码或名称即时过滤主列表。
+ *
+ * 刻意只有输入框：不做「搜索按钮 + 提交」，也不做来源切换 / 分组标题——
+ * 这页要解决的是「往下翻太久」，多一个动作就是多一道门槛。
+ * 结果边打边筛，搜索键只负责收起键盘把结果露出来。
+ */
+@Composable
+private fun LookthroughSearchField(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val focusManager = LocalFocusManager.current
+    OutlinedTextField(
+        value = query,
+        onValueChange = onQueryChange,
+        modifier = modifier.fillMaxWidth(),
+        placeholder = { Text("搜索代码或名称，如 601988 / NVDA") },
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+        trailingIcon = {
+            if (query.isNotEmpty()) {
+                IconButton(onClick = { onQueryChange("") }) {
+                    Icon(
+                        Icons.Filled.Close,
+                        contentDescription = "清空搜索",
+                        tint = AppTheme.colors.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        singleLine = true,
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = AppTheme.colors.primary,
+            unfocusedBorderColor = AppTheme.colors.outline
+        )
+    )
+}
+
+/**
+ * 右侧快速滚动条：可拖动，按下 / 拖动按位置跳到主列表对应项，拖动中显示落到的标的。
+ *
+ * 只在**主列表**（敞口行）区间内跳转：覆盖率卡 / 基金构成 / 未穿透卡不在它的映射里，
+ * 那是页面结构而不是「600 行里的某一项」。因此下标 = [firstExposureIndex] + 敞口序号，
+ * [firstExposureIndex] 由页面按其真实的前置 item 数算好传进来（别在这里猜）。
+ *
+ * 手势用 `awaitEachGesture` 自己实现而不是 `detectVerticalDragGestures`：
+ * 后者要等触摸阈值才回调 `onDragStart`，「按下去立刻跳」会晚半拍；这里按下即跳。
+ */
+@Composable
+private fun ExposureFastScrollBar(
+    listState: LazyListState,
+    exposures: List<PortfolioLookthroughCalculator.UnderlyingExposure>,
+    firstExposureIndex: Int,
+    modifier: Modifier = Modifier
+) {
+    if (exposures.isEmpty()) return
+
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val railWidth = 20.dp
+    val thumbStrokeWidth = 6.dp
+    val minThumbPx = with(density) { 36.dp.toPx() }
+
+    // 拖动中 / 拖动落点分开存：松手后拖动标记清空，滑块回到列表的真实位置。
+    var dragging by remember { mutableStateOf(false) }
+    var dragIndex by remember { mutableStateOf(-1) }
+    // 轨道高度与标签高度都要布局后才知道；标签要贴着拇指，必须是组合期可见的状态。
+    var trackHeightPx by remember { mutableStateOf(0f) }
+    var labelHeightPx by remember { mutableStateOf(0) }
+
+    val visibleItemCount by remember(listState) {
+        derivedStateOf { listState.layoutInfo.visibleItemsInfo.size }
+    }
+    val totalItemCount by remember(listState) {
+        derivedStateOf { listState.layoutInfo.totalItemsCount }
+    }
+    // 列表真实滚动进度：用首项下沿滑出视口的比例插值，避免「滚一格跳一大段」。
+    val scrollProgress by remember(listState) {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val first = info.visibleItemsInfo.firstOrNull() ?: return@derivedStateOf 0f
+            if (info.totalItemsCount <= 1) return@derivedStateOf 0f
+            val within = if (first.size <= 0) {
+                0f
+            } else {
+                ((info.viewportStartOffset - first.offset).toFloat() / first.size).coerceIn(0f, 1f)
+            }
+            ((first.index + within) / (info.totalItemsCount - 1)).coerceIn(0f, 1f)
+        }
+    }
+
+    // 内容不足一屏时没有可跳的区间，不占这条轨道。
+    if (totalItemCount <= visibleItemCount) return
+
+    val thumbHeightPx = fastScrollThumbHeight(
+        trackHeight = trackHeightPx,
+        visibleCount = visibleItemCount,
+        totalCount = totalItemCount,
+        minThumb = minThumbPx
+    )
+    val thumbFraction = if (dragging) {
+        if (exposures.size <= 1) 0f else dragIndex.toFloat() / (exposures.size - 1)
+    } else {
+        scrollProgress
+    }
+    val thumbTopPx = (trackHeightPx - thumbHeightPx) * thumbFraction
+    // 颜色必须在组合期取（`AppTheme.colors` 是 @Composable getter），draw lambda 里不能再读。
+    val trackColor = AppTheme.colors.outlineVariant.copy(alpha = 0.6f)
+    val thumbColor = AppTheme.colors.primary.copy(alpha = 0.8f)
+
+    Box(modifier = modifier) {
+        Canvas(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .fillMaxHeight()
+                .width(railWidth)
+                .onSizeChanged { trackHeightPx = it.height.toFloat() }
+                .pointerInput(exposures.size, firstExposureIndex) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+                        dragging = true
+                        fun jumpTo(y: Float) {
+                            val height = size.height.toFloat()
+                            val info = listState.layoutInfo
+                            val thumb = fastScrollThumbHeight(
+                                trackHeight = height,
+                                visibleCount = info.visibleItemsInfo.size,
+                                totalCount = info.totalItemsCount,
+                                minThumb = minThumbPx
+                            )
+                            val index = fastScrollIndexAt(
+                                fraction = fastScrollFractionAt(y, height, thumb),
+                                itemCount = exposures.size
+                            )
+                            dragIndex = index
+                            scope.launch { listState.scrollToItem(firstExposureIndex + index) }
+                        }
+                        jumpTo(down.position.y)
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) break
+                            jumpTo(change.position.y)
+                            change.consume()
+                        }
+                        dragging = false
+                        dragIndex = -1
+                    }
+                }
+        ) {
+            val centerX = size.width / 2f
+            drawLine(
+                color = trackColor,
+                start = Offset(centerX, 0f),
+                end = Offset(centerX, size.height),
+                strokeWidth = 2.dp.toPx(),
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color = thumbColor,
+                start = Offset(centerX, thumbTopPx),
+                end = Offset(centerX, thumbTopPx + thumbHeightPx),
+                strokeWidth = thumbStrokeWidth.toPx(),
+                cap = StrokeCap.Round
+            )
+        }
+
+        // 拖动提示：只给「落到的标的」的代码 / 名称 + 金额，不夹带来源与占比。
+        val target = if (dragging) exposures.getOrNull(dragIndex) else null
+        if (target != null) {
+            val maxLabelTop = (trackHeightPx - labelHeightPx).coerceAtLeast(0f)
+            val labelTop = (thumbTopPx + thumbHeightPx / 2f - labelHeightPx / 2f)
+                .coerceIn(0f, maxLabelTop)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = AppTheme.colors.surfaceContainerHigh),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(end = railWidth + 8.dp)
+                    .offset(y = with(density) { labelTop.toDp() })
+                    .widthIn(max = 220.dp)
+                    .onSizeChanged { labelHeightPx = it.height }
             ) {
-                item {
-                    CoverageCard(
-                        result = result,
-                        fetchedAt = uiState.fetchedAt,
-                        cachedCount = uiState.cachedFundCount,
-                        proxyLoading = uiState.proxyLoading,
-                        proxyFailure = uiState.proxyFailure,
-                        indexWeightChecks = uiState.indexWeightChecks
+                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                    Text(
+                        text = target.name.ifBlank { target.key },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = AppTheme.colors.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                }
-
-                uiState.error?.let { message ->
-                    item {
-                        Text(
-                            text = message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-                }
-
-                if (!uiState.isLoading && result.exposures.isEmpty()) {
-                    item {
-                        Text(
-                            text = "暂无可穿透的基金持仓",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = AppTheme.colors.onSurfaceVariant,
-                            modifier = Modifier.padding(vertical = 24.dp)
-                        )
-                    }
-                }
-
-                items(items = result.exposures, key = { it.key }) { exposure ->
-                    ExposureCard(
-                        exposure = exposure,
-                        expanded = exposure.key in uiState.expandedKeys,
-                        onToggle = { viewModel.toggleExpanded(exposure.key) }
+                    Text(
+                        text = "${target.key} · ¥${formatAmount(target.totalExposureCny)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AppTheme.colors.primary
                     )
-                }
-
-                if (result.compositions.isNotEmpty()) {
-                    item {
-                        FundCompositionCard(compositions = result.compositions)
-                    }
-                }
-
-                if (result.unpenetrated.isNotEmpty()) {
-                    item {
-                        UnpenetratedCard(funds = result.unpenetrated)
-                    }
                 }
             }
         }

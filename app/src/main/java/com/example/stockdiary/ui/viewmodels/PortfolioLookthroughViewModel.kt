@@ -122,6 +122,17 @@ class PortfolioLookthroughViewModel(
     /** 轮次号：只允许最新一轮的对账写回 UiState，避免旧轮结果覆盖新结果。 */
     private var round = 0
 
+    /**
+     * 进入态补抓被刷新守卫挡下时的**续跑标记**（2026-12-21）。
+     *
+     * 第一次进入的增量补抓要跑 15~45 秒（15 只 × 900ms 间隔 + 单只 1~2s）。用户在这段时间
+     * 退回再进时，[refresh] 的 `refreshJob.isActive` 守卫会把这次 [onEnter] 静默吞掉——
+     * 线上表现就是「回来一看还是旧数据，也没补」。这里不再丢弃：记一笔，本轮收尾
+     * （`publish` 之后）自动续跑一次。**不并发起两轮**（否则同一批基金会重复回源、
+     * 两轮抢写同一份 UiState）。
+     */
+    private var pendingEnter = false
+
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         AppLogger.e("持仓穿透加载失败: ${throwable.message}", throwable, "LookthroughVM")
         _uiState.update {
@@ -141,10 +152,18 @@ class PortfolioLookthroughViewModel(
      *
      * 交给页面在 `LaunchedEffect(Unit)` 里调用：进入组合即触发，返回再进再触发。
      * 与手动刷新不打架：[refresh] 的 `isActive` 守卫保证不并发起两轮；这里走的是
-     * `forceRefresh=false`，只补「没有有效快照」的基金，不会打乱手动刷新那套
-     * 「按 fetchedAt 从旧到新轮转」的断点续跑语义。
+     * `forceRefresh=false`，先补「没有有效快照」的，再按 `fetchedAt` 从旧到新补满一批
+     * （缓存全新鲜时也真的补一次），不会打乱手动刷新那套「按 fetchedAt 轮转」的断点续跑语义。
+     *
+     * **被守卫挡住时不再静默丢弃**：上一轮还没收尾（第一次补抓要 15~45 秒）就退回再进，
+     * 这次进入会记进 [pendingEnter]，等那一轮 `publish` 完自动续跑一次（2026-12-21）。
      */
     fun onEnter() {
+        if (refreshJob?.isActive == true) {
+            // 不并发起第二轮；只记一笔，交给正在跑的那一轮收尾时续跑。
+            pendingEnter = true
+            return
+        }
         refresh(forceRefresh = false)
     }
 
@@ -154,7 +173,8 @@ class PortfolioLookthroughViewModel(
      * 旧实现是 `chunked(6) + awaitAll` 整批回源：档案阶段 4 次/秒、移动端回落完全不过闸，
      * 真机上就是 10~20 次/秒的批脉冲，直接把东财打到 514。现在：
      * 1. `cacheOnly=true` 把仍有效的快照一次读回（磁盘 / 内存），立刻出首屏；
-     * 2. 没快照的基金按市值降序、每轮只补 [roundBatchSize] 只，固定间隔 [fetchIntervalMs]；
+     * 2. 没快照的基金按市值降序、每轮只补 [roundBatchSize] 只；不足一批时再按 `fetchedAt`
+     *    从旧到新补满（进入态：缓存全新鲜也要真的补一次，见下），固定间隔 [fetchIntervalMs]；
      * 3. 靠快照自己的 `fetchedAt` 断点续跑：手动刷新从最久没更新的开始，失败的下轮再来；
      * 4. 进度写进 [UiState.progress]，UI 显示「已补 X/Y，稍后继续」，不静默等待。
      */
@@ -261,7 +281,10 @@ class PortfolioLookthroughViewModel(
             publish(snapshots, missingKeys, emptyMap(), loading = true)
 
             // 2) 增量补一批：
-            // - 普通进入页面：只补「没有有效快照」的，市值降序；
+            // - 普通进入页面：先补「没有有效快照」的（市值降序），**不足一批时按 `fetchedAt`
+            //   从旧到新补满**——缓存全新鲜时一个请求都不发，「进入即静默补一次」就等于没做
+            //   （2026-12-21）。补满的这批在 loader 里带 `bypassTtl=true`，否则新鲜快照会
+            //   直接命中缓存、还是不发请求；
             // - 手动刷新：所有基金参与，按 `fetchedAt` 从旧到新轮转，实现断点续跑
             //   （否则每轮都刷市值最大的那 15 只，后面的永远轮不到）。
             val batch = if (forceRefresh) {
@@ -275,7 +298,23 @@ class PortfolioLookthroughViewModel(
                     }.thenByDescending { it.totalValueCny }
                 )
             } else {
-                missing
+                val missingFirst = missing.take(roundBatchSize)
+                if (missingFirst.size >= roundBatchSize) {
+                    missingFirst
+                } else {
+                    // 补满：只看「已有快照」的那批（缺的已经全在 missingFirst 里），
+                    // 最久没更新的先补，同刻再按市值降序——与手动刷新的轮转口径一致，
+                    // 但**不**把限流回落提到最前（那是手动刷新专属的优先级）。
+                    val topUp = ordered
+                        .filter { snapshots.containsKey(keyOf.getValue(it)) }
+                        .sortedWith(
+                            compareBy<Asset> { fund ->
+                                snapshots[keyOf.getValue(fund)]?.fetchedAt ?: 0L
+                            }.thenByDescending { it.totalValueCny }
+                        )
+                        .take(roundBatchSize - missingFirst.size)
+                    missingFirst + topUp
+                }
             }.take(roundBatchSize)
 
             val attempted = HashSet<String>(batch.size)
@@ -283,9 +322,16 @@ class PortfolioLookthroughViewModel(
                 if (index > 0) delay(fetchIntervalMs)
                 val key = keyOf.getValue(fund)
                 attempted += key
+                // 缓存里已有快照、只是被「进入态补满」带上的那批：要带 bypassTtl 才会真的回源
+                // （否则新鲜快照直接命中缓存）；它**不**解除熔断，失败也沿用缓存、不报错。
+                val silentTopUp = !forceRefresh && snapshots.containsKey(key)
                 try {
                     val startedAt = System.currentTimeMillis()
-                    val outcome = holdingLoader.getHoldings(key, forceRefresh)
+                    val outcome = holdingLoader.getHoldings(
+                        fundCode = key,
+                        forceRefresh = forceRefresh,
+                        bypassTtl = silentTopUp
+                    )
                     val snapshot = outcome.getOrNull()
                     if (snapshot != null) {
                         snapshots[key] = snapshot
@@ -304,19 +350,31 @@ class PortfolioLookthroughViewModel(
                         )
                     } else {
                         val reason = outcome.exceptionOrNull()?.message ?: "未知错误"
-                        failures[key] = reason
-                        failedNames += fund.name
-                        AppLogger.w(
-                            "持仓失败 ${fund.symbol} key=$key " +
-                                "costMs=${System.currentTimeMillis() - startedAt} 原因=$reason",
-                            "LookthroughVM"
-                        )
+                        // 静默补抓失败（缓存里那份仍可用）不升级成页面错误：否则每次进入都会
+                        // 凭空多出「N 只抓取失败，已列入未穿透列表」，而页面明明有数据。
+                        if (silentTopUp) {
+                            AppLogger.w(
+                                "持仓静默补抓未成功，沿用缓存 $key " +
+                                    "costMs=${System.currentTimeMillis() - startedAt} 原因=$reason",
+                                "LookthroughVM"
+                            )
+                        } else {
+                            failures[key] = reason
+                            failedNames += fund.name
+                            AppLogger.w(
+                                "持仓失败 ${fund.symbol} key=$key " +
+                                    "costMs=${System.currentTimeMillis() - startedAt} 原因=$reason",
+                                "LookthroughVM"
+                            )
+                        }
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    failures[key] = e.message ?: "未知错误"
-                    failedNames += fund.name
+                    if (!silentTopUp) {
+                        failures[key] = e.message ?: "未知错误"
+                        failedNames += fund.name
+                    }
                     AppLogger.w("基金持仓抓取异常: $key ${e.message}", "LookthroughVM")
                 }
                 // 每补一只就推进度，不让用户盯着不动的进度条。
@@ -355,6 +413,19 @@ class PortfolioLookthroughViewModel(
                 .filter { !snapshots.containsKey(it) && it !in attempted }
                 .toSet()
             publish(mergedSnapshots, pendingKeys, resolution.paths, loading = false)
+
+            // 收尾续跑（2026-12-21）：本轮跑到中间时用户又进过页面（被 `isActive` 守卫挡下的
+            // 那一次），这里在 publish 之后补跑一轮，绝不让那次进入静默丢掉。
+            // 不能直接 `refresh()`：此刻 `refreshJob` 还是自己（`isActive == true`），会被守卫
+            // 再吞一次。把槽位让出去再起下一轮——本协程随即返回，两轮之间没有任何重叠的抓取，
+            // 不存在并发补抓；对账 / 代理权重这种旁路任务交给续跑那轮重新发起，这里直接返回。
+            if (pendingEnter) {
+                pendingEnter = false
+                refreshJob = null
+                refresh(forceRefresh = false)
+                return@launch
+            }
+
             // 同一归一键可能对应多个账户 / 场内外两份份额：市值必须相加，不能后者覆盖前者。
             val marketValueByKey = HashMap<String, Double>()
             funds.forEach { asset ->

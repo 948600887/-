@@ -48,8 +48,10 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-21 08:05）
+## 当前状态（2026-12-21 11:10）
 
+- **未出包**：`88c50b2d`「进入态静默补抓真正生效」已提交并推送，**未进包**；出包基线仍是 `9d07950`（下方基线信息不变）。下一包要把这笔带上再复测。
+- 门禁 **2741 例 / 0 失败 / 0 错误 / 0 跳过 / 248 XML**（12-21 11:0x 本轮实跑，248 个 XML 全部本轮生成；比 09:50 那轮的 2735 多 6 例：新增 VM 4 例 + 持仓 API 2 例）。
 - **出包基线 `9d07950`**（2026-12-21 08:05）：`releases/GoldVault-1.0.0-release-arm64-v8a-9d07950.apk`，**27,001,242 B**，SHA-256 `c68a29d45cdb65f9a056af4113823449403ff47ea8247f53e418cc8f5fc822b2`。含 `bbf75e9` 之后 **2 笔**（均已 push，出包时 ahead=0）：`6bc8aedb` 标普500 指数代理穿透（IVV 代理权重，独立口径）、`9d07950` 修复零股票行联接误判纯债与 QDII-FOF 归因。
 - 门禁 **2733 例 / 0 失败 / 0 错误 / 0 跳过 / 247 XML**（12-20 23:52 本轮实跑，247 个 XML 全部本轮生成；比 bbf75e9 的 2700 多 33 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` + `GATE PASSED`（第二十一次误报）。
 - **构建中断重跑**：12-20 23:59 那次构建卡在 `lintVitalAnalyzeRelease` 被中断（日志无 `BUILD SUCCESSFUL`，unsigned.apk 仍是旧产物），无残留 gradle 进程；12-21 08:02 重跑成功（3m40s）。门禁结果可复用（代码零差异）。
@@ -403,6 +405,18 @@
   - 处置：本轮**不修**，单独立项。**不要**用「重跑到绿」当成已修；谁改了它要在提交正文写清是「修时序」还是「放宽断言」。
 
 ## 最近交接
+
+### 2026-12-21 11:10 · 小伍（本机）— 持仓穿透：进入态静默补抓真正生效（`88c50b2d`）
+
+- **为什么**：`b50acfc8` 只把 `onEnter()` 接到了 `refresh(forceRefresh = false)`，两条都没成立：①`refresh()` 开头的 `refreshJob.isActive` 守卫会在「第一次补抓还在跑（15~45 秒）」时把退回再进入的那次**静默吞掉**；②非强刷批次只取 `missing`，缓存全新鲜时**一个请求都不发**，进入态等于没补。
+- **新口径（只动补抓编排，展示 / 对账未变）**：
+  1. `onEnter()` 被守卫挡住时只记 `pendingEnter`，在本轮 `publish` 之后、job 结束前**续跑一轮**：先 `refreshJob = null` 让出槽位再 `refresh(false)`，两轮之间没有重叠抓取；续跑那轮重新发起指数对账 / 代理权重，本轮打完 `publish` 直接 return。
+  2. 进入态批次 = `missing`（缓存缺失 / 过期，市值降序）**优先**，不足 `roundBatchSize` 时按 `fetchedAt` 从旧到新补满（同刻按市值降序）。**不**把限流回落提前——那是手动刷新专属优先级。
+  3. `FundHoldingLoader.getHoldings` 新增 `bypassTtl`（默认 false）：越过「仍新鲜就命中缓存」直接回源，但**不**解熔断 / 不清负缓存。补满的那批用它，否则新鲜快照会命中缓存、还是不发请求。撞 514 仍回落移动端并标 `archiveThrottled`（20 分钟短 TTL、不落盘）。
+  4. 静默补抓失败（缓存里已有一份）沿用缓存、不写进未穿透列表、不出失败提示。
+- **坑（文件）**：`PortfolioLookthroughViewModel.kt` 的 `pendingEnter` 是**主线程独占**状态（`viewModelScope`），别搬到别的 dispatcher；`refresh()` 里 `refreshJob = null` 只能放在 `publish` 之后（提前会让刷新按钮在收尾期开出第二轮）。`FundHoldingAPI.getHoldings` 的内存新鲜度用的是**缓存写入时刻**，不是 `snapshot.fetchedAt`（磁盘读回才用后者）——所以单测里「刚抓过再抓」会被缓存短路，要打熔断得用没缓存的代码。`PortfolioLookthroughEnterRefreshTest` 的假 loader 刻意复刻了「新鲜即命中缓存」这一条，否则第三例（缓存全新鲜仍补一批）会假绿。
+- **验证**：完整 `bash tools/check_gate.sh` 全绿 **GATE PASSED**，**2741 例 / 失败 0 / 错误 0 / 跳过 0 / 248 XML**（+6 例：VM 4 例钉住「先缓存后补 / pending 续跑 / 全新鲜按最旧补满 / 手动轮转不变」，API 2 例钉住「`bypassTtl` 不解熔断」「撞 514 止于 20 分钟短 TTL」）。`FundHoldingTtlPolicy` / `FundArchiveTrafficGate` 一行未改。
+- **真机待验点**：①进穿透页首屏先出缓存（不白屏）且顶部出现「已补 X/Y」，说明进入态真的发了补抓（缓存全新鲜时也要有）；②首次补抓未跑完就退回再进，回来「已补」应继续增长（续跑生效）且日志里两轮不重叠；③进页面**不应**出现 `手动刷新解除档案限流遮挡` 日志（只有点刷新才该有）；④手动刷新顺序仍是「限流回落优先 + fetchedAt 最旧优先」。
 
 ### 2026-12-21 09:50 · 小伍（本机）— 持仓穿透：代理成分并入主列表 + 覆盖率分母口径修正 + 每次进入静默补抓
 

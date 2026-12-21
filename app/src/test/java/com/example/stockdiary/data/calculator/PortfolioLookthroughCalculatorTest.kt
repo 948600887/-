@@ -892,7 +892,7 @@ class PortfolioLookthroughCalculatorTest {
     )
 
     @Test
-    fun `标普500代理市值单列_敞口按代理权重折算且恒等式成立`() {
+    fun `代理成分并入主列表_分母含代理市值且恒等式成立`() {
         val spy = crypto(50, "SPY", balance = 0.0145, price = 7000.0) // 市值 101.5
         val result = PortfolioLookthroughCalculator.calculate(
             assets = listOf(fundA, spy),
@@ -905,29 +905,70 @@ class PortfolioLookthroughCalculatorTest {
         assertEquals(99.87, result.proxyCoveragePercent, 1e-9)
         assertEquals("2026-12-18", result.proxyAsOf)
         assertEquals("IVV", result.proxySource)
-        // 代理明细按权重降序，敞口 = 代理市值 × 权重
-        assertEquals("AAPL", result.proxyHoldings.first().ticker)
-        assertEquals(101.5 * 0.60, result.proxyHoldings.first().exposureCny, 1e-6)
+
+        // 代理成分不再单列卡片：它就是主列表里的一行（按归一键 usAAPL），
+        // 敞口 = 代理市值 × 权重，并在 origins 里标出代理来源。
+        val aapl = result.exposures.first { it.key == "usAAPL" }
+        assertEquals(101.5 * 0.60, aapl.totalExposureCny, 1e-6)
+        assertEquals(101.5 * 0.60, aapl.proxyExposureCny, 1e-6)
+        assertEquals(60.0, aapl.proxyWeightPercent, 1e-9)
+        assertEquals("标普500 代理权重（IVV，2026-12-18）", aapl.origins.single().label)
+        assertEquals(101.5 * 0.60, aapl.origins.single().amountCny, 1e-6)
+        // 主列表整体按金额降序（代理行与基金行同一个排序键）
+        assertEquals(
+            result.exposures.sortedByDescending { it.totalExposureCny },
+            result.exposures
+        )
+        assertEquals("usNVDA", result.exposures[1].key)
 
         // 基金口径不受代理影响：代理不并入 indirectExposure，也不进基金市值
         assertEquals(200.0, result.fundMarketValueCny, 1e-6)
         assertEquals(34.34, result.indirectExposureCny, 1e-6)
-        assertEquals(34.34 / 200.0, result.coverageRatio!!, 1e-9)
 
-        // 恒等式：基金市值 + 代理市值 = 间接 + 代理 + 未披露明细 + 未穿透 + 待补抓
+        // 分子含代理敞口，分母就必须含代理市值，否则比例虚高
+        assertEquals(301.5, result.exposureDenominatorCny, 1e-6)
+        assertEquals((34.34 + 101.5 * 0.9987) / 301.5, result.coverageRatio!!, 1e-9)
+        assertTrue(result.coverageRatio!! <= 1.0)
+
+        // 恒等式：基金市值 + 代理市值 = 已归因敞口 + 未归因四项
         assertEquals(
-            result.fundMarketValueCny + result.proxyMarketValueCny,
-            result.indirectExposureCny + result.proxyExposureCny +
-                result.beyondTop10ValueCny + result.unpenetratedValueCny + result.pendingValueCny,
+            result.exposureDenominatorCny,
+            result.attributedExposureCny + result.unattributedValueCny,
             1e-6
         )
         assertEquals(0.0, result.reconciliationGapCny, 1e-6)
-        // 不足 100% 的部分（0.13%）必须落在未披露明细里，不能凭空消失
-        assertEquals(
-            (200.0 - 34.34) + 101.5 * 0.0013,
-            result.beyondTop10ValueCny,
-            1e-6
+        // 代理权重不足 100% 的残差单列，**不**混进基金口径的未披露明细
+        assertEquals(101.5 * 0.0013, result.proxyResidualCny, 1e-6)
+        assertEquals(200.0 - 34.34, result.beyondTop10ValueCny, 1e-6)
+    }
+
+    @Test
+    fun `同一只美股的自持_基金实盘_代理权重合并成一行且三部分来源分别标出`() {
+        val aaplHeld = stock(56, "AAPL", "苹果（自持）", 0.2, 1000.0) // 市值 200
+        val aaplInFund = snapshot("110022", "2026-06-30", Triple("AAPL", "苹果", 10.0))
+        val spy = crypto(57, "SPY", balance = 1.0, price = 100.0) // 代理市值 100
+
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(fundA, aaplHeld, spy),
+            snapshots = mapOf("fund_110022" to aaplInFund),
+            proxySnapshot = proxySnapshot("AAPL" to 6.0)
         )
+
+        val row = result.exposures.single { it.key == "usAAPL" }
+        // 基金实盘 200 × 10% = 20；自持 200；代理 100 × 6% = 6
+        assertEquals(20.0, row.sources.single().exposureCny, 1e-6)
+        assertEquals(200.0, row.directHoldingCny, 1e-6)
+        assertEquals(6.0, row.proxyExposureCny, 1e-6)
+        assertEquals(226.0, row.totalExposureCny, 1e-6)
+        // 三部分来源分别标出，不是相加后只写一个来源
+        assertEquals(3, row.origins.size)
+        assertEquals("自持", row.origins[0].label)
+        assertEquals(200.0, row.origins[0].amountCny, 1e-6)
+        assertEquals("基金实盘穿透", row.origins[1].label)
+        assertEquals(20.0, row.origins[1].amountCny, 1e-6)
+        assertEquals("标普500 代理权重（IVV，2026-12-18）", row.origins[2].label)
+        assertEquals(6.0, row.origins[2].amountCny, 1e-6)
+        assertEquals(0.0, result.reconciliationGapCny, 1e-6)
     }
 
     @Test
@@ -944,14 +985,14 @@ class PortfolioLookthroughCalculatorTest {
 
         assertEquals(150.0, result.proxyMarketValueCny, 1e-6)
         assertEquals(150.0 * 0.0779, result.proxyExposureCny, 1e-6)
-        // 加密资产不是基金，也不进敞口列表；BTC 更不算标普500 代理
+        // 加密资产不是基金；BTC 更不算标普500 代理，不会混进敞口列表
         assertEquals(0, result.totalFundCount)
-        assertTrue(result.exposures.isEmpty())
+        assertEquals(listOf("usAAPL"), result.exposures.map { it.key })
         assertEquals(0.0, result.reconciliationGapCny, 1e-6)
     }
 
     @Test
-    fun `代理权重取不到时市值计入未披露明细而不是零`() {
+    fun `代理权重取不到时整笔代理市值进代理残差不进基金未披露明细`() {
         val spy = crypto(54, "SPY", balance = 1.0, price = 100.0)
         val result = PortfolioLookthroughCalculator.calculate(
             assets = listOf(spy),
@@ -961,9 +1002,12 @@ class PortfolioLookthroughCalculatorTest {
 
         assertEquals(100.0, result.proxyMarketValueCny, 1e-6)
         assertEquals(0.0, result.proxyExposureCny, 1e-6)
-        assertTrue(result.proxyHoldings.isEmpty())
-        // 整笔代理市值都在「未披露明细」，对账仍为 0（不是静默清零）
-        assertEquals(100.0, result.beyondTop10ValueCny, 1e-6)
+        // 没有可用权重 → 没有代理行混进主列表
+        assertTrue(result.exposures.isEmpty())
+        // 代理残差单列（基金侧本来就没有未披露明细，不能被代理残差污染）
+        assertEquals(0.0, result.beyondTop10ValueCny, 1e-6)
+        assertEquals(100.0, result.proxyResidualCny, 1e-6)
+        assertEquals(100.0, result.unattributedValueCny, 1e-6)
         assertEquals(0.0, result.reconciliationGapCny, 1e-6)
     }
 
@@ -989,7 +1033,7 @@ class PortfolioLookthroughCalculatorTest {
     }
 
     @Test
-    fun `代理前20大覆盖按权重合计给出且不拆分整表`() {
+    fun `代理成分全部铺开成独立行_不聚合成其余N只`() {
         val rows = (1..21).map { index ->
             "TICK$index" to if (index <= 20) 2.0 else 1.0
         }.toTypedArray()
@@ -1001,8 +1045,37 @@ class PortfolioLookthroughCalculatorTest {
         )
 
         assertEquals(41.0, result.proxyCoveragePercent, 1e-9)
-        assertEquals(40.0, result.proxyTop20CoveragePercent, 1e-9)
-        assertEquals(21, result.proxyHoldings.size)
+        // 21 只成分 → 21 行，没有「其余 N 只（合计 ¥X）」的聚合行，也不设金额门槛
+        assertEquals(21, result.exposures.size)
+        result.exposures.forEach { row ->
+            assertEquals("标普500 代理权重（IVV，2026-12-18）", row.origins.single().label)
+            assertEquals(row.proxyExposureCny, row.origins.single().amountCny, 1e-6)
+        }
+        assertEquals(
+            result.exposures.map { it.totalExposureCny }.sortedDescending(),
+            result.exposures.map { it.totalExposureCny }
+        )
+        assertEquals(0.0, result.reconciliationGapCny, 1e-6)
+    }
+
+    @Test
+    fun `有待补抓时四项未归因合计仍与分母对齐`() {
+        // 旧文案「敞口 + 未披露明细 + 未穿透 = 基金市值」在有待补抓时不成立：
+        // 待补抓那部分钱既不在敞口，也不在未穿透。这里把它算进未归因四项。
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(fundA, fundB),
+            snapshots = mapOf("fund_110022" to snapshotA),
+            pendingKeys = setOf("fund_000961")
+        )
+
+        assertEquals(400.0, result.exposureDenominatorCny, 1e-6)
+        assertEquals(34.34, result.attributedExposureCny, 1e-6)
+        assertEquals(200.0, result.pendingValueCny, 1e-6)
+        assertEquals(
+            result.exposureDenominatorCny,
+            result.attributedExposureCny + result.unattributedValueCny,
+            1e-6
+        )
         assertEquals(0.0, result.reconciliationGapCny, 1e-6)
     }
 }

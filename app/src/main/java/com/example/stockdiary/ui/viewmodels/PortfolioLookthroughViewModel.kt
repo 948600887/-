@@ -72,9 +72,7 @@ class PortfolioLookthroughViewModel(
          */
         val proxyLoading: Boolean = false,
         /** 代理权重取数失败 / 降级原因；null = 正常。失败时页面必须显示出来，不能当 0。 */
-        val proxyFailure: String? = null,
-        /** 代理行是否展开（前 20 大）。 */
-        val proxyExpanded: Boolean = false
+        val proxyFailure: String? = null
     )
 
     /** 一轮增量补抓的进度快照。 */
@@ -134,8 +132,19 @@ class PortfolioLookthroughViewModel(
     private val _uiState = MutableStateFlow(UiState())
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
 
-    init {
-        // 进页面先把落盘 / 内存里的有效快照摆出来，再增量补一批（不整批回源、不静默等待）。
+    /**
+     * 页面**每次进入**都调一次：先摆缓存、再静默补一批（2026-12-21）。
+     *
+     * 不能靠 `init`：本页的手动导航用 `viewModel(key = "portfolio_lookthrough")` 取 VM，
+     * 它挂在 Activity 的 ViewModelStore 上，返回再进入拿到的还是同一个实例，`init`
+     * 只跑第一次——第二次进入会直接显示上次的旧结果且不补抓（线上现象）。
+     *
+     * 交给页面在 `LaunchedEffect(Unit)` 里调用：进入组合即触发，返回再进再触发。
+     * 与手动刷新不打架：[refresh] 的 `isActive` 守卫保证不并发起两轮；这里走的是
+     * `forceRefresh=false`，只补「没有有效快照」的基金，不会打乱手动刷新那套
+     * 「按 fetchedAt 从旧到新轮转」的断点续跑语义。
+     */
+    fun onEnter() {
         refresh(forceRefresh = false)
     }
 
@@ -406,11 +415,6 @@ class PortfolioLookthroughViewModel(
             }
             state.copy(expandedKeys = next)
         }
-    }
-
-    /** 展开 / 收起「标普500（代理权重）」的前 20 大。 */
-    fun toggleProxyExpanded() {
-        _uiState.update { it.copy(proxyExpanded = !it.proxyExpanded) }
     }
 
     companion object {

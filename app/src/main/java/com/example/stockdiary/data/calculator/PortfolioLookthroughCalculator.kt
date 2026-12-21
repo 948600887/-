@@ -21,6 +21,11 @@ import java.util.Locale
  * - 只接受 `(0, 100]` 的占比：0 不产生 ¥0.00 噪音行，>100 视为报文异常
  *   （规则单源在 [FundHoldingParser.MAX_RATIO_PERCENT] / `Snapshot.validStocks`）；
  * - 用户直接持有的股票按 [totalValueCny] 计入同一个归一键（直接 + 间接相加）；
+ * - 标普500 代理（代币化 SPY / SPYB）按 IVV 权重折算成 `usTICKER` 归一键，**并入同一个
+ *   主列表**（2026-12-21）：与自持 / 基金实盘持有的同一只美股合成一行，各来源金额分别
+ *   记在 [UnderlyingExposure.origins]，不做聚合行、不设金额门槛；
+ * - 覆盖率 = `(基金前十大敞口 + 代理敞口) ÷ (基金市值 + 代理市值)`：分子分母同口径，
+ *   自持两边都不计。代理敞口进分子却不进分母会让比例虚高（2026-12-21 修正）；
  * - 按归一键归并求和、按总敞口降序输出；同一标的来自多只基金的来源逐条保留。
  *
  * ## 状态分型（2026-12-18）
@@ -128,19 +133,38 @@ object PortfolioLookthroughCalculator {
         val penetrationNote: String? = null
     )
 
+    /**
+     * 一行敞口里**某一个来源**的金额。
+     *
+     * 同一只美股可能同时被三处持有：用户自持、基金实盘穿透、标普500 代理权重。
+     * 三者合并成一行，但必须**分别标出各是多少**——只写一个合计会让用户以为整行都来自
+     * 同一口径（2026-12-21 产品口径）。
+     */
+    data class OriginPart(
+        /** 来源标签，直接给 UI 用（`自持` / `基金实盘` / `标普500 代理权重（IVV，2026-12-18）`）。 */
+        val label: String,
+        val amountCny: Double
+    )
+
     /** 归一键后的一行标的敞口。 */
     data class UnderlyingExposure(
         val key: String,
         val name: String,
         val market: String,
         val industry: String,
-        /** 间接来源 + 自持金额，排序与列表金额都用它。 */
+        /** 间接来源 + 自持金额 + 代理折算，排序与列表金额都用它。 */
         val totalExposureCny: Double,
         val sources: List<ExposureSource>,
         /** 其中「用户自己直接持有」的部分（已包含在 totalExposureCny 里）。 */
         val directHoldingCny: Double,
-        /** 该行来源里最新的报告期（yyyy-MM-dd 字典序即时间序） */
-        val reportDate: String
+        /** 该行来源里最新的报告期（yyyy-MM-dd 字典序即时间序）；代理行没有报告期，为空串。 */
+        val reportDate: String,
+        /** 其中「标普500 代理权重」折算的部分（已包含在 totalExposureCny 里）。 */
+        val proxyExposureCny: Double = 0.0,
+        /** 该标的在代理权重表里的权重（百分数值）；0 = 不是代理成分股。 */
+        val proxyWeightPercent: Double = 0.0,
+        /** 三部分来源各自金额，顺序固定：自持 → 基金实盘 → 代理权重。 */
+        val origins: List<OriginPart> = emptyList()
     )
 
     /** 没能穿透的基金（抓失败 / 未披露 / 债基 FOF / 代码无效），单列并展示市值。 */
@@ -180,21 +204,6 @@ object PortfolioLookthroughCalculator {
                 return if (parts.isEmpty()) "未给出占比" else parts.joinToString(" · ")
             }
     }
-
-    /**
-     * 代理权重（IVV）里的一只成分股。
-     *
-     * 只用于「标普500（代理权重）」一行的展开明细，**不**并入 [Result.exposures]：
-     * 并入后会和用户自持的同名股票混成一键，且 501 行会淹没整页（产品口径要求单列一行）。
-     */
-    data class ProxyHolding(
-        val ticker: String,
-        val name: String,
-        /** 代理权重（百分数值，IVV 的 `Market Weight`，合计 98.17 不是 100）。 */
-        val weightPercent: Double,
-        /** 该成分按用户持有的代理市值折算出的敞口（CNY）。 */
-        val exposureCny: Double
-    )
 
     /** 页面一次性需要的全部派生结果。 */
     data class Result(
@@ -249,8 +258,8 @@ object PortfolioLookthroughCalculator {
         /**
          * 标普500 代理（币安代币化 SPY / SPYB）的市值合计（CNY）。
          *
-         * 与基金那组字段**完全独立**：不并入 [fundMarketValueCny]，也不并入
-         * [indirectExposureCny]。两者相加才是对账分母（2026-12-20 口径）。
+         * 与基金那组字段**独立**：[fundMarketValueCny] 只统计基金，代理市值单列。
+         * 两者相加才是覆盖率的分母（见 [exposureDenominatorCny]）。
          */
         val proxyMarketValueCny: Double = 0.0,
         /** 代理市值 × 代理权重合计（IVV 的 Market Weight 合计）折算出的敞口（CNY）。 */
@@ -260,57 +269,85 @@ object PortfolioLookthroughCalculator {
         /** 权重来源标签（当前固定 `IVV`）。 */
         val proxySource: String = "",
         /** 代理权重表覆盖的权重合计（百分数值，实测 98.17；不是 100）。 */
-        val proxyCoveragePercent: Double = 0.0,
-        /** 代理成分明细（按权重降序），UI 只展开前 20 大。 */
-        val proxyHoldings: List<ProxyHolding> = emptyList()
+        val proxyCoveragePercent: Double = 0.0
     ) {
-        /** 前十大敞口 ÷ 基金总市值；基金市值为 0 时返回 null（UI 不显示比例）。 */
+        /**
+         * 覆盖率 = [attributedExposureCny] ÷ [exposureDenominatorCny]；分母为 0 时返回 null。
+         *
+         * 分子分母**同口径**（2026-12-21 修正）：代理敞口进了分子，代理市值就必须进分母；
+         * 否则「分子含代理、分母只算基金」会让比例虚高。自持两边都不计（它不是穿透出来的钱）。
+         */
         val coverageRatio: Double?
-            get() = if (fundMarketValueCny > 0.0) indirectExposureCny / fundMarketValueCny else null
+            get() = if (exposureDenominatorCny > 0.0) {
+                attributedExposureCny / exposureDenominatorCny
+            } else {
+                null
+            }
+
+        /** 已归因到具体标的的敞口（CNY）：基金前十大 + 代理权重折算。 */
+        val attributedExposureCny: Double
+            get() = indirectExposureCny + proxyExposureCny
+
+        /** 覆盖率分母（CNY）：基金市值 + 代理市值，**不含**自持。 */
+        val exposureDenominatorCny: Double
+            get() = fundMarketValueCny + proxyMarketValueCny
 
         /**
          * 未穿透市值：没有任何股票敞口的基金（纯债 / 货币 / REIT / 商品 QDII / 失败 / 未披露）。
          *
-         * UI 直接用它做「三项对账」的第三项，不要在页面里再 sum 一遍。
+         * UI 直接用它做对账的一项，不要在页面里再 sum 一遍。
          */
         val unpenetratedValueCny: Double
             get() = unpenetrated.sumOf { it.marketValueCny }
 
         /**
-         * 已穿透基金里、持仓明细之外的剩余仓位（CNY）+ 代理权重未覆盖的部分（CNY）。
+         * 已穿透基金里、持仓明细之外的剩余仓位（CNY）——**只算基金侧**。
          *
-         * 口径随数据源升级而变（2026-12-19 / 2026-12-20）：
-         * - 基金侧：这份快照未覆盖的部分（半年报/年报全量约 1%~5%，季报明细约 70%~80%）。
-         *   剩下的钱不是算丢了，只是这份报告期没披露到具体标的；
-         * - 代理侧：IVV 权重合计只有 98.17%（现金 / 期货 / 权证 / 带空格 ticker 不进代理表），
-         *   权重取不到时整笔代理市值都算在这里。
+         * 这份快照未覆盖的部分（半年报/年报全量约 1%~5%，季报明细约 70%~80%）。剩下的钱
+         * 不是算丢了，只是这份报告期没披露到具体标的。
+         *
+         * 代理侧残差**不并进来**（2026-12-21 修正）：代理权重合计只有 98.17%，代币化 SPY
+         * 的代理市值和基金市值是两笔钱，混在同一行会让「基金未披露明细」凭空多出代理残差；
+         * 代理权重整个取不到时更会凭空多出整笔代理市值。代理残差单列在 [proxyResidualCny]。
          *
          * **不再 coerceAtLeast(0)**：若基金占比合计异常（>100%）导致间接敞口超过已穿透基金
          * 市值，这里会出现负值——那正是要暴露的统计异常，不能钳成 0 静默吞掉。
          * 基金侧已由 [MAX_TOTAL_RATIO_PERCENT] 把这类快照整只归入未穿透，正常数据不会为负。
          */
         val beyondTop10ValueCny: Double
-            get() = (penetratedFundMarketValueCny - indirectExposureCny) +
-                (proxyMarketValueCny - proxyExposureCny)
+            get() = penetratedFundMarketValueCny - indirectExposureCny
 
         /**
-         * 对账缺口：`基金市值 + 代理市值 − 间接敞口 − 代理敞口 − 未披露明细 − 未穿透 − 待补抓`。
+         * 代理权重未覆盖的部分（CNY）：`代理市值 − 代理敞口`。
+         *
+         * IVV 权重合计 98.17%（现金 / 期货 / 权证 / 带空格 ticker 不进代理表）；权重整表
+         * 取不到时等于整笔代理市值——必须能看见，不能并进基金口径的未披露明细。
+         */
+        val proxyResidualCny: Double
+            get() = proxyMarketValueCny - proxyExposureCny
+
+        /**
+         * 分母里没归因到具体标的的部分合计（CNY）：
+         * `未披露明细 + 代理权重未覆盖 + 未穿透 + 待补抓`。
+         *
+         * 它与 [attributedExposureCny] 相加应等于 [exposureDenominatorCny]（缺额见
+         * [reconciliationGapCny]）。UI 直接展示这四项，别在页面里再拼一遍——
+         * 旧文案只列三项、漏了待补抓，数字与分母对不上（2026-12-21 修正）。
+         */
+        val unattributedValueCny: Double
+            get() = beyondTop10ValueCny +
+                proxyResidualCny +
+                unpenetratedValueCny +
+                pendingValueCny
+
+        /**
+         * 对账缺口：`分母 − 已归因敞口 − 未归因四项`。
          *
          * 正常应恒为 0；非 0 说明有基金既没进敞口也没进未穿透 / 待补抓（统计漏算），
          * 单测把它钉死（含代理口径），避免下次再出现无法解释的差额。
          */
         val reconciliationGapCny: Double
-            get() = fundMarketValueCny +
-                proxyMarketValueCny -
-                indirectExposureCny -
-                proxyExposureCny -
-                beyondTop10ValueCny -
-                unpenetratedValueCny -
-                pendingValueCny
-
-        /** 代理权重表里前 20 大的权重合计（百分数值，用于「覆盖约 47.7%」的说明）。 */
-        val proxyTop20CoveragePercent: Double
-            get() = proxyHoldings.take(20).sumOf { it.weightPercent }
+            get() = exposureDenominatorCny - attributedExposureCny - unattributedValueCny
 
         companion object {
             val EMPTY = Result(
@@ -355,6 +392,12 @@ object PortfolioLookthroughCalculator {
         "黄金", "白银", "原油", "商品", "豆粕", "天然气", "能源化工"
     )
 
+    /** 来源标签：用户自己直接持有的部分。 */
+    private const val ORIGIN_DIRECT = "自持"
+
+    /** 来源标签：基金实盘持仓（季报 / 半年报披露）穿透出来的部分。 */
+    private const val ORIGIN_FUND = "基金实盘穿透"
+
     /** 归并中间态；只在本文件内使用。 */
     private class Accumulator {
         var name: String = ""
@@ -362,6 +405,9 @@ object PortfolioLookthroughCalculator {
         var reportDate: String = ""
         var indirectCny: Double = 0.0
         var directCny: Double = 0.0
+        /** 标普500 代理权重折算出的敞口（与基金敞口分开记，UI 要按来源分别展示）。 */
+        var proxyCny: Double = 0.0
+        var proxyWeightPercent: Double = 0.0
         val sources = mutableListOf<ExposureSource>()
 
         fun offerName(value: String) {
@@ -389,7 +435,7 @@ object PortfolioLookthroughCalculator {
      * @param pendingKeys 本轮增量补抓没轮到的基金归一键：它们**未尝试**、不是失败，
      *   只计入待补抓数量与市值，不进未穿透列表。
      * @param proxySnapshot 标普500 代理权重（IVV）快照；null = 还没取到 / 取数失败。
-     *   代理市值照样进分母，权重缺失的部分由「未披露明细」解释，不静默抹成 0。
+     *   代理市值照样进分母，权重缺失的部分单列为「代理权重未覆盖」，不静默抹成 0。
      */
     fun calculate(
         assets: List<Asset>,
@@ -522,22 +568,57 @@ object PortfolioLookthroughCalculator {
                 acc.directCny += asset.totalValueCny
             }
 
+        // 标普500 代理（币安 SPY / SPYB）：市值单列、不进基金口径；敞口 = 代理市值 ×
+        // IVV 权重合计。必须在建 exposures 之前算好：代理成分要按归一键并进主列表。
+        // 权重整表取不到时代理敞口为 0，整笔市值落在「代理权重未覆盖」，对账仍为 0。
+        val proxyMarketValue = assets
+            .filter { Sp500ProxyTarget.isProxyAsset(it) }
+            .sumOf { it.totalValueCny }
+        val proxyHoldings = proxySnapshot?.holdings.orEmpty()
+        val proxyCoveragePercent = proxyHoldings.sumOf { it.weightPercent }
+        val proxyExposure = proxyMarketValue * (proxyCoveragePercent / 100.0)
+        val proxyLabel = proxyOriginLabel(proxySnapshot)
+
+        // 代理成分并入同一个归一键：与自持 / 基金实盘持有的同一只美股合成一行，
+        // 金额按来源分别记账（`origins`），不做「三者相加只写一个来源」。
+        // 产品口径（2026-12-21）：501 只全部铺开、各自成行，不聚合、不设金额门槛。
+        // 代理市值 ≤ 0（没有持仓 / 已清仓）时整表跳过：否则会凭空多出 501 行 ¥0.00。
+        if (proxyMarketValue > 0.0) {
+            proxyHoldings.forEach { holding ->
+                val key = LookthroughSymbolNormalizer.normalizeUnderlying(holding.ticker)
+                if (key.isEmpty()) return@forEach
+                val acc = accumulators.getOrPut(key) { Accumulator() }
+                // 名称只在没有基金 / 自持名字时才用代理表里的英文名，避免覆盖中文名。
+                acc.offerName(holding.name)
+                acc.proxyWeightPercent += holding.weightPercent
+                acc.proxyCny += proxyMarketValue * (holding.weightPercent / 100.0)
+            }
+        }
+
         val exposures = accumulators.map { (key, acc) ->
+            val origins = buildList {
+                if (acc.directCny > 0.0) add(OriginPart(ORIGIN_DIRECT, acc.directCny))
+                if (acc.sources.isNotEmpty()) add(OriginPart(ORIGIN_FUND, acc.indirectCny))
+                if (acc.proxyCny > 0.0) add(OriginPart(proxyLabel, acc.proxyCny))
+            }
             UnderlyingExposure(
                 key = key,
                 name = acc.name,
                 market = LookthroughSymbolNormalizer.marketOf(key),
                 industry = acc.industry,
-                totalExposureCny = acc.indirectCny + acc.directCny,
+                totalExposureCny = acc.indirectCny + acc.directCny + acc.proxyCny,
                 sources = acc.sources.sortedByDescending { it.exposureCny },
                 directHoldingCny = acc.directCny,
-                reportDate = acc.reportDate
+                reportDate = acc.reportDate,
+                proxyExposureCny = acc.proxyCny,
+                proxyWeightPercent = acc.proxyWeightPercent,
+                origins = origins
             )
         }.sortedByDescending { it.totalExposureCny }
 
         // 范围要覆盖**所有来源**的报告期：每行的 reportDate 只保留最新一期，
         // 拿行级字段算范围会把较早的那期丢掉（两只基金分别披露 03-31 / 06-30 时
-        // 本该显示范围，却只显示 06-30）。
+        // 本该显示范围，却只显示 06-30）。代理权重没有报告期，不参与这个范围。
         val dates = exposures.flatMap { it.sources }
             .mapNotNull { source -> source.reportDate.takeIf { it.isNotEmpty() } }
             .distinct()
@@ -551,15 +632,6 @@ object PortfolioLookthroughCalculator {
         // 同一只基金若一行有市值、另一行（同 symbol 的另一账户）市值为 0，会同时进
         // penetratedKeys 与 unpenetrated；这里以「已穿透」为准，不把 0 值噪声重复列出。
         val unpenetratedList = unpenetrated.values.filter { it.fundSymbol !in penetratedKeys }
-
-        // 标普500 代理（币安 SPY / SPYB）：市值单列，不进基金口径；敞口 = 代理市值 ×
-        // IVV 权重合计。权重取不到时敞口为 0，整笔市值落在「未披露明细」，对账仍为 0。
-        val proxyMarketValue = assets
-            .filter { Sp500ProxyTarget.isProxyAsset(it) }
-            .sumOf { it.totalValueCny }
-        val proxyHoldings = proxySnapshot?.holdings.orEmpty()
-        val proxyCoveragePercent = proxyHoldings.sumOf { it.weightPercent }
-        val proxyExposure = proxyMarketValue * (proxyCoveragePercent / 100.0)
 
         return Result(
             exposures = exposures,
@@ -587,16 +659,24 @@ object PortfolioLookthroughCalculator {
             proxyExposureCny = proxyExposure,
             proxyAsOf = proxySnapshot?.asOfDate.orEmpty(),
             proxySource = proxySnapshot?.source.orEmpty(),
-            proxyCoveragePercent = proxyCoveragePercent,
-            proxyHoldings = proxyHoldings.map { holding ->
-                ProxyHolding(
-                    ticker = holding.ticker,
-                    name = holding.name,
-                    weightPercent = holding.weightPercent,
-                    exposureCny = proxyMarketValue * (holding.weightPercent / 100.0)
-                )
-            }.sortedByDescending { it.weightPercent }
+            proxyCoveragePercent = proxyCoveragePercent
         )
+    }
+
+    /**
+     * 代理来源标签：「标普500 代理权重（IVV，2026-12-18）」。
+     *
+     * 由计算层出，不让 UI 各自拼一套——列表每行都要标它，三处拼法漂移就会让同一份
+     * 代理敞口看起来来自不同口径。asOf 是权重表自己的 `Fund Holdings as of`，不是抓取时刻。
+     */
+    private fun proxyOriginLabel(snapshot: Sp500ProxyApi.Snapshot?): String {
+        val source = snapshot?.source.orEmpty()
+        val asOf = snapshot?.asOfDate.orEmpty()
+        return when {
+            source.isNotEmpty() && asOf.isNotEmpty() -> "标普500 代理权重（$source，$asOf）"
+            source.isNotEmpty() -> "标普500 代理权重（$source）"
+            else -> "标普500 代理权重"
+        }
     }
 
     /**

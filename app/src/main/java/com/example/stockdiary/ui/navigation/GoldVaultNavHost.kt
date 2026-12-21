@@ -75,7 +75,8 @@ fun GoldVaultNavHost() {
             factory = AssetDetailViewModel.factory(container, id)
         )
     }
-    // 只在子页真正打开时创建 VM：进页面即抓（内存缓存随进程重启清空），返回即销毁。
+    // 只在子页真正打开时创建 VM。注意它挂在 Activity 的 ViewModelStore 上，**不会**
+    // 随页面关闭而销毁：所以「进页面即抓」由页面自己的 onEnter() 触发，不能只靠 init。
     val lookthroughViewModel = if (showPortfolioLookthrough) {
         viewModel<PortfolioLookthroughViewModel>(
             key = "portfolio_lookthrough",

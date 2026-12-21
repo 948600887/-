@@ -28,6 +28,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,7 +76,9 @@ fun PortfolioLookthroughScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val result = uiState.result
-    val unpenetratedValue = result.unpenetratedValueCny
+    // 每次进入都先出缓存、再静默补一批：VM 挂在 Activity 上不会随页面销毁，
+    // 只靠 init 的话返回再进入会直接显示旧结果（2026-12-21）。
+    LaunchedEffect(Unit) { viewModel.onEnter() }
 
     Scaffold(
         modifier = modifier,
@@ -137,23 +140,11 @@ fun PortfolioLookthroughScreen(
             ) {
                 item {
                     CoverageCard(
-                        penetrated = result.penetratedFundCount,
-                        total = result.totalFundCount,
-                        reportDateRange = result.reportDateRange,
-                        unpenetratedValue = unpenetratedValue,
-                        indirectExposure = result.indirectExposureCny,
-                        fundMarketValue = result.fundMarketValueCny,
-                        beyondTop10Value = result.beyondTop10ValueCny,
-                        coverageRatio = result.coverageRatio,
+                        result = result,
                         fetchedAt = uiState.fetchedAt,
                         cachedCount = uiState.cachedFundCount,
-                        etfPenetratedCount = result.etfPenetratedFundCount,
-                        etfFallbackCount = result.etfFallbackFundCount,
-                        sourceSummary = result.sourceSummary,
-                        throttledFallbackCount = result.throttledFallbackCount,
-                        throttledRetryAtMillis = result.throttledRetryAtMillis,
-                        pendingFundCount = result.pendingFundCount,
-                        pendingValue = result.pendingValueCny,
+                        proxyLoading = uiState.proxyLoading,
+                        proxyFailure = uiState.proxyFailure,
                         indexWeightChecks = uiState.indexWeightChecks
                     )
                 }
@@ -164,25 +155,6 @@ fun PortfolioLookthroughScreen(
                             text = message,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
-                        )
-                    }
-                }
-
-                // 标普500 代理：单列一行（不拆 501 行），权重取首屏之后异步回填。
-                if (result.proxyMarketValueCny > 0.0) {
-                    item {
-                        Sp500ProxyCard(
-                            marketValue = result.proxyMarketValueCny,
-                            exposure = result.proxyExposureCny,
-                            asOf = result.proxyAsOf,
-                            source = result.proxySource,
-                            coveragePercent = result.proxyCoveragePercent,
-                            top20Percent = result.proxyTop20CoveragePercent,
-                            holdings = result.proxyHoldings,
-                            loading = uiState.proxyLoading,
-                            failure = uiState.proxyFailure,
-                            expanded = uiState.proxyExpanded,
-                            onToggle = { viewModel.toggleProxyExpanded() }
                         )
                     }
                 }
@@ -222,26 +194,20 @@ fun PortfolioLookthroughScreen(
     }
 }
 
-/** 顶部覆盖率卡：刻意把免责声明放在同一张卡里，避免用户只看列表误当实时数据。 */
+/**
+ * 顶部覆盖率卡：刻意把免责声明放在同一张卡里，避免用户只看列表误当实时数据。
+ *
+ * 比例口径（2026-12-21 修正）：**分子分母同口径**——分子是「基金前十大敞口 + 代理权重敞口」，
+ * 分母就是「基金市值 + 代理市值」。代理敞口进分子而代理市值不进分母，会让比例虚高；
+ * 文案必须把分母由什么组成写出来，不能只给一个百分数。
+ */
 @Composable
 private fun CoverageCard(
-    penetrated: Int,
-    total: Int,
-    reportDateRange: String,
-    unpenetratedValue: Double,
-    indirectExposure: Double,
-    fundMarketValue: Double,
-    beyondTop10Value: Double,
-    coverageRatio: Double?,
+    result: PortfolioLookthroughCalculator.Result,
     fetchedAt: Long?,
     cachedCount: Int,
-    etfPenetratedCount: Int,
-    etfFallbackCount: Int,
-    sourceSummary: String,
-    throttledFallbackCount: Int,
-    throttledRetryAtMillis: Long?,
-    pendingFundCount: Int,
-    pendingValue: Double,
+    proxyLoading: Boolean,
+    proxyFailure: String?,
     indexWeightChecks: List<IndexWeightReconciler.Check>
 ) {
     Card(
@@ -251,61 +217,142 @@ private fun CoverageCard(
             Text("覆盖情况", style = MaterialTheme.typography.titleMedium, color = AppTheme.colors.onSurface)
             // 「已穿透 48 / 共 109」会被误读成 61 只抓失败：分母里本来就有 59 只债基/货基
             // 没有股票行。改成两个互不冲突的口径（2026-12-20 文案修正）。
-            Text("有股票敞口 $penetrated 只 · 共 $total 只基金", style = MaterialTheme.typography.bodyMedium)
-            Text("报告期：$reportDateRange", style = MaterialTheme.typography.bodyMedium)
             Text(
-                "快照来源：$sourceSummary",
+                "有股票敞口 ${result.penetratedFundCount} 只 · 共 ${result.totalFundCount} 只基金",
+                style = MaterialTheme.typography.bodyMedium
+            )
+            Text("报告期：${result.reportDateRange}", style = MaterialTheme.typography.bodyMedium)
+            Text(
+                "快照来源：${result.sourceSummary}",
                 style = MaterialTheme.typography.bodySmall,
                 color = AppTheme.colors.onSurfaceVariant
             )
-            if (throttledFallbackCount > 0) {
+            if (result.throttledFallbackCount > 0) {
                 // 限流回落是短 TTL 的临时产物，直接写「预计何时重试」，
                 // 不再用「稍后重试可改善」这种与实际行为对不上的话。
-                val retryText = throttledRetryAtMillis
+                val retryText = result.throttledRetryAtMillis
                     ?.let { "预计 ${formatFetchTime(it)} 后自动重试" }
                     ?: "约 ${FundHoldingTtlPolicy.THROTTLED_TTL_MS / 60_000} 分钟后自动重试"
                 Text(
-                    "其中 $throttledFallbackCount 只因档案接口限流回落前十大（$retryText）",
+                    "其中 ${result.throttledFallbackCount} 只因档案接口限流回落前十大（$retryText）",
                     style = MaterialTheme.typography.bodySmall,
                     color = AppTheme.colors.onSurfaceVariant
                 )
             }
-            if (pendingFundCount > 0) {
+            if (result.pendingFundCount > 0) {
                 Text(
-                    "本轮未补抓 $pendingFundCount 只（¥${formatAmount(pendingValue)}）：已按市值降序增量补抓，" +
-                        "点刷新继续",
+                    "本轮未补抓 ${result.pendingFundCount} 只（¥${formatAmount(result.pendingValueCny)}）：" +
+                        "已按市值降序增量补抓，点刷新继续",
                     style = MaterialTheme.typography.bodySmall,
                     color = AppTheme.colors.onSurfaceVariant
                 )
             }
-            if (etfPenetratedCount > 0 || etfFallbackCount > 0) {
-                val viaEtf = if (etfPenetratedCount > 0) "$etfPenetratedCount 只经目标 ETF 二次穿透" else ""
-                val fallback = if (etfFallbackCount > 0) "$etfFallbackCount 只目标 ETF 未取到、已回落自身前十大" else ""
+            if (result.etfPenetratedFundCount > 0 || result.etfFallbackFundCount > 0) {
+                val viaEtf = if (result.etfPenetratedFundCount > 0) {
+                    "${result.etfPenetratedFundCount} 只经目标 ETF 二次穿透"
+                } else {
+                    ""
+                }
+                val fallback = if (result.etfFallbackFundCount > 0) {
+                    "${result.etfFallbackFundCount} 只目标 ETF 未取到、已回落自身前十大"
+                } else {
+                    ""
+                }
                 Text(
                     listOf(viaEtf, fallback).filter { it.isNotEmpty() }.joinToString("；"),
                     style = MaterialTheme.typography.bodySmall,
                     color = AppTheme.colors.onSurfaceVariant
                 )
             }
-            if (fundMarketValue > 0.0 && coverageRatio != null) {
+            val ratio = result.coverageRatio
+            if (ratio != null) {
                 Text(
-                    "持仓合计敞口 ¥${formatAmount(indirectExposure)} / 基金市值 ¥${formatAmount(fundMarketValue)}" +
-                        "（${String.format(Locale.CHINA, "%.1f", coverageRatio * 100)}%）",
+                    "穿透覆盖 ${String.format(Locale.CHINA, "%.1f", ratio * 100)}% = " +
+                        "敞口 ¥${formatAmount(result.attributedExposureCny)} / " +
+                        "分母 ¥${formatAmount(result.exposureDenominatorCny)}",
                     style = MaterialTheme.typography.bodyMedium
                 )
-                // 三项对账：敞口 + 未披露明细 + 未穿透 = 基金市值。
-                // 报告期只披露基金净值的一部分（全量约 95%、季报明细约 20%~28%，
-                // 前十大 9%~22%），剩余仓位不列出来就会被当成「算丢了」。
+                // 分母由什么组成，必须写死在这一行：只写「基金市值」而分子含代理，就是虚高。
                 Text(
-                    "其中：未披露明细 ¥${formatAmount(beyondTop10Value)}（同一基金披露之外 + 代理权重未覆盖）",
+                    "分母 = 基金市值 ¥${formatAmount(result.fundMarketValueCny)}" +
+                        if (result.proxyMarketValueCny > 0.0) {
+                            " + 代理市值 ¥${formatAmount(result.proxyMarketValueCny)}（不含自持）"
+                        } else {
+                            "（不含自持）"
+                        },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppTheme.colors.onSurfaceVariant
+                )
+                // 四项相加 = 分母 − 敞口。旧文案只列三项、漏了「待补抓」，有待补抓时
+                // 数字与分母对不上；这里把参与对账的项目全列出来，并把合计写出来。
+                val parts = ArrayList<String>(4)
+                parts += "未披露明细 ¥${formatAmount(result.beyondTop10ValueCny)}"
+                if (result.proxyMarketValueCny > 0.0) {
+                    parts += "代理权重未覆盖 ¥${formatAmount(result.proxyResidualCny)}"
+                }
+                parts += "未穿透 ¥${formatAmount(result.unpenetratedValueCny)}"
+                if (result.pendingValueCny != 0.0) {
+                    parts += "未补抓 ¥${formatAmount(result.pendingValueCny)}"
+                }
+                Text(
+                    "分母里未归因到个股的合计 ¥${formatAmount(result.unattributedValueCny)} = " +
+                        parts.joinToString(" + "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppTheme.colors.onSurfaceVariant
+                )
+            } else {
+                // 分母为 0（没有基金也没有代理持仓）时不显示比例，但未穿透市值仍要可见。
+                Text(
+                    "未穿透市值 ¥${formatAmount(result.unpenetratedValueCny)}（无股票敞口 / 抓取失败 / 代码无效）",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            }
+            if (result.proxyMarketValueCny > 0.0) {
+                // 独立卡片已收起：代理口径的汇总信息留在这里一行，明细在下方主列表。
+                val asOfText = result.proxyAsOf.takeIf { it.isNotEmpty() }?.let { "，$it" } ?: ""
+                val sourceText = result.proxySource.ifEmpty { "IVV" }
+                val exposureText = if (result.proxyCoveragePercent > 0.0) {
+                    "折算敞口 ¥${formatAmount(result.proxyExposureCny)}" +
+                        "（权重合计 ${String.format(Locale.CHINA, "%.2f", result.proxyCoveragePercent)}%）"
+                } else {
+                    "折算敞口 —（权重不可用）"
+                }
+                Text(
+                    "标普500 代理：$sourceText 代理权重$asOfText · 代理市值 " +
+                        "¥${formatAmount(result.proxyMarketValueCny)} · $exposureText · 已并入下方个股列表",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppTheme.colors.onSurfaceVariant
+                )
+                if (result.proxyCoveragePercent > 0.0 && result.proxyResidualCny > 0.0) {
+                    Text(
+                        "权重合计不足 100% 的部分 ¥${formatAmount(result.proxyResidualCny)} " +
+                            "单列为「代理权重未覆盖」，不混进基金的未披露明细",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AppTheme.colors.onSurfaceVariant
+                    )
+                }
+            }
+            if (proxyLoading) {
+                Text(
+                    "代理权重获取中…",
                     style = MaterialTheme.typography.bodySmall,
                     color = AppTheme.colors.onSurfaceVariant
                 )
             }
-            Text(
-                "未穿透市值 ¥${formatAmount(unpenetratedValue)}（无股票敞口 / 抓取失败 / 代码无效）",
-                style = MaterialTheme.typography.bodyMedium
-            )
+            proxyFailure?.let { reason ->
+                Text(
+                    if (result.proxyCoveragePercent > 0.0) "代理权重降级：$reason" else "代理权重不可用：$reason",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+                if (result.proxyCoveragePercent <= 0.0) {
+                    Text(
+                        "代理市值已计入「代理权重未覆盖」，不当作 0；刷新可重试",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AppTheme.colors.onSurfaceVariant
+                    )
+                }
+            }
             fetchedAt?.let { millis ->
                 // 缓存既可能是本轮内存里留下的，也可能是冷启动从磁盘读回的：
                 // 只写「缓存」，避免把磁盘恢复的条目误标成内存命中。
@@ -341,7 +388,12 @@ private fun CoverageCard(
     }
 }
 
-/** 单一标的的敞口行；点开后列出来源基金与自持金额。 */
+/**
+ * 单一标的的敞口行；点开后列出来源基金、自持金额与代理权重明细。
+ *
+ * 一行可能同时由三处持有（自持 / 基金实盘穿透 / 标普500 代理权重），所以来源必须
+ * **分别标出各是多少**，不能相加后只写一个来源（2026-12-21 产品口径）。
+ */
 @Composable
 private fun ExposureCard(
     exposure: PortfolioLookthroughCalculator.UnderlyingExposure,
@@ -381,9 +433,13 @@ private fun ExposureCard(
                 )
             }
 
-            if (exposure.directHoldingCny != 0.0) {
+            // 来源逐条列出（自持 / 基金实盘 / 代理权重）：代理行必须能一眼看出是
+            // 「标普500 代理权重（IVV，{asOf}）」，与实盘来源区分开。
+            if (exposure.origins.isNotEmpty()) {
                 Text(
-                    "含自持 ¥${formatAmount(exposure.directHoldingCny)}",
+                    exposure.origins.joinToString(" · ") { part ->
+                        "${part.label} ¥${formatAmount(part.amountCny)}"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = AppTheme.colors.onSurfaceVariant
                 )
@@ -391,142 +447,47 @@ private fun ExposureCard(
 
             if (expanded) {
                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                Text("来源基金", style = MaterialTheme.typography.labelMedium, color = AppTheme.colors.onSurface)
-                exposure.sources.forEach { source ->
+                if (exposure.sources.isNotEmpty()) {
                     Text(
-                        "${source.fundName}（${source.fundSymbol}）占比 ${String.format(Locale.CHINA, "%.2f", source.ratioPercent)}%" +
-                            " · ¥${formatAmount(source.exposureCny)} · ${source.reportDate}" +
-                            (source.penetrationNote?.let { " · $it" } ?: ""),
+                        "来源基金",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = AppTheme.colors.onSurface
+                    )
+                    exposure.sources.forEach { source ->
+                        Text(
+                            "${source.fundName}（${source.fundSymbol}）占比 " +
+                                "${String.format(Locale.CHINA, "%.2f", source.ratioPercent)}%" +
+                                " · ¥${formatAmount(source.exposureCny)} · ${source.reportDate}" +
+                                (source.penetrationNote?.let { " · $it" } ?: ""),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AppTheme.colors.onSurfaceVariant
+                        )
+                    }
+                }
+                if (exposure.directHoldingCny != 0.0) {
+                    Text(
+                        "自持金额 ¥${formatAmount(exposure.directHoldingCny)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = AppTheme.colors.onSurfaceVariant
                     )
                 }
-                Text(
-                    "自持金额 ¥${formatAmount(exposure.directHoldingCny)}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = AppTheme.colors.onSurfaceVariant
-                )
+                if (exposure.proxyExposureCny > 0.0) {
+                    Text(
+                        "标普500 代理权重 · 权重 " +
+                            String.format(Locale.CHINA, "%.2f", exposure.proxyWeightPercent) +
+                            "% · ¥${formatAmount(exposure.proxyExposureCny)}" +
+                            "（非指数官方权重，不足 100% 的部分单列）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AppTheme.colors.onSurfaceVariant
+                    )
+                }
             }
         }
     }
 }
 
-/**
- * 标普500（代理权重）单行卡片：权重来自 IVV 持仓表，**不是指数官方权重**。
- *
- * 不拆 501 行，只把前 20 大放进展开区（覆盖约 47%）。权重取不到时敞口显示 `—`
- * 并写明原因——代理市值仍在对账口径里，不能当成 0 静默抹掉。
- */
+/** 债券 / FOF 基金的构成：占比不再只数条数，纯债、二级债、可转债、FOF 各有自己的画像。 */
 @Composable
-private fun Sp500ProxyCard(
-    marketValue: Double,
-    exposure: Double,
-    asOf: String,
-    source: String,
-    coveragePercent: Double,
-    top20Percent: Double,
-    holdings: List<PortfolioLookthroughCalculator.ProxyHolding>,
-    loading: Boolean,
-    failure: String?,
-    expanded: Boolean,
-    onToggle: () -> Unit
-) {
-    val title = if (asOf.isNotEmpty() && source.isNotEmpty()) {
-        "标普500（代理权重，$source，$asOf）"
-    } else {
-        "标普500（代理权重）"
-    }
-    Card(
-        colors = CardDefaults.cardColors(containerColor = AppTheme.colors.surfaceContainer),
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onToggle)
-    ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        title,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = AppTheme.colors.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        "代理权重，非指数官方权重",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = AppTheme.colors.onSurfaceVariant
-                    )
-                }
-                Text(
-                    if (holdings.isEmpty()) "—" else "¥${formatAmount(exposure)}",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = AppTheme.colors.primary
-                )
-                Icon(
-                    imageVector = if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-                    contentDescription = if (expanded) "收起代理明细" else "展开代理明细",
-                    tint = AppTheme.colors.onSurfaceVariant
-                )
-            }
-
-            Text(
-                "代理持仓 ¥${formatAmount(marketValue)}" +
-                    if (holdings.isEmpty()) "" else " · 权重覆盖 " +
-                    String.format(Locale.CHINA, "%.1f", coveragePercent) + "%",
-                style = MaterialTheme.typography.bodySmall,
-                color = AppTheme.colors.onSurfaceVariant
-            )
-            if (loading) {
-                Text(
-                    "代理权重获取中…",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = AppTheme.colors.onSurfaceVariant
-                )
-            }
-            failure?.let { reason ->
-                Text(
-                    if (holdings.isEmpty()) "代理权重不可用：$reason" else "代理权重降级：$reason",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error
-                )
-                if (holdings.isEmpty()) {
-                    Text(
-                        "代理持仓市值已计入「未披露明细」，不当作 0；刷新可重试",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AppTheme.colors.onSurfaceVariant
-                    )
-                }
-            }
-            if (holdings.isNotEmpty()) {
-                Text(
-                    "前 20 大覆盖 " + String.format(Locale.CHINA, "%.1f", top20Percent) + "%" +
-                        "（代理表合计 ${String.format(Locale.CHINA, "%.2f", coveragePercent)}%，不足 100% 的部分计入未披露明细）",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = AppTheme.colors.onSurfaceVariant
-                )
-            }
-
-            if (expanded) {
-                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                Text(
-                    "前 20 大成分（按代理权重）",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = AppTheme.colors.onSurface
-                )
-                holdings.take(20).forEach { holding ->
-                    Text(
-                        "${holding.ticker} · ${holding.name} · " +
-                            String.format(Locale.CHINA, "%.2f", holding.weightPercent) + "%" +
-                            " · ¥${formatAmount(holding.exposureCny)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AppTheme.colors.onSurfaceVariant
-                    )
-                }
-            }
-        }
-    }
-}
-
-/** 债券 / FOF 基金的构成：占比不再只数条数，纯债、二级债、可转债、FOF 各有自己的画像。 */@Composable
 private fun FundCompositionCard(compositions: List<PortfolioLookthroughCalculator.FundComposition>) {
     Card(colors = CardDefaults.cardColors(containerColor = AppTheme.colors.surfaceContainer)) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

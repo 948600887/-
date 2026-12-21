@@ -404,6 +404,19 @@
 
 ## 最近交接
 
+### 2026-12-21 09:50 · 小伍（本机）— 持仓穿透：代理成分并入主列表 + 覆盖率分母口径修正 + 每次进入静默补抓
+
+- **为什么**：①用户明确要求把「标普500 代理权重」的个股**混进主列表**（不再单列一张卡片），并去掉「前 30 名 / 金额 ≥ ¥10」门槛——501 只全部铺开、各自成行、按金额降序，不做「其余 N 只（合计 ¥X）」聚合；②覆盖率卡写「敞口 ¥88,587.52 / 基金市值 ¥177,865.46（49.8%）」但代理敞口 ¥144.10 进了分子、代理市值没进分母，比例虚高；③`未披露明细` 混进了代理残差（IVV 权重只覆盖 98.17%，权重取不到时会凭空多出整笔代理市值）；④「敞口 + 未披露明细 + 未穿透 = 基金市值」有待补抓时不成立（差 ¥42,584.78 ≈ 待补抓 ¥42,587.42）；⑤VM 复用导致 `init` 只跑一次，返回再进直接显示旧结果。
+- **新展示口径**：
+  1. 代理成分按 IVV 权重折成 `usTICKER` 归一键，并入 `Result.exposures` 同一个主列表，与自持 / 基金实盘穿透按 `totalExposureCny` 一起降序；不设金额门槛、不聚合、不单列卡片。
+  2. 每行新增 `UnderlyingExposure.origins: List<OriginPart>`（自持 → 基金实盘穿透 → `标普500 代理权重（IVV，{asOf}）`），金额按来源分别列出，不把三部分相加后只写一个来源；展开区另列代理权重百分比与「非指数官方权重」说明。
+  3. 覆盖率 = `(基金前十大敞口 + 代理敞口) ÷ (基金市值 + 代理市值)`（`attributedExposureCny / exposureDenominatorCny`），自持两边都不计；卡片文案写「分母 = 基金市值 ¥X + 代理市值 ¥Y（不含自持）」。
+  4. `beyondTop10ValueCny` 只算基金侧（`penetratedFundMarketValue - indirectExposure`）；代理残差单列 `proxyResidualCny = proxyMarketValue - proxyExposure`。
+  5. 新增 `unattributedValueCny = 未披露明细 + 代理权重未覆盖 + 未穿透 + 未补抓`，覆盖卡逐项列出并给合计；`reconciliationGapCny = 分母 − 已归因 − 未归因四项`，仍恒为 0。代理取值汇总压成覆盖率卡内一行（原独立卡片已删）。
+  6. `PortfolioLookthroughViewModel.onEnter()` 由 `PortfolioLookthroughScreen` 的 `LaunchedEffect(Unit)` 调用：每次进入先出缓存、再 `refresh(forceRefresh=false)` 静默补一批；`refreshJob.isActive` 守卫防并发，不干扰手动刷新「按 fetchedAt 从旧到新轮转」。
+- **坑（文件）**：`PortfolioLookthroughCalculator.kt` 代理市值 ≤ 0 时跳过整张代理表（否则多出 501 行 ¥0.00）；`proxyOriginLabel` 是标签唯一出口，UI 不自己拼；`PortfolioLookthroughScreen.kt` 分母为 0 时回落到只显示未穿透市值。`ProxyHolding` / `proxyHoldings` / `proxyTop20CoveragePercent` / `proxyExpanded` / `toggleProxyExpanded` 已删除。未动 DB（仍 v18，无迁移）。
+- **验证**：完整 `bash tools/check_gate.sh` 全绿 **GATE PASSED**，**2735 例 / 失败 0 / 错误 0 / 跳过 0 / 247 XML**；`PortfolioLookthroughCalculatorTest` 40 例（含新增：代理并入主列表且分母含代理市值、三来源合并成一行、代理权重不可用单列残差、21 只全铺开不聚合、有待补抓时未归因四项与分母对齐）。真机待验：①进穿透页主列表是否 500+ 行且按金额降序；②同一只美股是否合并一行并分别标出处来源；③覆盖率卡是否不再 > 实际、分母文案是否一眼可读；④返回再进入是否先出缓存并静默补抓。
+
 ### 2026-12-20 23:45 · 小伍（本机）— 持仓穿透：零股票行联接 / QDII-FOF / 纯债判定收敛
 
 - **为什么**：穿透页把 `015299`（华夏纳指100联接）判成「纯债基金」且文案写「未给出占比」，但它其实从 `zqcc` 拿到 1 条 3.03% 国债、且明明可二次穿透到 513300；`501312` / `501225` 是 QDII-FOF（季报基金投资 93%~95%、ETFCODE 为空），又不是抓取失败。根因是 `FundHoldingAPI` 只有「股票档案有行」那条路会补 `ETFCODE` / 联接比例，`zqcc` 与「两张表都空」两条早退分支直接 return；同时「0% 行被丢弃」被 `periods.isEmpty()` 误当成「确认无股票敞口」。用户批准「全部优化」。

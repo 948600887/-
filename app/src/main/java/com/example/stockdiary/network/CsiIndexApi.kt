@@ -4,6 +4,9 @@ import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.common.BoundedTtlCache
 import com.example.stockdiary.common.PriceCacheClearRegistry
 import com.example.stockdiary.utils.AppLogger
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.Request
 import org.json.JSONObject
 import org.jsoup.Jsoup
@@ -62,6 +65,18 @@ internal object CsiIndexApi {
     @Volatile
     internal var textFetcher: suspend (String) -> String? = { url -> httpText(url) }
 
+    /**
+     * 档案页（`jbgk_<基金码>.html`）取数点：`(基金码, url) → 正文`。
+     *
+     * 与 [textFetcher] 分开是因为这一条**必须过 [FundArchiveTrafficGate]**、还必须在
+     * HTTP 514 时把基金码交给闸门做熔断（2026-12-21：它此前完全绕过闸门，
+     * 12-19 那波 514 里就有它，且真机报过三条主线程网络异常）。
+     */
+    @Volatile
+    internal var profileFetcher: suspend (String, String) -> String? = { code, url ->
+        httpProfile(code, url)
+    }
+
     @Volatile
     internal var bytesFetcher: suspend (String) -> ByteArray? = { url -> httpBytes(url) }
 
@@ -91,12 +106,12 @@ internal object CsiIndexApi {
      * @param fundCode 6 位基金代码（调用方用 `StockCodeManager.fundRequestCode` 归好）
      * @return 映射或权重任一失败都返回 null
      */
-    suspend fun resolve(fundCode: String): Resolution? {
+    suspend fun resolve(fundCode: String): Resolution? = withContext(Dispatchers.IO) {
         val code = fundCode.trim()
-        if (code.isEmpty()) return null
-        val ref = indexRef(code) ?: return null
-        val table = weights(ref.indexCode) ?: return null
-        return Resolution(code, ref, table)
+        if (code.isEmpty()) return@withContext null
+        val ref = indexRef(code) ?: return@withContext null
+        val table = weights(ref.indexCode) ?: return@withContext null
+        Resolution(code, ref, table)
     }
 
     /** 名称 → 指数代码；失败（含「没有跟踪标的」）按 [NEGATIVE_TTL_MS] 负缓存，不反复回源。 */
@@ -116,11 +131,44 @@ internal object CsiIndexApi {
         return ref
     }
 
-    /** 基金档案页的「跟踪标的」；非指数基金 / 页面改版都返回 null。 */
+    /**
+     * 基金档案页的「跟踪标的」；非指数基金 / 页面改版都返回 null。
+     *
+     * **必须过档案流量闸**（2026-12-21）：`fundf10.eastmoney.com` 与档案接口同属一个
+     * 反爬配额，这页此前是唯一一条不过闸的东财请求。
+     */
     private suspend fun trackingTarget(fundCode: String): String? {
         val url = APIEndpoints.Eastmoney.BASE_URL +
             APIEndpoints.Csindex.FUND_PROFILE_PATH.format(fundCode)
-        val html = fetchText(url) ?: return null
+        if (!FundArchiveTrafficGate.canUseArchive(fundCode)) {
+            // 被闸短路：一行说清原因（熔断 / 单只负缓存各剩多少秒），这一轮不配对账。
+            AppLogger.i(
+                "档案请求 code=$fundCode type=jbgk gate=short " +
+                    "cooldown=${FundArchiveTrafficGate.remainingCooldownSeconds()}s " +
+                    "negative=${FundArchiveTrafficGate.negativeRemainingSeconds(fundCode)}s " +
+                    "http=- → 跳过对账",
+                TAG
+            )
+            return null
+        }
+        // 与档案 / 移动端共用同一只 1 次/秒的令牌桶：对账是旁路，不能抢占穿透主链的额度。
+        FundArchiveTrafficGate.acquire()
+        if (!FundArchiveTrafficGate.canUseArchive(fundCode)) {
+            AppLogger.i(
+                "档案请求 code=$fundCode type=jbgk gate=short(排队期间熔断) " +
+                    "cooldown=${FundArchiveTrafficGate.remainingCooldownSeconds()}s http=- → 跳过对账",
+                TAG
+            )
+            return null
+        }
+        val html = try {
+            profileFetcher(fundCode, url)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.v("指数信息下载失败: ${e.message}", TAG)
+            null
+        } ?: return null
         val document = Jsoup.parse(html)
         val header = document.select("th:contains(跟踪标的)").firstOrNull() ?: return null
         val value = header.nextElementSibling()?.text()?.trim().orEmpty()
@@ -227,6 +275,37 @@ internal object CsiIndexApi {
         }
     }
 
+    /**
+     * `jbgk_<基金码>.html`：**与档案接口同一条限流口径**（2026-12-21）。
+     *
+     * 这条路径此前完全绕过 [FundArchiveTrafficGate]：12-19 15:59 那波 5 秒 273 次 514 里
+     * 就有它，紧邻的三条 `NetworkOnMainThreadException`（jbgk_110008 / 004475 / 007467）
+     * 也是它。现在：令牌桶（[FundArchiveTrafficGate.acquire]，调用方已取）+ 514 立即熔断 +
+     * 请求级一行 INFO（代码 / 类型 / 闸门 / 剩余冷却 / HTTP 状态）。
+     */
+    private suspend fun httpProfile(fundCode: String, url: String): String? {
+        val startedAt = System.currentTimeMillis()
+        val response = client.newCall(request(url)).execute()
+        response.use {
+            val bodyLength = it.body?.contentLength() ?: -1L
+            // 档案请求级一行：频度被 1 次/秒的令牌桶封顶，不会刷屏。
+            AppLogger.i(
+                "档案请求 code=$fundCode type=jbgk gate=allow " +
+                    "cooldown=${FundArchiveTrafficGate.remainingCooldownSeconds()}s " +
+                    "http=${it.code} bytes=$bodyLength " +
+                    "costMs=${System.currentTimeMillis() - startedAt}",
+                TAG
+            )
+            if (it.code == FundArchiveTrafficGate.THROTTLE_HTTP_CODE) {
+                // 514：交给闸门熔断 45 分钟，本轮对账直接放弃，别继续冲配额。
+                FundArchiveTrafficGate.markThrottled(fundCode)
+                return null
+            }
+            if (!it.isSuccessful) return null
+            return ResponseBodyLimits.readTextLimited(it.body)
+        }
+    }
+
     private suspend fun httpBytes(url: String): ByteArray? {
         val response = client.newCall(request(url)).execute()
         response.use {
@@ -247,6 +326,7 @@ internal object CsiIndexApi {
     /** 单测专用：恢复出厂取数点与缓存。 */
     internal fun resetForTesting() {
         textFetcher = { url -> httpText(url) }
+        profileFetcher = { code, url -> httpProfile(code, url) }
         bytesFetcher = { url -> httpBytes(url) }
         nowProvider = { System.currentTimeMillis() }
         refCache.clear()

@@ -290,27 +290,105 @@ class FundHoldingAPITest {
     }
 
     @Test
-    fun `档案空表仍按无股票持仓出快照_移动端只用于补ETFCODE`() = runBlocking {
-        // 2026-12-19 产品裁决：货币 / 纯债类两张表都空时，移动端只会给前十大，
-        // 反而把它显示成「尚未披露」、覆盖率卡还算进「前十大」。
-        // 2026-12-20：空表也要问一次移动端只为拿 ETFCODE（零股票行的联接），
-        // 但**不用**它的持仓 / 报告期覆盖空表快照。
+    fun `档案空表且移动端也无明细时标记档案无数据`() = runBlocking {
+        // 2026-12-19 产品裁决：货币 / 纯债类两张表都空、移动端也没有股票明细时，
+        // 按「无股票持仓」出快照（不能把移动端的空壳当「尚未披露」）。
+        // 2026-12-21 补充：同时标成「档案无数据」，编排层从「已补 X/Y」里排除，
+        // 不再把它算成补到了。
         FundHoldingAPI.archiveFetcher = { _, _, _, _ -> EMPTY_BODY }
         var mobileCalls = 0
         FundHoldingAPI.mobileFetcher = { code ->
             mobileCalls++
-            snapshot(code).copy(reportDate = "STUB")
+            snapshot(code).copy(reportDate = "STUB", stocks = emptyList())
         }
 
         val snap = FundHoldingAPI.getHoldings("fund_511990").getOrNull()!!
 
+        // 只问一次移动端：这次回落既判「有没有明细」，也顺手拿 ETFCODE，不重复请求。
         assertEquals(1, mobileCalls)
         assertEquals(FundHoldingParser.SOURCE_ARCHIVE_FULL, snap.source)
         assertEquals("", snap.reportDate)
-        assertFalse(snap.hasHoldings)
+        assertTrue("空档案 + 移动端无明细 = 档案无数据", snap.isEmptyArchive)
         assertFalse(snap.archiveThrottled)
         // 空表不是源级失败：不喂熔断
         assertEquals(0, FundHoldingAPI.failureCount())
+    }
+
+    @Test
+    fun `档案空表但移动端有前十大时回落移动端_七类标的形态一致`() = runBlocking {
+        // 12-21 真机 7 只：档案 jjcc / zqcc 都没回报告期，但 12-19 还能走移动端前十大。
+        // 旧实现直接当「无股票持仓」交出去，界面既无明细也不标回落；现在必须回落移动端。
+        val codes = listOf(
+            "fund_013402", "sh501225", "sh501312", "sh508016",
+            "sh508080", "sh508085", "sz164701"
+        )
+        FundHoldingAPI.archiveFetcher = { _, _, _, _ -> EMPTY_BODY }
+
+        codes.forEach { code ->
+            var mobileCalls = 0
+            FundHoldingAPI.mobileFetcher = { requested ->
+                mobileCalls++
+                snapshot(requested).copy(reportDate = "2026-09-30")
+            }
+
+            val snap = FundHoldingAPI.getHoldings(code).getOrNull()!!
+
+            assertEquals("$code 应回落移动端", 1, mobileCalls)
+            assertEquals("$code 来源是移动端", FundHoldingParser.SOURCE_MOBILE, snap.source)
+            assertEquals("$code 报告期来自移动端", "2026-09-30", snap.reportDate)
+            assertTrue("$code 必须有明细", snap.hasHoldings)
+            assertFalse("$code 不是「档案无数据」", snap.isEmptyArchive)
+            assertFalse("$code 不是限流回落", snap.archiveThrottled)
+            // 每只独立键：换下一只前清内存，避免 7 只互相干扰
+            FundHoldingAPI.clearMemoryForTesting()
+        }
+        assertEquals(0, FundHoldingAPI.failureCount())
+    }
+
+    @Test
+    fun `档案空表且移动端也无明细时七类标的形态都标无数据`() = runBlocking {
+        val codes = listOf(
+            "fund_013402", "sh501225", "sh501312", "sh508016",
+            "sh508080", "sh508085", "sz164701"
+        )
+        FundHoldingAPI.archiveFetcher = { _, _, _, _ -> EMPTY_BODY }
+        FundHoldingAPI.mobileFetcher = { code ->
+            snapshot(code).copy(stocks = emptyList(), reportDate = "")
+        }
+
+        codes.forEach { code ->
+            val snap = FundHoldingAPI.getHoldings(code).getOrNull()!!
+            assertTrue("$code 应标「档案无数据」", snap.isEmptyArchive)
+            assertFalse("$code 不应算作有持仓", snap.hasHoldings)
+            FundHoldingAPI.clearMemoryForTesting()
+        }
+    }
+
+    @Test
+    fun `回源后游标落盘_重启仍读得到上次尝试时刻`() = runBlocking {
+        // 断点续跑的落盘层：进程重启后编排层还能按「最久没尝试」接着补（2026-12-21）。
+        val root = Files.createTempDirectory("lookthrough-attempt").toFile()
+        try {
+            FundHoldingAPI.init(FundHoldingDiskStore(root), FundHoldingAttemptLedger(root))
+            // fetchedAt 取当下：移动端口径的 TTL 只有 6 小时，用固定老时刻会让第二次调用又回源。
+            FundHoldingAPI.holdingSource = { code ->
+                snapshot(code).copy(fetchedAt = System.currentTimeMillis())
+            }
+            FundHoldingAPI.getHoldings("fund_110022")
+
+            val recorded = FundHoldingAPI.lastAttemptAt("fund_110022")
+            assertTrue("回源后必须有尝试记录", recorded > 0L)
+
+            // 模拟进程重启：内存清空，磁盘（快照 + 尝试表）保留
+            FundHoldingAPI.clearMemoryForTesting()
+            assertEquals(recorded, FundHoldingAPI.lastAttemptAt("fund_110022"))
+
+            // 命中缓存不算「尝试」：游标不推进
+            FundHoldingAPI.getHoldings("fund_110022")
+            assertEquals(recorded, FundHoldingAPI.lastAttemptAt("fund_110022"))
+        } finally {
+            root.deleteRecursively()
+        }
     }
 
     @Test

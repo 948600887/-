@@ -161,6 +161,20 @@ object FundHoldingParser {
          */
         val hasHoldings: Boolean
             get() = validStocks.isNotEmpty() || bondCount > 0 || fofCount > 0
+
+        /**
+         * 档案接口回了空表、且移动端也没给到任何明细：**这只基金没有任何可穿透的数据**。
+         *
+         * 由 [FundHoldingAPI] 在「jjcc + zqcc 都没回报告期」且移动端回落无明细时产出：
+         * 来源仍是档案（`archive_*`）、报告期为空、三类持仓全空。
+         * 编排层据此把它从「已补 X/Y」里排除（2026-12-21）——它不是「补到了」，
+         * 只是「档案和移动端都没有」；不排除的话界面上的已补数会虚高。
+         *
+         * 与 [hasHoldings] 的区别：`archive_bond`（只有债券前十大）也是 `hasHoldings=true`，
+         * 那是真的有数据；空表则两个维度都为空。
+         */
+        val isEmptyArchive: Boolean
+            get() = !hasHoldings && reportDate.isBlank() && source != SOURCE_MOBILE
     }
 
     /**

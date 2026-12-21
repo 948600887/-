@@ -148,6 +148,7 @@ object Sp500ProxyApi {
                 }
             }
 
+            val startedAt = System.currentTimeMillis()
             val text = try {
                 textFetcher(HOLDINGS_URL)
             } catch (e: Exception) {
@@ -188,6 +189,13 @@ object Sp500ProxyApi {
             cache = CacheEntry(snapshot, now)
             negative = null
             diskStore?.save(snapshot)
+            // 下载结果一行（2026-12-21）：asOf / 行数 / 耗时，配 VM 里的「并入 N 行」一起看。
+            AppLogger.i(
+                "标普500代理权重下载成功: asOf=${table.asOfDate} 行数=${table.holdings.size} " +
+                    "来源=$SOURCE_LABEL 字节=${text.length} " +
+                    "costMs=${System.currentTimeMillis() - startedAt}",
+                TAG
+            )
             Outcome(snapshot, null)
         }
     }

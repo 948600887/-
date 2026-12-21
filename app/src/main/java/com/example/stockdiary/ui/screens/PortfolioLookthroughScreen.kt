@@ -117,13 +117,19 @@ fun PortfolioLookthroughScreen(
             }
             // 增量补抓提示：不让用户以为「页面坏了 / 数据已经全了」。
             uiState.progress?.let { progress ->
+                // 「档案无数据」单列：它们没有明细，不能混进「已补」把数做高（2026-12-21）。
+                val noDataSuffix = if (progress.noData > 0) {
+                    "，其中 ${progress.noData} 只档案无数据"
+                } else {
+                    ""
+                }
                 val suffix = if (progress.pending > 0) {
                     "，剩余 ${progress.pending} 只稍后继续（点刷新可接着补）"
                 } else {
                     ""
                 }
                 Text(
-                    "已补 ${progress.filled}/${progress.total}$suffix",
+                    "已补 ${progress.filled}/${progress.total}$noDataSuffix$suffix",
                     style = MaterialTheme.typography.bodySmall,
                     color = AppTheme.colors.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)

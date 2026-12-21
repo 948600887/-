@@ -110,6 +110,27 @@ internal object FundArchiveTrafficGate {
     fun blockedUntil(): Long = blockedUntilMillis
 
     /**
+     * 熔断剩余秒数（向上取整）；0 = 当前没被熔断。
+     *
+     * 只给「档案请求一行」的埋点用（2026-12-21）：日志里能看到「这次被短路时还剩多久」，
+     * 不必再靠时间戳自己减。
+     */
+    fun remainingCooldownSeconds(): Long {
+        val remaining = blockedUntilMillis - nowProvider()
+        if (remaining <= 0L) return 0L
+        return (remaining + 999L) / 1000L
+    }
+
+    /** 这只基金自己还差多少毫秒解禁负缓存；0 = 没有负缓存。 */
+    fun negativeRemainingSeconds(code: String): Long {
+        val now = nowProvider()
+        val until = synchronized(lock) { negativeUntil[code] } ?: return 0L
+        val remaining = until - now
+        if (remaining <= 0L) return 0L
+        return (remaining + 999L) / 1000L
+    }
+
+    /**
      * 514 **进程累计**计数：只增不减，档案 200 也不清零。
      *
      * 旧实现见到 200 就归零，日志里的「累计 N 次」永远只反映最后一次 200 之后的一小段，

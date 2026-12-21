@@ -57,6 +57,7 @@
 - 出包前 `git status -sb` 无 ahead（4 笔此前已 push），满足 AGENTS.md。
 - `releases/` 只留此包，旧 `9d07950` 与 `*.idsig` 已删（已授权）。
 - **待真机复测**（本批首次进包）：代理成分并入主列表、覆盖率分母含代理市值、每次进入静默补抓真正生效。
+- **未出包**（2026-12-21 13:30）：`断点续跑（跨进程游标）+ 空档案回落/不虚高 + jbgk 过闸 + 请求级埋点` 已提交，**未进包**；出包基线仍是 `a5eefa3`。下一包带上再复测，真机待验点见「最近交接」该条。
 
 ## 历史状态（2026-12-21 11:10）
 
@@ -415,6 +416,19 @@
   - 处置：本轮**不修**，单独立项。**不要**用「重跑到绿」当成已修；谁改了它要在提交正文写清是「修时序」还是「放宽断言」。
 
 ## 最近交接
+
+### 2026-12-21 13:30 · 小伍（本机）— 持仓穿透：断点续跑跨进程 + 空档案不虚高 + jbgk 过闸 + 请求级埋点
+
+- **为什么（真机 12-21 日志）**：①140 次抓取只覆盖 110 只唯一标的，19:28 那轮 15 只与 11:01 那轮 15/15 完全重合——轮转游标只活在进程里，重启后按市值降序从头挑；②7 只（`fund_013402` / `sh501225` / `sh501312` / `sh508016` / `sh508080` / `sh508085` / `sz164701`）档案回空表，旧实现直接当「无股票持仓」，界面既无明细也不标回落，「已补 X/Y」把它们算成补到了；③`jbgk_*.html` 是唯一不过 `FundArchiveTrafficGate` 的东财请求，12-19 那波 514 里有它、真机三条 `NetworkOnMainThreadException` 也是它；④缺请求级 / 轮次级埋点，release 日志无法回答「这轮为什么没数据」。
+- **新口径**：
+  1. **跨进程游标**：新增 `network/FundHoldingAttemptLedger.kt`（`filesDir/lookthrough/attempts.json`，`归一键 → 上次尝试时刻`，成功 / 失败都记，上限 256 条按最旧淘汰，坏文件降级空表）。`FundHoldingLoader` 新增 `lastAttemptAt()`（默认 0），`FundHoldingAPI` 在 `fetchAndCache` 里回源后落一条。VM 排序从「`snapshot.fetchedAt` 或市值降序」改为**游标（`lastAttemptAt` → `fetchedAt` → 0）从旧到新**，同刻仍按市值降序；「清空缓存」会清掉整张表。同一只在一轮内仍只抓一次（`ordered` 已 `distinctBy` 归一键）。
+  2. **空档案两条出路**：`jjcc`+`zqcc` 都没回报告期时**先回落移动端**，拿到任何股票 / 债券 / FOF 明细就用它（这 7 只即此类，`source=mobile`、报告期来自移动端、计入已补）；移动端也没有明细才产出「档案无数据」快照（`Snapshot.isEmptyArchive`：来源仍是档案、无报告期、三类全空），从 `FetchProgress.filled` 排除并单列 `noData`，UI 写「已补 X/Y，其中 N 只档案无数据」。移动端这次回落顺手取 `ETFCODE`，不再为同一份信息重打一次（`enrichNoStockSnapshot` 那条路少一次请求）。
+  3. **jbgk 走闸 + 不在主线程**：定位结论 = 该请求由 `CsiIndexApi.trackingTarget` 发起（指数权重对账第 1 步），唯一调用方 `IndexWeightCheckRunner.run`，入口在 `PortfolioLookthroughViewModel.refresh` 的 `indexCheckJob`——**属于穿透域**，只是第三阶段（对账）后加的，沿用了本类自带的 7 天 / 1 小时缓存而漏了共享令牌桶。现在 `trackingTarget` 先 `canUseArchive` → `acquire()` → 再判一次（排队期间可能已被熔断），514 走 `markThrottled(code)`；`resolve()` 整体 `withContext(Dispatchers.IO)`（`IndexWeightCheckRunner` 那层 IO 是 `1e3510c1` 已有的，这里再加一层防止新调用方回归）。**影响面**：jbgk 与穿透主链共享 1 次/秒的令牌桶，对账 3 只最多多等 3 秒（旁路，不阻塞首屏）；514 时对账整轮跳过，记一行 INFO。
+  4. **埋点（INFO，release 落盘）**：档案请求级一行（`code` / `type=jjcc|zqcc|jbgk` / `gate=allow|short` / `cooldown` / `negative` / `http` / `bytes` / `costMs`）；`onEnter` 一行 + 缓存命中/未命中一行；每轮起止各一行（轮次、批量、游标位次、成功/失败/无数据/待补/耗时、下一只）；「已补 X/Y」在每轮首屏与收尾各一行；标普500 代理权重「下载成功 asOf/行数/耗时」+「并入 N 行 / 合计金额」。频度都被 1 次/秒令牌桶或每轮 2 行封顶，不刷屏。
+- **没动**：每轮 15 只、900ms 间隔、每秒 1 次令牌桶、514 熔断 45 分钟、限流回落 20 分钟短 TTL 且不落盘、代理权重并入主列表的展示口径与四项对账恒等式。
+- **坑（文件）**：`FundHoldingAttemptLedger.lastAttemptAt` **只读内存**，读盘在 `FundHoldingAPI.ensureDiskLoaded`（IO）里 `warmUp()` 完成——别在 VM 主线程上直接调会读盘的实现；`record` 每次回源都全量重写一份 ~10KB JSON（1 次/秒封顶，可接受），别把它挪进逐只循环之外的地方攒批。空档案的 `isEmptyArchive` 是**派生属性**（`!hasHoldings && reportDate.isBlank() && source != mobile`），没有新增落盘字段，`FundHoldingDiskStore.VERSION` 仍为 3。`CsiIndexApi` 的 jbgk 注入点从 `textFetcher` 改成 `profileFetcher(code, url)`（`textFetcher` 只留搜索），旧的「jbgk 也在 textFetcher 里」的测试写法会假绿。
+- **验证**：完整 `bash tools/check_gate.sh` 全绿 **GATE PASSED**，**2756 例 / 失败 0 / 错误 0 / 跳过 0 / 249 XML**（+15 例：尝试表 6、VM 3（跨重启游标 / 轮内不重复 / 无数据不计已补）、API 3（7 类形态两向 + 游标落盘）、CsiIndex 3（过闸短路 / 负缓存 / 不在主线程）；另 2 例旧用例按新口径改写）。
+- **真机待验点**：①同一天内先进出两次穿透页，日志里两轮的 15 只**不再重合**（每条 `持仓 … key=` 行的 key 集合应无交集，或交集只来自限流回落重试）；②杀掉进程再进，第二轮应接着「最久没尝试」的补，不是又从市值最大的 15 只开始；③`fund_013402` / `sh501225` / `sh501312` / `sh508016` / `sh508080` / `sh508085` / `sz164701` 这 7 只应出现 `档案无数据，已回落移动端`，页面上有前十大且「已补」把它们算进去；若移动端也没明细，应出现 `标记「档案无数据」` 且顶部「已补 X/Y，其中 N 只档案无数据」；④日志里应有 `档案请求 … type=jbgk gate=allow http=200`，且**不再**出现 `NetworkOnMainThreadException`；⑤`档案请求 … gate=short cooldown=Ns` 只在熔断 / 负缓存期出现，冷却秒数递减；⑥`标普500代理权重下载成功` 与 `代理权重并入主列表：N 行` 两行都在（没有代理资产时不应出现）。
 
 ### 2026-12-21 11:10 · 小伍（本机）— 持仓穿透：进入态静默补抓真正生效（`88c50b2d`）
 

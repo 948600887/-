@@ -93,6 +93,19 @@ interface FundHoldingLoader {
      * 整批 109 只又会轮流去撞墙（2026-12-20）。
      */
     fun onManualRefresh() {}
+
+    /**
+     * 这只基金上次**真正回源**（无论成败）的时刻（epoch ms）；0 = 从未尝试。
+     *
+     * 编排层用它给增量补抓排「游标」：按这个时刻从旧到新补，跨进程重启也能接着上次的位置走
+     * （2026-12-21 真机：进程重启后游标从头开始，30 只被重复抓两遍）。
+     *
+     * 与快照自己的 `fetchedAt` 的区别：抓失败 / 限流回落的基金没有可落盘的快照，
+     * 但它们的尝试时刻照样要算进游标，否则同一批失败基金每轮都会被排到最前。
+     *
+     * 默认 0（纯内存实现无需持久化）；`FundHoldingAPI` 读的是落盘的尝试表。
+     */
+    fun lastAttemptAt(fundCode: String): Long = 0L
 }
 
 object FundHoldingAPI : FundHoldingLoader {
@@ -159,6 +172,15 @@ object FundHoldingAPI : FundHoldingLoader {
     @Volatile
     private var diskStore: FundHoldingDiskStore? = null
 
+    /**
+     * 轮转游标的落盘层：`归一键 → 上次尝试时刻`（进程重启后接着最旧的补）。
+     *
+     * 由 Application 与 [diskStore] 一起注入；未注入时 [lastAttemptAt] 恒为 0，
+     * 排序退回「按市值降序」，与从前一致。
+     */
+    @Volatile
+    private var attemptLedger: FundHoldingAttemptLedger? = null
+
     @Volatile
     private var diskLoaded = false
     private val diskLoadMutex = Mutex()
@@ -200,9 +222,22 @@ object FundHoldingAPI : FundHoldingLoader {
      *
      * 传 null 可关闭落盘（单测复位用）。读盘是惰性的，注入本身不做任何 IO。
      */
-    internal fun init(store: FundHoldingDiskStore?) {
+    internal fun init(store: FundHoldingDiskStore?, ledger: FundHoldingAttemptLedger? = null) {
         diskStore = store
+        attemptLedger = ledger
         diskLoaded = false
+    }
+
+    /**
+     * 上次真正回源的时刻（跨进程）：编排层据此排增量补抓的游标。
+     *
+     * 只读内存里的那张表（加载发生在 [ensureDiskLoaded] 的 IO 上下文里），
+     * 因此可以从任意线程调用，不会主线程读盘。
+     */
+    override fun lastAttemptAt(fundCode: String): Long {
+        val key = fundCode.trim()
+        if (key.isEmpty()) return 0L
+        return attemptLedger?.lastAttemptAt(key) ?: 0L
     }
 
     /**
@@ -346,7 +381,12 @@ object FundHoldingAPI : FundHoldingLoader {
         }
 
         return try {
-            val snapshot = holdingSource(code)
+            // 游标推进与成败无关：抓过就记，失败的那只下一轮排到后面，不卡住整轮（2026-12-21）。
+            val snapshot = try {
+                holdingSource(code)
+            } finally {
+                attemptLedger?.record(code, now)
+            }
             // 任一成功即闭路：熔断只在「连续源级失败」时维持。
             resetBreaker()
             if (cacheEpoch == epoch) {
@@ -385,7 +425,10 @@ object FundHoldingAPI : FundHoldingLoader {
      */
     private suspend fun ensureDiskLoaded() {
         if (diskLoaded) return
-        val store = diskStore ?: run {
+        val store = diskStore
+        // 尝试表（轮转游标）也要在 IO 里读回一次：之后编排层查 lastAttemptAt 只碰内存。
+        attemptLedger?.warmUp()
+        if (store == null) {
             diskLoaded = true
             return
         }
@@ -458,6 +501,8 @@ object FundHoldingAPI : FundHoldingLoader {
         cache.clear()
         diskLoaded = false
         diskStore?.clear()
+        // 轮转游标一起清：清缓存后从头开始补是用户预期的「重新来一遍」。
+        attemptLedger?.clear()
     }
 
     /**
@@ -477,6 +522,7 @@ object FundHoldingAPI : FundHoldingLoader {
         clearMemoryForTesting()
         // 磁盘层不主动删：reset 只解绑，避免单测误删真实 filesDir；需要落盘的用例自己 init。
         diskStore = null
+        attemptLedger = null
         // 档案流量闸也是进程级单例：令牌 / 514 熔断 / 负缓存必须一起复位。
         FundArchiveTrafficGate.resetForTesting()
     }
@@ -540,12 +586,14 @@ object FundHoldingAPI : FundHoldingLoader {
      * 接口里的股票行只有 0.4%~1.9%，没有 ETFCODE 就无法二次穿透（[LookthroughEtfResolver]
      * 的判据），没有比例就只能不缩放（会在穿透说明里标注），这一份快照本身照常使用。
      *
-     * ## 「空表」不等于失败，也不再回落移动端（2026-12-19 产品裁决）
+     * ## 「空表」不等于失败（2026-12-19 产品裁决，2026-12-21 修正回落口径）
      *
      * 货币 ETF 的 `jjcc` 是空表（实测 511990 返回 50 字节空 content），此时先问 `zqcc`
-     * （实测 10 行存款/债券类持仓）；**两张表都明确为空**时按成功快照返回（无报告期、
-     * 无持仓，来源沿用档案全量），由计算层归为「无股票持仓」。不再回落移动端——那会把
-     * 同一只基金显示成「尚未披露」，覆盖率卡还会把它算进「前十大」。
+     * （实测 10 行存款/债券类持仓）；两张表都没回报告期时：
+     * - **先回落移动端**：拿到任何股票 / 债券 / FOF 明细就用移动端那份（REIT、LOF、老场外
+     *   这类标的的档案可能整表为空，但移动端有前十大，2026-12-21 真机 7 只即此类形态）；
+     * - 移动端也没有明细 → 才按「档案无数据」返回（无报告期、无持仓，来源沿用档案全量），
+     *   由 [Snapshot.isEmptyArchive] 标出来，编排层从「已补成功」计数里排除，不虚高。
      * 空表不抛异常、不计熔断。
      *
      * 注意区分「本期还没披露」：只要接口回了任一报告期（只是与本次请求期不匹配），
@@ -564,6 +612,15 @@ object FundHoldingAPI : FundHoldingLoader {
         // 直接回落移动端，并把快照标成「因限流回落」供覆盖率卡区分口径。
         val archiveAllowed = numericFcode && FundArchiveTrafficGate.canUseArchive(code)
         var archiveThrottled = numericFcode && !archiveAllowed
+        if (numericFcode && !archiveAllowed) {
+            // 一行说清「这次为什么没打档案」：熔断 / 单只负缓存各剩多少秒。
+            AppLogger.i(
+                "档案请求短路 code=$code type=jjcc,zqcc gate=short " +
+                    "cooldown=${FundArchiveTrafficGate.remainingCooldownSeconds()}s " +
+                    "negative=${FundArchiveTrafficGate.negativeRemainingSeconds(code)}s http=- → 回落移动端",
+                TAG
+            )
+        }
         var archiveError: Exception? = null
         // 档案接口是否**真的回了报告期**（哪怕本期不匹配）。用于区分「两张表明确为空」
         // 与「本期还没披露、但接口有别的期」——后者必须继续问移动端，不能冒充空表。
@@ -671,15 +728,41 @@ object FundHoldingAPI : FundHoldingLoader {
                 }
             }
 
-            // 股票表、债券表都**明确为空**（货币 / 纯债类确实没有股票持仓）：按成功快照返回，
-            // 不再回落移动端（2026-12-19 产品裁决）。移动端只会给前十大 / 债券，反而会把
-            // 「无股票持仓」显示成「尚未披露」，覆盖率卡也会把它错算进「前十大」。
-            // 来源沿用档案全量，由快照「无持仓」把状态归为「无股票持仓」。
+            // 股票表、债券表都没回报告期（档案侧没有数据）。2026-12-19 的裁决是「按无持仓
+            // 快照返回、不回落移动端」，2026-12-21 收紧为**先回落移动端**：档案回空表不等于
+            // 这只基金没有股票敞口（真机 7 只 REIT / LOF 就是这一类），直接当空表会既无明细、
+            // 也不标回落；只有移动端同样没有明细时才落成「档案无数据」。
             //
             // 2026-12-20：判据从 `periods.isEmpty()` 换成「接口是否回过报告期块」。
             // 0.00% 打新行被丢弃后 periods 也是空的，那不是「明确为空」，必须继续
             // 回落移动端，否则又会把「有披露但全是 0%」冒充成「确认无股票敞口」。
             if (!archiveThrottled && archiveError == null && !archiveReturnedPeriods) {
+                // 档案两表都没回报告期 = 档案侧**没有数据**。这批标的不全是「真的没有
+                // 股票敞口」：12-21 真机 7 只（fund_013402 / sh501225 / sh501312 / sh508016 /
+                // sh508080 / sh508085 / sz164701）在 12-19 还能走移动端前十大，现在档案回空表，
+                // 旧实现直接当「无股票持仓」交出去，界面既没有明细、也不标回落。
+                // 所以先回落移动端：拿到任何明细就用它（这本来就是「既有回落链」）。
+                val mobile = try {
+                    mobileFetcher(code)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    AppLogger.w("档案无数据后回落移动端失败: $code ${e.message}", TAG)
+                    null
+                }
+                if (mobile != null && mobile.hasHoldings) {
+                    AppLogger.i(
+                        "档案无数据，已回落移动端: code=$code source=${mobile.source} " +
+                            "reportDate=${mobile.reportDate.ifEmpty { "-" }} " +
+                            "stocks=${mobile.validStocks.size} bond=${mobile.bondCount} " +
+                            "fof=${mobile.fofCount}",
+                        TAG
+                    )
+                    return withFundInvestment(
+                        withFundProfile(withFeederRatio(mobile, code), code),
+                        code
+                    )
+                }
                 val emptySnapshot = FundHoldingParser.Snapshot(
                     fundCode = code,
                     reportDate = "",
@@ -689,9 +772,24 @@ object FundHoldingAPI : FundHoldingLoader {
                     coveragePercent = 0.0,
                     source = plan.first().source
                 )
-                // 空表同样可能是「联接基金只是没有股票前十大」：补 ETFCODE 让
-                // LookthroughEtfResolver 有机会走 VIA_ETF；取不到就走原有状态归因。
-                return enrichNoStockSnapshot(emptySnapshot, code)
+                // 移动端也没有任何明细：明确标成「档案无数据」（[Snapshot.isEmptyArchive]），
+                // 编排层据此把它从「已补成功」里排除，界面的 X/Y 才与真实情况一致。
+                AppLogger.i(
+                    "档案无数据且移动端无明细，标记「档案无数据」: code=$code " +
+                        "mobile=${if (mobile == null) "fail" else "empty"}（不计入已补成功）",
+                    TAG
+                )
+                // 移动端刚问过一次，直接用它的 ETFCODE，不再为同一份信息重打一次请求
+                // （enrichNoStockSnapshot 会再问一次）。
+                val withFeeder = if (mobile != null && mobile.etfCode.isNotBlank()) {
+                    emptySnapshot.copy(etfCode = mobile.etfCode, etfName = mobile.etfName)
+                } else {
+                    emptySnapshot
+                }
+                return withFundInvestment(
+                    withFundProfile(withFeederRatio(withFeeder, code), code),
+                    code
+                )
             }
         }
 
@@ -728,10 +826,12 @@ object FundHoldingAPI : FundHoldingLoader {
     /**
      * 「零股票行」快照的统一补全：ETFCODE → 联接比例 → 基金画像 → 基金投资占比。
      *
-     * 2026-12-20：`zqcc` 与「两张表都空」两条早退分支以前直接 return，导致
+     * 2026-12-20：`zqcc` 分支与「两张表都空」分支以前直接 return，导致
      * `015299 → 513300`、`012349 → 520920`、`013402 → 513180` 这类「自己只披露了
      * 0%~3% 债券 / 打新行」的联接拿不到 `ETFCODE`，二次穿透被掐断，最后被误判成纯债。
-     * 现在两条分支都走这里，允许「零股票行」的联接快照进入 [LookthroughEtfResolver]。
+     * 现在 `zqcc` 快照走这里，允许「零股票行」的联接快照进入 [LookthroughEtfResolver]。
+     * （「两张表都空」那条分支 2026-12-21 起自己回落移动端、复用同一次响应的 `ETFCODE`，
+     * 不再经本函数，见 `fetchFromNetwork` 里的空档案分支。）
      *
      * 每一步都是纯增强：任何一次补抓失败都只退回原快照，不影响持仓构成本身。
      */
@@ -928,9 +1028,10 @@ object FundHoldingAPI : FundHoldingLoader {
         month: Int,
         bond: Boolean
     ): String {
+        val urlType = if (bond) "zqcc" else "jjcc"
         val url = APIEndpoints.Eastmoney.BASE_URL +
             APIEndpoints.Eastmoney.FUND_ARCHIVES_PATH +
-            "?type=${if (bond) "zqcc" else "jjcc"}" +
+            "?type=$urlType" +
             "&code=$fcode&topline=10&year=$year&month=$month&rt=0.1"
         AppLogger.v(AppLogger.sanitizeForLog("GET $url"), TAG)
         val request = Request.Builder()
@@ -938,8 +1039,18 @@ object FundHoldingAPI : FundHoldingLoader {
             .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT)
             .addHeader("Referer", "${APIEndpoints.Eastmoney.BASE_URL}/ccmx_$fcode.html")
             .build()
+        val startedAt = System.currentTimeMillis()
         val response = client.newCall(request).execute()
         response.use {
+            // 档案请求级一行（2026-12-21）：代码 / URL 类型 / 闸门是否放行 / 熔断余量 /
+            // HTTP 状态，复盘「这轮为什么没数据」只看这一行。频度被 1 次/秒的令牌桶封顶。
+            AppLogger.i(
+                "档案请求 code=$fcode type=$urlType period=$year/$month gate=allow " +
+                    "cooldown=${FundArchiveTrafficGate.remainingCooldownSeconds()}s " +
+                    "http=${it.code} bytes=${it.body?.contentLength() ?: -1L} " +
+                    "costMs=${System.currentTimeMillis() - startedAt}",
+                TAG
+            )
             if (it.code == FundArchiveTrafficGate.THROTTLE_HTTP_CODE) {
                 // 东财的「请求过密」：单独一类，编排层据此当轮停用档案并回落移动端。
                 throw FundArchiveTrafficGate.ThrottledException(

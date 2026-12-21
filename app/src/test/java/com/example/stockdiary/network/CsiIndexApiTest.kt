@@ -3,8 +3,10 @@ package com.example.stockdiary.network
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -16,26 +18,40 @@ import org.junit.Test
  */
 class CsiIndexApiTest {
 
+    /** 档案闸的假时钟：令牌桶 1 次/秒，单测不真的等（2026-12-21 起 jbgk 也过闸）。 */
+    private var gateNow = 1_000_000L
+
     @Before
     fun setUp() {
         CsiIndexApi.resetForTesting()
+        gateNow = 1_000_000L
+        FundArchiveTrafficGate.nowProvider = { gateNow }
+        FundArchiveTrafficGate.sleeper = { ms -> gateNow += ms }
     }
 
     @After
     fun tearDown() {
         CsiIndexApi.resetForTesting()
+        FundArchiveTrafficGate.resetForTesting()
     }
 
     @Test
     fun `档案页跟踪标的经搜索映射到权重表`() = runBlocking {
+        var profileCalls = 0
         var textCalls = 0
         var byteCalls = 0
+        CsiIndexApi.profileFetcher = { _, url ->
+            profileCalls++
+            if (url.contains("jbgk_510300.html")) {
+                "<table><tr><th>业绩比较基准</th><td>沪深300指数</td>" +
+                    "<th>跟踪标的</th><td>沪深300指数</td></tr></table>"
+            } else {
+                null
+            }
+        }
         CsiIndexApi.textFetcher = { url ->
             textCalls++
             when {
-                url.contains("jbgk_510300.html") ->
-                    "<table><tr><th>业绩比较基准</th><td>沪深300指数</td>" +
-                        "<th>跟踪标的</th><td>沪深300指数</td></tr></table>"
                 url.contains("index-fuzzy-search") ->
                     """{"data":[{"indexCode":"000300","indexName":"沪深300"}],"total":1,"code":"200","success":true}"""
                 else -> null
@@ -53,35 +69,38 @@ class CsiIndexApiTest {
         assertEquals("沪深300", resolution.index.indexName)
         assertEquals(300, resolution.table.constituents.size)
         assertEquals("20261130", resolution.table.weightDate)
-        assertEquals(2, textCalls)
+        assertEquals("档案页走的是过闸的 profileFetcher", 1, profileCalls)
+        assertEquals(1, textCalls)
         assertEquals(1, byteCalls)
 
         // 第二次全部命中 7 天内存缓存，不再回源
         CsiIndexApi.resolve("510300")
-        assertEquals(2, textCalls)
+        assertEquals("缓存命中后不得再打搜索", 1, textCalls)
+        assertEquals("缓存命中后不得再打档案页", 1, profileCalls)
         assertEquals(1, byteCalls)
     }
 
     @Test
     fun `取不到跟踪标的返回null且负缓存不反复回源`() = runBlocking {
-        var textCalls = 0
-        CsiIndexApi.textFetcher = { _ ->
-            textCalls++
+        var profileCalls = 0
+        CsiIndexApi.profileFetcher = { _, _ ->
+            profileCalls++
             "<table><tr><th>基金类型</th><td>混合型</td></tr></table>"
         }
         CsiIndexApi.bytesFetcher = { null }
 
         assertNull(CsiIndexApi.resolve("110022"))
         assertNull(CsiIndexApi.resolve("110022"))
-        assertEquals(1, textCalls)
+        assertEquals(1, profileCalls)
     }
 
     @Test
     fun `权重文件取不到时整条链路返回null`() = runBlocking {
+        CsiIndexApi.profileFetcher = { _, _ ->
+            "<table><tr><th>跟踪标的</th><td>中证500指数</td></tr></table>"
+        }
         CsiIndexApi.textFetcher = { url ->
             when {
-                url.contains("jbgk_") ->
-                    "<table><tr><th>跟踪标的</th><td>中证500指数</td></tr></table>"
                 url.contains("index-fuzzy-search") ->
                     """{"data":[{"indexCode":"000905","indexName":"中证500"}],"code":"200","success":true}"""
                 else -> null
@@ -97,10 +116,11 @@ class CsiIndexApiTest {
         var now = 1_000_000L
         CsiIndexApi.nowProvider = { now }
         var byteCalls = 0
+        CsiIndexApi.profileFetcher = { _, _ ->
+            "<table><tr><th>跟踪标的</th><td>中证500指数</td></tr></table>"
+        }
         CsiIndexApi.textFetcher = { url ->
             when {
-                url.contains("jbgk_") ->
-                    "<table><tr><th>跟踪标的</th><td>中证500指数</td></tr></table>"
                 url.contains("index-fuzzy-search") ->
                     """{"data":[{"indexCode":"000905","indexName":"中证500"}],"code":"200","success":true}"""
                 else -> null
@@ -123,11 +143,12 @@ class CsiIndexApiTest {
     fun `指数名匹配不到时不退化成搜索首条`() = runBlocking {
         var textCalls = 0
         var byteCalls = 0
+        CsiIndexApi.profileFetcher = { _, _ ->
+            "<table><tr><th>跟踪标的</th><td>沪深300指数</td></tr></table>"
+        }
         CsiIndexApi.textFetcher = { url ->
             textCalls++
             when {
-                url.contains("jbgk_") ->
-                    "<table><tr><th>跟踪标的</th><td>沪深300指数</td></tr></table>"
                 url.contains("index-fuzzy-search") ->
                     """{"data":[{"indexCode":"000905","indexName":"中证500"},""" +
                         """{"indexCode":"000016","indexName":"上证50"}],"code":"200","success":true}"""
@@ -140,8 +161,64 @@ class CsiIndexApiTest {
         assertNull(CsiIndexApi.resolve("510300"))
         assertNull(CsiIndexApi.resolve("510300"))
         assertEquals(0, byteCalls)
-        // 负缓存生效：两次 resolve 只打一轮（档案页 1 次 + 两个候选各 1 次搜索）
-        assertEquals(3, textCalls)
+        // 负缓存生效：两次 resolve 只打一轮（两个候选各 1 次搜索）
+        assertEquals(2, textCalls)
+    }
+
+    @Test
+    fun `档案页取数不在主线程执行`() = runBlocking {
+        // 12-19 真机三条 NetworkOnMainThreadException（jbgk_110008 / 004475 / 007467）：
+        // 这条链路曾经挂在 viewModelScope 上直接跑阻塞式 OkHttp。现在入口自己切 IO，
+        // 调用方在哪都行——这里钉住「注入的取数点确实不在测试主线程上跑」。
+        val threads = java.util.Collections.synchronizedList(ArrayList<String>())
+        CsiIndexApi.profileFetcher = { _, _ ->
+            threads += Thread.currentThread().name
+            "<table><tr><th>跟踪标的</th><td>沪深300指数</td></tr></table>"
+        }
+        CsiIndexApi.textFetcher = { _ ->
+            """{"data":[{"indexCode":"000300","indexName":"沪深300"}],"code":"200","success":true}"""
+        }
+        CsiIndexApi.bytesFetcher = { weightBytes() }
+
+        assertNotNull(CsiIndexApi.resolve("510300"))
+        assertTrue("应当真的发起了档案页取数", threads.isNotEmpty())
+        assertFalse(
+            "档案页取数不得在主线程执行: $threads",
+            threads.any { it == "main" || it.startsWith("Test worker") }
+        )
+    }
+
+    @Test
+    fun `档案闸熔断时jbgk直接短路_不再发请求`() = runBlocking {
+        var profileCalls = 0
+        CsiIndexApi.profileFetcher = { _, _ ->
+            profileCalls++
+            "<table><tr><th>跟踪标的</th><td>沪深300指数</td></tr></table>"
+        }
+        CsiIndexApi.bytesFetcher = { weightBytes() }
+
+        // 别的基金刚撞上 514：整条档案路 45 分钟停用，jbgk 也必须跟着停。
+        FundArchiveTrafficGate.markThrottled("fund_110022")
+
+        assertNull(CsiIndexApi.resolve("510300"))
+        assertEquals("闸熔断时不得再打 jbgk 档案页", 0, profileCalls)
+    }
+
+    @Test
+    fun `jbgk 撞过514后写进负缓存_同一只不再发请求`() = runBlocking {
+        var profileCalls = 0
+        CsiIndexApi.profileFetcher = { _, _ ->
+            profileCalls++
+            "<table><tr><th>跟踪标的</th><td>沪深300指数</td></tr></table>"
+        }
+        CsiIndexApi.bytesFetcher = { weightBytes() }
+
+        FundArchiveTrafficGate.markThrottled("510300")
+
+        assertNull(CsiIndexApi.resolve("510300"))
+        assertEquals(0, profileCalls)
+        // 别只被全局熔断挡住：这里要的是「这只自己的负缓存」也生效。
+        assertTrue(FundArchiveTrafficGate.negativeRemainingSeconds("510300") > 0)
     }
 
     /** 真实权重文件（72,192 字节，300 只成分券，权重日期 20261130）。 */

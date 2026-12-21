@@ -209,6 +209,63 @@ class PortfolioLookthroughEnterRefreshTest {
         assertEquals("一轮手动刷新只在开头解除一次熔断", 1, loader.manualRefreshCount)
     }
 
+    // ---------- 五：跨进程断点续跑 ----------
+
+    @Test
+    fun `重启后接着最久没尝试的补_不从市值头部重来`() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val assets = (1..30).map { index -> fund(index.toLong(), code(index)) }
+        // 上一轮进程已经把市值大的 16~30 抓过（尝试表落盘了），1~15 从未尝试；
+        // 缓存为空 = 重启后没有可用快照（限流回落按设计不落盘）。旧排序只能按市值降序，
+        // 于是每轮都从 30 往回挑 15 只，19:28 与 11:01 两轮完全重合。
+        val loader = FakeHoldingLoader()
+        loader.attemptedAt = (16..30).associate { index -> code(index) to 5_000L + index }
+        val vm = viewModel(assets = assets, loader = loader)
+
+        vm.onEnter()
+        advanceUntilIdle()
+
+        // 从未尝试（游标 0）的 1~15 排最前，同刻按市值降序 → 15..1
+        assertEquals((15 downTo 1).map { code(it) }, loader.fetchCodes())
+    }
+
+    @Test
+    fun `一轮内同一只不会被抓两次`() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val assets = (1..20).map { index -> fund(index.toLong(), code(index)) }
+        val loader = FakeHoldingLoader()
+        val vm = viewModel(assets = assets, loader = loader)
+
+        vm.onEnter()
+        advanceUntilIdle()
+
+        val fetched = loader.fetchCodes()
+        assertEquals(15, fetched.size)
+        assertEquals("同一只不得在同一轮内重复抓取", fetched.size, fetched.distinct().size)
+    }
+
+    @Test
+    fun `档案无数据的快照不计入已补`() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val emptyKey = code(2)
+        val assets = (1..3).map { index -> fund(index.toLong(), code(index)) }
+        val cached = assets.associate { asset ->
+            asset.symbol!! to snapshot(asset.symbol!!, fetchedAt = 1_000L)
+        }
+        val loader = FakeHoldingLoader(cached = cached)
+        loader.emptyArchiveKeys = setOf(emptyKey)
+        val vm = viewModel(assets = assets, loader = loader)
+
+        vm.onEnter()
+        advanceUntilIdle()
+
+        val progress = vm.uiState.value.progress!!
+        assertEquals("3 只里 1 只档案无数据 → 已补 2", 2, progress.filled)
+        assertEquals(3, progress.total)
+        assertEquals(1, progress.noData)
+        assertEquals("无数据的不算待补", 0, progress.pending)
+    }
+
     // ---------- 夹具 ----------
 
     /** 6 位基金码：`fund_11xxxx` 形态（与线上场外基金同形）。 */
@@ -288,9 +345,17 @@ class PortfolioLookthroughEnterRefreshTest {
         var maxInFlightFetches = 0
         private var fetchedAtSeed = 10_000L
 
+        /** 模拟落盘的「上次尝试时刻」表：进程重启后仍在（2026-12-21 跨进程游标）。 */
+        var attemptedAt: Map<String, Long> = emptyMap()
+
+        /** 这些键回「档案无数据」（无报告期、三类持仓全空），用于验证「已补」不虚高。 */
+        var emptyArchiveKeys: Set<String> = emptySet()
+
         var onFetch: (String) -> FundHoldingParser.Snapshot = { code ->
             snapshotOf(code, fetchedAtSeed++)
         }
+
+        override fun lastAttemptAt(fundCode: String): Long = attemptedAt[fundCode] ?: 0L
 
         override suspend fun getHoldings(
             fundCode: String,
@@ -311,7 +376,11 @@ class PortfolioLookthroughEnterRefreshTest {
             maxInFlightFetches = maxOf(maxInFlightFetches, inFlightFetches)
             try {
                 gate?.await()
-                val snapshot = onFetch(fundCode)
+                val snapshot = if (fundCode in emptyArchiveKeys) {
+                    emptyArchiveOf(fundCode)
+                } else {
+                    onFetch(fundCode)
+                }
                 snapshots[fundCode] = snapshot
                 return Result.success(snapshot)
             } finally {
@@ -329,6 +398,18 @@ class PortfolioLookthroughEnterRefreshTest {
         fun fetches(): List<Call> = allCalls().filter { !it.cacheOnly }
 
         fun fetchCodes(): List<String> = fetches().map { it.code }
+
+        /** 「档案无数据」快照：来源仍是档案、无报告期、三类持仓全空。 */
+        private fun emptyArchiveOf(code: String) = FundHoldingParser.Snapshot(
+            fundCode = code,
+            reportDate = "",
+            stocks = emptyList(),
+            bondCount = 0,
+            fofCount = 0,
+            fetchedAt = fetchedAtSeed++,
+            coveragePercent = 0.0,
+            source = FundHoldingParser.SOURCE_ARCHIVE_FULL
+        )
 
         private fun snapshotOf(code: String, fetchedAt: Long) =
             FundHoldingParser.Snapshot(

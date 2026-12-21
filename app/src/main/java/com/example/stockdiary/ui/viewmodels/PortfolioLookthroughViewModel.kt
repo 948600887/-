@@ -130,6 +130,20 @@ class PortfolioLookthroughViewModel(
     private var round = 0
 
     /**
+     * **上一次**取得的标普500 代理权重快照（2026-12-21）。
+     *
+     * 为什么必须留在 VM 上、而不是等本轮代理任务回来才有：
+     * [publish] 里的纯计算用的是**本轮**参数，而代理任务是首屏之后才发起的独立协程
+     * （96KB 外网文件，最坏要几十秒）。不保存上一份的话，每次进页面都有 20~40 秒
+     * 处于「权重不可用 + 整笔代理市值未覆盖」——这条与网络无关，纯粹是重算时没传快照。
+     * 现在首屏就用上一份先算，代理任务回来再覆盖一次。
+     */
+    private var lastProxySnapshot: Sp500ProxyApi.Snapshot? = null
+
+    /** 与 [lastProxySnapshot] 配套的失败 / 降级原因；null = 无原因。 */
+    private var lastProxyFailure: String? = null
+
+    /**
      * 进入态补抓被刷新守卫挡下时的**续跑标记**（2026-12-21）。
      *
      * 第一次进入的增量补抓要跑 15~45 秒（15 只 × 900ms 间隔 + 单只 1~2s）。用户在这段时间
@@ -285,7 +299,10 @@ class PortfolioLookthroughViewModel(
                     snapshots = activeSnapshots,
                     failureReasons = failures,
                     penetrationPaths = paths,
-                    pendingKeys = pendingKeys
+                    pendingKeys = pendingKeys,
+                    // 先带上一次代理快照：代理任务回来之前，页面也能按上一份权重折算，
+                    // 不会每次进页面都先掉成「权重不可用 + 整笔未覆盖」（2026-12-21）。
+                    proxySnapshot = lastProxySnapshot
                 )
                 val progress = progressOf(activeSnapshots, pendingKeys)
                 _uiState.update {
@@ -298,7 +315,10 @@ class PortfolioLookthroughViewModel(
                         cachedFundCount = activeSnapshots.values
                             .count { snapshot -> snapshot.isFromCache },
                         indexWeightChecks = if (loading) it.indexWeightChecks else emptyList(),
-                        progress = progress
+                        progress = progress,
+                        // 原因必须与「实际用的那份快照」配套：有快照时它是「更新失败，
+                        // 仍用旧数据」，没快照时才是「权重不可用」。
+                        proxyFailure = lastProxyFailure
                     )
                 }
                 // 「已补 X/Y」每次变化都留一行（每轮只有首屏 / 收尾两次，不刷屏）。
@@ -357,9 +377,18 @@ class PortfolioLookthroughViewModel(
                     // 补满：只看「已有快照」的那批（缺的已经全在 missingFirst 里），
                     // 最久没尝试的先补，同刻再按市值降序——与手动刷新的轮转口径一致，
                     // 但**不**把限流回落提到最前（那是手动刷新专属的优先级）。
+                    //
+                    // 「档案无数据」的排到队尾（2026-12-21）：它们上一轮已经确认
+                    // 「档案 + 移动端都没有明细」，进入态再抓一次几乎必然是同一个结果，
+                    // 却要占掉一个批次名额与一次 1 次/秒的令牌。排到队尾而不是排除：
+                    // 全部候选都是空档案时仍会补到，不会出现「进入态一个请求都不发」。
                     val topUp = ordered
                         .filter { snapshots.containsKey(keyOf.getValue(it)) }
-                        .sortedWith(cursorOrder)
+                        .sortedWith(
+                            compareBy<Asset> { fund ->
+                                if (snapshots[keyOf.getValue(fund)]?.isEmptyArchive == true) 1 else 0
+                            }.then(cursorOrder)
+                        )
                         .take(roundBatchSize - missingFirst.size)
                     missingFirst + topUp
                 }
@@ -526,11 +555,17 @@ class PortfolioLookthroughViewModel(
             // 首屏已经 publish 完，这里才发起；结果回来再跑一次纯计算回填。
             val hasProxy = assets.any { Sp500ProxyTarget.isProxyAsset(it) }
             if (hasProxy) {
-                _uiState.update { it.copy(proxyLoading = true, proxyFailure = null) }
+                // 只置「获取中」，不清 proxyFailure：此刻页面用的还是上一份快照，
+                // 它的降级原因要跟着一起留着，否则会闪一下「权重不可用」又变回来。
+                _uiState.update { it.copy(proxyLoading = true) }
                 proxyJob?.cancel()
                 proxyJob = viewModelScope.launch {
                     val outcome = Sp500ProxyApi.load(forceRefresh)
                     if (currentRound != round) return@launch
+                    // 记住本次结果：下一轮首屏（publish）先用它算，不必等这次回源。
+                    // 完全没有可用权重时置空，免得页面拿一份过期权重当「仍有数据」。
+                    lastProxySnapshot = outcome.snapshot
+                    lastProxyFailure = outcome.failureReason
                     val withProxy = PortfolioLookthroughCalculator.calculate(
                         assets = assets,
                         snapshots = mergedSnapshots,
@@ -560,6 +595,9 @@ class PortfolioLookthroughViewModel(
                     )
                 }
             } else {
+                // 没有代理资产：清掉上一次的权重，避免把无关的旧快照带进下一次计算。
+                lastProxySnapshot = null
+                lastProxyFailure = null
                 _uiState.update { it.copy(proxyLoading = false, proxyFailure = null) }
             }
         }

@@ -304,14 +304,40 @@ class FundHoldingAPITest {
 
         val snap = FundHoldingAPI.getHoldings("fund_511990").getOrNull()!!
 
-        // 只问一次移动端：这次回落既判「有没有明细」，也顺手拿 ETFCODE，不重复请求。
-        assertEquals(1, mobileCalls)
+        // 移动端被问两次（2026-12-21）：第一次判「有没有明细」并顺手取 ETFCODE，
+        // 这次没给 ETFCODE → 再补一次专门的 `withFeederInfo`。从前只问一次，
+        // 失败就再没有第二次机会，联接基金的二次穿透被彻底掐断。
+        assertEquals(2, mobileCalls)
         assertEquals(FundHoldingParser.SOURCE_ARCHIVE_FULL, snap.source)
         assertEquals("", snap.reportDate)
         assertTrue("空档案 + 移动端无明细 = 档案无数据", snap.isEmptyArchive)
         assertFalse(snap.archiveThrottled)
         // 空表不是源级失败：不喂熔断
         assertEquals(0, FundHoldingAPI.failureCount())
+    }
+
+    @Test
+    fun `空档案但移动端有ETFCODE时只问一次移动端并带上目标ETF`() = runBlocking {
+        FundHoldingAPI.archiveFetcher = { _, _, _, _ -> EMPTY_BODY }
+        var mobileCalls = 0
+        FundHoldingAPI.mobileFetcher = { code ->
+            mobileCalls++
+            snapshot(code).copy(
+                reportDate = "",
+                stocks = emptyList(),
+                etfCode = "513180",
+                etfName = "恒生科技ETF"
+            )
+        }
+
+        val snap = FundHoldingAPI.getHoldings("fund_013402").getOrNull()!!
+
+        // 已经有 ETFCODE，就不必再为同一份信息补一次请求。
+        assertEquals(1, mobileCalls)
+        assertEquals("513180", snap.etfCode)
+        assertEquals("恒生科技ETF", snap.etfName)
+        // 有目标 ETF 代码 = 还能二次穿透，不该按「彻底没数据」处理 TTL 短周期
+        assertTrue(snap.isEmptyArchive)
     }
 
     @Test

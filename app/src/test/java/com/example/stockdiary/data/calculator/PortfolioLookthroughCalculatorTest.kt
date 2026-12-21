@@ -735,11 +735,31 @@ class PortfolioLookthroughCalculatorTest {
             PortfolioLookthroughCalculator.LookthroughStatus.NO_STOCK_HOLDINGS,
             row.status
         )
-        assertEquals("档案接口返回空表：无股票 / 债券持仓", row.reason)
+        assertEquals("档案与移动端均无明细", row.reason)
         // 覆盖率卡：空表单列「无股票持仓」，不能再被算进「全量」
         assertEquals("无股票持仓 1 只", result.sourceSummary)
         assertEquals(0, result.fullHoldingsFundCount)
         assertTrue(result.exposures.isEmpty())
+    }
+
+    @Test
+    fun `档案有报告期但无明细时不再谎称档案返回空表`() {
+        // 有报告期 = 档案**确实回了**这一期，只是没有可用行：不能说成「档案返回空表」，
+        // 也不能说成「档案与移动端均无明细」（移动端这一步在这里并没有被走到）。
+        val emptyPeriod = snapshot("110022", "2026-06-30")
+            .copy(source = FundHoldingParser.SOURCE_ARCHIVE_FULL)
+
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(fundA),
+            snapshots = mapOf("fund_110022" to emptyPeriod)
+        )
+
+        val row = result.unpenetrated.single()
+        assertEquals(
+            PortfolioLookthroughCalculator.LookthroughStatus.NO_STOCK_HOLDINGS,
+            row.status
+        )
+        assertEquals("档案无股票 / 债券明细（报告期 2026-06-30）", row.reason)
     }
 
     @Test

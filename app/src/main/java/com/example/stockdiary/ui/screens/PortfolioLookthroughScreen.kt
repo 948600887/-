@@ -607,11 +607,18 @@ private fun CoverageCard(
                     "折算敞口 ¥${formatAmount(result.proxyExposureCny)}" +
                         "（权重合计 ${String.format(Locale.CHINA, "%.2f", result.proxyCoveragePercent)}%）"
                 } else {
-                    "折算敞口 —（权重不可用）"
+                    "折算敞口 —"
+                }
+                // 权重不可用时那一行**不能**再说「已并入下方个股列表」：此时一行标的都
+                // 没并进去，代理市值只记在「代理权重未覆盖」里（2026-12-21）。
+                val mergedText = if (result.proxyCoveragePercent > 0.0) {
+                    "已并入下方个股列表"
+                } else {
+                    "权重不可用，未并入个股列表"
                 }
                 Text(
                     "标普500 代理：$sourceText 代理权重$asOfText · 代理市值 " +
-                        "¥${formatAmount(result.proxyMarketValueCny)} · $exposureText · 已并入下方个股列表",
+                        "¥${formatAmount(result.proxyMarketValueCny)} · $exposureText · $mergedText",
                     style = MaterialTheme.typography.bodySmall,
                     color = AppTheme.colors.onSurfaceVariant
                 )

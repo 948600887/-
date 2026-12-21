@@ -18,13 +18,27 @@ class FundHoldingTtlPolicyTest {
 
     private fun snapshot(
         source: String,
-        reportDate: String = "2026-06-30"
+        reportDate: String = "2026-06-30",
+        // 默认给一行股票：要让 `hasHoldings=false`（空档案）的用例显式传空列表，
+        // 免得「报告期缺失」那组用例被 2026-12-21 的空档案短 TTL 抢走。
+        stocks: List<FundHoldingParser.StockHolding> = listOf(
+            FundHoldingParser.StockHolding(
+                code = "600519",
+                name = "贵州茅台",
+                ratioPercent = 9.96,
+                exchange = "1",
+                indexCode = "",
+                industry = "食品饮料"
+            )
+        ),
+        etfCode: String = ""
     ) = FundHoldingParser.Snapshot(
         fundCode = "510300",
         reportDate = reportDate,
-        stocks = emptyList(),
+        stocks = stocks,
         bondCount = 0,
         fofCount = 0,
+        etfCode = etfCode,
         source = source
     )
 
@@ -116,5 +130,28 @@ class FundHoldingTtlPolicyTest {
         assertTrue(FundHoldingTtlPolicy.parseReportDate("2026/06/30") != null)
         assertTrue(FundHoldingTtlPolicy.parseReportDate("") == null)
         assertTrue(FundHoldingTtlPolicy.parseReportDate("2026-13-99") == null)
+    }
+
+    @Test
+    fun `空档案且拿不到ETFCODE只留二十分钟_补到ETFCODE仍按全量口径`() {
+        val fetchedAt = at("2026-12-22T10:00:00+08:00")
+        // 空档案 + 没有 ETFCODE：既无明细又无法二次穿透，20 分钟后重试，
+        // 不按全量口径锁 7 天（2026-12-21；真机 7 只「一直刷不到」的成因之一）。
+        val noFeeder = snapshot(
+            FundHoldingParser.SOURCE_ARCHIVE_FULL,
+            reportDate = "",
+            stocks = emptyList()
+        )
+        assertEquals(
+            FundHoldingTtlPolicy.THROTTLED_TTL_MS,
+            FundHoldingTtlPolicy.validUntil(noFeeder, fetchedAt) - fetchedAt
+        )
+
+        // 补到了 ETFCODE：还能靠二次穿透拿到敞口，不必短周期重抓。
+        val withFeeder = noFeeder.copy(etfCode = "513180", etfName = "恒生科技ETF")
+        assertTrue(
+            FundHoldingTtlPolicy.validUntil(withFeeder, fetchedAt) - fetchedAt >
+                FundHoldingTtlPolicy.THROTTLED_TTL_MS
+        )
     }
 }

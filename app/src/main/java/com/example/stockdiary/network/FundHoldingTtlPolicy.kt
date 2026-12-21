@@ -27,6 +27,9 @@ import java.time.ZoneId
  * - **因 514 限流回落的前十大**（`archiveThrottled=true`）只留 [THROTTLED_TTL_MS] 20 分钟：
  *   它是「这一轮打不开档案」的临时产物，不是数据源本来只有前十大。按 6 小时锁死会让
  *   一次限流把 107 只基金固化成前十大（2026-12-19 真机事故，2026-12-20 修正）。
+ * - **空档案且拿不到目标 ETF 代码**的快照同样只留 [THROTTLED_TTL_MS] 20 分钟：
+ *   它既无明细、又无法二次穿透，按全量口径锁 7 天等于把「这次没取到」固化一周
+ *   （2026-12-21，真机 7 只一直刷不到的成因之一）。
  * - **`archive_bond`（zqcc 债券表）同样按 6 小时短 TTL**：zqcc 只给前十大债券，
  *   不是完整持仓；旧口径按「下一份全量报告」算，会把 2026-09-30 的债券快照留到
  *   2027-09-01，等于一年不刷新。
@@ -68,6 +71,13 @@ internal object FundHoldingTtlPolicy {
      * 报告期不可解析时回落到旧的 7 天 / 1 天。
      */
     fun validUntil(snapshot: FundHoldingParser.Snapshot, fetchedAt: Long): Long {
+        // 空档案（档案两表都没回报告期、移动端也没有明细）且**没补到 ETFCODE**：
+        // 既没有明细、又无法二次穿透，只能尽快重试。按全量口径的 7 天兜底会把
+        // 「这次没取到」固化成一周的空白（2026-12-21：真机 7 只一直刷不到即此类）。
+        // 复用限流回落的 20 分钟，不另立一套阈值。
+        if (snapshot.isEmptyArchive && snapshot.etfCode.isBlank()) {
+            return fetchedAt + THROTTLED_TTL_MS
+        }
         if (snapshot.source == FundHoldingParser.SOURCE_MOBILE) {
             // 限流回落是临时产物，只留 20 分钟；真正的前十大兜底仍 6 小时。
             val ttl = if (snapshot.archiveThrottled) {

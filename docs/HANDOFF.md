@@ -9,7 +9,7 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
-| _(空，无在途认领)_ | — | — | 开工写一行、收工删自己那行；超过 4 小时视为已收工 |
+| 小伍 | 12-21 23:35 | `network/FundHoldingAPI.kt`、`network/FundHoldingTtlPolicy.kt`、`network/Sp500ProxyApi.kt`、`data/calculator/PortfolioLookthroughCalculator.kt`、`ui/viewmodels/PortfolioLookthroughViewModel.kt`、`ui/screens/PortfolioLookthroughScreen.kt`、`utils/AppLogger.kt`、`utils/LogDiagnostics.kt`、`utils/GlobalExceptionHandler.kt`、`StartupOrchestrator.kt`、`ui/screens/SettingsScreen.kt` | 两批：①穿透空档案/代理权重 ②日志系统优化。不碰 15 只/轮、900ms、令牌桶、45 分钟熔断、20 分钟回落、四项对账口径 |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
@@ -426,6 +426,21 @@
   - 处置：本轮**不修**，单独立项。**不要**用「重跑到绿」当成已修；谁改了它要在提交正文写清是「修时序」还是「放宽断言」。
 
 ## 最近交接
+
+### 2026-12-21 23:45 · 小伍（本机）— 穿透：7 只空档案拿不到目标 ETF + 代理权重每次进页面 20~40 秒「不可用」
+
+- **为什么**：①`fund_013402`（目标 513180）这类「档案两表空 + 移动端无明细」的标的，`ETFCODE` 唯一来源是那次移动端回落，改造后从两次机会降到一次、失败无补救，二次穿透永久掐断；②空档案快照按全量报告算有效期 = 7 天，等于把「这次没取到」固化一周，用户看到的就是「一直刷不到」；③`PortfolioLookthroughViewModel.publish()` 调 `calculate()` **不传 `proxySnapshot`**（全仓只有代理任务那一处传），于是每次进页面头 20~40 秒必然显示「权重不可用 + 整笔代理市值未覆盖」——与网络无关，纯粹是重算时把上一份权重丢了；④`Sp500ProxyApi.load()` 命中负缓存直接返 `null`，不回退磁盘 stale，与自身「回源失败仍返回旧快照」那条路径自相矛盾。
+- **新口径**：
+  1. **代理快照留在 VM 上**：`lastProxySnapshot` + `lastProxyFailure` 两个字段，`publish()` 重算时带上；代理任务成功后更新字段并回填。原因与快照配套——有快照时写「更新失败，仍用旧数据」，没有才是「权重不可用」。没有代理资产时两者清空。
+  2. **负缓存也回退磁盘 stale**：命中 1 小时负缓存但磁盘有旧快照时，返回旧快照 + `更新失败：<原因>`，不再空手而归。
+  3. **空档案补一次 `withFeederInfo`**：移动端回落没给 `ETFCODE` 时再补一次（联接基金的第二次机会）；仍为空则快照按 `THROTTLED_TTL_MS`（20 分钟）短 TTL 重试，不再按全量口径锁 7 天（`FundHoldingTtlPolicy.validUntil` 首条判据）。
+  4. **文案分型**：`NO_STOCK_HOLDINGS` 拆成「档案与移动端均无明细」（`isEmptyArchive`）与「档案无股票 / 债券明细（报告期 X）」，替掉假陈述「档案接口返回空表」；REIT 改「东财无股票持仓表（REIT 底层为基础设施项目）」；代理行在权重不可用时改「权重不可用，未并入个股列表」。
+  5. **QDII-FOF 排除项**：`fundType` 含「指数型」或 `indexCode` 非空时不判 QDII-FOF——那已能确认是指数产品，否则会被 QDII-FOF 抢走、永远落不到「指数 / 联接」那档。
+  6. **进入态把空档案排到队尾**（不是排除）：`isEmptyArchive` 的快照在「补满」批次里排最后，全部候选都是空档案时仍会补到，不会出现「进入态一个请求都不发」。
+- **没动**：15 只/轮、900ms 间隔、1 次/秒令牌桶、45 分钟 514 熔断、20 分钟回落快照不落盘、代理权重展示与四项对账口径。
+- **坑（文件）**：①`FundHoldingTtlPolicyTest` 的 `snapshot()` 夹具默认给了**一行股票**——空档案用例必须显式传 `stocks = emptyList()`，否则会被「空档案短 TTL」抢走；②`FundHoldingAPITest` 里「移动端只问一次」的旧断言已改写为 **2 次**（补 `ETFCODE` 的第二次机会是这次刻意换的），另有新例钉住「移动端给了 ETFCODE 就只问一次」；③短 TTL 判据只看 `isEmptyArchive && etfCode.isBlank()`，不加落盘字段，`FundHoldingDiskStore.VERSION` 仍 3；④VM 的 `proxyFailure` 现在跨轮保留，别再在刷新开头把它置 null（否则会闪一下「不可用」）。
+- **验证**：完整 `bash tools/check_gate.sh` 全绿 **GATE PASSED**，**2773 例 / 失败 0 / 错误 0 / 跳过 0 / 250 XML**（+17 例；其中新增「磁盘 8 天 + 首轮回源失败 + 1 小时内二次 load 仍返回旧快照」「空档案补到 ETFCODE 只问一次移动端」「空档案无 ETFCODE 走 20 分钟 / 有 ETFCODE 仍按全量口径」「档案有报告期但无明细不再谎称空表」）。**真机未验**。
+- **真机待验点**：①进穿透页**立刻**就有代理折算敞口（不再等 20~40 秒），且第二轮进入时首屏不是「权重不可用」；②`fund_013402` 日志出现两次移动端回落（一次判明细、一次补 ETFCODE），若仍无 ETFCODE 应出现 `空档案仍无 ETFCODE，快照按 20 分钟短 TTL 重试`，20 分钟后进入会重抓；③断网进页面：若磁盘有 7 天以上的 IVV 快照，应显示「代理权重降级：更新失败…」而不是「权重不可用」；④7 只空档案的未穿透行文案应为「档案与移动端均无明细」；REIT 行应为「东财无股票持仓表（REIT 底层为基础设施项目）」。
 
 ### 2026-12-21 23:20 · 小伍（本机）— 持仓穿透：顶部搜索框 + 右侧快速滚动条（只加两个导航，口径未动）
 

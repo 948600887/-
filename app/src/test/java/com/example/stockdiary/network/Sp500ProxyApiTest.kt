@@ -172,6 +172,39 @@ class Sp500ProxyApiTest {
     }
 
     @Test
+    fun `磁盘超7天且首次回源失败_负缓存命中仍返回旧快照`() = runBlocking {
+        // 回归（2026-12-21）：负缓存命中时从前直接返 null，把磁盘上本来可用的旧快照
+        // 一起藏掉——与「回源失败仍返回旧快照」自相矛盾，页面于是从「降级展示」
+        // 掉成「权重不可用 + 整笔代理市值未覆盖」。
+        val dir = tempDir()
+        var now = 1_700_000_000_000L
+        val stale = Sp500ProxyApi.Snapshot(
+            holdings = listOf(Sp500HoldingsCsvParser.Holding("AAPL", "APPLE", 7.79)),
+            asOfDate = "2026-12-01",
+            fetchedAt = now - 8L * 24 * 60 * 60 * 1000
+        )
+        Sp500ProxyDiskStore(dir).save(stale)
+
+        Sp500ProxyApi.nowProvider = { now }
+        Sp500ProxyApi.init(Sp500ProxyDiskStore(dir))
+        var calls = 0
+        Sp500ProxyApi.textFetcher = { calls += 1; throw IOException("boom") }
+
+        val first = Sp500ProxyApi.load()
+        assertEquals(1, calls)
+        assertEquals("2026-12-01", first.snapshot!!.asOfDate)
+        assertTrue(first.failureReason!!.contains("更新失败"))
+
+        // 1 小时内（负缓存有效期）再进页面：不再回源，但**必须**仍给磁盘旧快照。
+        now += 10 * 60 * 1000L
+        val second = Sp500ProxyApi.load()
+        assertEquals("负缓存有效期内不得再回源", 1, calls)
+        assertNotNull("旧快照仍要可用，不能空手而归", second.snapshot)
+        assertEquals("2026-12-01", second.snapshot!!.asOfDate)
+        assertTrue("必须带降级原因", second.failureReason!!.contains("更新失败"))
+    }
+
+    @Test
     fun `手动刷新绕过内存缓存直接回源`() = runBlocking {
         Sp500ProxyApi.nowProvider = { 1_700_000_000_000L }
         var calls = 0

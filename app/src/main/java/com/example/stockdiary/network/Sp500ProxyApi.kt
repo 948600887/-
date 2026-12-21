@@ -23,6 +23,8 @@ import okhttp3.Request
  *
  * - 内存 24 小时：权重表一天只变一次，页面反复进出不必回源；
  * - 解析 / 下载失败**负缓存 1 小时**：挡掉「每次进页面都重打」，又不把临时故障锁一周；
+ *   命中负缓存时**仍回退磁盘旧快照**并带降级原因——「刚失败过」不该比「刚回源失败」
+ *   更糟，两者都是「源不可用」，都不该把已可用的旧权重藏起来；
  * - 落盘时把 `asOfDate` 一起存；磁盘文件超过 7 天强制回源，避免长期展示过期口径；
  * - 手动刷新（[load] 的 `forceRefresh=true`）绕过内存 / 负缓存，直接回源一次。
  *
@@ -143,7 +145,20 @@ object Sp500ProxyApi {
             if (!forceRefresh) {
                 negative?.let { entry ->
                     if (now - entry.atMillis in 0 until NEGATIVE_TTL_MS) {
-                        return@withLock Outcome(null, entry.reason)
+                        // 负缓存只挡「再打一次源」，**不该连磁盘旧快照一起挡掉**：
+                        // 命中负缓存就直接返 null，与下面回源失败那条路径自相矛盾——
+                        // 同样是「源不可用」，一次因为刚失败过、一次因为刚回源失败，
+                        // 结果却一个有旧快照、一个没有。页面于是从「降级展示」掉成
+                        // 「权重不可用」，整笔代理市值被记进未覆盖（2026-12-21）。
+                        val fallback = stale?.copy(fromCache = true)
+                        return@withLock Outcome(
+                            snapshot = fallback,
+                            failureReason = if (fallback != null) {
+                                "更新失败：${entry.reason}"
+                            } else {
+                                entry.reason
+                            }
+                        )
                     }
                 }
             }

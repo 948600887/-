@@ -773,7 +773,9 @@ object PortfolioLookthroughCalculator {
         // 名称已经能确认是 REIT / 商品 QDII 的，先按名称归因：
         // 它们的 `FTYPE` 也可能含 QDII 且没有跟踪指数代码，不能因此被 QDII-FOF 抢走。
         if (isReit(fundName)) {
-            return LookthroughStatus.REIT to "无股票前十大"
+            // 不能只写「无股票前十大」：REIT 的底层是基础设施项目（不是股票），
+            // 东财股票持仓表本来就没有它，写清楚才不会被当成「数据没抓到」。
+            return LookthroughStatus.REIT to "东财无股票持仓表（REIT 底层为基础设施项目）"
         }
         if (isCommodity(fundName)) {
             return LookthroughStatus.COMMODITY_QDII to "无股票前十大"
@@ -798,10 +800,17 @@ object PortfolioLookthroughCalculator {
                 "${snapshot.fundType} · 跟踪 ${snapshot.indexCode}，$targetBit（底层未公开）"
         }
 
-        // 档案接口两张表都明确为空（见 FundHoldingAPI.fetchFromNetwork）：
-        // 这是「确认无股票持仓」，不是「尚未披露」。移动端空快照（031567 形态）不在此列。
+        // 档案侧没有可用明细（见 FundHoldingAPI.fetchFromNetwork 的空档案分支）：
+        // 从 2026-12-21 起档案回空表会**先回落移动端**，所以这里必须分两型，
+        // 不能再一律写「档案接口返回空表」——那对已经回落过的基金是假陈述，
+        // 用户会以为「再等等档案就有」，实际两条路都走过了。
         if (snapshot.source != FundHoldingParser.SOURCE_MOBILE && !snapshot.hasHoldings) {
-            return LookthroughStatus.NO_STOCK_HOLDINGS to "档案接口返回空表：无股票 / 债券持仓"
+            return if (snapshot.isEmptyArchive) {
+                LookthroughStatus.NO_STOCK_HOLDINGS to "档案与移动端均无明细"
+            } else {
+                LookthroughStatus.NO_STOCK_HOLDINGS to
+                    "档案无股票 / 债券明细（报告期 ${snapshot.reportDate}）"
+            }
         }
 
         val stockRatio = snapshot.stocks.sumOf {
@@ -868,11 +877,17 @@ object PortfolioLookthroughCalculator {
      * 1. 没有目标 ETF 代码 + 没有股票 / 债券 / FOF 明细行 + 基金投资占比 ≥60%；
      * 2. `FTYPE` 含 QDII 且没有跟踪指数代码（`501312` = `QDII-普通股票` + `INDEXCODE=--`）。
      *
+     * 判据 1 的排除项（2026-12-21）：`FTYPE` 含「指数型」或 `INDEXCODE` 非空时不判 QDII-FOF
+     * ——那已经能确认是指数产品，基金投资占比高只是「买了指数基金/ETF」，
+     * 不是「FOF 底层不公开」。不排除的话，指数型的海外基金会先被 QDII-FOF 抢走，
+     * 永远落不到下面「指数 / 联接」那一档。
+     *
      * 只对**零股票行**生效；QDII 债基（有债券行）仍走债券归因。
      */
     private fun isQdiiFundOfFunds(snapshot: FundHoldingParser.Snapshot): Boolean {
         if (snapshot.validStocks.isNotEmpty()) return false
         if (snapshot.bondCount > 0) return false
+        if (snapshot.fundType.contains("指数型") || snapshot.indexCode.isNotBlank()) return false
         val noDetailRows = snapshot.fofCount == 0
         val byInvestmentRatio = snapshot.etfCode.isBlank() &&
             noDetailRows &&

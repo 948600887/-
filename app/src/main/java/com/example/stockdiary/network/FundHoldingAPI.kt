@@ -779,12 +779,22 @@ object FundHoldingAPI : FundHoldingLoader {
                         "mobile=${if (mobile == null) "fail" else "empty"}（不计入已补成功）",
                     TAG
                 )
-                // 移动端刚问过一次，直接用它的 ETFCODE，不再为同一份信息重打一次请求
-                // （enrichNoStockSnapshot 会再问一次）。
+                // 移动端刚问过一次，优先用它的 ETFCODE；但**它可能为空**（移动端没有
+                // ETFCODE，或那次请求失败被吞成 null）——此时再补一次 `withFeederInfo`，
+                // 否则这只基金在档案与移动端都没明细、又永远拿不到目标 ETF 代码，
+                // 二次穿透彻底掐断（2026-12-21：fund_013402 → 513180 即此类）。
+                // 仍为空时快照的 TTL 会走 20 分钟短周期（见 FundHoldingTtlPolicy），
+                // 不再被全量报告的 7 天锁死——那正是「一直刷不到」的成因。
                 val withFeeder = if (mobile != null && mobile.etfCode.isNotBlank()) {
                     emptySnapshot.copy(etfCode = mobile.etfCode, etfName = mobile.etfName)
                 } else {
-                    emptySnapshot
+                    withFeederInfo(emptySnapshot, code)
+                }
+                if (withFeeder.etfCode.isBlank()) {
+                    AppLogger.i(
+                        "空档案仍无 ETFCODE，快照按 20 分钟短 TTL 重试: code=$code",
+                        TAG
+                    )
                 }
                 return withFundInvestment(
                     withFundProfile(withFeederRatio(withFeeder, code), code),

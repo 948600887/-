@@ -12,6 +12,9 @@
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
+- **2026-12-22 19:42** 依据用户本轮全仓关联复查授权（原话「能确定是缺陷或低风险优化的直接改」），用户已授权：在 `data/repository/AssetWriteSanitizer.kt` 抽出 `normalizeStoredSymbol` 并在 `AssetRepository.upsertCryptoAsset` 复用，保证加密行 `#loan` / `#collateral` 后缀在写入与去重时豁免字母数字过滤（不再把 `USDT#loan` 归一成 `USDT` 而误合并现货行）。涉及 AI-B 单主清单内的 `AssetRepository*.kt`（`tools/check_collab.py` 按整文件判定）。
+  **范围**：只改加密符号归一口径（与既有 `AssetWriteSanitizer.sanitize` 一致），不碰修复段（`repairLdDirtySymbols` / `repairOtcSymbolForms` / `repairDuplicateSnapshots` 及执行器）、并发常量、OkHttp 头、DB 版本。实施后请 AI-B 复审，保留回滚权。
+
 - **2026-12-20 00:50** 依据用户裁决「全部修复」（全仓复查 H1/H2/M2/M3/M4/L1/L2/L3），用户已授权（2026-12-20）。涉及 AI-B 单主清单内的 `data/repository/AssetRepository.kt`（`tools/check_collab.py` CHAIN_AI_B 按整文件判定）。
   **范围**：`AssetRepository.deleteAllData()` **只加一行**——`SnapshotFloorPointStore.getInstance(context).clearAll()`（快照行清空后保底点身份同步清空，M2 清理路径 ②）；不碰修复段、并发常量、OkHttp 头、DB 版本。其余改动都在本机链路（快照 / 调度 / 交接脚本）。实施后请 AI-B 复审，保留回滚权。
 
@@ -47,7 +50,25 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 本次交接（2026-12-22 · 穿透页进入零回源 + 转圈收口 + 缓存 TTL 拉长）
+## 本次交接（2026-12-22 · 全仓关联复查与低风险修正）
+
+- **本轮是全面复查 + 低风险直接修**（用户粗粒度授权「能确定是缺陷或低风险优化的直接改」；涉及产品口径/取舍的只在报告里列选项，未动代码）。未出包（出包基线仍是 `4c679bc`）。
+- **为什么**：复核最近几轮（快照落点 / 手改删除 / 穿透编排与 TTL / 穿透口径 / 日志系统）与既有功能的相互作用，重点找「口径漂移 / 关联漏洞 / 注释与实现不一致」；确认并直接修了 5 类问题（按主题分笔提交）。
+- **改了什么（按提交）**：
+  1. `fix(assets)`：`AssetWriteSanitizer` 抽出 `normalizeStoredSymbol`，`AssetRepository.upsertCryptoAsset` 改走同一口径 —— 原先它自己调 `normalizeSymbolForType(CRYPTO, …)`，会把 `USDT#loan` / `BTC#collateral` 的后缀剥掉（`USDT#loan` → `USDT`），与同账户现货行撞键合并、重复导入越插越多。新增 `AssetWriteSanitizerSymbolTest`（4 例）。
+  2. `fix(lookthrough)`：`pendingEnter` 收尾续补改用 `fetchBatch(supplementBatch, force = false)` —— 原先沿用本轮的 `forceRefresh`，手动刷新后被再进入触发的那 5 只也会 `force=true`，在 `FundHoldingAPI.fetchAndCache` 里会 reset / 绕过 45 分钟熔断与限流保护；与「pendingEnter 只补一小批（进入态口径）」不符。`PortfolioLookthroughEnterRefreshTest` 新增 1 例钉住「手动批次 15 只强刷 + 续补 5 只 force=false」。
+  3. `fix(logging)`：①`AppLogger.clearLogNow` 的 verbose 枚举返回 null 时不再折成 `emptyList()`（原会删完主线后把「verbose 原样留存」谎报成已清空），同时清空队列时归零 `droppedRecords`（避免清完又写出旧的「队列溢出丢弃 N 条」）；②`LogDiagnostics.exportZip` 日志/崩溃报告都改为「先开流再 `putNextEntry`」，单个文件读不到只跳过它而不是让 zip 停在无当前 entry 状态拖垮整包；外层失败删除半截 zip；③`SettingsViewModel.deleteAllData` 清偏好后把 `AppLogger.setVerboseFileEnabled(true)` 复位到出厂默认，与磁盘一致。
+  4. `refactor(time)`：新增 `DateFormats.ISO_DATETIME_MILLIS_OFFSET`，`AppLogger` 日志时间戳（原先直接 `DateTimeFormatter.ofPattern` 无 `Locale.ROOT`，阿拉伯/波斯语系统会把数字本地化、破坏 `LOG_TS_REGEX` 与字典序）、`PortfolioLookthroughScreen` 抓取时刻、`WorkDiagnostics` 下次计划时间全部收口到 `DateFormats`。
+  5. `docs(comments)`：修正与实现漂移的注释 —— `FundHoldingAPI` / `FundHoldingParser` / `FundHoldingTtlPolicy` 里残留的「移动端 6 小时 / 全量 7 天 / 季报 1 天」、`ColdStartSnapshotWriteGate` 与 `StartupOrchestrator` 里「20:00 后基金仍 T-1 一律拒绝落点」、`AppLogger.v`「默认不落盘」与「开 = 写进 app.log」。实现未动。
+- **坑 / 注意**：
+  - `AssetRepository.kt` 属 AI-B 单主清单，本轮仅改 `upsertCryptoAsset` 的符号归一（与既有 `sanitize` 豁免完全一致），授权记录见上方 19:42 条，请 AI-B 复审、保留回滚权。
+  - `FundHoldingTtlPolicy.disclosureDeadline` 年报写「次年 3/31」（代码 + KDoc + 测试一致，但监管口径是 4/30）：属已定 TTL 口径，**未改**，报告列为待用户定夺项。
+  - 保底点：`SnapshotFloorPointStore` 的 mark/clear 路径静态核对闭合（createSnapshot / updateSnapshotAmounts / clearAll / restore 复位 / deleteSnapshotsByDate）；两处已知边界未改：`SnapshotRepository.deleteSnapshot`（目前主代码无人调用，仅 `SymbolRepairRunner` 直调 dao 删非法日期行）不清标记；`saveFloorSnapshotAt` 在 `createSnapshot` 返回后才 `mark`，与并发写入有毫秒级竞态窗口。
+- **验证**：`bash tools/check_gate.sh` → **GATE PASSED，2798 例 / 0 失败 / 0 错误 / 0 跳过 / 253 个结果文件**（19:56~20:01 本轮实跑，全部本轮生成；比上一轮 2793 多 5 例：4 例 sanitizer + 1 例 pendingEnter force）。
+- **没动（口径约束）**：15 只/轮、900ms、1 次/秒令牌桶、45 分钟熔断、20 分钟回落快照不落盘、四项对账口径、快照落点语义、TTL 数值（30 天 / 7 天 / 24 小时 / 3 小时 / 48 小时 / 磁盘 7 天）、Room v18（无 `MIGRATION_18_19`）、`FundHoldingDiskStore.VERSION` 仍 3。
+- **待真机复验 / 需用户定夺**：穿透静默补抓与 15:00/21:30 价格同步共用东财域名但不共享令牌桶/熔断且穿透 VM 挂在 Activity ViewModelStore（离页后台补抓继续）——是否要共享闸门/离页取消需真机观测量与产品取舍；保底点角标、未知币种 1:1 落点、穿透最小金额门槛、旧 verbose 自动清理、年报截止日 3/31→4/30 均只列选项未动手。完整报告随本轮返回。
+
+## 历史状态（2026-12-22 · 穿透页进入零回源 + 转圈收口 + 缓存 TTL 拉长）
 
 - **本轮提交未出包**（出包基线仍是 `4c679bc`）。用户批准「全部修改」四条 + TTL 口径修订，目标：进「持仓穿透」不再一直转圈、不再每次进入都真出网。
 - **改了什么**：

@@ -486,7 +486,10 @@ class PortfolioLookthroughViewModel(
 
             val attempted = HashSet<String>(initialBatch.size)
 
-            suspend fun fetchBatch(roundBatch: List<Asset>) {
+            // 续跑小批量按「进入态」口径走 force=false：它们本来就是缺失/过期的基金，
+            // 不强刷也能取到；若沿用本轮手动刷新的 force=true，会连带绕过 45 分钟熔断与
+            // 限流保护，与「pendingEnter 只补一小批」的进入态语义不一致（2026-12-22）。
+            suspend fun fetchBatch(roundBatch: List<Asset>, force: Boolean = forceRefresh) {
                 roundBatch.forEachIndexed { index, fund ->
                     if (index > 0) delay(fetchIntervalMs)
                     val key = keyOf.getValue(fund)
@@ -495,7 +498,7 @@ class PortfolioLookthroughViewModel(
                         val startedAt = System.currentTimeMillis()
                         val outcome = holdingLoader.getHoldings(
                             fundCode = key,
-                            forceRefresh = forceRefresh
+                            forceRefresh = force
                         )
                         val snapshot = outcome.getOrNull()
                         if (snapshot != null) {
@@ -605,7 +608,7 @@ class PortfolioLookthroughViewModel(
                     "第 $currentRound 轮收尾续跑 force=false 批量=${supplementBatch.size} 只",
                     "LookthroughVM"
                 )
-                fetchBatch(supplementBatch)
+                fetchBatch(supplementBatch, force = false)
                 resolution = resolveDirect()
                 logFallbacks(resolution.paths)
                 mergedSnapshots = resolution.snapshots

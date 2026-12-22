@@ -248,6 +248,38 @@ class PortfolioLookthroughEnterRefreshTest {
         assertFalse(vm.uiState.value.backgroundFetching)
     }
 
+    @Test
+    fun `手动刷新进行中再进入_续补小批量仍是进入态force为false`() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val assets = (1..20).map { index -> fund(index.toLong(), code(index)) }
+        val loader = FakeHoldingLoader()
+        loader.gate = CompletableDeferred()
+        val vm = viewModel(assets = assets, loader = loader)
+
+        vm.refresh(forceRefresh = true)
+        runCurrent()
+        assertEquals("手动刷新首批第一只正卡在网络上", 1, loader.fetches().size)
+        assertTrue("首批是手动刷新强刷", loader.fetches().all { it.forceRefresh })
+
+        // 用户退回再进：不并发，只记 pendingEnter；收尾补的那小批必须回到进入态 force=false，
+        // 不能沿用本轮 force=true 去绕过熔断 / 限流保护。
+        vm.onEnter()
+        runCurrent()
+        assertEquals(1, loader.fetches().size)
+
+        loader.gate!!.complete(Unit)
+        advanceUntilIdle()
+
+        val fetches = loader.fetches()
+        assertEquals("15 只手动批次 + 5 只续补小批量", 20, fetches.size)
+        assertEquals("只有手动批次的 15 只是强刷", 15, fetches.count { it.forceRefresh })
+        val supplement = fetches.drop(15)
+        assertEquals("续补不超过进入态上限 5 只", 5, supplement.size)
+        assertTrue("续补必须是进入态口径 force=false", supplement.none { it.forceRefresh })
+        assertFalse(vm.uiState.value.isLoading)
+        assertFalse(vm.uiState.value.backgroundFetching)
+    }
+
     // ---------- 五：手动刷新的 15 只 / 900ms 轮转不变 ----------
 
     @Test

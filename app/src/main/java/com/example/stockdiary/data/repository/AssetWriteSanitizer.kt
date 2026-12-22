@@ -30,24 +30,33 @@ internal object AssetWriteSanitizer {
      */
     private const val MAX_SANE_BALANCE = 1e18
 
+    /**
+     * 落库符号的统一归一（所有写入入口共用这一份，含 [AssetRepository.upsertCryptoAsset] 的去重键）。
+     *
+     * 加密行里 `#loan` / `#collateral` 是库内**稳定唯一键**（重复导入必须命中同一行）。
+     * [StockCodeManager.normalizeSymbolForType] 对 CRYPTO 做字母数字过滤，会把 `#` 和后缀一起剥掉，
+     * 于是每次导入都插一条新的负债行、净值随导入次数线性崩坏；更危险的是 `USDT#loan`
+     * 会被归一成 `USDT`，与同账户的现货行撞键合并。带后缀的一律原样保留（仅 trim）。
+     */
+    fun normalizeStoredSymbol(type: AssetType, raw: String): String {
+        val trimmed = raw.trim()
+        return when {
+            type == AssetType.STOCK || type == AssetType.FUND ->
+                StockCodeManager.normalizeSymbolForType(type, trimmed)
+            type == AssetType.CRYPTO && '#' !in trimmed ->
+                StockCodeManager.normalizeSymbolForType(type, trimmed)
+            else -> trimmed
+        }
+    }
+
     fun sanitize(asset: Asset): Asset {
         var a = asset
         // 存储边界统一代码形态：insert / update / import 全部经过这里，
-        // 新写入一律落成 [StockCodeManager.normalizeSymbolForType] 的结果。
+        // 新写入一律落成 [normalizeStoredSymbol] 的结果。
         // 存量不回填、不做迁移：旧形态仍靠既有 repair 任务处理，读侧（如日历聚合）
         // 自己按归一键分组兜住。
         a.symbol?.let { raw ->
-            val trimmed = raw.trim()
-            // 加密行里 `#loan` / `#collateral` 是库内**稳定唯一键**（重复导入必须命中同一行）。
-            // normalizeSymbolForType 对 CRYPTO 做字母数字过滤，会把 `#` 和后缀一起剥掉，
-            // 于是每次导入都插一条新的负债行、净值随导入次数线性崩坏。带后缀的一律原样保留。
-            val normalized = when {
-                a.type == AssetType.STOCK || a.type == AssetType.FUND ->
-                    StockCodeManager.normalizeSymbolForType(a.type, trimmed)
-                a.type == AssetType.CRYPTO && '#' !in trimmed ->
-                    StockCodeManager.normalizeSymbolForType(a.type, trimmed)
-                else -> trimmed
-            }
+            val normalized = normalizeStoredSymbol(a.type, raw)
             a = a.copy(symbol = normalized.takeIf { it.isNotBlank() })
         }
         if (a.name.isBlank()) a = a.copy(name = a.symbol ?: "未命名资产")

@@ -106,7 +106,12 @@ class AssetRepository private constructor(
      * 仅用于加密货币；存款/负债等无代码（symbol 为 null）的资产仍走 [insertAsset]。
      */
     suspend fun upsertCryptoAsset(asset: Asset): Long {
-        val normalizedSymbol = StockCodeManager.normalizeSymbolForType(AssetType.CRYPTO, asset.symbol ?: "")
+        // 与 AssetWriteSanitizer 共用同一份归一口径：`#loan` / `#collateral` 后缀必须原样保留，
+        // 否则 `USDT#loan` 会被剥成 `USDT`，与同账户现货行撞键合并（重复导入还会越插越多）。
+        val normalizedSymbol = AssetWriteSanitizer.normalizeStoredSymbol(
+            AssetType.CRYPTO,
+            asset.symbol ?: ""
+        )
         val id = StockDatabase.getInstance(context).withTransaction {
             val now = System.currentTimeMillis()
             val existing = if (normalizedSymbol.isNotBlank()) {
@@ -116,7 +121,7 @@ class AssetRepository private constructor(
                     ?: assetDao.getAllAssets().first().firstOrNull { candidate ->
                         candidate.type == AssetType.CRYPTO &&
                             candidate.account == asset.account &&
-                            StockCodeManager.normalizeSymbolForType(
+                            AssetWriteSanitizer.normalizeStoredSymbol(
                                 AssetType.CRYPTO,
                                 candidate.symbol ?: ""
                             ) == normalizedSymbol

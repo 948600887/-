@@ -47,7 +47,17 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-22 · 穿透页两条：首屏不再丢二次穿透 + 缺 ETFCODE 的快照降级短 TTL）
+## 当前状态（2026-12-22 15:42）
+
+- **出包基线 `4c679bc`**（2026-12-22 15:42）：`releases/GoldVault-1.0.0-release-arm64-v8a-4c679bc.apk`，**27,034,010 B**，SHA-256 `187cb4095937c7d7e969d1c523bf3bd53bb7b9dcb0203cac57d27ab7c9cd09c3`。含 `850195e` 之后 **2 笔**（均已 push，出包时 ahead=0）：`aa052c9b` 价格变动就落当天快照 —— AUTO 链路拆掉 15:00 闸门、零成功不重复写、`4c679bce` 首屏不再丢二次穿透 —— lastPaths 接回上一轮，缺 ETFCODE 的快照降级 20 分钟。
+- 门禁 **2790 例 / 0 失败 / 0 错误 / 0 跳过 / 251 XML**（15:34 本轮实跑，251 个 XML 全部本轮生成；比 13:47 的 850195e 多 16 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` + `GATE PASSED`（第二十五次误报）。
+- 校验：v3 签名 / `zipalign -c -P 4` / 仅 arm64-v8a / 两 dex DEFLATED / `resources.arsc` STORED 全过。
+- **⚠️ 与 13:47 包 `850195e` 体积完全相同（27,034,010 B）**，别据此判没重打。区分靠：SHA（`8b3b1e81…` → `187cb409…`）；classes2.dex 独有 `本轮没有任何标的价格更新` / `不重复写当日快照` / `success=0, failed=`（旧包全 MISSING；`ETFCODE` / `首屏` 旧包已有不可用）；结构计数 methods 62421→62444、strings 65255→65257、classes 持平、file_size +2,524 B。
+- 出包前 `git status -sb` 无 ahead（2 笔此前已 push），满足 AGENTS.md。
+- `releases/` 只留此包，旧 `850195e` 与 `*.idsig` 已删（已授权）。
+- **待真机复测**（本批首次进包）：AUTO 链路价格变动即落点 + 零成功不重复写、首屏二次穿透 lastPaths 接回、缺 ETFCODE 快照降级 20 分钟。
+
+## 历史状态（2026-12-22 · 穿透页两条：首屏不再丢二次穿透 + 缺 ETFCODE 的快照降级短 TTL）
 
 - **已提交未出包**（出包基线仍是 `850195e`）。本轮修穿透页**两条同类缺陷**：
   ①刷新时首屏那一帧 `publish(...)` 的 `penetrationPaths` 传的是 `emptyMap()`，而 `LookthroughEtfResolver` 要等本轮 15 只抓完才跑，于是联接基金在首屏退回「自己前十大」——`fund_007467` 的中国银行从 1.88%（经目标 ETF 缩放）/¥130.35 掉到 0.01%/¥0.69，整行差 ¥129.66，且这个错帧要持续 20~45 秒；

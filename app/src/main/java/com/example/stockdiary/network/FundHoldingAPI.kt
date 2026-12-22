@@ -32,8 +32,9 @@ import java.util.concurrent.ConcurrentHashMap
  * ## 缓存与新鲜度（2026-12-19 起按披露期，2026-12-20 补限流口径）
  *
  * - key = 基金代码，value = [FundHoldingParser.Snapshot]（含报告期 + 抓取时刻 + 来源）；
- * - 有效期由 [FundHoldingTtlPolicy] 判：全量 / 季报最长 30 天且不超下一披露截止日、
- *   移动端前十大 7 天、空档案 / 缺 ETFCODE 24 小时；
+ * - 有效期由 [FundHoldingTtlPolicy] 判：全量 / 季报从抓取时刻起最长 30 天（下一披露
+ *   截止日仅在晚于抓取时刻时作为「报告期被新报告取代」的失效点）、移动端前十大 7 天、
+ *   空档案 / 缺 ETFCODE 24 小时；
  * - **因档案 514 限流回落的前十大只留 3 小时**，且**不落盘为可用快照**——它是临时产物，
  *   不能跨进程把一次限流固化成长周期快照；
  * - `archive_bond`（zqcc）只给前十大债券，按 6 小时短 TTL，不按下一份全量报告锁一年；
@@ -771,16 +772,16 @@ object FundHoldingAPI : FundHoldingLoader {
                         "mobile=${if (mobile == null) "fail" else "empty"}（不计入已补成功）",
                     TAG
                 )
-                // 移动端刚问过一次，优先用它的 ETFCODE；但**它可能为空**（移动端没有
-                // ETFCODE，或那次请求失败被吞成 null）——此时再补一次 `withFeederInfo`，
-                // 否则这只基金在档案与移动端都没明细、又永远拿不到目标 ETF 代码，
-                // 二次穿透彻底掐断（2026-12-21：fund_013402 → 513180 即此类）。
-                // 仍为空时快照的 TTL 会走 24 小时重试（见 FundHoldingTtlPolicy），
-                // 不再被全量报告的长周期锁死——那正是「一直刷不到」的成因。
-                val withFeeder = if (mobile != null && mobile.etfCode.isNotBlank()) {
+                // 移动端刚问过一次，ETFCODE 直接取它的（可能为空）。
+                // 不再在为空时调 `withFeederInfo` 再问一次移动端：那会在 1 秒内对同一只
+                // 基金连发两次移动端请求（令牌桶 1 次/秒，旧日志 159834 出现过
+                // 13:51:30.814 与 13:51:31.816 两次），而且第二次拿到的仍是同一份响应。
+                // 拿不到 ETFCODE 时快照走 24 小时重试（见 FundHoldingTtlPolicy），
+                // 24 小时后再自愈，不靠同轮重试。
+                val withFeeder = if (mobile != null) {
                     emptySnapshot.copy(etfCode = mobile.etfCode, etfName = mobile.etfName)
                 } else {
-                    withFeederInfo(emptySnapshot, code)
+                    emptySnapshot
                 }
                 if (withFeeder.etfCode.isBlank()) {
                     AppLogger.i(

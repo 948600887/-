@@ -304,10 +304,10 @@ class FundHoldingAPITest {
 
         val snap = FundHoldingAPI.getHoldings("fund_511990").getOrNull()!!
 
-        // 移动端被问两次（2026-12-21）：第一次判「有没有明细」并顺手取 ETFCODE，
-        // 这次没给 ETFCODE → 再补一次专门的 `withFeederInfo`。从前只问一次，
-        // 失败就再没有第二次机会，联接基金的二次穿透被彻底掐断。
-        assertEquals(2, mobileCalls)
+        // 移动端只问一次（2026-12-22）：同轮不再为补 ETFCODE 连发第二次请求
+        // （令牌桶下两次相隔 1 秒，旧日志 159834 出现过 13:51:30.814 / 13:51:31.816）；
+        // 拿不到 ETFCODE 的空档案快照按 24 小时重试，次日再自愈。
+        assertEquals(1, mobileCalls)
         assertEquals(FundHoldingParser.SOURCE_ARCHIVE_FULL, snap.source)
         assertEquals("", snap.reportDate)
         assertTrue("空档案 + 移动端无明细 = 档案无数据", snap.isEmptyArchive)
@@ -771,6 +771,115 @@ class FundHoldingAPITest {
             val again = FundHoldingAPI.getHoldings("sh510300").getOrNull()!!
             assertTrue(again.archiveThrottled)
             assertEquals(2, mobileCalls)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `空档案回落移动端只发一次请求_24小时内不回源_到期后重试一次`() = runBlocking {
+        var now = at("2026-12-22T13:51:30+08:00")
+        FundHoldingAPI.nowProvider = { now }
+        FundHoldingAPI.archiveFetcher = { _, _, _, _ -> EMPTY_BODY }
+        var mobileCalls = 0
+        FundHoldingAPI.mobileFetcher = { code ->
+            mobileCalls++
+            snapshot(code).copy(
+                stocks = emptyList(),
+                reportDate = "",
+                etfCode = "",
+                etfName = "",
+                fetchedAt = now
+            )
+        }
+
+        val first = FundHoldingAPI.getHoldings("fund_159834").getOrNull()!!
+        assertTrue(first.isEmptyArchive)
+        assertTrue(first.etfCode.isBlank())
+        // 同轮不得为补 ETFCODE 再发第二次移动端请求（旧日志 13:51:30.814 与 13:51:31.816）
+        assertEquals(1, mobileCalls)
+        assertEquals(
+            FundHoldingTtlPolicy.INCOMPLETE_TTL_MS,
+            FundHoldingTtlPolicy.validUntil(first, now) - now
+        )
+
+        // 23 小时后仍命中缓存，不再打移动端
+        now += 23 * 60 * 60 * 1000L
+        val cached = FundHoldingAPI.getHoldings("fund_159834").getOrNull()!!
+        assertTrue(cached.isFromCache)
+        assertEquals(1, mobileCalls)
+
+        // 满 24 小时才重试一次
+        now += 60 * 60 * 1000L
+        val retried = FundHoldingAPI.getHoldings("fund_159834").getOrNull()!!
+        assertFalse(retried.isFromCache)
+        assertEquals(2, mobileCalls)
+    }
+
+    @Test
+    fun `缺ETFCODE的低覆盖快照按24小时重试`() = runBlocking {
+        var now = at("2026-12-22T13:51:30+08:00")
+        FundHoldingAPI.nowProvider = { now }
+        FundHoldingAPI.archiveFetcher = { _, _, _, bond -> if (bond) EMPTY_BODY else ARCHIVE_BODY }
+        var mobileCalls = 0
+        FundHoldingAPI.mobileFetcher = { code ->
+            mobileCalls++
+            // 移动端这次也没给 ETFCODE（fund_007467 形态）
+            snapshot(code).copy(stocks = emptyList(), reportDate = "2026-06-30", etfCode = "")
+        }
+
+        val first = FundHoldingAPI.getHoldings("fund_007467").getOrNull()!!
+        assertEquals(FundHoldingParser.SOURCE_ARCHIVE_FULL, first.source)
+        assertTrue(first.etfCode.isBlank())
+        assertEquals(1, mobileCalls)
+        assertEquals(
+            FundHoldingTtlPolicy.INCOMPLETE_TTL_MS,
+            FundHoldingTtlPolicy.validUntil(first, now) - now
+        )
+
+        now += 23 * 60 * 60 * 1000L
+        assertTrue(FundHoldingAPI.getHoldings("fund_007467").getOrNull()!!.isFromCache)
+        assertEquals(1, mobileCalls)
+
+        now += 60 * 60 * 1000L
+        assertFalse(FundHoldingAPI.getHoldings("fund_007467").getOrNull()!!.isFromCache)
+        assertEquals(2, mobileCalls)
+    }
+
+    @Test
+    fun `磁盘缓存读回后20天内命中_超过30天回源`() = runBlocking {
+        val root = Files.createTempDirectory("lookthrough-api-disk-ttl").toFile()
+        try {
+            var now = at("2026-12-22T15:46:29+08:00")
+            FundHoldingAPI.nowProvider = { now }
+            FundHoldingAPI.init(FundHoldingDiskStore(root))
+            var calls = 0
+            FundHoldingAPI.holdingSource = { code ->
+                calls++
+                snapshot(code).copy(
+                    source = FundHoldingParser.SOURCE_ARCHIVE_FULL,
+                    reportDate = "2026-06-30",
+                    coveragePercent = 92.0,
+                    fetchedAt = now
+                )
+            }
+
+            FundHoldingAPI.getHoldings("fund_005178")
+            assertEquals(1, calls)
+
+            // 模拟进程重启：内存清空、磁盘保留
+            FundHoldingAPI.clearMemoryForTesting()
+            FundHoldingAPI.init(FundHoldingDiskStore(root))
+
+            // 20 天后从磁盘读回仍命中，不回源
+            now = at("2027-01-11T15:46:29+08:00")
+            assertTrue(FundHoldingAPI.getHoldings("fund_005178").getOrNull()!!.isFromCache)
+            assertEquals(1, calls)
+
+            // 超过 30 天必须回源
+            now = at("2027-01-22T15:46:29+08:00")
+            assertFalse(FundHoldingAPI.getHoldings("fund_005178").getOrNull()!!.isFromCache)
+            assertEquals(2, calls)
         } finally {
             root.deleteRecursively()
         }

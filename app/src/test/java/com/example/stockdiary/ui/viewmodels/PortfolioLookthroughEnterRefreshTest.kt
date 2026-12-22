@@ -1,5 +1,6 @@
 package com.example.stockdiary.ui.viewmodels
 
+import androidx.lifecycle.viewModelScope
 import com.example.stockdiary.common.Result
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.database.Asset
@@ -12,13 +13,17 @@ import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.job
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -30,30 +35,21 @@ import org.junit.Test
 import java.util.Collections
 
 /**
- * 「每次进入穿透页先出缓存、再静默补一次」的回归（2026-12-21）。
+ * 「每次进入穿透页：首屏缓存立刻出屏、进入态只补缺失/过期、单次上限 5 只」的回归（2026-12-22）。
  *
- * ## 为什么要专钉这四条
- *
- * `onEnter()` 上一版只是 `refresh(forceRefresh = false)`，看起来接上了，实际两条都不成立：
- * 1. `refresh()` 开头的 `refreshJob.isActive` 守卫会把「补抓跑到一半时退回再进」那次进入
- *    **静默吞掉**——用户回来看到的还是旧数据，也没在补；
- * 2. 非强刷分支的批次只取 `missing`（缓存缺失 / 过期），缓存全新鲜时一个请求都不发，
- *    「进入即静默补一次」等于没做。
- *
- * 所以这里钉四件事：
- * - 首次进入**先出缓存**（`cacheOnly` 只读）再回源，且回源只发生在缓存读完以后；
- * - 被守卫挡住的那次进入**不并发**，在本轮收尾后自动续跑一次；
- * - 缓存全新鲜时仍按 `fetchedAt` 从旧到新补满一个批次（且带 `bypassTtl` 才会真的回源）；
- * - 手动刷新原有的「限流回落优先 + fetchedAt 轮转」顺序与 `onManualRefresh` 调用都不受影响。
- *
- * ## 调度
- *
- * 用 `runTest` + `StandardTestDispatcher(testScheduler)` 接管 `Dispatchers.Main`：
- * `viewModelScope` 与 `delay(fetchIntervalMs)` 都落在虚拟时钟上，`advanceUntilIdle()` 一次推进，
- * 不必真的等 15 只 × 900ms。**不用** `runBlocking` + 实时轮询——那样每条用例要等十几秒。
+ * 钉住六件事：
+ * - 首屏缓存 publish 后 `isLoading` 立即为 false，后台补抓用 `backgroundFetching` + 进度提示；
+ * - 缓存全新鲜时进入零回源；
+ * - 只补缺失 / 过期，且单次入口最多补 5 只；
+ * - 上一轮未收尾时再进入只记 `pendingEnter`，收尾后只补一小批（≤5），不并发、不重复、不起完整一轮；
+ * - 手动刷新仍是 15 只/轮、900ms 间隔、限流回落优先 + fetchedAt 轮转；
+ * - 跨进程游标续跑仍有效。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class PortfolioLookthroughEnterRefreshTest {
+
+    /** 本用例创建的 VM：tearDown 先取消并等旁路协程结束，再撤 Main，避免跨用例残留异常。 */
+    private var vm: PortfolioLookthroughViewModel? = null
 
     @Before
     fun setUp() {
@@ -63,14 +59,23 @@ class PortfolioLookthroughEnterRefreshTest {
 
     @After
     fun tearDown() {
+        vm?.viewModelScope?.cancel()
+        runBlocking {
+            withTimeoutOrNull(5_000) {
+                vm?.viewModelScope?.coroutineContext?.job?.children?.forEach { child ->
+                    child.join()
+                }
+            }
+        }
+        vm = null
         Dispatchers.resetMain()
         ExchangeRateManager.resetForTesting()
     }
 
-    // ---------- 一：首次进入先出缓存、再补 ----------
+    // ---------- 一：首屏缓存先出屏，loading 立即结束 ----------
 
     @Test
-    fun `首次进入先出缓存再只补缓存缺的那只`() = runTest {
+    fun `首屏缓存出屏后isLoading即为false_再静默补缺失的那只`() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val cachedKey = "fund_110022"
         val loader = FakeHoldingLoader(
@@ -87,11 +92,13 @@ class PortfolioLookthroughEnterRefreshTest {
         runCurrent()
 
         val mid = vm.uiState.value
-        assertTrue("缓存应先上屏（仍在 loading，网络那半还没回）", mid.isLoading)
+        assertFalse("首屏缓存出屏后 isLoading 即为 false（顶栏转圈解除）", mid.isLoading)
+        assertTrue("后台静默补抓仍在进行", mid.backgroundFetching)
         assertNotNull("首屏的最新抓取时刻应来自缓存快照", mid.fetchedAt)
         assertEquals("缓存命中 1 只", 1, mid.cachedFundCount)
         assertEquals(1, mid.progress?.filled)
         assertEquals(2, mid.progress?.total)
+        assertEquals("剩余 1 只待补", 1, mid.progress?.pending)
         assertTrue("缓存快照应已产出敞口，而不是白屏", mid.result.exposures.isNotEmpty())
 
         val calls = loader.allCalls()
@@ -110,51 +117,18 @@ class PortfolioLookthroughEnterRefreshTest {
 
         val done = vm.uiState.value
         assertFalse(done.isLoading)
+        assertFalse("补抓收尾后后台态解除", done.backgroundFetching)
         assertEquals(2, done.progress?.filled)
         assertNull("静默补抓成功不应出现失败提示", done.error)
         assertEquals(2, done.result.penetratedFundCount)
     }
 
-    // ---------- 二：被刷新守卫挡住时 pending 会在收尾后续跑 ----------
+    // ---------- 二：缓存全新鲜时进入零回源 ----------
 
     @Test
-    fun `补抓进行中再进入不并发_本轮收尾后自动续跑一次`() = runTest {
-        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-        val loader = FakeHoldingLoader()
-        loader.gate = CompletableDeferred()
-        val vm = viewModel(
-            assets = listOf(fund(1, "fund_110022"), fund(2, "fund_000961")),
-            loader = loader
-        )
-
-        vm.onEnter()
-        runCurrent()
-        assertEquals("第一只正卡在网络上", 1, loader.fetches().size)
-
-        // 用户退回再进：这一轮还没收尾，守卫会挡住。以前这一次进入就此丢失。
-        vm.onEnter()
-        runCurrent()
-        assertEquals("不得并发起第二轮补抓", 1, loader.fetches().size)
-        assertEquals(1, loader.maxInFlightFetches)
-
-        loader.gate!!.complete(Unit)
-        advanceUntilIdle()
-
-        // 第一轮补 2 只（缓存缺失）→ 收尾续跑一轮再补 2 只（缓存已新鲜，走 bypassTtl）。
-        assertEquals("续跑且只续一次", 4, loader.fetches().size)
-        assertEquals("两轮之间不得有重叠请求", 1, loader.maxInFlightFetches)
-        assertEquals("续跑那一轮必须是越过 TTL 的静默补抓", 2, loader.fetches().count { it.bypassTtl })
-        assertFalse(vm.uiState.value.isLoading)
-        assertEquals(2, vm.uiState.value.progress?.filled)
-    }
-
-    // ---------- 三：缓存全新鲜时仍按最旧补满一个批次 ----------
-
-    @Test
-    fun `缓存全新鲜时进入仍按 fetchedAt 从旧到新补满一个批次`() = runTest {
+    fun `缓存全新鲜时进入零回源_不发任何补抓请求`() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val assets = (1..20).map { index -> fund(index.toLong(), code(index)) }
-        // fetchedAt 与 id 同向：1 最旧，20 最新。
         val cached = assets.associate { asset ->
             val key = asset.symbol!!
             key to snapshot(key, fetchedAt = asset.id * 1_000L)
@@ -165,25 +139,122 @@ class PortfolioLookthroughEnterRefreshTest {
         vm.onEnter()
         advanceUntilIdle()
 
-        val expected = (1..15).map { code(it) }
-        assertEquals("缓存全新鲜时也必须真的补一批", expected, loader.fetchCodes())
         assertTrue(
-            "补满的那批必须带 bypassTtl，否则新鲜快照会直接命中缓存、等于没发请求",
-            loader.fetches().all { it.bypassTtl }
+            "缓存全新鲜时进入不得回源（旧实现会用缓存补满 15 只）",
+            loader.fetches().isEmpty()
         )
-        assertTrue("进入态不得强刷", loader.fetches().none { it.forceRefresh })
-        assertEquals("进入态不得解除熔断 / 负缓存", 0, loader.manualRefreshCount)
+        assertEquals("仍应先走只读缓存把数据摆上屏", 20, loader.allCalls().count { it.cacheOnly })
+        assertEquals(0, loader.manualRefreshCount)
+        assertFalse(vm.uiState.value.isLoading)
+        assertFalse(vm.uiState.value.backgroundFetching)
         assertEquals(20, vm.uiState.value.progress?.filled)
+        assertEquals(20, vm.uiState.value.progress?.total)
+        assertEquals(0, vm.uiState.value.progress?.pending)
     }
 
-    // ---------- 四：手动刷新的轮转顺序不受影响 ----------
+    // ---------- 三：只补缺失/过期，单次进入上限 5 只 ----------
 
     @Test
-    fun `手动刷新仍是限流回落优先加 fetchedAt 轮转`() = runTest {
+    fun `单次进入只补过期基金_且不超过上限5只`() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val assets = (1..20).map { index -> fund(index.toLong(), code(index)) }
-        // 20 号是「限流回落」快照且 fetchedAt 最新：手动刷新必须把它排最前，
-        // 进入态的「按 fetchedAt 补满」则应该把它排到最后（两者的差异就靠它钉住）。
+        val cached = assets.associate { asset ->
+            val key = asset.symbol!!
+            key to snapshot(key, fetchedAt = asset.id * 1_000L)
+        }
+        val loader = FakeHoldingLoader(cached = cached)
+        // 1~8 过期，9~20 仍新鲜：进入态只补过期的那批，且一次最多 5 只。
+        val expired = (1..8).map { code(it) }.toSet()
+        loader.expiredKeys = expired
+        val vm = viewModel(assets = assets, loader = loader)
+
+        vm.onEnter()
+        advanceUntilIdle()
+
+        val fetched = loader.fetchCodes()
+        assertEquals("单次进入补抓上限 = 5 只", 5, fetched.size)
+        assertTrue("只补过期的基金", fetched.all { it in expired })
+        assertTrue("新鲜的基金一个都不碰", fetched.none { it in (9..20).map { i -> code(i) } })
+        assertTrue("进入态不得强刷", loader.fetches().none { it.forceRefresh })
+        assertEquals(0, loader.manualRefreshCount)
+        assertFalse(vm.uiState.value.isLoading)
+        assertFalse(vm.uiState.value.backgroundFetching)
+        // 12 只本来新鲜 + 本轮补 5 只 = 17；剩余 3 只仍待下次/手动刷新。
+        assertEquals(17, vm.uiState.value.progress?.filled)
+        assertEquals(3, vm.uiState.value.progress?.pending)
+    }
+
+    // ---------- 四：pendingEnter 只补小批量 ----------
+
+    @Test
+    fun `补抓进行中再进入不并发_收尾只续补一小批且不超过上限`() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val assets = (1..12).map { index -> fund(index.toLong(), code(index)) }
+        val loader = FakeHoldingLoader()
+        loader.gate = CompletableDeferred()
+        val vm = viewModel(assets = assets, loader = loader)
+
+        vm.onEnter()
+        runCurrent()
+        assertEquals("第一只正卡在网络上", 1, loader.fetches().size)
+
+        // 用户退回再进：这一轮还没收尾，守卫会挡住；只记 pendingEnter。
+        vm.onEnter()
+        runCurrent()
+        assertEquals("不得并发起第二轮补抓", 1, loader.fetches().size)
+        assertEquals(1, loader.maxInFlightFetches)
+
+        loader.gate!!.complete(Unit)
+        advanceUntilIdle()
+
+        // 首批 5 只（12..8，同游标按市值降序）→ 收尾再补 5 只（7..3），不是完整 15 只一轮，
+        // 也不重复抓已成功的基金。
+        val expected = (12 downTo 3).map { code(it) }
+        assertEquals(expected, loader.fetchCodes())
+        assertEquals("两批合计最多 10 只（每批 ≤5），不再起完整一轮", 10, loader.fetches().size)
+        assertEquals("两轮之间不得有重叠请求", 1, loader.maxInFlightFetches)
+        assertTrue("续跑也不得强刷", loader.fetches().none { it.forceRefresh })
+        assertFalse(vm.uiState.value.isLoading)
+        assertFalse(vm.uiState.value.backgroundFetching)
+        assertEquals(10, vm.uiState.value.progress?.filled)
+        assertEquals(2, vm.uiState.value.progress?.pending)
+    }
+
+    @Test
+    fun `补抓进行中再进入_若已无缺失则收尾不再重复回源`() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val loader = FakeHoldingLoader()
+        loader.gate = CompletableDeferred()
+        val vm = viewModel(
+            assets = listOf(fund(1, "fund_110022"), fund(2, "fund_000961")),
+            loader = loader
+        )
+
+        vm.onEnter()
+        runCurrent()
+        assertEquals(1, loader.fetches().size)
+
+        vm.onEnter()
+        runCurrent()
+        assertEquals("不得并发", 1, loader.fetches().size)
+
+        loader.gate!!.complete(Unit)
+        advanceUntilIdle()
+
+        // 首批 2 只已补完且都新鲜；续跑不得像旧实现那样再整批重抓一次（旧断言是 4 次）。
+        assertEquals(2, loader.fetches().size)
+        assertEquals(1, loader.maxInFlightFetches)
+        assertFalse(vm.uiState.value.isLoading)
+        assertFalse(vm.uiState.value.backgroundFetching)
+    }
+
+    // ---------- 五：手动刷新的 15 只 / 900ms 轮转不变 ----------
+
+    @Test
+    fun `手动刷新仍是15只一轮_900ms间隔_限流回落优先加fetchedAt轮转`() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val assets = (1..20).map { index -> fund(index.toLong(), code(index)) }
+        // 20 号是「限流回落」快照且 fetchedAt 最新：手动刷新必须把它排最前。
         val cached = assets.associate { asset ->
             val key = asset.symbol!!
             val throttled = asset.id == 20L
@@ -201,23 +272,19 @@ class PortfolioLookthroughEnterRefreshTest {
 
         val expected = listOf(code(20)) + (1..14).map { code(it) }
         assertEquals("限流回落优先 + 其余按 fetchedAt 从旧到新", expected, loader.fetchCodes())
+        assertEquals("手动刷新仍是 15 只/轮", 15, loader.fetches().size)
+        assertEquals("15 只之间 14 次 900ms 间隔", 14 * 900L, testScheduler.currentTime)
         assertTrue("手动刷新必须逐只强刷", loader.fetches().all { it.forceRefresh })
-        assertTrue(
-            "强刷不需要 bypassTtl（forceRefresh 本就跳过新鲜度）",
-            loader.fetches().none { it.bypassTtl }
-        )
         assertEquals("一轮手动刷新只在开头解除一次熔断", 1, loader.manualRefreshCount)
     }
 
-    // ---------- 五：跨进程断点续跑 ----------
+    // ---------- 六：跨进程断点续跑 ----------
 
     @Test
     fun `重启后接着最久没尝试的补_不从市值头部重来`() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val assets = (1..30).map { index -> fund(index.toLong(), code(index)) }
-        // 上一轮进程已经把市值大的 16~30 抓过（尝试表落盘了），1~15 从未尝试；
-        // 缓存为空 = 重启后没有可用快照（限流回落按设计不落盘）。旧排序只能按市值降序，
-        // 于是每轮都从 30 往回挑 15 只，19:28 与 11:01 两轮完全重合。
+        // 上一轮进程已经把市值大的 16~30 抓过（尝试表落盘了），1~15 从未尝试。
         val loader = FakeHoldingLoader()
         loader.attemptedAt = (16..30).associate { index -> code(index) to 5_000L + index }
         val vm = viewModel(assets = assets, loader = loader)
@@ -225,8 +292,8 @@ class PortfolioLookthroughEnterRefreshTest {
         vm.onEnter()
         advanceUntilIdle()
 
-        // 从未尝试（游标 0）的 1~15 排最前，同刻按市值降序 → 15..1
-        assertEquals((15 downTo 1).map { code(it) }, loader.fetchCodes())
+        // 从未尝试（游标 0）的 1~15 排最前，同刻按市值降序 → 15..11（单次上限 5）
+        assertEquals((15 downTo 11).map { code(it) }, loader.fetchCodes())
     }
 
     @Test
@@ -240,7 +307,7 @@ class PortfolioLookthroughEnterRefreshTest {
         advanceUntilIdle()
 
         val fetched = loader.fetchCodes()
-        assertEquals(15, fetched.size)
+        assertEquals(5, fetched.size)
         assertEquals("同一只不得在同一轮内重复抓取", fetched.size, fetched.distinct().size)
     }
 
@@ -249,10 +316,7 @@ class PortfolioLookthroughEnterRefreshTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val emptyKey = code(2)
         val assets = (1..3).map { index -> fund(index.toLong(), code(index)) }
-        val cached = assets.associate { asset ->
-            asset.symbol!! to snapshot(asset.symbol!!, fetchedAt = 1_000L)
-        }
-        val loader = FakeHoldingLoader(cached = cached)
+        val loader = FakeHoldingLoader()
         loader.emptyArchiveKeys = setOf(emptyKey)
         val vm = viewModel(assets = assets, loader = loader)
 
@@ -315,15 +379,14 @@ class PortfolioLookthroughEnterRefreshTest {
         // 显式 stub（不用 relaxed）：忘了 stub 应该报错，而不是静默返回默认值。
         val repository = mockk<AssetRepository>()
         every { repository.getAllAssets() } returns flowOf(assets)
-        return PortfolioLookthroughViewModel(repository, loader)
+        return PortfolioLookthroughViewModel(repository, loader).also { vm = it }
     }
 
     /**
      * 可控的假 loader：记录每次调用的形态，回源可被 [gate] 卡住。
      *
-     * 关键点：它与生产实现同口径——**仍新鲜且没要求越 TTL 时直接命中缓存、不发请求**。
-     * 没有这一条，本类第三条用例会「假绿」：VM 明明把 15 只塞进了批次，却因为假源
-     * 无脑返回新快照，看不出生产上其实一个请求都没发。
+     * 关键点：它与生产实现同口径——**仍新鲜且没要求强刷时直接命中缓存、不发请求**；
+     * [expiredKeys] 用来模拟「缓存过期」，只读探测会失败、必须回源。
      */
     private class FakeHoldingLoader(
         cached: Map<String, FundHoldingParser.Snapshot> = emptyMap()
@@ -332,8 +395,7 @@ class PortfolioLookthroughEnterRefreshTest {
         data class Call(
             val code: String,
             val forceRefresh: Boolean,
-            val cacheOnly: Boolean,
-            val bypassTtl: Boolean
+            val cacheOnly: Boolean
         )
 
         private val snapshots = HashMap<String, FundHoldingParser.Snapshot>(cached)
@@ -351,6 +413,9 @@ class PortfolioLookthroughEnterRefreshTest {
         /** 这些键回「档案无数据」（无报告期、三类持仓全空），用于验证「已补」不虚高。 */
         var emptyArchiveKeys: Set<String> = emptySet()
 
+        /** 这些键的缓存视为已过期：cacheOnly 失败，非强刷也会回源。 */
+        var expiredKeys: Set<String> = emptySet()
+
         var onFetch: (String) -> FundHoldingParser.Snapshot = { code ->
             snapshotOf(code, fetchedAtSeed++)
         }
@@ -360,16 +425,20 @@ class PortfolioLookthroughEnterRefreshTest {
         override suspend fun getHoldings(
             fundCode: String,
             forceRefresh: Boolean,
-            cacheOnly: Boolean,
-            bypassTtl: Boolean
+            cacheOnly: Boolean
         ): Result<FundHoldingParser.Snapshot> {
-            calls += Call(fundCode, forceRefresh, cacheOnly, bypassTtl)
+            calls += Call(fundCode, forceRefresh, cacheOnly)
             if (cacheOnly) {
+                if (fundCode in expiredKeys) {
+                    return Result.failure(
+                        IllegalStateException("持仓缓存已过期（只读模式）：$fundCode")
+                    )
+                }
                 val cachedSnapshot = snapshots[fundCode]
                     ?: return Result.failure(IllegalStateException("持仓缓存未命中（只读模式）：$fundCode"))
                 return Result.success(cachedSnapshot.copy(isFromCache = true))
             }
-            if (!forceRefresh && !bypassTtl) {
+            if (!forceRefresh && fundCode !in expiredKeys) {
                 snapshots[fundCode]?.let { return Result.success(it.copy(isFromCache = true)) }
             }
             inFlightFetches++
@@ -382,6 +451,7 @@ class PortfolioLookthroughEnterRefreshTest {
                     onFetch(fundCode)
                 }
                 snapshots[fundCode] = snapshot
+                expiredKeys = expiredKeys - fundCode
                 return Result.success(snapshot)
             } finally {
                 inFlightFetches--

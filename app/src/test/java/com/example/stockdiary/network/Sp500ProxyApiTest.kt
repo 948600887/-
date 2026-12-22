@@ -14,8 +14,8 @@ import java.nio.file.Files
 /**
  * 标普500 代理权重取数的缓存 / 失效 / 失败可见契约。
  *
- * 重点钉住四件事（都是 2026-12-20 口径）：
- * 1. 成功结果内存缓存 24 小时，过期回源；
+ * 重点钉住四件事（内存 48 小时为 2026-12-22 口径，其余 2026-12-20）：
+ * 1. 成功结果内存缓存 48 小时，过期回源；
  * 2. 解析失败负缓存 1 小时，且 failureReason 必须可见；
  * 3. 落盘后进程重启可复用，asOf 跟着文件走；
  * 4. 磁盘超过 7 天强制回源；回源失败仍返回旧快照但带降级原因。
@@ -52,7 +52,7 @@ class Sp500ProxyApiTest {
     }
 
     @Test
-    fun `成功结果内存缓存24小时_过期后才回源`() = runBlocking {
+    fun `成功结果内存缓存48小时_过期后才回源`() = runBlocking {
         var now = 1_700_000_000_000L
         var calls = 0
         Sp500ProxyApi.nowProvider = { now }
@@ -63,7 +63,7 @@ class Sp500ProxyApiTest {
         assertEquals("2026-12-18", first.snapshot!!.asOfDate)
         assertNull(first.failureReason)
 
-        now += 23 * 60 * 60 * 1000L
+        now += 47 * 60 * 60 * 1000L
         val cached = Sp500ProxyApi.load()
         assertEquals(1, calls)
         assertTrue(cached.snapshot!!.fromCache)

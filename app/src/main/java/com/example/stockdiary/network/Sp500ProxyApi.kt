@@ -21,7 +21,7 @@ import okhttp3.Request
  *
  * ## 缓存与失效
  *
- * - 内存 24 小时：权重表一天只变一次，页面反复进出不必回源；
+ * - 内存 48 小时（2026-12-22 从 24 小时放宽）：权重表一天只变一次，页面反复进出不必回源；
  * - 解析 / 下载失败**负缓存 1 小时**：挡掉「每次进页面都重打」，又不把临时故障锁一周；
  *   命中负缓存时**仍回退磁盘旧快照**并带降级原因——「刚失败过」不该比「刚回源失败」
  *   更糟，两者都是「源不可用」，都不该把已可用的旧权重藏起来；
@@ -47,8 +47,8 @@ object Sp500ProxyApi {
     const val HOLDINGS_URL =
         "https://www.ishares.com/us/products/239726/ishares-core-s-p-500-etf/latest-holdings.csv"
 
-    /** 内存缓存 24 小时。 */
-    private const val CACHE_TTL_MS = 24L * 60 * 60 * 1000
+    /** 内存缓存 48 小时（2026-12-22 放宽；磁盘仍 7 天）。 */
+    private const val CACHE_TTL_MS = 48L * 60 * 60 * 1000
 
     /** 失败负缓存 1 小时。 */
     private const val NEGATIVE_TTL_MS = 60L * 60 * 1000

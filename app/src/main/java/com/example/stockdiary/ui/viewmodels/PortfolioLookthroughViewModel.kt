@@ -49,6 +49,13 @@ class PortfolioLookthroughViewModel(
     data class UiState(
         val isLoading: Boolean = true,
         val result: PortfolioLookthroughCalculator.Result = PortfolioLookthroughCalculator.Result.EMPTY,
+        /**
+         * 首屏缓存已上屏、后台静默补抓仍在进行（2026-12-22）。
+         *
+         * [isLoading] 只覆盖首屏缓存读取；后台补抓期间它保持 false，顶栏不转圈、刷新按钮可用。
+         * UI 用本字段 + [progress] 明确告诉用户「还在后台补」，避免误以为页面卡住。
+         */
+        val backgroundFetching: Boolean = false,
         /** 部分失败提示（非阻塞）；成功抓取的基金照常展示。 */
         val error: String? = null,
         val expandedKeys: Set<String> = emptySet(),
@@ -100,6 +107,14 @@ class PortfolioLookthroughViewModel(
      * 失败的下轮自然重试。15 只 ≈ 15~20 秒，不阻塞首屏。
      */
     private val roundBatchSize = 15
+
+    /**
+     * 进入页面的单次静默补抓上限（2026-12-22）。
+     *
+     * 进入态只补「缺失 / 过期」的基金，且一次最多补 5 只：缓存全新鲜时零请求，
+     * 剩余的下次进入或手动刷新接着补。手动刷新仍按 [roundBatchSize] 15 只/轮。
+     */
+    private val enterBatchSize = 5
 
     /** 补抓之间的固定间隔：与档案流量闸的 1 次/秒同量级，杜绝批脉冲。 */
     private val fetchIntervalMs = 900L
@@ -184,7 +199,12 @@ class PortfolioLookthroughViewModel(
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         AppLogger.e("持仓穿透加载失败: ${throwable.message}", throwable, "LookthroughVM")
         _uiState.update {
-            it.copy(isLoading = false, error = "穿透加载失败：${throwable.message ?: "未知错误"}")
+            it.copy(
+                isLoading = false,
+                backgroundFetching = false,
+                proxyLoading = false,
+                error = "穿透加载失败：${throwable.message ?: "未知错误"}"
+            )
         }
     }
 
@@ -208,12 +228,12 @@ class PortfolioLookthroughViewModel(
      */
     fun onEnter() {
         AppLogger.i(
-            "进入穿透页：发起静默补抓（force=false，批量 $roundBatchSize 只）" +
+            "进入穿透页：发起静默补抓（force=false，单次最多 $enterBatchSize 只）" +
                 if (refreshJob?.isActive == true) "，上一轮未收尾" else "",
             "LookthroughVM"
         )
         if (refreshJob?.isActive == true) {
-            // 不并发起第二轮；只记一笔，交给正在跑的那一轮收尾时续跑。
+            // 不并发起第二轮；只记一笔，交给正在跑的那一轮收尾时补一小批。
             pendingEnter = true
             return
         }
@@ -221,31 +241,48 @@ class PortfolioLookthroughViewModel(
     }
 
     /**
-     * 刷新：**先摆缓存、再按市值降序增量补一批**（2026-12-20）。
+     * 刷新：**先摆缓存、再按市值降序增量补一批**（2026-12-20；2026-12-22 收口转圈与补抓频次）。
      *
-     * 旧实现是 `chunked(6) + awaitAll` 整批回源：档案阶段 4 次/秒、移动端回落完全不过闸，
-     * 真机上就是 10~20 次/秒的批脉冲，直接把东财打到 514。现在：
      * 1. `cacheOnly=true` 把仍有效的快照一次读回（磁盘 / 内存），立刻出首屏；
-     * 2. 没快照的基金按市值降序、每轮只补 [roundBatchSize] 只；不足一批时再按 `fetchedAt`
-     *    从旧到新补满（进入态：缓存全新鲜也要真的补一次，见下），固定间隔 [fetchIntervalMs]；
+     *    **首屏 publish 后 `isLoading` 即为 false**，顶栏转圈解除、刷新按钮可用，后台补抓转为
+     *    静默态（[UiState.backgroundFetching] + [UiState.progress] 提示仍在补）；
+     * 2. 进入态（`forceRefresh=false`）**只补「缺失 / 过期」的基金**，单次最多 [enterBatchSize]
+     *    只；缓存全新鲜时一个请求都不发。手动刷新仍按 [roundBatchSize] 15 只/轮，
+     *    固定间隔 [fetchIntervalMs]，轮转顺序不变；
      * 3. 靠快照自己的 `fetchedAt` 断点续跑：手动刷新从最久没更新的开始，失败的下轮再来；
-     * 4. 进度写进 [UiState.progress]，UI 显示「已补 X/Y，稍后继续」，不静默等待。
+     * 4. 进度写进 [UiState.progress]，UI 显示「已补 X/Y，稍后继续」，不静默等待；
+     * 5. 上一轮未收尾时再进入只记 [pendingEnter]，本轮收尾后按第 2 条规则再补一小批（同样
+     *    受 [enterBatchSize] 约束），不再起完整一轮。
      */
     fun refresh(forceRefresh: Boolean = false) {
-        // 连点/并发刷新保护：抓取阶段一次只跑一轮，避免两轮并发写同一份 UiState、
-        // 也避免对同一批基金重复回源。
-        if (refreshJob?.isActive == true) return
+        // 非强刷的并发保护：进入态一次只跑一轮。手动刷新在后台静默补抓未收尾时允许接管
+        // （否则首屏之后刷新按钮可点却静默无效）：取消旧轮再开新轮。
+        if (refreshJob?.isActive == true && !forceRefresh) return
+        // 新一轮开始：之前记下的续跑标记已被本次刷新覆盖，避免遗留到再下一轮。
+        pendingEnter = false
+        val currentRound = ++round
+        refreshJob?.cancel()
         // 上一轮只剩「指数权重对账」在跑时不阻塞新刷新：取消它即可（首屏早已展示，
         // 对账只是提示性旁路）。不取消就会让刷新按钮在可点状态下静默无效。
         indexCheckJob?.cancel()
         proxyJob?.cancel()
-        val currentRound = ++round
+        // 取消旧代理任务后立即复位：被取消的协程不会走到它自己的收尾 update，
+        // 不在这里清掉的话 proxyLoading 会残留为 true（2026-12-22）。
+        _uiState.update { it.copy(proxyLoading = false) }
         // 手动刷新：**按轮**解除档案闸的熔断遮挡与负缓存一次。每只基金都调会把刚撞上的
         // 514 立刻抹掉，整批又会轮流撞墙；而完全不解除则刷新是死键。
         if (forceRefresh) holdingLoader.onManualRefresh()
         refreshJob = viewModelScope.launch(exceptionHandler) {
+          try {
             val roundStartedAt = System.currentTimeMillis()
-            _uiState.update { it.copy(isLoading = true, error = null, progress = null) }
+            _uiState.update {
+                it.copy(
+                    isLoading = true,
+                    backgroundFetching = false,
+                    error = null,
+                    progress = null
+                )
+            }
             val assets = assetRepository.getAllAssets().first()
             val funds = assets.filter { asset ->
                 asset.type == AssetType.FUND && !asset.symbol.isNullOrBlank()
@@ -319,7 +356,8 @@ class PortfolioLookthroughViewModel(
                 activeSnapshots: Map<String, FundHoldingParser.Snapshot>,
                 pendingKeys: Set<String>,
                 paths: Map<String, LookthroughEtfResolver.Path>,
-                loading: Boolean
+                background: Boolean,
+                firstScreen: Boolean
             ) {
                 val result = PortfolioLookthroughCalculator.calculate(
                     assets = assets,
@@ -334,14 +372,16 @@ class PortfolioLookthroughViewModel(
                 val progress = progressOf(activeSnapshots, pendingKeys)
                 _uiState.update {
                     it.copy(
-                        isLoading = loading,
+                        // 转圈只覆盖首屏缓存读取：首屏 publish 后立即解除 loading。
+                        isLoading = false,
+                        backgroundFetching = background,
                         result = result,
                         error = errorText(),
                         fetchedAt = activeSnapshots.values
                             .maxOfOrNull { snapshot -> snapshot.fetchedAt },
                         cachedFundCount = activeSnapshots.values
                             .count { snapshot -> snapshot.isFromCache },
-                        indexWeightChecks = if (loading) it.indexWeightChecks else emptyList(),
+                        // 不清 indexWeightChecks：保留上一份直到新对账结果到达，避免每轮闪烁。
                         progress = progress,
                         // 原因必须与「实际用的那份快照」配套：有快照时它是「更新失败，
                         // 仍用旧数据」，没快照时才是「权重不可用」。
@@ -352,7 +392,7 @@ class PortfolioLookthroughViewModel(
                 AppLogger.i(
                     "已补 ${progress.filled}/${progress.total}" +
                         "（待补 ${progress.pending}，档案无数据 ${progress.noData}）" +
-                        if (loading) " 首屏" else " 本轮收尾",
+                        if (firstScreen) " 首屏" else " 本轮收尾",
                     "LookthroughVM"
                 )
             }
@@ -399,101 +439,82 @@ class PortfolioLookthroughViewModel(
             }
             val firstFrame = HashMap<String, FundHoldingParser.Snapshot>(snapshots)
             priorPenetrated.forEach { (key, snapshot) -> firstFrame[key] = snapshot }
-            publish(firstFrame, missingKeys, priorPaths, loading = true)
 
             // 2) 增量补一批：
-            // - 普通进入页面：先补「没有有效快照」的（按游标从旧到新），**不足一批时按游标
-            //   补满**——缓存全新鲜时一个请求都不发，「进入即静默补一次」就等于没做
-            //   （2026-12-21）。补满的这批在 loader 里带 `bypassTtl=true`，否则新鲜快照会
-            //   直接命中缓存、还是不发请求；
-            // - 手动刷新：所有基金参与，同样按游标从旧到新轮转，实现跨进程的断点续跑
-            //   （否则每轮都刷市值最大的那 15 只，后面的永远轮不到；游标落盘后重启也接着走）。
+            // - 进入态（force=false）：只补「缺失 / 过期」的基金（cacheOnly 没命中的），按游标
+            //   从旧到新最多补 [enterBatchSize] 只；缓存全新鲜时批次为空、一个请求都不发；
+            // - 手动刷新（force=true）：所有基金参与，按「限流回落优先 + 游标从旧到新」轮转
+            //   最多 [roundBatchSize] 只，15 只/轮与 [fetchIntervalMs] 间隔保持不变。
             val cursorOrder = compareBy<Asset> { fund -> cursorOf(fund) }
                 .thenByDescending { it.totalValueCny }
-            val batch = if (forceRefresh) {
+            fun enterCandidates(excluded: Set<String>): List<Asset> = ordered
+                .filter { fund ->
+                    val key = keyOf.getValue(fund)
+                    !snapshots.containsKey(key) && key !in excluded
+                }
+                .sortedWith(cursorOrder)
+                .take(enterBatchSize)
+            val initialBatch = if (forceRefresh) {
                 ordered.sortedWith(
                     // 限流回落的最优先重试（它们本来就是「本可以更全」的那批），
                     // 其余按游标从旧到新轮转，实现断点续跑。
                     compareBy<Asset> { fund ->
                         if (snapshots[keyOf.getValue(fund)]?.archiveThrottled == true) 0 else 1
                     }.then(cursorOrder)
-                )
+                ).take(roundBatchSize)
             } else {
-                val missingFirst = missing.sortedWith(cursorOrder).take(roundBatchSize)
-                if (missingFirst.size >= roundBatchSize) {
-                    missingFirst
-                } else {
-                    // 补满：只看「已有快照」的那批（缺的已经全在 missingFirst 里），
-                    // 最久没尝试的先补，同刻再按市值降序——与手动刷新的轮转口径一致，
-                    // 但**不**把限流回落提到最前（那是手动刷新专属的优先级）。
-                    //
-                    // 「档案无数据」的排到队尾（2026-12-21）：它们上一轮已经确认
-                    // 「档案 + 移动端都没有明细」，进入态再抓一次几乎必然是同一个结果，
-                    // 却要占掉一个批次名额与一次 1 次/秒的令牌。排到队尾而不是排除：
-                    // 全部候选都是空档案时仍会补到，不会出现「进入态一个请求都不发」。
-                    val topUp = ordered
-                        .filter { snapshots.containsKey(keyOf.getValue(it)) }
-                        .sortedWith(
-                            compareBy<Asset> { fund ->
-                                if (snapshots[keyOf.getValue(fund)]?.isEmptyArchive == true) 1 else 0
-                            }.then(cursorOrder)
-                        )
-                        .take(roundBatchSize - missingFirst.size)
-                    missingFirst + topUp
-                }
-            }.take(roundBatchSize)
+                enterCandidates(emptySet())
+            }
+
+            // 首屏缓存立刻出屏，同时结束顶栏 loading；有后续补抓时用后台静默态提示进度。
+            publish(
+                firstFrame,
+                missingKeys,
+                priorPaths,
+                background = initialBatch.isNotEmpty(),
+                firstScreen = true
+            )
 
             AppLogger.i(
-                "第 $currentRound 轮开始 force=$forceRefresh 批量=${batch.size} 只 " +
+                "第 $currentRound 轮开始 force=$forceRefresh 批量=${initialBatch.size} 只 " +
                     "候选=${ordered.size} 游标位次=" +
-                    batch.firstOrNull()?.let { fund ->
+                    initialBatch.firstOrNull()?.let { fund ->
                         "${cursorOf(fund)}（${fund.symbol}）"
                     }.orEmpty().ifEmpty { "-" },
                 "LookthroughVM"
             )
 
-            val attempted = HashSet<String>(batch.size)
-            batch.forEachIndexed { index, fund ->
-                if (index > 0) delay(fetchIntervalMs)
-                val key = keyOf.getValue(fund)
-                attempted += key
-                // 缓存里已有快照、只是被「进入态补满」带上的那批：要带 bypassTtl 才会真的回源
-                // （否则新鲜快照直接命中缓存）；它**不**解除熔断，失败也沿用缓存、不报错。
-                val silentTopUp = !forceRefresh && snapshots.containsKey(key)
-                try {
-                    val startedAt = System.currentTimeMillis()
-                    val outcome = holdingLoader.getHoldings(
-                        fundCode = key,
-                        forceRefresh = forceRefresh,
-                        bypassTtl = silentTopUp
-                    )
-                    val snapshot = outcome.getOrNull()
-                    if (snapshot != null) {
-                        snapshots[key] = snapshot
-                        StockCodeManager.fundRequestCode(fund.symbol)
-                            .takeIf { it.isNotEmpty() }
-                            ?.let { knownByRequestCode[it] = snapshot }
-                        // 每只基金一条 INFO：release 包也落盘（AppLogger.i 不按 debug 过滤），
-                        // 复盘中「这只为什么只有前十大 / 为什么慢」只看这一行。
-                        AppLogger.i(
-                            "持仓 ${fund.symbol} key=$key source=${snapshot.source} " +
-                                "reportDate=${snapshot.reportDate.ifEmpty { "-" }} " +
-                                "coverage=${String.format(Locale.US, "%.1f", snapshot.coveragePercent)}% " +
-                                "costMs=${System.currentTimeMillis() - startedAt} " +
-                                "fallback=${snapshot.archiveThrottled}",
-                            "LookthroughVM"
+            val attempted = HashSet<String>(initialBatch.size)
+
+            suspend fun fetchBatch(roundBatch: List<Asset>) {
+                roundBatch.forEachIndexed { index, fund ->
+                    if (index > 0) delay(fetchIntervalMs)
+                    val key = keyOf.getValue(fund)
+                    attempted += key
+                    try {
+                        val startedAt = System.currentTimeMillis()
+                        val outcome = holdingLoader.getHoldings(
+                            fundCode = key,
+                            forceRefresh = forceRefresh
                         )
-                    } else {
-                        val reason = outcome.exceptionOrNull()?.message ?: "未知错误"
-                        // 静默补抓失败（缓存里那份仍可用）不升级成页面错误：否则每次进入都会
-                        // 凭空多出「N 只抓取失败，已列入未穿透列表」，而页面明明有数据。
-                        if (silentTopUp) {
-                            AppLogger.w(
-                                "持仓静默补抓未成功，沿用缓存 $key " +
-                                    "costMs=${System.currentTimeMillis() - startedAt} 原因=$reason",
+                        val snapshot = outcome.getOrNull()
+                        if (snapshot != null) {
+                            snapshots[key] = snapshot
+                            StockCodeManager.fundRequestCode(fund.symbol)
+                                .takeIf { it.isNotEmpty() }
+                                ?.let { knownByRequestCode[it] = snapshot }
+                            // 每只基金一条 INFO：release 包也落盘（AppLogger.i 不按 debug 过滤），
+                            // 复盘中「这只为什么只有前十大 / 为什么慢」只看这一行。
+                            AppLogger.i(
+                                "持仓 ${fund.symbol} key=$key source=${snapshot.source} " +
+                                    "reportDate=${snapshot.reportDate.ifEmpty { "-" }} " +
+                                    "coverage=${String.format(Locale.US, "%.1f", snapshot.coveragePercent)}% " +
+                                    "costMs=${System.currentTimeMillis() - startedAt} " +
+                                    "fallback=${snapshot.archiveThrottled}",
                                 "LookthroughVM"
                             )
                         } else {
+                            val reason = outcome.exceptionOrNull()?.message ?: "未知错误"
                             failures[key] = reason
                             failedNames += fund.name
                             AppLogger.w(
@@ -502,57 +523,74 @@ class PortfolioLookthroughViewModel(
                                 "LookthroughVM"
                             )
                         }
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    if (!silentTopUp) {
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
                         failures[key] = e.message ?: "未知错误"
                         failedNames += fund.name
+                        AppLogger.w("基金持仓抓取异常: $key ${e.message}", "LookthroughVM")
                     }
-                    AppLogger.w("基金持仓抓取异常: $key ${e.message}", "LookthroughVM")
-                }
-                // 每补一只就推进度，不让用户盯着不动的进度条。
-                // 「档案无数据」不进 filled（它没有明细），单列在 noData 里。
-                val noDataSoFar = snapshots.values.count { it.isEmptyArchive }
-                _uiState.update {
-                    it.copy(
-                        progress = FetchProgress(
-                            filled = snapshots.size - noDataSoFar,
-                            total = ordered.size,
-                            pending = (ordered.size - snapshots.size).coerceAtLeast(0),
-                            noData = noDataSoFar
+                    // 每补一只就推进度，不让用户盯着不动的进度条。
+                    // 「档案无数据」不进 filled（它没有明细），单列在 noData 里。
+                    val noDataSoFar = snapshots.values.count { it.isEmptyArchive }
+                    _uiState.update {
+                        it.copy(
+                            progress = FetchProgress(
+                                filled = snapshots.size - noDataSoFar,
+                                total = ordered.size,
+                                pending = (ordered.size - snapshots.size).coerceAtLeast(0),
+                                noData = noDataSoFar
+                            )
                         )
-                    )
+                    }
                 }
             }
+
+            fetchBatch(initialBatch)
             AppLogger.i("第 $currentRound 轮抓取结束，进入二次穿透", "LookthroughVM")
 
             // 3) 二次穿透：ETF 联接基金换成目标 ETF 的持仓（只一层、按目标代码去重、失败回落）。
             // 目标 ETF 的失败不算「这只联接基金抓取失败」，只在来源行上标注回落原因。
-            val resolution = LookthroughEtfResolver.resolve(
-                direct = LinkedHashMap(snapshots),
-                known = knownByRequestCode,
-                fetch = { code -> holdingLoader.getHoldings(code, forceRefresh) }
-            )
-            val mergedSnapshots = resolution.snapshots
             // 回落不是主链失败（页面只标注来源），但 release 日志里必须能复盘「为什么没换成目标 ETF」。
-            resolution.paths.forEach { (key, path) ->
-                if (path.isFallback) {
-                    AppLogger.w(
-                        "二次穿透回落 $key → ${path.etfCode}(${path.etfName}) " +
-                            "原因=${path.fallbackReason}",
-                        "LookthroughVM"
-                    )
+            fun logFallbacks(paths: Map<String, LookthroughEtfResolver.Path>) {
+                paths.forEach { (key, path) ->
+                    if (path.isFallback) {
+                        AppLogger.w(
+                            "二次穿透回落 $key → ${path.etfCode}(${path.etfName}) " +
+                                "原因=${path.fallbackReason}",
+                            "LookthroughVM"
+                        )
+                    }
                 }
             }
+            suspend fun resolveDirect(): LookthroughEtfResolver.Resolution =
+                LookthroughEtfResolver.resolve(
+                    direct = LinkedHashMap(snapshots),
+                    known = knownByRequestCode,
+                    fetch = { code -> holdingLoader.getHoldings(code, forceRefresh) }
+                )
 
+            var resolution = resolveDirect()
+            logFallbacks(resolution.paths)
+            var mergedSnapshots = resolution.snapshots
             // 待补抓 = 没有快照、且本轮**没被尝试**的基金；尝试过但失败的进未穿透（带原因）。
-            val pendingKeys = ordered.map { keyOf.getValue(it) }
+            var pendingKeys = ordered.map { keyOf.getValue(it) }
                 .filter { !snapshots.containsKey(it) && it !in attempted }
                 .toSet()
-            publish(mergedSnapshots, pendingKeys, resolution.paths, loading = false)
-            // 收尾用本轮结果**覆盖**上一份：下一轮的首屏（包括 `pendingEnter` 的续跑）先拿它算。
+
+            // 收尾续跑：本轮未收尾时又进入过页面，这里只按进入态规则再补一小批
+            // （只补仍缺失/过期的，且受 [enterBatchSize] 上限约束），不再起完整一轮。
+            val supplementBatch = if (pendingEnter) enterCandidates(attempted) else emptyList()
+            pendingEnter = false
+
+            publish(
+                mergedSnapshots,
+                pendingKeys,
+                resolution.paths,
+                background = supplementBatch.isNotEmpty(),
+                firstScreen = false
+            )
+            // 收尾用本轮结果**覆盖**上一份：下一轮的首屏先拿它算。
             // 只存成功路径的缩放后快照：回落路径的金额本来就是本基金自己的前十大，
             // 首屏沿用缓存里那份即可，不必再存一份重复数据。
             lastPaths = resolution.paths
@@ -562,6 +600,35 @@ class PortfolioLookthroughViewModel(
                 .mapNotNull { (key, _) -> mergedSnapshots[key]?.let { key to it } }
                 .toMap()
 
+            if (supplementBatch.isNotEmpty()) {
+                AppLogger.i(
+                    "第 $currentRound 轮收尾续跑 force=false 批量=${supplementBatch.size} 只",
+                    "LookthroughVM"
+                )
+                fetchBatch(supplementBatch)
+                resolution = resolveDirect()
+                logFallbacks(resolution.paths)
+                mergedSnapshots = resolution.snapshots
+                pendingKeys = ordered.map { keyOf.getValue(it) }
+                    .filter { !snapshots.containsKey(it) && it !in attempted }
+                    .toSet()
+                publish(
+                    mergedSnapshots,
+                    pendingKeys,
+                    resolution.paths,
+                    background = false,
+                    firstScreen = false
+                )
+                lastPaths = resolution.paths
+                lastPathsRound = currentRound
+                lastPenetratedSnapshots = resolution.paths
+                    .filterValues { path -> !path.isFallback }
+                    .mapNotNull { (key, _) -> mergedSnapshots[key]?.let { key to it } }
+                    .toMap()
+            }
+            // 续跑期间再次进入不链式叠加：一次收尾最多补这一小批。
+            pendingEnter = false
+
             // 每轮结束一行：补了几只、成功 / 失败 / 无数据各多少、耗时、下一只该补谁。
             // 配「第 N 轮开始」那一行，release 日志里就能复盘轮转到底有没有推进。
             val noDataCount = mergedSnapshots.values.count { it.isEmptyArchive }
@@ -569,7 +636,7 @@ class PortfolioLookthroughViewModel(
                 .filter { fund -> keyOf.getValue(fund) !in attempted }
                 .minByOrNull { fund -> holdingLoader.lastAttemptAt(keyOf.getValue(fund)) }
             AppLogger.i(
-                "第 $currentRound 轮结束 force=$forceRefresh 本轮补 ${batch.size} 只 " +
+                "第 $currentRound 轮结束 force=$forceRefresh 本轮补 ${attempted.size} 只 " +
                     "成功 ${attempted.size - failures.size} 失败 ${failures.size} " +
                     "无数据 $noDataCount 已补 ${mergedSnapshots.size - noDataCount}/${ordered.size} " +
                     "待补 ${pendingKeys.size} 耗时 ${System.currentTimeMillis() - roundStartedAt}ms " +
@@ -577,18 +644,6 @@ class PortfolioLookthroughViewModel(
                     (nextFund?.let { fund -> holdingLoader.lastAttemptAt(keyOf.getValue(fund)) } ?: 0L),
                 "LookthroughVM"
             )
-
-            // 收尾续跑（2026-12-21）：本轮跑到中间时用户又进过页面（被 `isActive` 守卫挡下的
-            // 那一次），这里在 publish 之后补跑一轮，绝不让那次进入静默丢掉。
-            // 不能直接 `refresh()`：此刻 `refreshJob` 还是自己（`isActive == true`），会被守卫
-            // 再吞一次。把槽位让出去再起下一轮——本协程随即返回，两轮之间没有任何重叠的抓取，
-            // 不存在并发补抓；对账 / 代理权重这种旁路任务交给续跑那轮重新发起，这里直接返回。
-            if (pendingEnter) {
-                pendingEnter = false
-                refreshJob = null
-                refresh(forceRefresh = false)
-                return@launch
-            }
 
             // 同一归一键可能对应多个账户 / 场内外两份份额：市值必须相加，不能后者覆盖前者。
             val marketValueByKey = HashMap<String, Double>()
@@ -604,7 +659,8 @@ class PortfolioLookthroughViewModel(
             indexCheckJob?.cancel()
             indexCheckJob = viewModelScope.launch {
                 val checks = IndexWeightCheckRunner.run(snapshots, marketValueByKey)
-                if (checks.isNotEmpty() && currentRound == round) {
+                if (currentRound == round) {
+                    // 新旧结果替换一次；结果为空也写回，避免旧提示永久残留。
                     _uiState.update { it.copy(indexWeightChecks = checks) }
                 }
             }
@@ -618,39 +674,46 @@ class PortfolioLookthroughViewModel(
                 _uiState.update { it.copy(proxyLoading = true) }
                 proxyJob?.cancel()
                 proxyJob = viewModelScope.launch {
-                    val outcome = Sp500ProxyApi.load(forceRefresh)
-                    if (currentRound != round) return@launch
-                    // 记住本次结果：下一轮首屏（publish）先用它算，不必等这次回源。
-                    // 完全没有可用权重时置空，免得页面拿一份过期权重当「仍有数据」。
-                    lastProxySnapshot = outcome.snapshot
-                    lastProxyFailure = outcome.failureReason
-                    val withProxy = PortfolioLookthroughCalculator.calculate(
-                        assets = assets,
-                        snapshots = mergedSnapshots,
-                        failureReasons = failures,
-                        penetrationPaths = resolution.paths,
-                        pendingKeys = pendingKeys,
-                        proxySnapshot = outcome.snapshot
-                    )
-                    _uiState.update {
-                        it.copy(
-                            result = withProxy,
-                            proxyLoading = false,
-                            proxyFailure = outcome.failureReason
+                    try {
+                        val outcome = Sp500ProxyApi.load(forceRefresh)
+                        if (currentRound != round) return@launch
+                        // 记住本次结果：下一轮首屏（publish）先用它算，不必等这次回源。
+                        // 完全没有可用权重时置空，免得页面拿一份过期权重当「仍有数据」。
+                        lastProxySnapshot = outcome.snapshot
+                        lastProxyFailure = outcome.failureReason
+                        val withProxy = PortfolioLookthroughCalculator.calculate(
+                            assets = assets,
+                            snapshots = mergedSnapshots,
+                            failureReasons = failures,
+                            penetrationPaths = resolution.paths,
+                            pendingKeys = pendingKeys,
+                            proxySnapshot = outcome.snapshot
                         )
+                        _uiState.update {
+                            it.copy(
+                                result = withProxy,
+                                proxyLoading = false,
+                                proxyFailure = outcome.failureReason
+                            )
+                        }
+                        // 代理权重的**并入计数**：几行标的被并进主列表、合计多少钱。
+                        // 「下载结果」在 Sp500ProxyApi 里另有一行，这两行合起来才能回答
+                        // 「代理权重到底生效了没有、生效了几行」。
+                        val mergedRows = withProxy.exposures.count { it.proxyWeightPercent > 0.0 }
+                        val mergedCny = withProxy.exposures.sumOf { it.proxyExposureCny }
+                        AppLogger.i(
+                            "标普500 代理权重并入主列表：${mergedRows} 行 / 合计 " +
+                                "${String.format(Locale.US, "%.2f", mergedCny)} 元 " +
+                                "（asOf=${outcome.snapshot?.asOfDate?.ifEmpty { "-" } ?: "-"}，" +
+                                "失败原因=${outcome.failureReason ?: "无"}）",
+                            "LookthroughVM"
+                        )
+                    } finally {
+                        // 被取消（新一轮接管 / 主动取消）时也要复位，避免「代理权重获取中…」残留。
+                        if (currentRound == round) {
+                            _uiState.update { it.copy(proxyLoading = false) }
+                        }
                     }
-                    // 代理权重的**并入计数**：几行标的被并进主列表、合计多少钱。
-                    // 「下载结果」在 Sp500ProxyApi 里另有一行，这两行合起来才能回答
-                    // 「代理权重到底生效了没有、生效了几行」。
-                    val mergedRows = withProxy.exposures.count { it.proxyWeightPercent > 0.0 }
-                    val mergedCny = withProxy.exposures.sumOf { it.proxyExposureCny }
-                    AppLogger.i(
-                        "标普500 代理权重并入主列表：${mergedRows} 行 / 合计 " +
-                            "${String.format(Locale.US, "%.2f", mergedCny)} 元 " +
-                            "（asOf=${outcome.snapshot?.asOfDate?.ifEmpty { "-" } ?: "-"}，" +
-                            "失败原因=${outcome.failureReason ?: "无"}）",
-                        "LookthroughVM"
-                    )
                 }
             } else {
                 // 没有代理资产：清掉上一次的权重，避免把无关的旧快照带进下一次计算。
@@ -658,6 +721,11 @@ class PortfolioLookthroughViewModel(
                 lastProxyFailure = null
                 _uiState.update { it.copy(proxyLoading = false, proxyFailure = null) }
             }
+          } finally {
+            if (currentRound == round) {
+                _uiState.update { it.copy(backgroundFetching = false) }
+            }
+          }
         }
     }
 

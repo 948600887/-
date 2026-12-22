@@ -138,7 +138,7 @@ object FundHoldingParser {
          * [FundHoldingAPI] 在档案闸关闭（514 熔断 / 单只负缓存）时置 true；
          * 覆盖率卡据此把「限流回落」与「真的只有前十大」分开，不再混成一个数。
          * 仅对 [SOURCE_MOBILE] 快照有意义，档案快照恒为 false。
-         * **不跨进程**（2026-12-20 修正）：它对应 20 分钟短 TTL，[FundHoldingAPI] 不把这类
+         * **不跨进程**（2026-12-20 修正）：它对应 3 小时短 TTL，[FundHoldingAPI] 不把这类
          * 快照写盘、启动读回时也直接跳过；覆盖率卡据此显示「档案限流回落，预计 X 后重试」。
          */
         val archiveThrottled: Boolean = false
@@ -149,7 +149,7 @@ object FundHoldingParser {
                 it.ratioPercent > 0.0 && it.ratioPercent <= MAX_RATIO_PERCENT
             }
 
-        /** 是否半年报 / 年报的全量持仓（决定缓存 7 天、文案标「全量」）。 */
+        /** 是否半年报 / 年报的全量持仓（决定文案标「全量」；缓存最长 30 天且不超披露截止日）。 */
         val isFullHoldings: Boolean
             get() = source == SOURCE_ARCHIVE_FULL
 

@@ -27,6 +27,7 @@ import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -100,12 +101,14 @@ class PortfolioLookthroughFirstFramePathsTest {
         advanceUntilIdle()
         assertEquals(1.786, bankRatio(vm), 1e-6)
 
-        // 第二轮把网络卡住：这时正是首屏那一帧（本轮 15 只还没抓完）。
+        // 第二轮把另一只缺失基金的回源卡住：这时停在首屏帧（缓存已出屏、后台补抓未收尾）。
+        loader.evict(EXTRA_FUND_KEY)
         loader.gate = CompletableDeferred()
         vm.onEnter()
         runCurrent()
 
-        assertTrue("必须停在首屏帧上（本轮还没收尾）", vm.uiState.value.isLoading)
+        assertFalse("首屏缓存出屏后 isLoading 即为 false", vm.uiState.value.isLoading)
+        assertTrue("后台补抓仍在进行", vm.uiState.value.backgroundFetching)
         assertEquals("首屏不得退回自己前十大（0.01%）", 1.786, bankRatio(vm), 1e-6)
         assertEquals("首屏就应按「经目标 ETF 穿透」计数", 1, vm.uiState.value.result.etfPenetratedFundCount)
         assertTrue(
@@ -130,7 +133,8 @@ class PortfolioLookthroughFirstFramePathsTest {
         vm.onEnter()
         runCurrent()
 
-        assertTrue(vm.uiState.value.isLoading)
+        assertFalse(vm.uiState.value.isLoading)
+        assertTrue(vm.uiState.value.backgroundFetching)
         assertEquals("首次进入没有上一份，首屏仍是自己前十大", 0.01, bankRatio(vm), 1e-6)
         assertEquals(0, vm.uiState.value.result.etfPenetratedFundCount)
         assertNull("没有路径就不该有穿透说明", bankSource(vm).penetrationNote)
@@ -160,11 +164,13 @@ class PortfolioLookthroughFirstFramePathsTest {
         // 第三轮首屏：上一份属于两轮之前，轮次对不上 → 不得复用，否则会把上一轮的
         // 目标 ETF 错标到这一轮。
         loader.cancelFetch = false
+        loader.evict(EXTRA_FUND_KEY)
         loader.gate = CompletableDeferred()
         vm.onEnter()
         runCurrent()
 
-        assertTrue(vm.uiState.value.isLoading)
+        assertFalse("首屏缓存出屏后 isLoading 即为 false", vm.uiState.value.isLoading)
+        assertTrue("后台补抓仍在进行", vm.uiState.value.backgroundFetching)
         assertEquals("轮次对不上时不得复用旧路径", 0.01, bankRatio(vm), 1e-6)
         assertEquals(0, vm.uiState.value.result.etfPenetratedFundCount)
 
@@ -197,9 +203,19 @@ class PortfolioLookthroughFirstFramePathsTest {
             currentPrice = 100.0,
             currency = "CNY"
         )
+        val extra = Asset(
+            id = 2,
+            name = "测试缺失基金",
+            type = AssetType.FUND,
+            symbol = EXTRA_FUND_KEY,
+            account = "测试账户",
+            balance = 100.0,
+            currentPrice = 1.0,
+            currency = "CNY"
+        )
         // 显式 stub（不用 relaxed）：忘了 stub 应该报错，而不是静默返回默认值。
         val repository = mockk<AssetRepository>()
-        every { repository.getAllAssets() } returns flowOf(listOf(asset))
+        every { repository.getAllAssets() } returns flowOf(listOf(asset, extra))
         return PortfolioLookthroughViewModel(repository, loader).also { vm = it }
     }
 
@@ -215,11 +231,15 @@ class PortfolioLookthroughFirstFramePathsTest {
         var gate: CompletableDeferred<Unit>? = null
         var cancelFetch = false
 
+        /** 模拟这一只缓存过期 / 缺失（让新一轮有真实要补的基金，从而可被 gate 卡住）。 */
+        fun evict(fundCode: String) {
+            cached.remove(fundCode)
+        }
+
         override suspend fun getHoldings(
             fundCode: String,
             forceRefresh: Boolean,
-            cacheOnly: Boolean,
-            bypassTtl: Boolean
+            cacheOnly: Boolean
         ): Result<FundHoldingParser.Snapshot> {
             if (cacheOnly) {
                 val snapshot = cached[fundCode]
@@ -228,12 +248,16 @@ class PortfolioLookthroughFirstFramePathsTest {
                     )
                 return Result.success(snapshot.copy(isFromCache = true))
             }
-            if (!forceRefresh && !bypassTtl) {
+            if (!forceRefresh) {
                 cached[fundCode]?.let { return Result.success(it.copy(isFromCache = true)) }
             }
             gate?.await()
             if (cancelFetch) throw CancellationException("本轮被取消")
-            val snapshot = if (fundCode == TARGET_ETF_CODE) targetSnapshot() else feederSnapshot()
+            val snapshot = when (fundCode) {
+                TARGET_ETF_CODE -> targetSnapshot()
+                FEEDER_KEY -> feederSnapshot()
+                else -> plainSnapshot(fundCode)
+            }
             cached[fundCode] = snapshot
             return Result.success(snapshot)
         }
@@ -241,7 +265,29 @@ class PortfolioLookthroughFirstFramePathsTest {
 
     private companion object {
         const val FEEDER_KEY = "fund_007467"
+        const val EXTRA_FUND_KEY = "fund_110022"
         const val TARGET_ETF_CODE = "510050"
+
+        /** 普通基金快照（非联接）：季报来源，不触发指数权重对账；标的用另一只银行避免与联接混行。 */
+        fun plainSnapshot(fundCode: String) = FundHoldingParser.Snapshot(
+            fundCode = fundCode,
+            reportDate = "2026-06-30",
+            stocks = listOf(
+                FundHoldingParser.StockHolding(
+                    code = "600036",
+                    name = "招商银行",
+                    ratioPercent = 9.9,
+                    exchange = "1",
+                    indexCode = "",
+                    industry = "银行"
+                )
+            ),
+            bondCount = 0,
+            fofCount = 0,
+            fetchedAt = 3_000L,
+            coveragePercent = 92.0,
+            source = FundHoldingParser.SOURCE_ARCHIVE_QUARTER
+        )
 
         /** 联接基金自己那份：档案前十大只有 0.01% 的中国银行，但带着目标 ETF 与持有比例。 */
         fun feederSnapshot() = FundHoldingParser.Snapshot(

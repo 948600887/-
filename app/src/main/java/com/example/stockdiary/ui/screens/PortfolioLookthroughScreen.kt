@@ -126,7 +126,7 @@ fun PortfolioLookthroughScreen(
     // 主列表前面还有几张卡（覆盖率 / 错误 / 空态）；滚动条按下标跳转要把它们算进去。
     val firstExposureIndex = 1 +
         (if (uiState.error != null) 1 else 0) +
-        (if (!uiState.isLoading && result.exposures.isEmpty()) 1 else 0)
+        (if (!uiState.isLoading && !uiState.backgroundFetching && result.exposures.isEmpty()) 1 else 0)
 
     Scaffold(
         modifier = modifier,
@@ -176,8 +176,10 @@ fun PortfolioLookthroughScreen(
                 } else {
                     ""
                 }
+                // 顶栏 loading 只覆盖首屏缓存读取；后台补抓期间用这行明确告诉用户还在补。
+                val backgroundPrefix = if (uiState.backgroundFetching) "后台补抓中 · " else ""
                 Text(
-                    "已补 ${progress.filled}/${progress.total}$noDataSuffix$suffix",
+                    "${backgroundPrefix}已补 ${progress.filled}/${progress.total}$noDataSuffix$suffix",
                     style = MaterialTheme.typography.bodySmall,
                     color = AppTheme.colors.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
@@ -227,7 +229,7 @@ fun PortfolioLookthroughScreen(
                         }
                     }
 
-                    if (!uiState.isLoading && result.exposures.isEmpty()) {
+                    if (!uiState.isLoading && !uiState.backgroundFetching && result.exposures.isEmpty()) {
                         item {
                             Text(
                                 text = "暂无可穿透的基金持仓",
@@ -522,9 +524,15 @@ private fun CoverageCard(
             if (result.throttledFallbackCount > 0) {
                 // 限流回落是短 TTL 的临时产物，直接写「预计何时重试」，
                 // 不再用「稍后重试可改善」这种与实际行为对不上的话。
+                val retryMinutes = FundHoldingTtlPolicy.THROTTLED_TTL_MS / 60_000
+                val retryAfter = if (retryMinutes % 60 == 0L) {
+                    "约 ${retryMinutes / 60} 小时后自动重试"
+                } else {
+                    "约 $retryMinutes 分钟后自动重试"
+                }
                 val retryText = result.throttledRetryAtMillis
                     ?.let { "预计 ${formatFetchTime(it)} 后自动重试" }
-                    ?: "约 ${FundHoldingTtlPolicy.THROTTLED_TTL_MS / 60_000} 分钟后自动重试"
+                    ?: retryAfter
                 Text(
                     "其中 ${result.throttledFallbackCount} 只因档案接口限流回落前十大（$retryText）",
                     style = MaterialTheme.typography.bodySmall,

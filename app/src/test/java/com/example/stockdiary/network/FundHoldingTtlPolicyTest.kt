@@ -7,10 +7,11 @@ import org.junit.Test
 import java.time.ZonedDateTime
 
 /**
- * 持仓有效期按**披露周期**判定（2026-12-19 口径修正，2026-12-20 补限流/债券短 TTL）。
+ * 持仓有效期按**披露周期 + 最长缓存上限**判定（2026-12-22 口径）。
  *
- * 钉住五组边界：半年报/年报各自管到下一份全量报告的披露截止日、季报管到下一季报、
- * 移动端仍 6 小时、限流回落只留 20 分钟、债券（zqcc）与报告期缺失时退回短 TTL。
+ * 钉住：全量/季报最长 30 天且不超过下一披露截止日、移动端前十大 7 天、
+ * 空档案/缺 ETFCODE 24 小时、限流回落 3 小时（2~4 小时区间）、债券仍 6 小时、
+ * 报告期缺失退回旧的 7 天 / 1 天。
  */
 class FundHoldingTtlPolicyTest {
 
@@ -20,7 +21,7 @@ class FundHoldingTtlPolicyTest {
         source: String,
         reportDate: String = "2026-06-30",
         // 默认给一行股票：要让 `hasHoldings=false`（空档案）的用例显式传空列表，
-        // 免得「报告期缺失」那组用例被 2026-12-21 的空档案短 TTL 抢走。
+        // 免得「报告期缺失」那组用例被空档案 / 缺 ETFCODE 的短 TTL 抢走。
         stocks: List<FundHoldingParser.StockHolding> = listOf(
             FundHoldingParser.StockHolding(
                 code = "600519",
@@ -32,9 +33,7 @@ class FundHoldingTtlPolicyTest {
             )
         ),
         etfCode: String = "",
-        // 默认按**全量口径**的覆盖率：2026-12-22 起「覆盖率 ≤ 20% 且没有 ETFCODE」的
-        // 档案快照按 20 分钟短 TTL（见 [FundHoldingTtlPolicy.isFeederCodeMissing]），
-        // 夹具若留 0.0，本组「半年报 / 年报 / 季报留到披露截止日」会全被那条抢走。
+        // 默认按全量口径的覆盖率：低于 20% 且没有 ETFCODE 的档案快照按 24 小时重试。
         coveragePercent: Double = 92.0
     ) = FundHoldingParser.Snapshot(
         fundCode = "510300",
@@ -48,45 +47,86 @@ class FundHoldingTtlPolicyTest {
     )
 
     @Test
-    fun `半年报留到下一份年报的披露截止日`() {
+    fun `半年报最长缓存30天`() {
         val snap = snapshot(FundHoldingParser.SOURCE_ARCHIVE_FULL, "2026-06-30")
-        val fetchedAt = at("2026-06-30T10:00:00+08:00")
+        val fetchedAt = at("2026-12-20T10:00:00+08:00")
+        val validUntil = fetchedAt + FundHoldingTtlPolicy.MAX_ARCHIVE_TTL_MS
 
-        // 2026-12-19：仍是 2026 半年报，下一份全量（年报）还没到披露截止日 2027-03-31
-        assertTrue(FundHoldingTtlPolicy.isFresh(snap, fetchedAt, at("2026-12-19T10:00:00+08:00")))
-        assertTrue(FundHoldingTtlPolicy.isFresh(snap, fetchedAt, at("2027-03-31T23:00:00+08:00")))
-        // 4 月 1 日起失效（年报窗口已过）
+        assertEquals(
+            "全量快照最长 30 天（披露截止日远于 30 天时取 30 天）",
+            30L * 24 * 60 * 60 * 1000,
+            FundHoldingTtlPolicy.validUntil(snap, fetchedAt) - fetchedAt
+        )
+        assertTrue(FundHoldingTtlPolicy.isFresh(snap, fetchedAt, validUntil - 1))
+        assertFalse(FundHoldingTtlPolicy.isFresh(snap, fetchedAt, validUntil))
+    }
+
+    @Test
+    fun `全量快照不得超过下一份年报的披露截止日`() {
+        val snap = snapshot(FundHoldingParser.SOURCE_ARCHIVE_FULL, "2026-06-30")
+        // 2027-03-15 抓取：30 天后是 04-14，但 2026 年报披露截止日 03-31 更早。
+        val fetchedAt = at("2027-03-15T10:00:00+08:00")
+
+        assertTrue(FundHoldingTtlPolicy.isFresh(snap, fetchedAt, at("2027-03-31T23:59:00+08:00")))
         assertFalse(FundHoldingTtlPolicy.isFresh(snap, fetchedAt, at("2027-04-01T00:00:00+08:00")))
     }
 
     @Test
-    fun `年报留到下一份半年报的披露截止日`() {
+    fun `年报同样受30天上限与披露截止日约束`() {
         val snap = snapshot(FundHoldingParser.SOURCE_ARCHIVE_FULL, "2025-12-31")
         val fetchedAt = at("2026-03-31T10:00:00+08:00")
+        val validUntil = fetchedAt + FundHoldingTtlPolicy.MAX_ARCHIVE_TTL_MS
 
-        assertTrue(FundHoldingTtlPolicy.isFresh(snap, fetchedAt, at("2026-08-31T23:00:00+08:00")))
-        assertFalse(FundHoldingTtlPolicy.isFresh(snap, fetchedAt, at("2026-09-01T00:00:00+08:00")))
+        assertTrue(FundHoldingTtlPolicy.isFresh(snap, fetchedAt, validUntil - 1))
+        assertFalse(FundHoldingTtlPolicy.isFresh(snap, fetchedAt, validUntil))
+
+        // 临近下一份半年报截止日（2026-08-31）时以截止日为准。
+        val lateFetchedAt = at("2026-08-20T10:00:00+08:00")
+        assertTrue(
+            FundHoldingTtlPolicy.isFresh(snap, lateFetchedAt, at("2026-08-31T23:59:00+08:00"))
+        )
+        assertFalse(
+            FundHoldingTtlPolicy.isFresh(snap, lateFetchedAt, at("2026-09-01T00:00:00+08:00"))
+        )
     }
 
     @Test
-    fun `季报留到下一份定期报告的披露截止日`() {
-        // 2026 三季报 → 下一份是 2026 年报，截止 2027-03-31
+    fun `季报明细最长30天且不超过下一份定期报告截止日`() {
         val thirdQuarter = snapshot(FundHoldingParser.SOURCE_ARCHIVE_QUARTER, "2026-09-30")
         val fetchedAt = at("2026-10-25T10:00:00+08:00")
-        assertTrue(FundHoldingTtlPolicy.isFresh(thirdQuarter, fetchedAt, at("2027-03-31T23:00:00+08:00")))
-        assertFalse(FundHoldingTtlPolicy.isFresh(thirdQuarter, fetchedAt, at("2027-04-01T00:00:00+08:00")))
+        val validUntil = fetchedAt + FundHoldingTtlPolicy.MAX_ARCHIVE_TTL_MS
 
-        // 2026 一季报 → 下一份是 2026 半年报，截止 2026-08-31
+        assertTrue(FundHoldingTtlPolicy.isFresh(thirdQuarter, fetchedAt, validUntil - 1))
+        assertFalse(FundHoldingTtlPolicy.isFresh(thirdQuarter, fetchedAt, validUntil))
+
+        // 临近下一份年报截止日：截止日 2027-03-31 早于抓取后 30 天。
+        val lateFetchedAt = at("2027-03-20T10:00:00+08:00")
+        assertTrue(
+            FundHoldingTtlPolicy.isFresh(thirdQuarter, lateFetchedAt, at("2027-03-31T23:59:00+08:00"))
+        )
+        assertFalse(
+            FundHoldingTtlPolicy.isFresh(thirdQuarter, lateFetchedAt, at("2027-04-01T00:00:00+08:00"))
+        )
+
+        // 一季报：下一份是半年报，截止 2026-08-31。
         val firstQuarter = snapshot(FundHoldingParser.SOURCE_ARCHIVE_QUARTER, "2026-03-31")
         val fetchedAtQ1 = at("2026-04-10T10:00:00+08:00")
-        assertTrue(FundHoldingTtlPolicy.isFresh(firstQuarter, fetchedAtQ1, at("2026-08-31T23:00:00+08:00")))
-        assertFalse(FundHoldingTtlPolicy.isFresh(firstQuarter, fetchedAtQ1, at("2026-09-01T00:00:00+08:00")))
+        assertEquals(
+            30L * 24 * 60 * 60 * 1000,
+            FundHoldingTtlPolicy.validUntil(firstQuarter, fetchedAtQ1) - fetchedAtQ1
+        )
+        val lateQ1 = at("2026-08-20T10:00:00+08:00")
+        assertTrue(
+            FundHoldingTtlPolicy.isFresh(firstQuarter, lateQ1, at("2026-08-31T23:59:00+08:00"))
+        )
+        assertFalse(
+            FundHoldingTtlPolicy.isFresh(firstQuarter, lateQ1, at("2026-09-01T00:00:00+08:00"))
+        )
     }
 
     @Test
     fun `债券只给前十大_按六小时短TTL`() {
-        // zqcc 只给前十大债券，不是完整持仓；旧口径按「下一份全量报告」会把
-        // 2026-09-30 的债券快照留到 2027-09-01（一年），2026-12-20 起改为 6 小时。
+        // zqcc 只给前十大债券，不是完整持仓；2026-12-20 起改为 6 小时，2026-12-22 未动。
         val bond = snapshot(FundHoldingParser.SOURCE_ARCHIVE_BOND, "2026-09-30")
         val fetchedAt = at("2026-12-20T10:00:00+08:00")
         assertTrue(FundHoldingTtlPolicy.isFresh(bond, fetchedAt, at("2026-12-20T15:59:00+08:00")))
@@ -94,27 +134,40 @@ class FundHoldingTtlPolicyTest {
     }
 
     @Test
-    fun `限流回落的移动端前十大只留二十分钟`() {
+    fun `限流回落的移动端前十大按三小时重试`() {
         val throttled = snapshot(FundHoldingParser.SOURCE_MOBILE, "2026-09-30")
             .copy(archiveThrottled = true)
         val fetchedAt = at("2026-12-20T10:00:00+08:00")
 
-        // 真正的移动端兜底仍 6 小时；限流回落是临时产物，只留 20 分钟。
-        assertTrue(FundHoldingTtlPolicy.isFresh(throttled, fetchedAt, at("2026-12-20T10:19:00+08:00")))
-        assertFalse(FundHoldingTtlPolicy.isFresh(throttled, fetchedAt, at("2026-12-20T10:21:00+08:00")))
+        assertEquals(3 * 60 * 60 * 1000L, FundHoldingTtlPolicy.THROTTLED_TTL_MS)
+        assertTrue(FundHoldingTtlPolicy.THROTTLED_TTL_MS in 2 * 60 * 60 * 1000L..4 * 60 * 60 * 1000L)
+        assertTrue(
+            FundHoldingTtlPolicy.isFresh(
+                throttled, fetchedAt, fetchedAt + FundHoldingTtlPolicy.THROTTLED_TTL_MS - 1
+            )
+        )
+        assertFalse(
+            FundHoldingTtlPolicy.isFresh(
+                throttled, fetchedAt, fetchedAt + FundHoldingTtlPolicy.THROTTLED_TTL_MS
+            )
+        )
         assertEquals(
-            20 * 60 * 1000L,
+            FundHoldingTtlPolicy.THROTTLED_TTL_MS,
             FundHoldingTtlPolicy.validUntil(throttled, fetchedAt) - fetchedAt
         )
     }
 
     @Test
-    fun `移动端前十大仍按六小时`() {
+    fun `移动端前十大最长按七天`() {
         val mobile = snapshot(FundHoldingParser.SOURCE_MOBILE, "2026-09-30")
         val fetchedAt = at("2026-12-19T10:00:00+08:00")
 
-        assertTrue(FundHoldingTtlPolicy.isFresh(mobile, fetchedAt, at("2026-12-19T15:59:00+08:00")))
-        assertFalse(FundHoldingTtlPolicy.isFresh(mobile, fetchedAt, at("2026-12-19T16:01:00+08:00")))
+        assertEquals(
+            7L * 24 * 60 * 60 * 1000,
+            FundHoldingTtlPolicy.validUntil(mobile, fetchedAt) - fetchedAt
+        )
+        assertTrue(FundHoldingTtlPolicy.isFresh(mobile, fetchedAt, at("2026-12-26T09:59:00+08:00")))
+        assertFalse(FundHoldingTtlPolicy.isFresh(mobile, fetchedAt, at("2026-12-26T10:01:00+08:00")))
     }
 
     @Test
@@ -138,30 +191,40 @@ class FundHoldingTtlPolicyTest {
     }
 
     @Test
-    fun `空档案且拿不到ETFCODE只留二十分钟_补到ETFCODE仍按全量口径`() {
+    fun `空档案且拿不到ETFCODE按24小时重试_补到ETFCODE仍按长周期`() {
         val fetchedAt = at("2026-12-22T10:00:00+08:00")
-        // 空档案 + 没有 ETFCODE：既无明细又无法二次穿透，20 分钟后重试，
-        // 不按全量口径锁 7 天（2026-12-21；真机 7 只「一直刷不到」的成因之一）。
+        // 空档案 + 没有 ETFCODE：既无明细又无法二次穿透，24 小时后重试。
         val noFeeder = snapshot(
             FundHoldingParser.SOURCE_ARCHIVE_FULL,
             reportDate = "",
             stocks = emptyList()
         )
+        assertEquals(24 * 60 * 60 * 1000L, FundHoldingTtlPolicy.INCOMPLETE_TTL_MS)
         assertEquals(
-            FundHoldingTtlPolicy.THROTTLED_TTL_MS,
+            FundHoldingTtlPolicy.INCOMPLETE_TTL_MS,
             FundHoldingTtlPolicy.validUntil(noFeeder, fetchedAt) - fetchedAt
+        )
+        assertTrue(
+            FundHoldingTtlPolicy.isFresh(
+                noFeeder, fetchedAt, fetchedAt + FundHoldingTtlPolicy.INCOMPLETE_TTL_MS - 1
+            )
+        )
+        assertFalse(
+            FundHoldingTtlPolicy.isFresh(
+                noFeeder, fetchedAt, fetchedAt + FundHoldingTtlPolicy.INCOMPLETE_TTL_MS
+            )
         )
 
         // 补到了 ETFCODE：还能靠二次穿透拿到敞口，不必短周期重抓。
         val withFeeder = noFeeder.copy(etfCode = "513180", etfName = "恒生科技ETF")
         assertTrue(
             FundHoldingTtlPolicy.validUntil(withFeeder, fetchedAt) - fetchedAt >
-                FundHoldingTtlPolicy.THROTTLED_TTL_MS
+                FundHoldingTtlPolicy.INCOMPLETE_TTL_MS
         )
     }
 
     @Test
-    fun `有股票行但补不到ETFCODE的低覆盖快照只留二十分钟`() {
+    fun `有股票行但补不到ETFCODE的低覆盖快照按24小时重试`() {
         val fetchedAt = at("2026-12-22T10:00:00+08:00")
         // fund_007467 形态：自己前十大只有 1.88%（中国银行），档案接口不回 ETFCODE、
         // 移动端补问也没给到。这份快照若按披露周期锁死，这只联接在整个报告期里都只能
@@ -172,31 +235,31 @@ class FundHoldingTtlPolicyTest {
             coveragePercent = 1.88
         )
         assertEquals(
-            FundHoldingTtlPolicy.THROTTLED_TTL_MS,
+            FundHoldingTtlPolicy.INCOMPLETE_TTL_MS,
             FundHoldingTtlPolicy.validUntil(noFeeder, fetchedAt) - fetchedAt
         )
-        // 季报来源同样按短 TTL：季报明细 19%~28% 里贴边的那些也是联接的高发区。
+        // 季报来源同样按 24 小时：季报明细 19%~28% 里贴边的那些也是联接的高发区。
         val quarter = noFeeder.copy(source = FundHoldingParser.SOURCE_ARCHIVE_QUARTER)
         assertEquals(
-            FundHoldingTtlPolicy.THROTTLED_TTL_MS,
+            FundHoldingTtlPolicy.INCOMPLETE_TTL_MS,
             FundHoldingTtlPolicy.validUntil(quarter, fetchedAt) - fetchedAt
         )
 
-        // 成功补到 ETFCODE：能穿透了，恢复披露周期，不再按 20 分钟重抓。
+        // 成功补到 ETFCODE：能穿透了，恢复长周期，不再按 24 小时重抓。
         val withFeeder = noFeeder.copy(etfCode = "510050", etfName = "上证50ETF")
         assertTrue(
             FundHoldingTtlPolicy.validUntil(withFeeder, fetchedAt) - fetchedAt >
-                FundHoldingTtlPolicy.THROTTLED_TTL_MS
+                FundHoldingTtlPolicy.INCOMPLETE_TTL_MS
         )
         // 高覆盖的普通股票基金本来就没有 ETFCODE：那是数据源就到这里，不是「这次没补到」，
-        // 不能被这条降级（否则全部权益基金都会每 20 分钟回源一次）。
+        // 不能被这条降级（否则全部权益基金都会每 24 小时回源一次）。
         assertTrue(
             FundHoldingTtlPolicy.validUntil(noFeeder.copy(coveragePercent = 92.0), fetchedAt) -
-                fetchedAt > FundHoldingTtlPolicy.THROTTLED_TTL_MS
+                fetchedAt > FundHoldingTtlPolicy.INCOMPLETE_TTL_MS
         )
-        // 移动端前十大本来就是 6 小时口径，不在这条里重复降级。
+        // 移动端前十大本来就是 7 天口径，不在这条里重复降级。
         assertEquals(
-            6 * 60 * 60 * 1000L,
+            7L * 24 * 60 * 60 * 1000,
             FundHoldingTtlPolicy.validUntil(
                 noFeeder.copy(source = FundHoldingParser.SOURCE_MOBILE, coveragePercent = 1.88),
                 fetchedAt

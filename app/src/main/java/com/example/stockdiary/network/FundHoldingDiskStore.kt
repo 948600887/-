@@ -24,7 +24,7 @@ import java.io.File
  * - 只存「持仓构成」：来源、报告期、持仓行、ETF 代码、联接持有目标 ETF 的比例、
  *   抓取时刻与 `archiveThrottled`。**不存** `isFromCache`（纯内存态）；
  *   `archiveThrottled` 字段仍保留序列化能力，但 [FundHoldingAPI] **不再把限流回落快照写盘**
- *   （2026-12-20）：它是 20 分钟短 TTL 的临时产物，落盘后重启就脱离 TTL 上下文，会把
+ *   （2026-12-20）：它是 3 小时短 TTL 的临时产物，落盘后重启就脱离 TTL 上下文，会把
  *   一次 514 固化成「这只基金本来只有前十大」。旧版本已写盘的这类文件，读回时由
  *   [FundHoldingAPI] 跳过。
  *

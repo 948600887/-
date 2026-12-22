@@ -535,7 +535,7 @@ class FundHoldingAPITest {
                 source = FundHoldingParser.SOURCE_ARCHIVE_FULL,
                 reportDate = "2026-06-30",
                 // 真的全量快照覆盖率是 90%+：夹具若留 0.0，会被 2026-12-22 的
-                // 「低覆盖且没有 ETFCODE → 20 分钟短 TTL」抢走，本用例就测不到披露窗口了。
+                // 「低覆盖且没有 ETFCODE → 24 小时短 TTL」抢走，本用例就测不到披露窗口了。
                 coveragePercent = 92.0
             )
         }
@@ -567,8 +567,10 @@ class FundHoldingAPITest {
                 snapshot(code).copy(
                     source = FundHoldingParser.SOURCE_ARCHIVE_FULL,
                     reportDate = "2026-06-30",
-                    // 同上：全量快照的真实覆盖率是 90%+，别让它落进 20 分钟短 TTL。
-                    coveragePercent = 92.0
+                    // 同上：全量快照的真实覆盖率是 90%+，别让它落进 24 小时短 TTL。
+                    coveragePercent = 92.0,
+                    // 快照自己的 fetchedAt 也要是真实抓取时刻：磁盘读回按它判新鲜度。
+                    fetchedAt = now
                 )
             }
 
@@ -718,48 +720,13 @@ class FundHoldingAPITest {
     }
 
     @Test
-    fun `进入态越过新鲜度回源_但冷却期内不得解熔断`() = runBlocking {
-        var calls = 0
-        FundHoldingAPI.holdingSource = { code ->
-            calls++
-            snapshot(code)
-        }
-
-        FundHoldingAPI.getHoldings("fund_110022")
-        // bypassTtl：快照仍新鲜也真的回源（否则「每次进入静默补一次」等于没发请求）
-        val bypassed = FundHoldingAPI.getHoldings("fund_110022", bypassTtl = true)
-
-        assertTrue(bypassed.isSuccess)
-        assertFalse("越 TTL 必须真的回源，不能命中新鲜缓存", bypassed.getOrNull()!!.isFromCache)
-        assertEquals(2, calls)
-
-        // 熔断打开后，进入态补抓**不得**把它解开（那是 onManualRefresh 的语义）：
-        // 冷却期内带 bypassTtl 仍然快速失败、不再发请求。
-        // 用没缓存的代码打三条源级失败（缓存里的新鲜快照会短路，数不到失败）。
-        FundHoldingAPI.holdingSource = {
-            calls++
-            throw IllegalStateException("网络失败")
-        }
-        repeat(3) { index -> FundHoldingAPI.getHoldings("fund_90000$index") }
-        assertTrue(FundHoldingAPI.isDisabled())
-        val callsBeforeBlocked = calls
-
-        val blocked = FundHoldingAPI.getHoldings("fund_900003", bypassTtl = true)
-
-        assertTrue(blocked.isError)
-        assertTrue(blocked.exceptionOrNull()!!.message!!.contains("冷却中"))
-        assertEquals("带 bypassTtl 也不得重置熔断去回源", callsBeforeBlocked, calls)
-        assertTrue(FundHoldingAPI.isDisabled())
-    }
-
-    @Test
-    fun `进入态补抓撞514时止于短TTL的限流回落快照`() = runBlocking {
+    fun `撞514时止于短TTL的限流回落快照`() = runBlocking {
         FundHoldingAPI.archiveFetcher = { _, _, _, _ ->
             throw FundArchiveTrafficGate.ThrottledException("档案源 HTTP 514")
         }
         FundHoldingAPI.mobileFetcher = { code -> snapshot(code) }
 
-        val snap = FundHoldingAPI.getHoldings("sh510300", bypassTtl = true).getOrNull()!!
+        val snap = FundHoldingAPI.getHoldings("sh510300").getOrNull()!!
 
         assertTrue(snap.archiveThrottled)
         assertEquals(FundHoldingParser.SOURCE_MOBILE, snap.source)
@@ -770,7 +737,7 @@ class FundHoldingAPITest {
             )
         )
         assertFalse(
-            "限流回落只能活 20 分钟，不得被写成长周期快照",
+            "限流回落只能活 3 小时，不得被写成长周期快照",
             FundHoldingTtlPolicy.isFresh(
                 snap, fetchedAt, fetchedAt + FundHoldingTtlPolicy.THROTTLED_TTL_MS
             )

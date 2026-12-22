@@ -34,8 +34,8 @@ import java.util.concurrent.ConcurrentHashMap
  * - key = 基金代码，value = [FundHoldingParser.Snapshot]（含报告期 + 抓取时刻 + 来源）；
  * - 有效期由 [FundHoldingTtlPolicy] 判：全量留到下一份全量报告的披露截止日、
  *   季报留到下一季报的截止日、移动端前十大 6 小时；
- * - **因档案 514 限流回落的前十大只留 20 分钟**，且**不落盘为可用快照**——它是临时产物，
- *   不能跨进程把一次限流固化成 6 小时的前十大；
+ * - **因档案 514 限流回落的前十大只留 3 小时**，且**不落盘为可用快照**——它是临时产物，
+ *   不能跨进程把一次限流固化成长周期快照；
  * - `archive_bond`（zqcc）只给前十大债券，按 6 小时短 TTL，不按下一份全量报告锁一年；
  * - 上限 160 只（109 只基金 + 最多 32 个目标 ETF + 余量），超限时 [BoundedTtlCache.trim]
  *   只按写入时间淘汰——不再把「仍有 7 天/一个季度有效」的快照按 6 小时清掉；
@@ -43,10 +43,8 @@ import java.util.concurrent.ConcurrentHashMap
  *   文件损坏则删除该文件、静默回源；限流回落快照即使旧版本已写盘，读回时也直接跳过；
  * - `forceRefresh=true` 跳过新鲜度判定直接回源，手动刷新按钮走这条路；一轮刷新的开头由
  *   [onManualRefresh] 解除档案闸的熔断遮挡与负缓存，否则刷新是死键；
- * - `bypassTtl=true` 也跳过新鲜度判定直接回源，但**不**解除熔断遮挡 / 负缓存——只给
- *   「每次进入穿透页静默补一批」用（缓存新鲜时也要真的补一次，否则进入态等于没发请求）；
- *   它撞上 514 仍按老口径回落移动端并标 `archiveThrottled`，止于 20 分钟短 TTL；
- * - `cacheOnly=true` 只读缓存、绝不回源，供编排层先把首屏摆出来再增量补抓。
+ * - `cacheOnly=true` 只读缓存、绝不回源，供编排层先把首屏摆出来再增量补抓；
+ *   进入态只补「缺失 / 过期」的基金，缓存全新鲜时零回源（2026-12-22）。
  *
  * ## 零股票行的联接也要能二次穿透（2026-12-20）
  *
@@ -74,16 +72,11 @@ interface FundHoldingLoader {
     /**
      * @param cacheOnly true = **只读缓存、绝不回源**；没有仍有效的快照就返回失败。
      *   编排层用它先把落盘 / 内存里的数据摆上首屏，再按增量补抓。
-     * @param bypassTtl true = **越过「快照仍新鲜」的短路直接回源，但不动档案闸的熔断遮挡
-     *   与负缓存**（那是 [onManualRefresh] 的语义，只给手动刷新）。供「每次进入穿透页
-     *   静默补一批」用：缓存新鲜时也要真的补一次，否则进入态等于一个请求都没发
-     *   （2026-12-21）。撞 514 仍按老口径回落移动端并标 `archiveThrottled`（短 TTL）。
      */
     suspend fun getHoldings(
         fundCode: String,
         forceRefresh: Boolean = false,
-        cacheOnly: Boolean = false,
-        bypassTtl: Boolean = false
+        cacheOnly: Boolean = false
     ): Result<FundHoldingParser.Snapshot>
 
     /**
@@ -301,8 +294,7 @@ object FundHoldingAPI : FundHoldingLoader {
     override suspend fun getHoldings(
         fundCode: String,
         forceRefresh: Boolean,
-        cacheOnly: Boolean,
-        bypassTtl: Boolean
+        cacheOnly: Boolean
     ): Result<FundHoldingParser.Snapshot> = withContext(Dispatchers.IO) {
         val code = fundCode.trim()
         if (code.isEmpty()) {
@@ -324,7 +316,7 @@ object FundHoldingAPI : FundHoldingLoader {
                 Result.failure(IllegalStateException("持仓缓存未命中（只读模式）：$code"))
             }
         }
-        if (!forceRefresh && !bypassTtl && fresh) {
+        if (!forceRefresh && fresh) {
             return@withContext Result.success(cached!!.value.copy(isFromCache = true))
         }
 
@@ -396,7 +388,7 @@ object FundHoldingAPI : FundHoldingLoader {
                 cache.trim(Long.MIN_VALUE)
                 // 落盘只存持仓构成；写失败不影响本次结果（内部已吞异常并记 WARN）。
                 // **限流回落快照不落盘**：它是「本轮打不开档案」的临时产物，落盘后重启
-                // 会被当可用数据（磁盘没有内存里那份 20 分钟 TTL 的上下文）。重启即重抓，
+                // 会被当可用数据（磁盘没有内存里那份 3 小时短 TTL 的上下文）。重启即重抓，
                 // 让下一轮有机会拿到全量（2026-12-20 线上 107 只被固化成前十大的修正）。
                 if (!snapshot.archiveThrottled) {
                     diskStore?.save(code, snapshot)
@@ -783,8 +775,8 @@ object FundHoldingAPI : FundHoldingLoader {
                 // ETFCODE，或那次请求失败被吞成 null）——此时再补一次 `withFeederInfo`，
                 // 否则这只基金在档案与移动端都没明细、又永远拿不到目标 ETF 代码，
                 // 二次穿透彻底掐断（2026-12-21：fund_013402 → 513180 即此类）。
-                // 仍为空时快照的 TTL 会走 20 分钟短周期（见 FundHoldingTtlPolicy），
-                // 不再被全量报告的 7 天锁死——那正是「一直刷不到」的成因。
+                // 仍为空时快照的 TTL 会走 24 小时重试（见 FundHoldingTtlPolicy），
+                // 不再被全量报告的长周期锁死——那正是「一直刷不到」的成因。
                 val withFeeder = if (mobile != null && mobile.etfCode.isNotBlank()) {
                     emptySnapshot.copy(etfCode = mobile.etfCode, etfName = mobile.etfName)
                 } else {
@@ -792,7 +784,7 @@ object FundHoldingAPI : FundHoldingLoader {
                 }
                 if (withFeeder.etfCode.isBlank()) {
                     AppLogger.i(
-                        "空档案仍无 ETFCODE，快照按 20 分钟短 TTL 重试: code=$code",
+                        "空档案仍无 ETFCODE，快照按 24 小时重试: code=$code",
                         TAG
                     )
                 }

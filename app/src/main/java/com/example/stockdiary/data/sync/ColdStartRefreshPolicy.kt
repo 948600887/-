@@ -236,7 +236,7 @@ internal enum class ColdStartSnapshotRoute {
     /** 本轮未补刷（数据仍新鲜）：沿用原有的「收盘点/未来日期」判定 */
     LEGACY,
 
-    /** 不该补（完整性不足，或价格还没达到收盘口径） */
+    /** 不该补（本轮无价格更新 / 完整性不足，或 15:00 后的价格还没达到收盘口径） */
     SKIP
 }
 
@@ -248,8 +248,27 @@ internal enum class ColdStartSnapshotRoute {
  * 后正是要用新净值覆盖它。[saveTodaySnapshotIfEligible] 没有 close-exists 拦截，
  * 但仍保留截断、失败率过半的保护，是这里唯一正确的落点。
  *
- * 补刷成功仍要求价格达到收盘口径（[shouldCreateCloseFallbackSnapshot]，并把
- * close-exists 固定为 false），避免「本轮 0 个有效更新」时拿旧价重写历史。
+ * ## 2026-12-22 用户口径：AUTO 链路 15:00 前也落点（「价格变动就保存快照」）
+ *
+ * 用户原话「任何一次刷新，只要本轮价格确有更新，就要写当天快照（覆盖同日旧值）」
+ * 「以最新最准确的数据为准」。此前 [isSnapshotGateOpen] 挡在最前面，14:00 打开 App
+ * 触发的冷启动补刷已经把价更新进库、首页数字变了，历史页却仍是「今日快照未保存」。
+ * 现在分两段：
+ * - **15:00 前**：本轮确有价格更新就直接落点。落下来的是**盘中点**（timestamp < 15:00），
+ *   [isClosePointSnapshot] 判定为「还没有收盘点」，15:00 后的收盘刷新 / 21:30 补偿 /
+ *   21:40 兜底仍会按同日覆盖把它换成收盘价——因此这里**不再**要求「as-of 达到收盘口径」
+ *   （那条在 14:00 必然否决，等于把 15:00 闸门换个地方留住）。
+ * - **15:00 后**：口径一字未动，仍要求 [shouldCreateCloseFallbackSnapshot] 的
+ *   「有价达到收盘口径」（close-exists 固定 false），防隔夜价冒充收盘点（¥382 那类事故）。
+ *
+ * 两段共同的「不写」条件：
+ * - **本轮零成功**（`successCount <= 0`：纯缓存命中 / 全跳过 / 空组合）：库里价格没变，
+ *   重写只是同值覆盖，用户看到的仍是同一个数；
+ * - 完整性不足（取消 / 异常 / 截断 / 失败率过半，见 [shouldWriteSnapshotAfterColdStartRefresh]）。
+ *
+ * 未补刷（[ColdStartRefreshOutcome.NotAttempted]）、取消、异常仍走原来的
+ * 「15:00 闸门 + 收盘口径」判定：这几种情形本轮没有更新任何价格，属于「补历史缺口」，
+ * 不是「刷新」，不能拿旧价在盘中造点。
  */
 internal fun coldStartSnapshotRoute(
     outcome: ColdStartRefreshOutcome,
@@ -259,22 +278,36 @@ internal fun coldStartSnapshotRoute(
     quoteAsOfDates: Map<String, String> = emptyMap(),
     lastFullSyncResult: SyncResult? = null
 ): ColdStartSnapshotRoute {
-    // 15:00 前一律不落点：即便补刷成功，午间价/隔夜价也不能冒充当日净值。
-    if (!isSnapshotGateOpen(now)) return ColdStartSnapshotRoute.SKIP
+    if (outcome !is ColdStartRefreshOutcome.Completed) {
+        // 未补刷 / 取消 / 异常：没有本轮价格，沿用原口径（15:00 闸门 + 收盘口径）。
+        if (!isSnapshotGateOpen(now)) return ColdStartSnapshotRoute.SKIP
+        if (!shouldWriteSnapshotAfterColdStartRefresh(outcome, lastFullSyncResult, now)) {
+            return ColdStartSnapshotRoute.SKIP
+        }
+        return if (shouldCreateColdStartSnapshot(assets, closeSnapshotExistsToday, now, quoteAsOfDates)) {
+            ColdStartSnapshotRoute.LEGACY
+        } else {
+            ColdStartSnapshotRoute.SKIP
+        }
+    }
+    // 本轮确实同步过：先过「有没有价格更新」与完整性两道，再分盘中 / 收盘两段判。
+    if (outcome.result.successCount <= 0) return ColdStartSnapshotRoute.SKIP
     if (!shouldWriteSnapshotAfterColdStartRefresh(outcome, lastFullSyncResult, now)) {
         return ColdStartSnapshotRoute.SKIP
     }
-    return when (outcome) {
-        is ColdStartRefreshOutcome.Completed ->
-            if (shouldCreateCloseFallbackSnapshot(
-                    assets,
-                    closeSnapshotExistsToday = false,
-                    now = now,
-                    quoteAsOfDates = quoteAsOfDates
-                )
-            ) ColdStartSnapshotRoute.SYNC_RESULT else ColdStartSnapshotRoute.SKIP
-        else ->
-            if (shouldCreateColdStartSnapshot(assets, closeSnapshotExistsToday, now, quoteAsOfDates))
-                ColdStartSnapshotRoute.LEGACY else ColdStartSnapshotRoute.SKIP
+    if (!isSnapshotGateOpen(now)) {
+        // 15:00 前：落盘中点（会被后续收盘点覆盖），只要求组合里有可计入的持仓。
+        return if (assets.any { !it.isDebt }) {
+            ColdStartSnapshotRoute.SYNC_RESULT
+        } else {
+            ColdStartSnapshotRoute.SKIP
+        }
     }
+    return if (shouldCreateCloseFallbackSnapshot(
+            assets,
+            closeSnapshotExistsToday = false,
+            now = now,
+            quoteAsOfDates = quoteAsOfDates
+        )
+    ) ColdStartSnapshotRoute.SYNC_RESULT else ColdStartSnapshotRoute.SKIP
 }

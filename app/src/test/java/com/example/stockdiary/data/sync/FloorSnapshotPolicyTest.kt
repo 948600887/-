@@ -181,4 +181,24 @@ class FloorSnapshotPolicyTest {
         assertTrue(saved)
         verify(exactly = 1) { floorStore.mark("2026-12-06") }
     }
+
+    @Test
+    fun `补保底点_不写今晚已完成标记`() {
+        // 保底点是「当天完全没点」的强补，不是收盘点：一旦顺手写了「今晚已完成」，
+        // 21:30 补偿与次日冷启动的真实收盘价就再也补不进来（当天永久停在这个点）。
+        // 该标记只允许收盘补偿轮按自己的结果写（shouldMarkCloseRefreshComplete）。
+        val prefs = mockk<PriceSyncPreferencesManager>(relaxed = true)
+        mockkObject(PriceSyncPreferencesManager)
+        every { PriceSyncPreferencesManager.getInstance(any()) } returns prefs
+        try {
+            val saved = floorAt(now = LocalDateTime.of(2026, 12, 5, 21, 40), existing = null)
+
+            assertTrue("保底点本身要落下来", saved)
+            verify(exactly = 0) { prefs.setLastCloseRefreshTimeMillis(any()) }
+            verify(exactly = 0) { prefs.clearCloseRefreshAttempts() }
+            verify(exactly = 0) { prefs.recordCloseRefreshAttempt(any()) }
+        } finally {
+            unmockkObject(PriceSyncPreferencesManager)
+        }
+    }
 }

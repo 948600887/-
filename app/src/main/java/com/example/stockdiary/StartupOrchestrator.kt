@@ -25,7 +25,6 @@ import com.example.stockdiary.data.sync.TodaySnapshotReplaceReason
 import com.example.stockdiary.data.sync.closeTimeMillis
 import com.example.stockdiary.data.sync.coldStartSnapshotRoute
 import com.example.stockdiary.data.sync.isClosePointSnapshot
-import com.example.stockdiary.data.sync.isSnapshotGateOpen
 import com.example.stockdiary.data.sync.launchStartupPlans
 import com.example.stockdiary.data.sync.nowShanghai
 import com.example.stockdiary.data.sync.saveFloorSnapshotIfDayEmpty
@@ -301,17 +300,13 @@ class StartupOrchestrator(
             // 升级残留清理（M2）：旧版「手动修正」偏好文件已无人读取，每次冷启动顺手删掉。
             // 幂等、失败只记日志，不参与下面的任何判定。
             SnapshotFloorPointStore.purgeLegacyManualAdjustmentPrefs(appContext)
-            // 冷启动 / 兜底链路自己的 15:00 收盘闸门（刷新 / 导入入口 12-18 起已全时段
-            // 落点，不再共用这道闸门）：15:00 之前不补今日点。否则早上打开 App 就会把
-            // 隔夜价 / 午间价固化成当日净值，历史页一整天都是假点。
+            // 15:00 收盘闸门已从本方法拆掉（2026-12-22 用户口径「价格变动就保存快照」）：
+            // 闸门现在只由 [coldStartSnapshotRoute] 按「本轮有没有价格更新」分两段把守——
+            // 补刷成功（Completed）时 15:00 前也落盘中点（timestamp < 15:00，不算收盘点，
+            // 15:00 后的收盘刷新仍会覆盖它）；未补刷 / 取消 / 异常沿用原闸门。
+            // 放在这里统一 return 会连「已完成补刷」也一起挡掉——那正是 14:00 打开 App
+            // 价格已更新、历史页却仍显示「今日快照未保存」的原因。
             val now = nowShanghai()
-            if (!isSnapshotGateOpen(now)) {
-                AppLogger.i(
-                    "未到 15:00（北京时间），跳过冷启动补今日快照，避免午间/隔夜价落点",
-                    "StockDiaryApplication"
-                )
-                return
-            }
             // H1：补刷不完整就不落点。复用 SyncSnapshotPolicy 的同一套判据（截断 / 全跳过 /
             // 失败率过半 / 20:00 后基金仍 T-1），并额外拒绝取消、异常——这些情况下库内可能是
             // 混合价，且写入后 timestamp ≥ 15:00 会被当成收盘点，挡住后续修正。

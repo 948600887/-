@@ -41,6 +41,22 @@ import java.time.format.DateTimeFormatter
  * - **每日保底点** [saveFloorSnapshotIfDayEmpty]：兜底时刻（21:40）过后当天仍一个点都没有时，
  *   用当时可用数据强制补一个，并在 [SnapshotFloorPointStore] 里标记为「保底点」以便与收盘点区分。
  *   只补「当天完全没点」，一天最多一次，非交易日也不会无节制造等值点。
+ *
+ * ## 2026-12-22：AUTO 链路也「15:00 前、价格确有更新就落点」（用户口径修正）
+ *
+ * 用户原话「价格变动就保存快照」「以最新最准确的数据为准」，明确**不再只限 15:00 之后**。
+ * 现场：14:00 打开 App 触发冷启动补刷，价格已更新、首页数字变了，历史页仍显示
+ * 「今日快照未保存」——因为冷启动链路的 15:00 闸门（[isSnapshotGateOpen]）把它挡在落点之前。
+ * 现在：
+ * - 自动链路（[SnapshotWriteOrigin.AUTO]，含后台 Worker / 冷启动 / 21:30 补偿 / 21:40 兜底 /
+ *   导入后刷新）在 15:00 前**也** upsert 当天快照，同日仍只有一行（[AssetRepository.replaceSnapshotForDate]
+ *   先删后插），覆盖已有的收盘点 / 手动刷新点 / 保底点（保底点标记随写入一起清掉）；
+ * - 但只在**本轮确有价格更新**（`successCount > 0`）时写：纯缓存命中 / 零成功 / 空组合都不写，
+ *   免得把同一个数反复固化；
+ * - 15:00 后的收盘刷新、21:30 补偿、21:40 兜底与保底点逻辑**一个字都没改**（保底点仍只在
+ *   「当天完全没点」时补）；
+ * - 15:00 前落的是**盘中点**（timestamp < 15:00），`isClosePointSnapshot` 判为「还没有收盘点」，
+ *   15:00 后的收盘刷新仍会按同日覆盖把它换成收盘价——这条不变式是「盘中落点」安全的前提。
  */
 
 /** 与 [PriceSyncWorker] 同一日期格式（yyyy-MM-dd），别自创 */
@@ -56,17 +72,21 @@ private val SNAPSHOT_DATE_FORMATTER: DateTimeFormatter = DateFormats.ISO_DATE_FO
  * [saveTodaySnapshotIfEligible] 与 [refreshTodaySnapshotAfterImport] 已拆掉本闸门，
  * 全时段（含 15:00 前、周末、非交易日）落点。本函数**仍保留**：后台兜底链路不是
  * 用户主动触发、且自带「价格 as-of 达到收盘口径」护栏（`hasPriceAfterMarketClose`），
- * 现有三个生产调用方：
- * - `CloseRefreshPolicy.coldStartSnapshotSkipReason`（15:10 Worker 准入）；
- * - `ColdStartRefreshPolicy.coldStartSnapshotRoute`（冷启动补刷落点路由）；
- * - `StartupOrchestrator.fillMissingSnapshots`（冷启动补今日快照前置闸）。
- * 这三条仍要防「早上打开 App 把隔夜价 / 午间价固化成当日净值」——写入后
+ * 现有两个生产调用方：
+ * - `CloseRefreshPolicy.coldStartSnapshotSkipReason`（15:10 / 21:40 兜底 Worker 准入）；
+ * - `ColdStartRefreshPolicy.coldStartSnapshotRoute`（冷启动落点路由的**未补刷 / 取消 / 异常**
+ *   分支；补刷成功那一支 12-22 起不再看它，见该函数 KDoc）。
+ * 这两条仍要防「早上打开 App 把隔夜价 / 午间价固化成当日净值」——写入后
  * timestamp ≥ 15:00 会被当成收盘点，挡住后续修正（¥382 那类事故）。
+ * （2026-12-22 起 `StartupOrchestrator.fillMissingSnapshots` 不再有统一前置闸门，
+ * 是否落点全交给 `coldStartSnapshotRoute` 按「本轮有没有价格更新」判。）
  *
  * 为什么兜底链路仍保留 15:00 这条门槛：
- * - 午休（11:30–13:00）那轮同步拿到的是上午的午间价，若照旧覆盖当日快照，
- *   历史曲线一整天都停在这个假点上；
- * - 15:00 前冷启动 / 手动保存拿到的还可能是上一交易日的隔夜价。
+ * - 这些入口（15:10 / 21:40 Worker、冷启动**未补刷**分支）本轮没有重新取价，库里的价可能是
+ *   上午的午间价或上一交易日的隔夜价；照旧当日覆盖，历史曲线一整天都停在这个假点上；
+ * - 15:00 后写入的 timestamp 会被当成收盘点（`isClosePointSnapshot`），随后再想改就难了。
+ * （补刷**成功**的冷启动 12-22 起不再受它约束：那一路本轮确实取了新价，15:00 前落的是
+ * 盘中点，timestamp < 15:00，不会被当成收盘点。）
  *
  * 为什么不再要求「今天是交易日」：用户 2026-12-04 拍板「周末进入也要保存一次、
  * 点刷新也要保存，保存规则跟工作日一样」。周末/节假日 15:00 后落点用的是最近一次
@@ -248,7 +268,9 @@ enum class SnapshotWriteOrigin(val label: String) {
     /**
      * 机器重算：后台 Worker、冷启动补刷、21:30 补偿、21:40 兜底、导入后刷新。
      *
-     * 完整性门槛原样生效（截断 / 全跳过 / 失败率过半都拦）。
+     * 完整性门槛原样生效（截断 / 全跳过 / 失败率过半都拦），且 2026-12-22 起还要求
+     * **本轮确有价格更新**（`successCount > 0`）：纯缓存命中 / 零成功不重复写同日快照。
+     * 15:00 前也落点（2026-12-22 用户口径，见本文件头）。
      */
     AUTO("自动链路"),
 
@@ -273,8 +295,11 @@ enum class SnapshotWriteOrigin(val label: String) {
  * 2026-12-19 起多一个例外：`origin = MANUAL_REFRESH` 时**只要不是空组合就落点**（用户口径：
  * 当天不能缺点，同一天里混了新旧价的微小误差可接受），完整性判定整体跳过。
  * 同日另拍板取消「手动修正优先」：手改只记当时的金额，刷新按用户当前份额 × 刷新价重算并覆盖。
- * 默认 [SnapshotWriteOrigin.AUTO] 保持原行为，自动链路零改动（收盘点仍由 21:30 / 21:40 主路径负责，
- * 当天完全没点时才另有 [saveFloorSnapshotIfDayEmpty] 补一个可区分的保底点）。
+ *
+ * 2026-12-22 起自动链路（默认 [SnapshotWriteOrigin.AUTO]）多一道**反过来的**门槛：
+ * 只有 `successCount > 0`（本轮确有价格更新）才写，零成功 / 纯缓存命中直接不写——
+ * 15:00 前的闸门拆掉之后，「没更新也照样覆盖」会变成同日反复写同一个数。
+ * 不写时补偿轮拿到 false，仍不会误记「今晚已完成」。
  *
  * 「同日覆盖、以最后一次为准」由 [AssetRepository.replaceSnapshotForDate] 内部事务保证
  * （先删同日旧快照、再插入），这里**不**自己造去重逻辑。
@@ -287,7 +312,8 @@ enum class SnapshotWriteOrigin(val label: String) {
  * @param result 本轮同步结果，用于 [shouldSaveSnapshotAfterSync] 判定与跳过日志
  * @param tag 日志 tag（调用方 VM 名）
  * @param origin 触发来源；[SnapshotWriteOrigin.MANUAL_REFRESH] 会跳过整套完整性判定
- *   （只要不是空组合就落点），[SnapshotWriteOrigin.AUTO] 保持原门槛
+ *   （只要不是空组合就落点），[SnapshotWriteOrigin.AUTO] 保留完整性门槛 + 「本轮确有
+ *   价格更新（successCount > 0）」
  * @return 是否真的落了当日快照。补偿轮据此判断能不能写「今晚已完成」标记：
  *   同步有效但快照没落（失败率过半 / 落盘失败）时不能标记完成，否则今日快照会永久停在午间价。
  *   其它调用方（DashboardVM / PortfolioVM）忽略返回值，行为不变。
@@ -356,6 +382,22 @@ suspend fun saveTodaySnapshotIfEligible(
             tag
         )
     } else if (!isSyncResultCompleteForSnapshot(result, now)) {
+        return false
+    } else if (result.successCount <= 0) {
+        // 2026-12-22 用户口径：自动链路「只在**本轮价格确有更新**时写」。
+        // 零成功（纯缓存命中 / 全跳过 / 空组合）说明库里价格一个都没变，重写只是把
+        // 同一个数再固化一遍：历史页看不出任何变化，却会多一次同日先删后插。
+        // 手动刷新不走这条（显式操作，12-19 口径「只要不是空组合就落点」）。
+        //
+        // 与 [snapshotSkipReason] 的分工：那里判的是「这一轮可不可信」（截断 / 全跳过 /
+        // 失败率过半），全 0 极端仍按「无害覆盖」放行——那条语义服务的是资产变更后
+        // 重算（`SnapshotRepository.refreshTodayAfterAssetChange`，改份额也要看得见），
+        // 所以不能收进共享判据，只在本入口按来源收口。
+        AppLogger.i(
+            "本轮没有任何标的价格更新（纯缓存命中 / 零成功），不重复写当日快照: $today" +
+                "（success=0, failed=${result.failedCount}, skipped=${result.skippedCount}）",
+            tag
+        )
         return false
     }
     return try {

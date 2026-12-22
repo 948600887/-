@@ -656,9 +656,12 @@ class ColdStartRefreshPolicyTest {
     }
 
     @Test
-    fun `15点前补刷成功也不落点`() {
+    fun `14点补刷成功也落点_按用户口径价格变动就存`() {
+        // 2026-12-22 口径反转（原用例名 `15点前补刷成功也不落点`）：14:00 打开 App
+        // 冷启动补刷已经把价更新进库，历史页却仍显示「今日快照未保存」——闸门挡住了。
+        // 现在 15:00 前也落点，落的是盘中点（timestamp < 15:00，不算收盘点）。
         assertEquals(
-            ColdStartSnapshotRoute.SKIP,
+            ColdStartSnapshotRoute.SYNC_RESULT,
             coldStartSnapshotRoute(
                 outcome = completed(success = 5),
                 assets = listOf(asset(lastSyncTime = 1L)),
@@ -670,9 +673,58 @@ class ColdStartRefreshPolicyTest {
     }
 
     @Test
-    fun `纯存款组合补刷成功_仍按同步结果落点`() {
+    fun `14点补刷成功但as_of还是昨天_仍落点`() {
+        // 15:00 前不再要求「as-of 达到收盘口径」：那条在盘中必然否决，等于把 15:00
+        // 闸门换个地方留住。安全前提是 timestamp < 15:00 → 不算收盘点，收盘刷新仍会覆盖。
         assertEquals(
             ColdStartSnapshotRoute.SYNC_RESULT,
+            coldStartSnapshotRoute(
+                outcome = completed(success = 5),
+                assets = listOf(asset(lastSyncTime = 1L)),
+                closeSnapshotExistsToday = false,
+                now = at("2026-12-04", 14, 0),
+                quoteAsOfDates = mapOf("sh600519" to "2026-12-03")
+            )
+        )
+    }
+
+    @Test
+    fun `14点补刷零成功_不重写当日快照`() {
+        // 纯缓存命中 / 全跳过：库里价格一个都没变，同值覆盖没有信息增量。
+        assertEquals(
+            ColdStartSnapshotRoute.SKIP,
+            coldStartSnapshotRoute(
+                outcome = completed(success = 0, skipped = 3),
+                assets = listOf(asset(lastSyncTime = 1L)),
+                closeSnapshotExistsToday = false,
+                now = at("2026-12-04", 14, 0),
+                quoteAsOfDates = todayAsOf
+            )
+        )
+    }
+
+    @Test
+    fun `14点补刷成功但空组合_不落点`() {
+        // 没有可计入的持仓：createSnapshot 会返回 null，入口干脆不进去。
+        assertEquals(
+            ColdStartSnapshotRoute.SKIP,
+            coldStartSnapshotRoute(
+                outcome = completed(success = 2),
+                assets = listOf(asset(type = AssetType.CRYPTO).copy(balance = -1.0)),
+                closeSnapshotExistsToday = false,
+                now = at("2026-12-04", 14, 0),
+                quoteAsOfDates = todayAsOf
+            )
+        )
+    }
+
+    @Test
+    fun `纯存款组合零成功_不重复写`() {
+        // 原用例名 `纯存款组合补刷成功_仍按同步结果落点`（`success = 0`）：
+        // 存款没有行情价，「补刷成功」其实是零更新。12-22 起不写；纯存款组合的当日点
+        // 仍由 21:40 兜底 Worker（直接 createSnapshot）与保底点负责，不会缺点。
+        assertEquals(
+            ColdStartSnapshotRoute.SKIP,
             coldStartSnapshotRoute(
                 outcome = completed(success = 0),
                 assets = listOf(asset(type = AssetType.BANK_DEPOSIT)),

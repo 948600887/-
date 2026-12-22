@@ -150,6 +150,115 @@ class SnapshotIntradayOverlayQaTest {
     }
 
     @Test
+    fun `盘中14点自动刷新落点_同日多次刷新只留一行且为最新价`() = runBlocking {
+        // 2026-12-22 用户口径「价格变动就保存快照」：自动链路（AUTO）15:00 前也落点。
+        // 这里连跑两次（14:00 价 100 → 14:30 价 110），验证：
+        // ① 14:00 就有点（此前会被 15:00 闸门拦掉）；② 一天仍只有一行；
+        // ③ 留下的是最新一轮的价格。
+        val store = MultiRowSnapshotStore().also { it.install(snapshotDao) }
+        val assets = MutableStateFlow(listOf(stockAsset(10.0, 100.0)))
+        coEvery { assetDao.getAllAssets() } returns assets
+
+        val first = saveTodaySnapshotIfEligible(
+            repository = isolatedAssetRepository(),
+            result = SyncResult(successCount = 5, failedCount = 0),
+            tag = "qa",
+            now = LocalDateTime.of(2026, 12, 6, 14, 0)
+        )
+        assertTrue("14:00 自动刷新确有价格更新，必须落点", first)
+        assertEquals(1_000.0, store.rows.single().netAssets, 1e-6)
+
+        assets.value = listOf(stockAsset(10.0, 110.0))
+        val second = saveTodaySnapshotIfEligible(
+            repository = isolatedAssetRepository(),
+            result = SyncResult(successCount = 5, failedCount = 0),
+            tag = "qa",
+            now = LocalDateTime.of(2026, 12, 6, 14, 30)
+        )
+        assertTrue(second)
+        assertEquals("同一天只保留一行", 1, store.rows.size)
+        assertEquals("留下的是最新一轮的价格", 1_100.0, store.rows.single().netAssets, 1e-6)
+        assertEquals(
+            "每次写入都是先删同日旧行、再插新行",
+            listOf("delete:$sunday", "insert:$sunday", "delete:$sunday", "insert:$sunday"),
+            store.ops
+        )
+    }
+
+    @Test
+    fun `14点盘中点被16点收盘刷新覆盖_历史页只剩收盘价`() = runBlocking {
+        // 盘中落点的安全前提：timestamp < 15:00 → 不算收盘点（isClosePointSnapshot），
+        // 15:00 后的自动刷新照常同日覆盖它。
+        val store = MultiRowSnapshotStore().also { it.install(snapshotDao) }
+        val assets = MutableStateFlow(listOf(stockAsset(10.0, 100.0)))
+        coEvery { assetDao.getAllAssets() } returns assets
+
+        assertTrue(
+            saveTodaySnapshotIfEligible(
+                repository = isolatedAssetRepository(),
+                result = SyncResult(successCount = 3, failedCount = 0),
+                tag = "qa",
+                now = LocalDateTime.of(2026, 12, 6, 14, 0)
+            )
+        )
+        assets.value = listOf(stockAsset(10.0, 120.0))
+        assertTrue(
+            saveTodaySnapshotIfEligible(
+                repository = isolatedAssetRepository(),
+                result = SyncResult(successCount = 3, failedCount = 0),
+                tag = "qa",
+                now = LocalDateTime.of(2026, 12, 6, 16, 0)
+            )
+        )
+
+        assertEquals(1, store.rows.size)
+        assertEquals("历史页必须看到收盘价而不是盘中价", 1_200.0, store.rows.single().netAssets, 1e-6)
+        assertTrue(
+            "收盘点的 timestamp 必须已过当日 15:00",
+            store.rows.single().timestamp >= MarketClock.closeTimeMillis(LocalDate.parse(sunday))
+        )
+    }
+
+    @Test
+    fun `自动链路本轮零成功_不重复写`() = runBlocking {
+        // 纯缓存命中 / 全跳过：库里价格一个都没变，不重写同日快照。
+        val store = MultiRowSnapshotStore().also { it.install(snapshotDao) }
+        coEvery { assetDao.getAllAssets() } returns flowOf(listOf(stockAsset(10.0, 100.0)))
+
+        val saved = saveTodaySnapshotIfEligible(
+            repository = isolatedAssetRepository(),
+            result = SyncResult(
+                successCount = 0,
+                failedCount = 0,
+                skippedByReason = mapOf("缓存过期" to 30)
+            ),
+            tag = "qa",
+            now = LocalDateTime.of(2026, 12, 6, 14, 0)
+        )
+
+        assertFalse("零成功不写", saved)
+        assertEquals(0, store.insertCount)
+        assertEquals(0, store.deleteCount)
+    }
+
+    @Test
+    fun `自动链路空组合_不落点`() = runBlocking {
+        // 组合里只有负债：createSnapshot 返回 null，历史页不该多一个 0 值点。
+        val store = MultiRowSnapshotStore().also { it.install(snapshotDao) }
+        coEvery { assetDao.getAllAssets() } returns flowOf(emptyList())
+
+        val saved = saveTodaySnapshotIfEligible(
+            repository = isolatedAssetRepository(),
+            result = SyncResult(successCount = 2, failedCount = 0),
+            tag = "qa",
+            now = LocalDateTime.of(2026, 12, 6, 14, 0)
+        )
+
+        assertFalse(saved)
+        assertEquals(0, store.rows.size)
+    }
+
+    @Test
     fun `上午10点刷新_全时段落点_快照内容等于当时市值`() = runBlocking {
         // 2026-12-18 用户拍板「只要资产或价格变动或点击刷新就保存快照」：
         // 刷新入口拆掉 15:00 闸门，10:00 也落当日快照。这里用能装多行的内存 DAO

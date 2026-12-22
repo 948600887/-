@@ -373,4 +373,85 @@ class SyncSnapshotWriteGuardTest {
         assertTrue(saved)
         coVerify(exactly = 1) { repository.replaceSnapshotForDate("2026-12-05") }
     }
+
+    // ---------- 2026-12-22：自动链路「15:00 前也落点，但只在价格确有更新时写」 ----------
+    //
+    // 用户原话「价格变动就保存快照」「以最新最准确的数据为准」：闸门拆掉之后，
+    // 反方向也必须收口——零成功（纯缓存命中 / 全跳过 / 空轮）不重写同日快照，
+    // 否则同一天里会把同一个数反复先删后插。
+
+    @Test
+    fun `自动链路14点确有更新_落点`() = runBlocking {
+        val repository = mockk<AssetRepository>(relaxed = true)
+        coEvery { repository.replaceSnapshotForDate("2026-12-04") } returns AssetSnapshot(
+            date = "2026-12-04",
+            totalAssets = 100.0,
+            totalLiabilities = 0.0,
+            netAssets = 100.0
+        )
+
+        val saved = saveTodaySnapshotIfEligible(
+            repository = repository,
+            result = result(),
+            tag = "test",
+            now = LocalDateTime.of(2026, 12, 4, 14, 0)
+        )
+
+        assertTrue(saved)
+        coVerify(exactly = 1) { repository.replaceSnapshotForDate("2026-12-04") }
+    }
+
+    @Test
+    fun `自动链路零成功_15点前也不重复写`() = runBlocking {
+        // 全跳过（缓存过期 / 基金 T-1）：本轮没有任何价格更新。
+        val repository = mockk<AssetRepository>(relaxed = true)
+
+        val saved = saveTodaySnapshotIfEligible(
+            repository = repository,
+            result = SyncResult(
+                successCount = 0,
+                failedCount = 0,
+                skippedByReason = mapOf("缓存过期" to 30)
+            ),
+            tag = "test",
+            now = LocalDateTime.of(2026, 12, 4, 14, 0)
+        )
+
+        assertFalse(saved)
+        coVerify(exactly = 0) { repository.replaceSnapshotForDate(any()) }
+    }
+
+    @Test
+    fun `自动链路全0空轮_也不重复写`() = runBlocking {
+        // 全 0 极端（资产被偏好全部过滤）：完整性判据仍按「无害覆盖」放行，
+        // 但 12-22 起落点入口自己要求 successCount > 0，所以最终不写。
+        val repository = mockk<AssetRepository>(relaxed = true)
+
+        val saved = saveTodaySnapshotIfEligible(
+            repository = repository,
+            result = SyncResult(successCount = 0, failedCount = 0),
+            tag = "test",
+            now = LocalDateTime.of(2026, 12, 4, 14, 0)
+        )
+
+        assertFalse(saved)
+        coVerify(exactly = 0) { repository.replaceSnapshotForDate(any()) }
+    }
+
+    @Test
+    fun `自动链路空组合_不落点`() = runBlocking {
+        // createSnapshot 对「没有非债务持仓」返回 null：不写、也不删同日旧行。
+        val repository = mockk<AssetRepository>(relaxed = true)
+        coEvery { repository.replaceSnapshotForDate("2026-12-04") } returns null
+
+        val saved = saveTodaySnapshotIfEligible(
+            repository = repository,
+            result = result(),
+            tag = "test",
+            now = LocalDateTime.of(2026, 12, 4, 14, 0)
+        )
+
+        assertFalse(saved)
+        coVerify(exactly = 1) { repository.replaceSnapshotForDate("2026-12-04") }
+    }
 }

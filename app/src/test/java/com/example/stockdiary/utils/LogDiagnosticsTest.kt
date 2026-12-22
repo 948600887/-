@@ -1,10 +1,15 @@
 package com.example.stockdiary.utils
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import java.io.File
 import java.nio.file.Files
+import java.time.LocalDateTime
+import java.util.zip.ZipFile
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -27,7 +32,8 @@ class LogDiagnosticsTest {
         logFiles: List<LogDiagnostics.LogFile> = emptyList(),
         // 新增字段给「导出上限」那组用例用；默认值保持既有用例不变
         omittedLogBytes: Long = 0L,
-        deviceState: String = ""
+        deviceState: String = "",
+        verboseLogFileCount: Int = 0
     ) = LogDiagnostics.Report(
         crashes = crashes,
         appLog = appLog,
@@ -35,7 +41,8 @@ class LogDiagnosticsTest {
         crashFileCount = crashFileCount,
         logFiles = logFiles,
         omittedLogBytes = omittedLogBytes,
-        deviceState = deviceState
+        deviceState = deviceState,
+        verboseLogFileCount = verboseLogFileCount
     )
 
     /** 造一份足够长的日志，能触发截断 */
@@ -648,5 +655,204 @@ class LogDiagnosticsTest {
                 source.rawLog.lineSequence().count { it.contains("[轮次#${entry.roundId}]") }
             )
         }
+    }
+
+    // ---------- 导出产物：正文必须真的写进文件（2026-12-22 只有 90 字节提示语的事故） ----------
+
+    /**
+     * **文本导出产物**必须含：报告头 + 排障摘要 + 设备状态 + 日志正文。
+     *
+     * 事故回放：真机从「分享给我排查」拿到 90 字节 txt，只有旧版 share() 塞进 `EXTRA_TEXT`
+     * 的那句隐私提示（30 个汉字 = UTF-8 90 字节），正文全没有。导出文件本身是完好的，
+     * 是分享 Intent 同时带文本与附件、被文本类接收方当纯文本保存（见
+     * [文件分享Intent只挂附件_不得带EXTRA_TEXT顶掉正文]）。这条用例从**磁盘读回导出文件**，
+     * 钉住「产物里必须有头部、状态与日志片段」——只测 composeReport 不够，还要覆盖
+     * 文件名生成、原子落盘与临时目录写入这一整段。
+     */
+    @Test
+    fun 文本导出产物必须包含状态头_排障摘要_设备状态与日志片段() {
+        val dir = tempRoot()
+        try {
+            val appLog = File(dir, "app.log").apply {
+                writeText(
+                    "[2026-12-22 10:00:00.000+08:00] [INFO/StockDataManager] 同步-正文标记-APP\n" +
+                        "[2026-12-22 10:00:01.000+08:00] [ERROR/CrashHandler] 炸了-标记-CRASH\n"
+                )
+            }
+            val (logFiles, omitted) = LogDiagnostics.collectLogFiles(listOf(appLog))
+            val report = report(
+                appLog = logFiles.first().content,
+                logFiles = logFiles,
+                omittedLogBytes = omitted,
+                crashes = listOf("crash_001.log" to "java.lang.RuntimeException: 标记崩溃"),
+                deviceState = "数据源: 新浪财经=正常 · 腾讯=熔断中\n币安主机: 可用",
+                verboseLogFileCount = 1
+            )
+            val outDir = File(dir, "exports")
+            val out = LogDiagnostics.writeTextReport(
+                dir = outDir,
+                report = report,
+                envInfo = "金库 1.0.0(11) · Test · Android 15(API 35)",
+                timestampMillis = 1_766_000_000_123L
+            )
+
+            val text = out.readText()
+            assertTrue("导出文件必须落在指定目录: ${out.absolutePath}", out.parentFile == outDir && out.exists())
+            assertTrue(
+                "文件名应沿用 goldvault_diagnostics_ 前缀: ${out.name}",
+                out.name.startsWith("goldvault_diagnostics_") && out.name.endsWith(".txt")
+            )
+            // 旧事故的产物是 90 字节的单行提示；完整报告至少有头部 + 状态 + 日志
+            assertTrue("产物不能退化成一小段提示（实际 ${out.length()} 字节）", out.length() > 500)
+            assertTrue("缺报告头: $text", text.contains("=== 金库诊断报告 ==="))
+            assertTrue("缺环境信息: $text", text.contains("金库 1.0.0(11) · Test · Android 15(API 35)"))
+            assertTrue("缺排障摘要头: $text", text.contains("--- 排障摘要"))
+            assertTrue(
+                "缺设备状态快照: $text",
+                text.contains("--- 设备状态快照 ---") && text.contains("新浪财经=正常")
+            )
+            assertTrue("缺日志片段: $text", text.contains("同步-正文标记-APP"))
+            assertTrue("缺崩溃前日志行: $text", text.contains("炸了-标记-CRASH"))
+            assertTrue("缺日志文件分段头: $text", text.contains("########## app.log ##########"))
+            assertTrue("缺崩溃报告正文: $text", text.contains("标记崩溃"))
+            assertTrue("缺 VERBOSE 通道说明: $text", text.contains("详细流水: 1 份 app.verbose.log"))
+            assertFalse(
+                "不能只剩一句隐私提示（这正是 90 字节事故的产物形态）",
+                text.trim() == "金库诊断报告（含个人资产数据与完整流水，请只发给可信任的人）"
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /**
+     * **zip 诊断包**必须含：device.txt（状态头 + 环境 + 设备状态）、两个日志通道、崩溃报告。
+     *
+     * 用户可能点的是同一个分享流程里的 zip 入口；这里覆盖「文件收集 → 打包」这段纯磁盘逻辑，
+     * 断言 zip 能正常打开且每个条目都有实际内容（不是空壳）。
+     */
+    @Test
+    fun zip诊断包必须包含设备头_双通道日志与崩溃报告() {
+        val dir = tempRoot()
+        try {
+            val appLog = File(dir, "app.log").apply { writeText("主线日志-标记-APP\n") }
+            val verboseLog = File(dir, "app.verbose.log").apply { writeText("详细流水-标记-VERBOSE\n") }
+            val crash = File(dir, "crash_20261222_100000_123.log")
+                .apply { writeText("崩溃堆栈-标记-CRASH\n") }
+            val target = File(dir, "diagnostics_test.zip")
+            val report = report(
+                appLog = appLog.readText(),
+                logFiles = listOf(LogDiagnostics.LogFile("app.log", appLog.readText())),
+                verboseLogFileCount = 1,
+                deviceState = "币安主机: 可用"
+            )
+            val header = LogDiagnostics.buildZipHeader(
+                envInfo = "金库 1.0.0(11)",
+                report = report,
+                generatedAt = LocalDateTime.of(2026, 12, 22, 10, 0, 0),
+                zoneId = "Asia/Shanghai"
+            )
+            LogDiagnostics.writeZipReport(
+                target = target,
+                header = header,
+                logFiles = listOf(appLog, verboseLog),
+                crashFiles = listOf(crash)
+            )
+
+            assertTrue("zip 必须非空: ${target.length()}", target.length() > 200)
+            ZipFile(target).use { zip ->
+                val names = zip.entries().asSequence().map { it.name }.toSet()
+                assertEquals(
+                    "zip 条目集合必须完整（设备头 + 双通道日志 + 崩溃报告）",
+                    setOf(
+                        "device.txt",
+                        "logs/app.log",
+                        "logs/app.verbose.log",
+                        "crash_reports/crash_20261222_100000_123.log"
+                    ),
+                    names
+                )
+                val deviceText = zip.readEntryText("device.txt")
+                assertTrue("device.txt 缺状态头: $deviceText", deviceText.contains("=== 金库诊断包 ==="))
+                assertTrue("device.txt 缺环境: $deviceText", deviceText.contains("金库 1.0.0(11)"))
+                assertTrue("device.txt 缺设备状态: $deviceText", deviceText.contains("币安主机: 可用"))
+                assertTrue(
+                    "app.log 正文缺失",
+                    zip.readEntryText("logs/app.log").contains("主线日志-标记-APP")
+                )
+                assertTrue(
+                    "app.verbose.log 正文缺失",
+                    zip.readEntryText("logs/app.verbose.log").contains("详细流水-标记-VERBOSE")
+                )
+                assertTrue(
+                    "崩溃报告正文缺失",
+                    zip.readEntryText("crash_reports/crash_20261222_100000_123.log")
+                        .contains("崩溃堆栈-标记-CRASH")
+                )
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun zip里读不到的文件只跳过_其余仍完整入包() {
+        val dir = tempRoot()
+        try {
+            val appLog = File(dir, "app.log").apply { writeText("仍要在包里") }
+            val missing = File(dir, "已删除.log")
+            val target = File(dir, "partial.zip")
+            LogDiagnostics.writeZipReport(
+                target = target,
+                header = "header",
+                logFiles = listOf(missing, appLog),
+                crashFiles = emptyList()
+            )
+            ZipFile(target).use { zip ->
+                val names = zip.entries().asSequence().map { it.name }.toSet()
+                assertEquals(setOf("device.txt", "logs/app.log"), names)
+                assertTrue(zip.readEntryText("logs/app.log").contains("仍要在包里"))
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    /**
+     * **分享 Intent 回归**：文件分享只挂附件（EXTRA_STREAM + ClipData），不得带 EXTRA_TEXT。
+     *
+     * 这就是 90 字节事故的直接根因：c9f84ab6 在 [share] / [shareZip] 里加了 EXTRA_TEXT 当
+     * 隐私提示，文本类接收方把 EXTRA_TEXT 存成 .txt 并丢掉 EXTRA_STREAM 附件，用户拿到的
+     * 文件里只有那句提示。隐私提示必须留在 chooser 标题 / ClipData label。
+     */
+    @Test
+    fun 文件分享Intent只挂附件_不得带EXTRA_TEXT顶掉正文() {
+        val context = mockk<Context>(relaxed = true)
+        val uri = mockk<Uri>(relaxed = true)
+        listOf(
+            LogDiagnostics.textShareSpec(),
+            LogDiagnostics.zipShareSpec()
+        ).forEach { spec ->
+            val intent = mockk<Intent>(relaxed = true)
+            LogDiagnostics.populateFileShareIntent(intent, context, uri, spec)
+
+            verify(exactly = 1) { intent.putExtra(Intent.EXTRA_STREAM, uri) }
+            verify(exactly = 0) { intent.putExtra(Intent.EXTRA_TEXT, any<String>()) }
+            assertTrue(
+                "隐私提示要留在 chooser 标题: ${spec.chooserTitle}",
+                spec.chooserTitle.contains("含个人资产数据与完整流水")
+            )
+            assertTrue(
+                "隐私提示要留在 ClipData label: ${spec.clipLabel}",
+                spec.clipLabel.contains("含个人资产数据与完整流水")
+            )
+        }
+        assertEquals("text/plain", LogDiagnostics.textShareSpec().mimeType)
+        assertEquals("application/zip", LogDiagnostics.zipShareSpec().mimeType)
+    }
+
+    private fun ZipFile.readEntryText(name: String): String {
+        val entry = getEntry(name) ?: error("zip 里没有条目 $name")
+        return getInputStream(entry).use { it.readBytes().toString(Charsets.UTF_8) }
     }
 }

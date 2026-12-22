@@ -50,7 +50,23 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 本次交接（2026-12-22 · 年报披露截止日口径修正 3/31→4/30）
+## 本次交接（2026-12-22 · 诊断导出只有 90 字节：分享 Intent 的 EXTRA_TEXT 顶掉了附件）
+
+- **已提交未出包**（出包基线仍是 `28cde92`）。用户从「分享给我排查」拿到的 txt 只有 90 字节，内容恰好一行「金库诊断报告（含个人资产数据与完整流水，请只发给可信任的人）」，正文（triage 头、app.log、设备状态）全都没有。
+- **根因（不是 compose/write 丢内容）**：这 30 个汉字 = `c9f84ab6` 在 `LogDiagnostics.share()` / `shareZip()` 里为隐私提示新增的 `Intent.EXTRA_TEXT`，UTF-8 恰好 **90 字节**，与用户拿到的文件长度完全一致。`ACTION_SEND` 同时带 `EXTRA_TEXT` 与 `EXTRA_STREAM` 时，文本类接收方（保存到文件 / 便签 / 部分聊天工具）优先取 `EXTRA_TEXT` 并把它存成 .txt，把真正的诊断附件顶掉。导出文件本身没坏：`composeReport`（头部 / 排障摘要 / 设备状态 / 崩溃 / 日志）与 `writeAtomically` 路径完整；`SettingsViewModel.shareExport` 的 CSV/txt 分享一直只带 `EXTRA_STREAM` + `ClipData`、不带 `EXTRA_TEXT`，也反证问题只在新增的 `EXTRA_TEXT`。zip 导出走同一条分享路径、同样受影响。
+- **修了什么**：
+  1. `share()` / `shareZip()` 抽成 `FileShareSpec`（mime / chooserTitle / clipLabel）+ `populateFileShareIntent()`：只挂 `EXTRA_STREAM` + `ClipData`，**不再写 `EXTRA_TEXT`**；隐私提示保留在 chooser 标题与 ClipData label（用户仍看得到「含个人资产数据与完整流水」）。
+  2. 文本导出抽成纯磁盘函数 `writeTextReport(dir, report, envInfo, timestampMillis)`（`composeReport` + `diagnosticsFileName` + `writeAtomically`，不碰 Context）；`export()` 变薄壳（`CancellationException` 不再吞成 null）。
+  3. zip 导出抽成纯磁盘 `writeZipReport(target, header, logFiles, crashFiles)` 与 `buildZipHeader(envInfo, report, ...)`，保留「先开流再 putNextEntry、读不到只跳过该份」语义。
+  4. 单测（`LogDiagnosticsTest` 37 → 41 例）：① 文本导出写临时目录后读回：>500B，含 `=== 金库诊断报告 ===`、环境、排障摘要、设备状态、`########## app.log ##########`、日志片段、崩溃正文、VERBOSE 说明，且不等于那句 90 字节提示；② zip 条目集合完整（`device.txt` + `logs/app.log` + `logs/app.verbose.log` + `crash_reports/*`）且各条目正文非空；③ zip 内读不到的文件只跳过、其余仍完整；④ 分享 Intent `verify(exactly = 0)` 不得写 `EXTRA_TEXT`，只写 `EXTRA_STREAM`，隐私提示在 chooserTitle / clipLabel。
+- **没动**：TTL、穿透编排、快照落点、日志级别策略、导出 10MB 上限与分组清理、Room v18。
+- **验证**：完整 `bash tools/check_gate.sh` → **GATE PASSED，2803 例 / 0 失败 / 0 错误 / 0 跳过 / 253 个结果文件**（本轮实跑；中途遇到一次 Gradle Test Executor `exit value 5`，按 `./gradlew.bat --stop` 后重跑即恢复）。**真机未验**。
+- **待真机复验点**：
+  1. 点「分享给我排查（完整日志，≤10MB）」→ 选「保存到文件」/ 微信 / 邮件任一接收方：拿到的 `goldvault_diagnostics_*.txt` 应远大于 90 字节（通常几十 KB~数 MB），用文本编辑器打开能看到第一行 `=== 金库诊断报告 ===`、环境、排障摘要、设备状态与 `########## app.log ##########`；
+  2. 点「分享诊断包（含完整流水，zip）」：拿到 `diagnostics_*.zip`，系统 / 解压工具能正常打开，内含 `device.txt`、`logs/app.log*`、`logs/app.verbose.log*`、`crash_reports/*`；
+  3. 分享面板里 chooser 标题与预览 label 仍显示「含个人资产数据与完整流水」。
+
+## 历史状态（2026-12-22 · 年报披露截止日口径修正 3/31→4/30）
 
 - **已提交未出包**（出包基线仍是 `4c679bc`）。采纳复查报告 D1：`FundHoldingTtlPolicy.disclosureDeadline` 的年报披露截止日由「次年 3/31」改为「次年 4/30」，对齐监管口径（一季报 4/30、半年报 8/31、三季报 10/31、年报次年 4/30）。
 - **改了什么**：

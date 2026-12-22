@@ -761,46 +761,115 @@ object LogDiagnostics {
     fun export(context: Context, report: Report): Uri? {
         return try {
             val dir = File(context.cacheDir, "exports").apply { mkdirs() }
-            // 走 DataExporter 的文件名规则（秒 + 毫秒 + 撞名序号），**不在这里自己拼**：
-            // 从前这里只拼到秒（`toFileTimestamp()`），同一秒内连点两次「导出诊断」会算出
-            // 同一个绝对路径 —— 第二次覆盖第一次，而第一次已经分享出去的 FileProvider URI
-            // 指向的还是那条路径，接收方点开看到的是第二次的内容。
-            // exists 探测同目录：并发/连续导出时序号递增，不再互相覆盖。
-            val file = File(dir, diagnosticsFileName(System.currentTimeMillis()) { name -> File(dir, name).exists() })
-            // 分享用**全文**，不截断：界面上截是为了不卡，给别人看时少一行都可能少一条线索。
-            // 原子落盘（tmp + rename）：直接 writeText 中途被杀会留下半截诊断，正是排障最不该丢的东西。
-            val content = composeReport(report, envInfo = environmentInfo(context), tailLines = Int.MAX_VALUE)
-            writeAtomically(file, content)
+            val file = writeTextReport(
+                dir = dir,
+                report = report,
+                envInfo = environmentInfo(context),
+                timestampMillis = System.currentTimeMillis()
+            )
             // 诊断文件也写在 exports/ 里：分享诊断这条路径同样触发一次清理，
             // 否则只用诊断、不导出 CSV 的用户目录会一直涨。清理规则仍只由 DataExporter 定义。
             DataExporter.getInstance(context).pruneExports()
             FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             AppLogger.e("导出诊断报告失败: ${e.message}", e, "LogDiagnostics")
             null
         }
     }
 
-    /** 系统分享。走 chooser，用户自己挑微信/邮件/蓝牙。 */
-    fun share(context: Context, uri: Uri) {
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
+    /**
+     * **文本诊断导出**的唯一写入路径：拼正文 + 原子落盘，返回文件（不碰 Context，可单测）。
+     *
+     * 2026-12-22 真机反馈：用户从「分享给我排查」拿到一份 90 字节、只有一行
+     * 「金库诊断报告（含个人资产数据与完整流水，请只发给可信任的人）」的 txt。
+     * 那 30 字正是旧版 [share] 塞进 `EXTRA_TEXT` 的隐私提示（UTF-8 恰好 90 字节）；
+     * 导出文件本身是完整正文，被「文本优先」的接收方用 EXTRA_TEXT 顶掉了附件
+     * （见 [populateFileShareIntent]）。把「怎么写文件」从 `export(context, …)` 里抽出来
+     * 成纯磁盘函数，就是为了能用临时目录直接断言「产物里有头部、设备状态、日志片段」，
+     * 防止同类问题再以「导出是空文件」的形态溜到真机。
+     *
+     * 分享用**全文**，不截断：界面上截是为了不卡，给别人看时少一行都可能少一条线索。
+     * 文件名走 [diagnosticsFileName]（秒 + 毫秒 + 撞名序号），**不在这里自己拼**：
+     * 同一秒内连点两次曾算出同一路径，第二次覆盖第一次，而第一次分享出去的 URI
+     * 指向的还是那条路径。原子落盘（tmp + rename）：中途被杀不会留下半截诊断。
+     */
+    internal fun writeTextReport(
+        dir: File,
+        report: Report,
+        envInfo: String,
+        timestampMillis: Long
+    ): File {
+        dir.mkdirs()
+        val file = File(
+            dir,
+            diagnosticsFileName(timestampMillis) { name -> File(dir, name).exists() }
+        )
+        val content = composeReport(report, envInfo = envInfo, tailLines = Int.MAX_VALUE)
+        writeAtomically(file, content)
+        return file
+    }
+
+    /**
+     * 文件分享的纯文案/类型参数（不依赖 Android 类型，可直接单测）。
+     *
+     * 隐私提示（「含个人资产数据与完整流水」）只放在 chooser 标题与 ClipData label：
+     * 它们只影响系统分享面板上的显示，**不会被接收方当正文保存**。
+     */
+    internal data class FileShareSpec(
+        val mimeType: String,
+        val chooserTitle: String,
+        val clipLabel: String
+    )
+
+    internal fun textShareSpec(): FileShareSpec = FileShareSpec(
+        mimeType = "text/plain",
+        chooserTitle = "分享诊断报告（含个人资产数据与完整流水，请谨慎）",
+        clipLabel = "诊断报告（含个人资产数据与完整流水）"
+    )
+
+    internal fun zipShareSpec(): FileShareSpec = FileShareSpec(
+        mimeType = "application/zip",
+        chooserTitle = "分享诊断包（含个人资产数据与完整流水，请谨慎）",
+        clipLabel = "诊断包（含个人资产数据与完整流水）"
+    )
+
+    /**
+     * 填充分享**文件**的 Intent：只挂附件（`EXTRA_STREAM` + ClipData），**绝不写 `EXTRA_TEXT`**。
+     *
+     * 2026-12-22 真机事故根因：c9f84ab6 在 [share] / [shareZip] 里为了一句隐私提示加了
+     * `EXTRA_TEXT`。带文件流的 `ACTION_SEND` 于是同时变成「一段文本 + 附件」，文本类接收方
+     * （保存到文件 / 便签 / 部分聊天工具）优先取 `EXTRA_TEXT` 并把它存成 .txt，用户拿到
+     * **90 字节**、只有那一行提示的文件，真正的诊断正文（状态头、triage、日志）一行都没出去。
+     * 导出文件本身是好的——坏在分享这一步把附件顶掉了。
+     *
+     * 所以：文件分享只允许有附件。隐私提示放 chooser 标题（[FileShareSpec.chooserTitle]）
+     * 与 ClipData label，既能让用户看到，又不会混进正文。
+     */
+    internal fun populateFileShareIntent(
+        intent: Intent,
+        context: Context,
+        uri: Uri,
+        spec: FileShareSpec
+    ) {
+        intent.apply {
+            type = spec.mimeType
             putExtra(Intent.EXTRA_STREAM, uri)
-            // 说明「这份东西里到底有什么」：诊断报告同时含资产金额与完整请求流水，
-            // 分享前让用户知道自己交出去的是什么（2026-12-21）。
-            putExtra(
-                Intent.EXTRA_TEXT,
-                "金库诊断报告（含个人资产数据与完整流水，请只发给可信任的人）"
-            )
             // 除了 EXTRA_STREAM 还要带 ClipData：部分接收端（旧版微信/邮件客户端）
             // 只读 ClipData，不设的话附件会静默丢失、只发出去一条空文本。
             // 导出 CSV 的分享同样踩过这个坑，两处口径保持一致。
-            clipData = ClipData.newUri(context.contentResolver, "诊断报告", uri)
+            clipData = ClipData.newUri(context.contentResolver, spec.clipLabel, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(
-            Intent.createChooser(intent, "分享诊断报告（含个人资产数据与完整流水，请谨慎）")
-        )
+    }
+
+    /** 系统分享。走 chooser，用户自己挑微信/邮件/蓝牙。 */
+    fun share(context: Context, uri: Uri) {
+        val spec = textShareSpec()
+        val intent = Intent(Intent.ACTION_SEND)
+        populateFileShareIntent(intent, context, uri, spec)
+        context.startActivity(Intent.createChooser(intent, spec.chooserTitle))
     }
 
     /**
@@ -826,53 +895,15 @@ object LogDiagnostics {
             ) ?: return null
             val target = File(dir, name)
             file = target
-            ZipOutputStream(BufferedOutputStream(FileOutputStream(target))).use { zip ->
-                // 头部：没有它，一周后收到包的人分不清「哪个版本、什么机型、哪一轮同步」
-                zip.putNextEntry(ZipEntry("device.txt"))
-                zip.write(buildZipHeader(context, report).toByteArray(Charsets.UTF_8))
-                zip.closeEntry()
-
-                // 两个日志通道全部入包（app.log 与 app.verbose.log 各自轮转的每一份）。
-                // 先开流再 putNextEntry：枚举后文件被删/读不到就跳过这一份，
-                // 别让整包因为一个文件失败（其余日志/崩溃报告还有线索要带走）。
-                val logFiles = (AppLogger.getLogFiles().orEmpty()) +
-                    (AppLogger.getVerboseLogFiles().orEmpty())
-                logFiles.forEach { logFile ->
-                    val input = try {
-                        logFile.inputStream()
-                    } catch (e: Exception) {
-                        AppLogger.w("跳过读不到的日志文件: ${logFile.name}（${e.message}）", "LogDiagnostics")
-                        return@forEach
-                    }
-                    input.use { stream ->
-                        zip.putNextEntry(ZipEntry("logs/${logFile.name}"))
-                        stream.copyTo(zip)
-                        zip.closeEntry()
-                    }
-                }
-
-                // 崩溃报告全带上（磁盘上最多 50 份，由 pruneCrashFiles 控制）。
-                // 同一套「先开流再建 entry」：原实现在 putNextEntry 之后用 runCatching
-                // 吞掉读失败，zip 停在「没有当前 entry」状态，下一份 putNextEntry 直接抛异常，
-                // 一个读不到的崩溃报告就能把整包拖垮。
-                val crashDir = GlobalExceptionHandler.crashReportsDir(context)
-                val crashFiles = runCatching { crashDir?.listFiles()?.toList() }
-                    .getOrNull().orEmpty()
-                    .sortedByDescending { it.name }
-                crashFiles.forEach { crashFile ->
-                    val input = try {
-                        crashFile.inputStream()
-                    } catch (e: Exception) {
-                        AppLogger.w("跳过读不到的崩溃报告: ${crashFile.name}（${e.message}）", "LogDiagnostics")
-                        return@forEach
-                    }
-                    input.use { stream ->
-                        zip.putNextEntry(ZipEntry("crash_reports/${crashFile.name}"))
-                        stream.copyTo(zip)
-                        zip.closeEntry()
-                    }
-                }
-            }
+            writeZipReport(
+                target = target,
+                header = buildZipHeader(
+                    envInfo = environmentInfo(context),
+                    report = report
+                ),
+                logFiles = collectZipLogFiles(),
+                crashFiles = collectZipCrashFiles(context)
+            )
             DataExporter.getInstance(context).pruneExports()
             FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
         } catch (e: CancellationException) {
@@ -885,11 +916,79 @@ object LogDiagnostics {
         }
     }
 
-    /** zip 包里的设备状态头部（纯文本、几百字节，不做任何截断）。 */
-    private fun buildZipHeader(context: Context, report: Report): String = buildString {
+    /** zip 包要带的日志：主线 `app.log*` + 独立通道 `app.verbose.log*`（都是磁盘文件）。 */
+    private fun collectZipLogFiles(): List<File> =
+        (AppLogger.getLogFiles().orEmpty()) + (AppLogger.getVerboseLogFiles().orEmpty())
+
+    /** zip 包要带的崩溃报告（磁盘上最多 50 份，由 pruneCrashFiles 控制，新的在前）。 */
+    private fun collectZipCrashFiles(context: Context): List<File> {
+        val crashDir = GlobalExceptionHandler.crashReportsDir(context)
+        return runCatching { crashDir?.listFiles()?.toList() }
+            .getOrNull().orEmpty()
+            .sortedByDescending { it.name }
+    }
+
+    /**
+     * 把诊断包内容写入 [target]（**纯磁盘操作，不碰 Context**，临时目录即可单测）。
+     *
+     * 条目：`device.txt`（头部 + 设备状态）、`logs/<文件名>`、`crash_reports/<文件名>`。
+     * 两个文件通道都走「先开流再 putNextEntry」：枚举后文件被删/读不到就跳过这一份并记 WARN，
+     * 别让整包因为一个文件失败（其余日志/崩溃报告还有线索要带走）。曾出现过
+     * `putNextEntry` 之后用 runCatching 吞读失败，zip 停在「没有当前 entry」，
+     * 下一份 putNextEntry 直接抛异常、一个坏文件拖垮整包。
+     */
+    internal fun writeZipReport(
+        target: File,
+        header: String,
+        logFiles: List<File>,
+        crashFiles: List<File>
+    ) {
+        ZipOutputStream(BufferedOutputStream(FileOutputStream(target))).use { zip ->
+            // 头部：没有它，一周后收到包的人分不清「哪个版本、什么机型、哪一轮同步」
+            zip.putNextEntry(ZipEntry("device.txt"))
+            zip.write(header.toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+            appendZipFileEntries(zip, logFiles, "logs", "日志文件")
+            appendZipFileEntries(zip, crashFiles, "crash_reports", "崩溃报告")
+        }
+    }
+
+    private fun appendZipFileEntries(
+        zip: ZipOutputStream,
+        files: List<File>,
+        entryDir: String,
+        label: String
+    ) {
+        files.forEach { file ->
+            val input = try {
+                file.inputStream()
+            } catch (e: Exception) {
+                AppLogger.w("跳过读不到的${label}: ${file.name}（${e.message}）", "LogDiagnostics")
+                return@forEach
+            }
+            input.use { stream ->
+                zip.putNextEntry(ZipEntry("$entryDir/${file.name}"))
+                stream.copyTo(zip)
+                zip.closeEntry()
+            }
+        }
+    }
+
+    /**
+     * zip 包里的设备状态头部（纯文本、几百字节，不做任何截断）。
+     *
+     * 不碰 Context（环境信息由调用方经 [environmentInfo] 取好传入），便于单测断言
+     * 「包里的 device.txt 必须含状态头与设备状态」。
+     */
+    internal fun buildZipHeader(
+        envInfo: String,
+        report: Report,
+        generatedAt: java.time.LocalDateTime = java.time.LocalDateTime.now(),
+        zoneId: String = ZoneId.systemDefault().id
+    ): String = buildString {
         appendLine("=== 金库诊断包 ===")
-        appendLine("生成时间: ${java.time.LocalDateTime.now()} (${ZoneId.systemDefault().id})")
-        appendLine("环境: ${environmentInfo(context)}")
+        appendLine("生成时间: $generatedAt ($zoneId)")
+        appendLine("环境: $envInfo")
         appendLine("崩溃报告: ${report.crashFileCount} 份")
         appendLine("运行日志: ${report.logFiles.size} 份（logs/app.log*）")
         appendLine("详细流水: ${report.verboseLogFileCount} 份（logs/app.verbose.log*）")
@@ -903,20 +1002,10 @@ object LogDiagnostics {
 
     /** zip 包的分享出口：MIME 必须是 application/zip，否则接收端会当文本打开。 */
     fun shareZip(context: Context, uri: Uri) {
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "application/zip"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(
-                Intent.EXTRA_TEXT,
-                "金库诊断包（含个人资产数据与完整流水，请只发给可信任的人）"
-            )
-            // 同 [share]：旧版微信/邮件只读 ClipData，不带的话附件会静默丢失
-            clipData = ClipData.newUri(context.contentResolver, "诊断包", uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(
-            Intent.createChooser(intent, "分享诊断包（含个人资产数据与完整流水，请谨慎）")
-        )
+        val spec = zipShareSpec()
+        val intent = Intent(Intent.ACTION_SEND)
+        populateFileShareIntent(intent, context, uri, spec)
+        context.startActivity(Intent.createChooser(intent, spec.chooserTitle))
     }
 
     /**

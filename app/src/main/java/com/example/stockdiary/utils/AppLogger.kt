@@ -3,6 +3,7 @@ package com.example.stockdiary.utils
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import com.example.stockdiary.common.DateFormats
 import java.io.File
 import java.io.FileWriter
 import java.io.BufferedWriter
@@ -125,7 +126,7 @@ object AppLogger {
      * 这是刻意取舍（单机日志不会跨时区）。
      */
     private val logTimestampFormatter: DateTimeFormatter =
-        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSSXXX")
+        DateFormats.ISO_DATETIME_MILLIS_OFFSET_FORMATTER
 
     /** epoch 毫秒 → 日志时间戳（`yyyy-MM-dd HH:mm:ss.SSS+08:00`），按设备本地时区 */
     internal fun formatEpochMillis(epochMillis: Long): String =
@@ -289,7 +290,7 @@ object AppLogger {
      * HTTP 200 的 `<-- 200 GET …`——它们在真机日志里合计占 58%+，而信息量近乎为零。
      *
      * **语义分界（改这里之前先想清楚）**：
-     * - `v` = 高频、成功路径、可重放、不承载判断信息 → 默认**不落盘**；
+     * - `v` = 高频、成功路径、可重放、不承载判断信息 → **默认落到独立文件 `app.verbose.log`**（设置页可关）；
      * - `d/i/w/e` = 承载排障判断（失败原因、跳过原因、计数口径）→ 落盘行为**完全不变**。
      *
      * 所以降级到 `v` 的**只能是成功路径**。跳过（`跳过(缓存过期)` /
@@ -950,7 +951,7 @@ object AppLogger {
      * 测试/诊断专用：直接开合 [isVerboseFile]，不必经过 [init] 的 `debug` 参数。
      *
      * 为什么需要：`init(debug=…)` 把「logcat 开」与「VERBOSE 落盘开」绑在一起，
-     * 而用例真正想钉住的是**落盘那一侧**的语义（开 = 写进 app.log、关 = 一行都不写）；
+     * 而用例真正想钉住的是**落盘那一侧**的语义（开 = 写进 app.verbose.log、关 = 一行都不写）；
      * 绑在一起就得为了测落盘去打开 logcat 分支。
      *
      * 命名沿用本仓库既有接缝惯例（`BinanceHostGate.resetForTesting`、
@@ -1018,7 +1019,12 @@ object AppLogger {
     private fun clearLogNow(): Boolean {
         var queueCleared = true
         try {
-            synchronized(queueLock) { logQueue.clear() }
+            synchronized(queueLock) {
+                logQueue.clear()
+                // 旧日志已清，之前积压的「队列溢出丢弃 N 条」计数也一并归零：
+                // 否则下一次 flush 会把一条讲旧内容的 WARN 写进刚清空的日志里。
+                droppedRecords.set(0)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1053,8 +1059,15 @@ object AppLogger {
                 } else {
                     // VERBOSE 通道一起清：用户点的是「清空日志」，不能留下 app.verbose.log
                     // 里的旧流水（它同样含持仓代码与请求参数）。
-                    val verboseFiles = getVerboseLogFiles() ?: emptyList()
-                    deleteFiles(logFiles + verboseFiles)
+                    // 与主线同一套 null 语义：列不出 verbose 文件同样是「无法确认」，不能
+                    // 折成 emptyList() 后把「删了主线、verbose 原样留存」谎报成已清空。
+                    val verboseFiles = getVerboseLogFiles()
+                    if (verboseFiles == null) {
+                        Log.w(LOG_TAG, "列不出 VERBOSE 日志文件（不是目录或 I/O 错误），无法确认已清空")
+                        false
+                    } else {
+                        deleteFiles(logFiles + verboseFiles)
+                    }
                 }
             }
         } catch (e: CancellationException) {

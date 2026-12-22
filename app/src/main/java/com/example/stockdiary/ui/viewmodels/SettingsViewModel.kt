@@ -704,6 +704,9 @@ class SettingsViewModel(
             try {
                 assetRepository.deleteAllData()
                 clearAllPreferences()
+                // AppLogger 的 VERBOSE 开关是进程级内存值：偏好被清空后磁盘默认=开，
+                // 内存若不跟着复位，当前进程仍停用 app.verbose.log，与默认状态不一致。
+                AppLogger.setVerboseFileEnabled(true)
                 // 数据清了，后台任务和内存缓存不能留着：否则用户以为关干净了，
                 // 后台还在按旧偏好跑同步。最后从磁盘回读真实状态。
                 PriceSyncScheduler.cancelDailySync(appContext)

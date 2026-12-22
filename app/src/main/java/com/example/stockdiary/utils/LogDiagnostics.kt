@@ -815,6 +815,7 @@ object LogDiagnostics {
      * 落在 `cache/exports/`：与文本导出同一个 FileProvider 目录，不新开共享路径。
      */
     fun exportZip(context: Context, report: Report): Uri? {
+        var file: File? = null
         return try {
             val dir = File(context.cacheDir, "exports").apply { mkdirs() }
             val base = "diagnostics_${fileNameStamp(System.currentTimeMillis())}"
@@ -823,37 +824,62 @@ object LogDiagnostics {
                 extension = "zip",
                 exists = { candidate -> File(dir, candidate).exists() }
             ) ?: return null
-            val file = File(dir, name)
-            ZipOutputStream(BufferedOutputStream(FileOutputStream(file))).use { zip ->
+            val target = File(dir, name)
+            file = target
+            ZipOutputStream(BufferedOutputStream(FileOutputStream(target))).use { zip ->
                 // 头部：没有它，一周后收到包的人分不清「哪个版本、什么机型、哪一轮同步」
                 zip.putNextEntry(ZipEntry("device.txt"))
                 zip.write(buildZipHeader(context, report).toByteArray(Charsets.UTF_8))
                 zip.closeEntry()
 
-                // 两个日志通道全部入包（app.log 与 app.verbose.log 各自轮转的每一份）
+                // 两个日志通道全部入包（app.log 与 app.verbose.log 各自轮转的每一份）。
+                // 先开流再 putNextEntry：枚举后文件被删/读不到就跳过这一份，
+                // 别让整包因为一个文件失败（其余日志/崩溃报告还有线索要带走）。
                 val logFiles = (AppLogger.getLogFiles().orEmpty()) +
                     (AppLogger.getVerboseLogFiles().orEmpty())
                 logFiles.forEach { logFile ->
-                    zip.putNextEntry(ZipEntry("logs/${logFile.name}"))
-                    logFile.inputStream().use { it.copyTo(zip) }
-                    zip.closeEntry()
+                    val input = try {
+                        logFile.inputStream()
+                    } catch (e: Exception) {
+                        AppLogger.w("跳过读不到的日志文件: ${logFile.name}（${e.message}）", "LogDiagnostics")
+                        return@forEach
+                    }
+                    input.use { stream ->
+                        zip.putNextEntry(ZipEntry("logs/${logFile.name}"))
+                        stream.copyTo(zip)
+                        zip.closeEntry()
+                    }
                 }
 
-                // 崩溃报告全带上（磁盘上最多 50 份，由 pruneCrashFiles 控制）
+                // 崩溃报告全带上（磁盘上最多 50 份，由 pruneCrashFiles 控制）。
+                // 同一套「先开流再建 entry」：原实现在 putNextEntry 之后用 runCatching
+                // 吞掉读失败，zip 停在「没有当前 entry」状态，下一份 putNextEntry 直接抛异常，
+                // 一个读不到的崩溃报告就能把整包拖垮。
                 val crashDir = GlobalExceptionHandler.crashReportsDir(context)
                 val crashFiles = runCatching { crashDir?.listFiles()?.toList() }
                     .getOrNull().orEmpty()
                     .sortedByDescending { it.name }
                 crashFiles.forEach { crashFile ->
-                    zip.putNextEntry(ZipEntry("crash_reports/${crashFile.name}"))
-                    runCatching { crashFile.inputStream().use { it.copyTo(zip) } }
+                    val input = try {
+                        crashFile.inputStream()
+                    } catch (e: Exception) {
+                        AppLogger.w("跳过读不到的崩溃报告: ${crashFile.name}（${e.message}）", "LogDiagnostics")
+                        return@forEach
+                    }
+                    input.use { stream ->
+                        zip.putNextEntry(ZipEntry("crash_reports/${crashFile.name}"))
+                        stream.copyTo(zip)
+                        zip.closeEntry()
+                    }
                 }
             }
             DataExporter.getInstance(context).pruneExports()
-            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            // 半截 zip 不能留在 cache/exports：既占配额，分享出去还是一份打不开的附件。
+            runCatching { file?.delete() }
             AppLogger.e("导出 zip 诊断包失败: ${e.message}", e, "LogDiagnostics")
             null
         }

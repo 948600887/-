@@ -543,12 +543,12 @@ class FundHoldingAPITest {
         FundHoldingAPI.getHoldings("fund_110022")
         assertEquals(1, calls)
 
-        // 三周后仍命中：半年报有效到下一份年报的披露截止日（2027-03-31）
+        // 三周后仍命中：30 天上限内（下一份年报披露截止日 2027-04-30 更晚）
         now = at("2027-01-10T10:00:00+08:00")
         assertTrue(FundHoldingAPI.getHoldings("fund_110022").getOrNull()!!.isFromCache)
         assertEquals(1, calls)
 
-        // 年报窗口过后失效，必须回源
+        // 30 天上限过后失效，必须回源
         now = at("2027-04-01T10:00:00+08:00")
         assertFalse(FundHoldingAPI.getHoldings("fund_110022").getOrNull()!!.isFromCache)
         assertEquals(2, calls)
@@ -631,7 +631,7 @@ class FundHoldingAPITest {
         assertEquals(2026, april[0].year)
         assertEquals(12, april[0].month)
 
-        // 2 月：上年半年报（6 月）是最近的全量（年报 3 月底才截止）
+        // 2 月：上年半年报（6 月）是最近的全量（年报 4 月底才截止）
         val february = planAt("2027-02-01T10:00:00+08:00")
         assertEquals(2026, february[0].year)
         assertEquals(6, february[0].month)

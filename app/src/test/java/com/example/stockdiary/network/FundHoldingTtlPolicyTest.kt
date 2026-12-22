@@ -64,11 +64,15 @@ class FundHoldingTtlPolicyTest {
     @Test
     fun `全量快照不得超过下一份年报的披露截止日`() {
         val snap = snapshot(FundHoldingParser.SOURCE_ARCHIVE_FULL, "2026-06-30")
-        // 2027-03-15 抓取：30 天后是 04-14，但 2026 年报披露截止日 03-31 更早。
-        val fetchedAt = at("2027-03-15T10:00:00+08:00")
-
-        assertTrue(FundHoldingTtlPolicy.isFresh(snap, fetchedAt, at("2027-03-31T23:59:00+08:00")))
-        assertFalse(FundHoldingTtlPolicy.isFresh(snap, fetchedAt, at("2027-04-01T00:00:00+08:00")))
+        // 3/31 不再判过期：2027-03-15 抓取，30 天后是 04-14，4/1 仍在有效期内。
+        val marchFetchedAt = at("2027-03-15T10:00:00+08:00")
+        assertTrue(
+            FundHoldingTtlPolicy.isFresh(snap, marchFetchedAt, at("2027-04-01T00:00:00+08:00"))
+        )
+        // 2027-04-10 抓取：30 天后是 05-10，但 2026 年报披露截止日 04-30 更早。
+        val fetchedAt = at("2027-04-10T10:00:00+08:00")
+        assertTrue(FundHoldingTtlPolicy.isFresh(snap, fetchedAt, at("2027-04-30T23:59:00+08:00")))
+        assertFalse(FundHoldingTtlPolicy.isFresh(snap, fetchedAt, at("2027-05-01T00:00:00+08:00")))
     }
 
     @Test
@@ -99,13 +103,22 @@ class FundHoldingTtlPolicyTest {
         assertTrue(FundHoldingTtlPolicy.isFresh(thirdQuarter, fetchedAt, validUntil - 1))
         assertFalse(FundHoldingTtlPolicy.isFresh(thirdQuarter, fetchedAt, validUntil))
 
-        // 临近下一份年报截止日：截止日 2027-03-31 早于抓取后 30 天。
+        // 3/31 不再判过期：2027-03-20 抓取，30 天后是 04-19，4/1 仍在有效期内。
         val lateFetchedAt = at("2027-03-20T10:00:00+08:00")
         assertTrue(
-            FundHoldingTtlPolicy.isFresh(thirdQuarter, lateFetchedAt, at("2027-03-31T23:59:00+08:00"))
+            FundHoldingTtlPolicy.isFresh(thirdQuarter, lateFetchedAt, at("2027-04-01T00:00:00+08:00"))
+        )
+        // 2027-04-10 抓取：30 天后是 05-10，但下一份年报披露截止日 04-30 更早。
+        val deadlineFetchedAt = at("2027-04-10T10:00:00+08:00")
+        assertTrue(
+            FundHoldingTtlPolicy.isFresh(
+                thirdQuarter, deadlineFetchedAt, at("2027-04-30T23:59:00+08:00")
+            )
         )
         assertFalse(
-            FundHoldingTtlPolicy.isFresh(thirdQuarter, lateFetchedAt, at("2027-04-01T00:00:00+08:00"))
+            FundHoldingTtlPolicy.isFresh(
+                thirdQuarter, deadlineFetchedAt, at("2027-05-01T00:00:00+08:00")
+            )
         )
 
         // 一季报：下一份是半年报，截止 2026-08-31。
@@ -121,6 +134,33 @@ class FundHoldingTtlPolicyTest {
         )
         assertFalse(
             FundHoldingTtlPolicy.isFresh(firstQuarter, lateQ1, at("2026-09-01T00:00:00+08:00"))
+        )
+    }
+
+    @Test
+    fun `跨年边界的十二月报按下一份定期报告截止日`() {
+        // 年报（全量 12 月报）→ 下一份是次年半年报，截止次年 8/31。
+        val annual = snapshot(FundHoldingParser.SOURCE_ARCHIVE_FULL, "2025-12-31")
+        val fetchedForAnnual = at("2026-08-20T10:00:00+08:00")
+        assertTrue(
+            FundHoldingTtlPolicy.isFresh(annual, fetchedForAnnual, at("2026-08-31T23:59:00+08:00"))
+        )
+        assertFalse(
+            FundHoldingTtlPolicy.isFresh(annual, fetchedForAnnual, at("2026-09-01T00:00:00+08:00"))
+        )
+
+        // 季报明细 12 月报 → 下一份是次年一季报，截止次年 4/30（跨年取 year + 1）。
+        val quarter = snapshot(FundHoldingParser.SOURCE_ARCHIVE_QUARTER, "2026-12-31")
+        val fetchedForQuarter = at("2027-04-10T10:00:00+08:00")
+        assertTrue(
+            FundHoldingTtlPolicy.isFresh(
+                quarter, fetchedForQuarter, at("2027-04-30T23:59:00+08:00")
+            )
+        )
+        assertFalse(
+            FundHoldingTtlPolicy.isFresh(
+                quarter, fetchedForQuarter, at("2027-05-01T00:00:00+08:00")
+            )
         )
     }
 

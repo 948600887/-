@@ -50,7 +50,22 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 本次交接（2026-12-22 · 全仓关联复查与低风险修正）
+## 本次交接（2026-12-22 · 年报披露截止日口径修正 3/31→4/30）
+
+- **已提交未出包**（出包基线仍是 `4c679bc`）。采纳复查报告 D1：`FundHoldingTtlPolicy.disclosureDeadline` 的年报披露截止日由「次年 3/31」改为「次年 4/30」，对齐监管口径（一季报 4/30、半年报 8/31、三季报 10/31、年报次年 4/30）。
+- **改了什么**：
+  1. `FundHoldingTtlPolicy`：`disclosureDeadline` 的 `else` 分支 `LocalDate.of(year + 1, 3, 31)` → `LocalDate.of(year + 1, 4, 30)`；半年报 `8/31`、三季报 `10/31`、一季报 `4/30` 分支未动；季报明细走 `reportDate.plusMonths(3)` 后的定期报告截止日，四类报告期取值保持正确（Q1→8/31、Q2→10/31、Q3→次年 4/30、Q4→次年 4/30）。
+  2. 注释同步：`FundHoldingTtlPolicy` KDoc、`FundHoldingAPI.archivePlan` 披露节奏注释、`FundArchivesParser` 报告期错配示例、`APIConfig.FUND_ARCHIVE_FULL_TTL_MS` 说明里的年报截止日均改为 4/30。
+  3. 单测：`FundHoldingTtlPolicyTest` 改为钉住「3/31 不再判过期、4/30 当天仍有效、5/1 起过期」，并新增「跨年边界的十二月报」一例（全量 12 月报→次年 8/31；季报 12 月报→次年 4/30）；`FundHoldingAPITest` 同步注释。
+- **其它域的 3/31**：中证权重、分红对账、日志 triage 均未使用 3/31 作为披露截止日；保留为报告期/普通日期（如 `2026-03-31` 季报快照、测试夹具、报告期范围文案）的 3/31 未动。
+- **没动（口径约束）**：全量/季报最长 30 天、前十大 7 天、空档案与缺 ETFCODE 24 小时、限流回落 3 小时、代理权重 48 小时/磁盘 7 天、15 只/轮与 900ms、1 次/秒令牌桶、45 分钟熔断、Room v18、`FundHoldingDiskStore.VERSION` 3。
+- **验证**：完整 `bash tools/check_gate.sh` → **GATE PASSED，2799 例 / 0 失败 / 0 错误 / 0 跳过 / 253 个结果文件**（本轮实跑；比上一轮 2798 多 1 例：新增跨年边界十二月报用例）。
+- **待真机复验点**：
+  1. 3 月底~4 月底窗口：上一份半年报/三季报快照不再因 3/31 到期而回源，仍按 30 天上限与 4/30 截止日取更早判新鲜；
+  2. 4/30 当天仍可复用缓存，5/1 起首次进入穿透页会回源补抓；
+  3. 半年报→8/31、一季报→8/31、二季报→10/31、三季报/四季报→次年 4/30 的窗口切换与日志回源时机一致。
+
+## 历史状态（2026-12-22 · 全仓关联复查与低风险修正）
 
 - **本轮是全面复查 + 低风险直接修**（用户粗粒度授权「能确定是缺陷或低风险优化的直接改」；涉及产品口径/取舍的只在报告里列选项，未动代码）。未出包（出包基线仍是 `4c679bc`）。
 - **为什么**：复核最近几轮（快照落点 / 手改删除 / 穿透编排与 TTL / 穿透口径 / 日志系统）与既有功能的相互作用，重点找「口径漂移 / 关联漏洞 / 注释与实现不一致」；确认并直接修了 5 类问题（按主题分笔提交）。
@@ -62,11 +77,11 @@
   5. `docs(comments)`：修正与实现漂移的注释 —— `FundHoldingAPI` / `FundHoldingParser` / `FundHoldingTtlPolicy` 里残留的「移动端 6 小时 / 全量 7 天 / 季报 1 天」、`ColdStartSnapshotWriteGate` 与 `StartupOrchestrator` 里「20:00 后基金仍 T-1 一律拒绝落点」、`AppLogger.v`「默认不落盘」与「开 = 写进 app.log」。实现未动。
 - **坑 / 注意**：
   - `AssetRepository.kt` 属 AI-B 单主清单，本轮仅改 `upsertCryptoAsset` 的符号归一（与既有 `sanitize` 豁免完全一致），授权记录见上方 19:42 条，请 AI-B 复审、保留回滚权。
-  - `FundHoldingTtlPolicy.disclosureDeadline` 年报写「次年 3/31」（代码 + KDoc + 测试一致，但监管口径是 4/30）：属已定 TTL 口径，**未改**，报告列为待用户定夺项。
+  - `FundHoldingTtlPolicy.disclosureDeadline` 年报写「次年 3/31」（代码 + KDoc + 测试一致，但监管口径是 4/30）：属已定 TTL 口径，**本轮未改**，报告列为待用户定夺项（后续用户已决定采纳 D1，见上方本次交接）。
   - 保底点：`SnapshotFloorPointStore` 的 mark/clear 路径静态核对闭合（createSnapshot / updateSnapshotAmounts / clearAll / restore 复位 / deleteSnapshotsByDate）；两处已知边界未改：`SnapshotRepository.deleteSnapshot`（目前主代码无人调用，仅 `SymbolRepairRunner` 直调 dao 删非法日期行）不清标记；`saveFloorSnapshotAt` 在 `createSnapshot` 返回后才 `mark`，与并发写入有毫秒级竞态窗口。
 - **验证**：`bash tools/check_gate.sh` → **GATE PASSED，2798 例 / 0 失败 / 0 错误 / 0 跳过 / 253 个结果文件**（19:56~20:01 本轮实跑，全部本轮生成；比上一轮 2793 多 5 例：4 例 sanitizer + 1 例 pendingEnter force）。
 - **没动（口径约束）**：15 只/轮、900ms、1 次/秒令牌桶、45 分钟熔断、20 分钟回落快照不落盘、四项对账口径、快照落点语义、TTL 数值（30 天 / 7 天 / 24 小时 / 3 小时 / 48 小时 / 磁盘 7 天）、Room v18（无 `MIGRATION_18_19`）、`FundHoldingDiskStore.VERSION` 仍 3。
-- **待真机复验 / 需用户定夺**：穿透静默补抓与 15:00/21:30 价格同步共用东财域名但不共享令牌桶/熔断且穿透 VM 挂在 Activity ViewModelStore（离页后台补抓继续）——是否要共享闸门/离页取消需真机观测量与产品取舍；保底点角标、未知币种 1:1 落点、穿透最小金额门槛、旧 verbose 自动清理、年报截止日 3/31→4/30 均只列选项未动手。完整报告随本轮返回。
+- **待真机复验 / 需用户定夺**：穿透静默补抓与 15:00/21:30 价格同步共用东财域名但不共享令牌桶/熔断且穿透 VM 挂在 Activity ViewModelStore（离页后台补抓继续）——是否要共享闸门/离页取消需真机观测量与产品取舍；保底点角标、未知币种 1:1 落点、穿透最小金额门槛、旧 verbose 自动清理、年报截止日 3/31→4/30 均只列选项未动手（其中年报截止日已由后续用户决定采纳，见上方本次交接）。完整报告随本轮返回。
 
 ## 历史状态（2026-12-22 · 穿透页进入零回源 + 转圈收口 + 缓存 TTL 拉长）
 
@@ -298,7 +313,7 @@
 ## 历史状态（2026-12-19 20:45）
 
 - **持仓穿透冷启动优化**（`7835a9f`，**未进包**：出包基线仍是 `562fbbd`，本笔在其后 1 笔）：快照落 `filesDir/lookthrough/holdings/`（一只一个 JSON，`writeAtomically` + 版本号 + 坏文件/版本不符自愈删除），有效期改按**披露期**；`MAX_ENTRIES` 128→160；资产按归一键去重 + 同代码 in-flight 去重；指数对账移到 `isLoading=false` **之后**再异步回填。门禁 **2664 例 / 0 失败 / 0 错误 / 0 跳过 / 243 XML**（+15）。
-- 披露期口径（`FundHoldingTtlPolicy`）：全量 6 月报→次年 3/31、12 月报→当年 8/31；季报→下一份定期报告（报告期 +3 个月）的截止日；债券/空表同全量；移动端前十大仍 6 小时；报告期缺失退回 7 天/1 天。截止日当天仍有效，次日 0 点失效。
+- 披露期口径（`FundHoldingTtlPolicy`）：全量 6 月报→次年 4/30（2026-12-22 修正，原 3/31）、12 月报→当年 8/31；季报→下一份定期报告（报告期 +3 个月）的截止日；债券/空表同全量；移动端前十大仍 6 小时；报告期缺失退回 7 天/1 天。截止日当天仍有效，次日 0 点失效。
 - 冷启动请求量：**新披露那一轮**仍是约 273 次档案请求（4 次/秒 ≈ 68s，首屏等这段）；**同一报告期内再冷启动 = 0 次**，只读盘 + 用当前资产现算敞口。
 - 「一个季度只抓一次」的失效条件：新披露窗口到达、手动刷新（forceRefresh 绕过有效期）、设置页清空缓存（内存 + 磁盘）、磁盘文件损坏/版本号不符、移动端 6 小时到期、新增/更换基金代码。
 - 已知遗留（本轮未做）：`CsiIndexApi` 的指数映射/权重仍是**进程内 7 天**缓存，每次冷启动还会为对账打约 9~12 次请求（首屏之后）。

@@ -17,9 +17,9 @@ import java.time.ZoneId
  * 现在的判据是**下一份同级别报告的法定披露截止日**与**最长缓存上限**取更早
  * （2026-12-22 用户口径：穿透刷新频次太长，没必要按周重抓）：
  * - 全量（半年报 6/30 / 年报 12/31）：最长 [MAX_ARCHIVE_TTL_MS] 30 天，且不超过
- *   下一份全量报告的披露截止日（下一份是年报 → 次年 3/31；下一份是半年报 → 当年 8/31）；
+ *   下一份全量报告的披露截止日（下一份是年报 → 次年 4/30；下一份是半年报 → 当年 8/31）；
  * - 季报明细（3/31、6/30、9/30、12/31）：同样最长 30 天，且不超过**下一份定期报告**
- *   的披露截止日（下一份依次是半年报 8/31、三季报 10/31、年报次年 3/31、一季报次年 4/30）；
+ *   的披露截止日（下一份依次是半年报 8/31、三季报 10/31、年报次年 4/30、一季报次年 4/30）；
  * - 债券 / 空表快照走的是档案接口的**全量期**请求；空表（货币 / 纯债）按全量口径，
  *   债券表（zqcc）只给前十大，按 6 小时短 TTL（见下）；
  * - 移动端前十大（覆盖率 9%~22%，只是低覆盖兜底）最长 [MOBILE_TOP10_TTL_MS] 7 天——
@@ -194,7 +194,7 @@ internal object FundHoldingTtlPolicy {
     /**
      * 某个报告期的法定披露截止日。
      *
-     * 一季报 4/30、半年报 8/31、三季报 10/31、年报次年 3/31；非季末的月份按所在季度的
+     * 一季报 4/30、半年报 8/31、三季报 10/31、年报次年 4/30；非季末的月份按所在季度的
      * 截止日兜底，不让脏数据获得超长有效期。
      */
     private fun disclosureDeadline(periodEnd: LocalDate): LocalDate {
@@ -203,7 +203,7 @@ internal object FundHoldingTtlPolicy {
             periodEnd.monthValue <= 3 -> LocalDate.of(year, 4, 30)
             periodEnd.monthValue <= 6 -> LocalDate.of(year, 8, 31)
             periodEnd.monthValue <= 9 -> LocalDate.of(year, 10, 31)
-            else -> LocalDate.of(year + 1, 3, 31)
+            else -> LocalDate.of(year + 1, 4, 30)
         }
     }
 

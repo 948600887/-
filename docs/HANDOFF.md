@@ -47,7 +47,17 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-22 13:32）
+## 当前状态（2026-12-22 13:47）
+
+- **出包基线 `850195e`**（2026-12-22 13:47）：`releases/GoldVault-1.0.0-release-arm64-v8a-850195e.apk`，**27,034,010 B**，SHA-256 `8b3b1e81f6392bfda4bf0907d42cc14403f22327048be62401996b73343c88af`。含 `8602914` 之后 **4 笔**（均已 push，出包时 ahead=0）：`c61ee623` 穿透页顶部搜索 + 右侧快速滚动条（导航两件，口径未动）、`b690a71a` 空档案补目标 ETF + 代理权重不再每轮丢一次、`c9f84ab6` VERBOSE 独立落盘 + zip 诊断包 + 关键链路埋点可还原，另 1 笔交接文档。
+- 门禁 **2774 例 / 0 失败 / 0 错误 / 0 跳过 / 250 XML**（13:40 本轮实跑，250 个 XML 全部本轮生成；比昨晚 8602914 的 2756 多 18 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` + `GATE PASSED`（第二十四次误报）。
+- 校验：v3 签名 / `zipalign -c -P 4` / 仅 arm64-v8a / 两 dex DEFLATED / `resources.arsc` STORED 全过。
+- **进包证据**：classes2.dex 独有 `=== 金库诊断包 ===` / `app.verbose.log` / `logfmt=v1`（旧包全 MISSING；`LogDiagnostics` / `LogViewer` / `diagnostics_` 旧包已有不可用）；结构计数 methods 62291→62421、classes 16300→16339、strings 65062→65255、file_size +42,580 B。包体积比旧包大 16,384 B。
+- 出包前 `git status -sb` 无 ahead（4 笔此前已 push），满足 AGENTS.md。
+- `releases/` 只留此包，旧 `8602914` 与 `*.idsig` 已删（已授权）。
+- **待真机复测**（本批首次进包）：穿透页搜索/快速滚动、空档案补目标 ETF、代理权重不再每轮丢、VERBOSE 独立落盘 + zip 诊断包；4 条已知边界见 13:32 交接条。QA 备注 `bj` 分支缺测试。
+
+## 历史状态（2026-12-22 13:32）
 
 - **两批均已推送**，`git status -sb` 无 ahead，出包基线仍是 **`8602914`**（下面一节内容不变）。这两批**都没进包**，下一包要一起带上。
 - 第①批 `b690a71a` 穿透：空档案补目标 ETF + 代理权重不再每轮丢一次（7 只空档案、IVV 权重、文案分型、空档案排到队尾）。

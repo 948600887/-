@@ -418,7 +418,15 @@ internal fun formatDividendPrefetchSummary(
     rateLimitDelta: Int,
     skippedCodes: List<String>,
     maxCodes: Int = DIVIDEND_PREFETCH_MAX_CODES,
-    maxChars: Int = DIVIDEND_PREFETCH_MAX_CODE_CHARS
+    maxChars: Int = DIVIDEND_PREFETCH_MAX_CODE_CHARS,
+    /**
+     * 本轮**各源分段发起次数**（源名 → 次数，2026-12-21）。
+     *
+     * 空串 = 没采集（默认值，旧调用方与既有单测不受影响）。非空时追加在汇总行末尾：
+     * `源分段 新浪基金=32,东财年度库=20,fhsp=8`。它回答的是「这一轮钱花在哪个源上」，
+     * 逐标的 WARN 被轮转冲掉后，这是唯一还能还原请求分布的地方。
+     */
+    sourceSegments: String = ""
 ): String {
     val distinct = skippedCodes.distinct()
     val unfetched = distinct.size
@@ -438,5 +446,6 @@ internal fun formatDividendPrefetchSummary(
         "未取到 $unfetched 只（数据源未应答（含 514/429 限流） $reportedUnavailable / 退避/预算/缓存复用等 $backoffOrSkipped），" +
         "本轮真实 514/429 响应 $rateLimited 次（退避窗口内被短路的标的计入上一档），" +
         "缓存或TTL有效无需重抓 $reused 只 | " +
-        "未取到代码[$unfetched]：$codesText"
+        "未取到代码[$unfetched]：$codesText" +
+        if (sourceSegments.isNotBlank()) " | 源分段 $sourceSegments" else ""
 }

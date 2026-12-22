@@ -868,7 +868,11 @@ object UnifiedPriceService {
         return try {
             client.newCall(request).execute().use { resp ->
                 val duration = System.currentTimeMillis() - startTime
-                AppLogger.api("GET /ticker/24hr (symbols=${shard.size})", resp.message, duration, TAG)
+                // 高频成功流水：进 VERBOSE（独立 app.verbose.log），点上「耗时 / 片大小」便于复盘
+                AppLogger.v(
+                    "币安批量行情 status=${resp.code} shards=${shard.size} costMs=$duration",
+                    TAG
+                )
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     AppLogger.w(
@@ -1271,7 +1275,11 @@ object UnifiedPriceService {
                 response.use {
                     val duration = System.currentTimeMillis() - startTime
 
-                    AppLogger.api("GET /ticker/24hr (symbol=$rawPair)", it.message, duration, TAG)
+                    // 同批量那条：成功流水进 VERBOSE，不占 app.log 的主线
+                    AppLogger.v(
+                        "币安行情 status=${it.code} pair=$rawPair costMs=$duration",
+                        TAG
+                    )
 
                     val body = it.body?.string() ?: return@withContext Result.failure(Exception("币安返回了空响应"))
 

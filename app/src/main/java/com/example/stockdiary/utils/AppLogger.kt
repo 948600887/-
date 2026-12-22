@@ -1,7 +1,7 @@
 package com.example.stockdiary.utils
 
-import com.example.stockdiary.common.DateFormats
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import java.io.File
 import java.io.FileWriter
@@ -9,8 +9,9 @@ import java.io.BufferedWriter
 import java.io.IOException
 import java.util.ArrayDeque
 import java.time.Instant
-import java.time.LocalDateTime
+import java.time.OffsetDateTime
 import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -18,28 +19,29 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 
 object AppLogger {
     private var isDebug = true
 
     /**
-     * **VERBOSE 级别是否落盘**（默认 false = 不落盘）。
+     * **VERBOSE 级别是否落盘**（默认 true）。
      *
-     * 与 [isDebug] 的分工必须分清：isDebug 只管「打不打 logcat」，
-     * 从前**文件落盘没有任何级别过滤**——`AppLogger.init(this, debug = BuildConfig.DEBUG)`
-     * 只关掉了 logcat，release 包里所有 DEBUG 照样全量写进 app.log。
+     * 2026-12-21 改口径：从前它是 `debug` 的镜像（release 一行 VERBOSE 都不写），
+     * 于是 release 真机上「逐标的成功流水」这类**只在 VERBOSE 里**的上下文永远缺失。
+     * 现在 release 也落盘，但写**独立文件** `app.verbose.log`（独立 8MB×2 配额）——
+     * 高频流水不会再把 app.log 的排障主线挤出去。
      *
-     * 真机量化（用户手机 2 份 app.log 共 93581 行 / 约 11MB）：
-     * `DEBUG/AssetSyncManager` 48174 行 = **52.1%**（逐资产「开始同步 X」+「[轮次#N] 成功 X」），
-     * `DEBUG/OkHttp` 6174 行 = 6.7%（`<-- 200 GET …`）。真正的 WARN 只有 2233 行 = 2.4%。
-     * 也就是说日志文件的绝大部分是「成功流水」，而排障时真正要看的是那 2.4%。
-     *
-     * 但**不能**简单地把「DEBUG 不落盘」：用户排查分红问题时依赖 FundAPI /
-     * FundDividendApi 的 DEBUG（「分红预取 参与=110 发起=58 源应答=9 未取到=49」这类）。
-     * 所以引入 VERBOSE 这一档专门装「高频流水」，`d/i/w/e` 的落盘语义一个字节都不变。
+     * 设置页开关见 [setVerboseFileEnabled]（默认开，落 SharedPreferences）。
+     * 与 [isDebug] 的分工保持不变：isDebug 只管「打不打 logcat」。
      */
     private var isVerboseFile = false
+
+    /** 设置页「记录完整日志」开关的持久化位置。 */
+    private const val PREFS_NAME = "app_logger_prefs"
+    private const val KEY_VERBOSE_FILE = "verbose_file_enabled"
+
 
     private const val LOG_TAG = "GoldVault"
 
@@ -57,7 +59,14 @@ object AppLogger {
         val level: String,
         val tag: String,
         val message: String,
-        val epochMillis: Long = System.currentTimeMillis()
+        val epochMillis: Long = System.currentTimeMillis(),
+        /**
+         * true = 落到**独立文件** `app.verbose.log`（VERBOSE 高频流水）。
+         *
+         * 两个通道共用一条内存队列（保持入队顺序、复用同一套 flush/回队/丢最旧逻辑），
+         * 只在写盘时按这个标记分流：主线仍写 `app.log`，verbose 写自己的文件与配额。
+         */
+        val verbose: Boolean = false
     ) {
         fun render(timestamp: String): String = "[$timestamp] [$level/$tag] $message"
     }
@@ -72,6 +81,15 @@ object AppLogger {
     private val logQueue = ArrayDeque<LogRecord>()
     private val queueLock = Any()
     private val isWriting = AtomicBoolean(false)
+
+    /**
+     * 因队列 / 回队超限被丢弃的条数（2026-12-21）。
+     *
+     * 丢最旧是刻意的（保最新），但「丢了」必须可被看见：某个标的的日志查不到时，
+     * 用户与排查者需要能区分「这条路径没跑」和「跑了但日志被丢」。下一次 flush
+     * 成功写入后补一条 `WARN 队列溢出丢弃 N 条` 到 app.log，然后把计数清零。
+     */
+    private val droppedRecords = AtomicInteger(0)
 
     /** 延迟 flush 是否已排期（合并 2 秒窗口内的多次入队，避免每来一条日志就换一次线程） */
     private val flushScheduled = AtomicBoolean(false)
@@ -95,11 +113,25 @@ object AppLogger {
     /** 崩溃路径等待后台 flush 收尾的上限：够写完一两个批次，又不至于把闪退拖成 ANR */
     private const val FORCE_FLUSH_WAIT_MS = 500L
 
-    private val logTimestampFormatter = DateFormats.ISO_DATETIME_MILLIS_FORMATTER
+    /**
+     * 日志时间戳格式：`yyyy-MM-dd HH:mm:ss.SSS+08:00`（2026-12-21 起带时区偏移）。
+     *
+     * 为什么要带偏移：用户可能在境外 / 系统时区被改过，日志里只有本地时间时，
+     * 与服务器时间、与另一份日志对齐全靠猜。带上偏移后一切可逆（`XXX` 输出 `+08:00`）。
+     * **不在时间戳里加空格**：`[时间戳]` 是一整个 token，加空格会打断按空格分词的解析。
+     *
+     * 副作用：同一设备内偏移恒定（中国无夏令时），所以 `[时间戳]` 的**字典序仍等于时间序**；
+     * `LogDiagnostics.LOG_TS_REGEX` 已同步接受偏移段。跨时区文件混在一起时字典序不再可比，
+     * 这是刻意取舍（单机日志不会跨时区）。
+     */
+    private val logTimestampFormatter: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSSXXX")
 
-    /** epoch 毫秒 → 日志时间戳（`yyyy-MM-dd HH:mm:ss.SSS`），按设备本地时区 */
+    /** epoch 毫秒 → 日志时间戳（`yyyy-MM-dd HH:mm:ss.SSS+08:00`），按设备本地时区 */
     internal fun formatEpochMillis(epochMillis: Long): String =
-        LocalDateTime.ofInstant(Instant.ofEpochMilli(epochMillis), ZoneId.systemDefault())
+        // 必须用 OffsetDateTime 而不是 LocalDateTime：格式化模式里带 `XXX`（时区偏移），
+        // LocalDateTime 没有 offset 字段，会抛 UnsupportedTemporalTypeException（OffsetSeconds）。
+        OffsetDateTime.ofInstant(Instant.ofEpochMilli(epochMillis), ZoneId.systemDefault())
             .format(logTimestampFormatter)
 
     /**
@@ -148,9 +180,105 @@ object AppLogger {
     fun init(context: Context, debug: Boolean = true) {
         appContext = context.applicationContext
         isDebug = debug
-        // debug 包默认把 VERBOSE 也落盘（排障时能看全量）；release 默认不落（见 [isVerboseFile]）
-        isVerboseFile = debug
+        // 2026-12-21：VERBOSE 落盘**不再绑 debug**。release 也写，但进独立文件
+        // `app.verbose.log`（独立 8MB×2 配额），不挤占 app.log 的排障主线。
+        // 用户可在设置页关掉（默认开，值落 SharedPreferences）。
+        isVerboseFile = readVerbosePreference()
         AppLogger.d("AppLogger initialized", "AppInit")
+        // 会话头一行：log/v1 的键值格式 + 版本 + 时区。没有它，跨版本日志对不上「哪份是哪个包」。
+        logSessionHeader()
+    }
+
+    /**
+     * 会话头：`logfmt=v1 app=… build=… tz=…`。
+     *
+     * 为什么值里不能有空格：新日志统一 `key=value`，解析器按空格分词；版本名里出现空格
+     * （极少数渠道包会带）会把一个键值对拆成两个，所以先把空格换成 `_`。
+     * 值本身也不加引号——引号会让「按空格切」之外还得处理转义，得大于失。
+     */
+    private fun logSessionHeader() {
+        val ctx = appContext ?: return
+        val build = (try {
+            readAppVersionLabel(ctx)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        })
+            // PackageManager 拿到 null versionName 时会拼出 "null(0)"，那不是可用的版本信息
+            ?.takeIf { !it.startsWith("null") }
+            ?: "unknown"
+        i(
+            "logfmt=v1 app=${ctx.packageName} build=${build.replace(' ', '_')} " +
+                "tz=${ZoneId.systemDefault().id}",
+            "AppInit"
+        )
+    }
+
+    /** 设置页开关的当前值（默认开）。 */
+    fun isVerboseFileEnabled(): Boolean = isVerboseFile
+
+    /**
+     * 当前前台页面（供崩溃报告记录「崩在哪个页面」）。
+     *
+     * 由导航层在页面切换时写入；崩溃报告拿不到它就只能写「未知页面」，
+     * 而『闪退发生在设置页还是穿透页』往往直接决定排查方向。
+     */
+    @Volatile
+    private var currentPage: String = "unknown"
+
+    fun setCurrentPage(page: String) {
+        currentPage = page.ifBlank { "unknown" }
+    }
+
+    internal fun currentPageForDiagnostics(): String = currentPage
+
+    /** 进程启动时刻（elapsedRealtime），用于崩溃报告里的「进程已运行 N 秒」。 */
+    private val processStartElapsedMs = SystemClock.elapsedRealtime()
+
+    internal fun processUptimeSeconds(): Long =
+        ((SystemClock.elapsedRealtime() - processStartElapsedMs) / 1000).coerceAtLeast(0)
+
+    /**
+     * 内存队列里**尚未落盘**的最近 [limit] 条日志（崩溃报告用）。
+     *
+     * 为什么取队列而不是读文件：崩溃现场读 app.log 要多一次磁盘 IO 与一次全文扫描，
+     * 在 OOM / 磁盘满时都是负收益；而「刚发生还没 flush 的行」恰恰是崩溃前最后一段上下文。
+     * 队列为空时如实返回空列表，由调用方写明「已落盘的见 app.log 尾部」，不伪装成没有日志。
+     */
+    internal fun recentQueuedLines(limit: Int): List<String> {
+        if (limit <= 0) return emptyList()
+        val records = synchronized(queueLock) { logQueue.toList().takeLast(limit) }
+        if (records.isEmpty()) return emptyList()
+        val timestamps = allocateTimestamps(records)
+        return records.mapIndexed { index, record -> record.render(timestamps[index]) }
+    }
+
+    /**
+     * 设置页「记录完整日志」开关。
+     *
+     * 关闭后 `v()` 只打 logcat、不写 `app.verbose.log`；`d/i/w/e` 的落盘语义一个字节不变
+     * （排障主线不能因为关掉高频流水而消失）。
+     */
+    fun setVerboseFileEnabled(enabled: Boolean) {
+        isVerboseFile = enabled
+        try {
+            appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                ?.edit()?.putBoolean(KEY_VERBOSE_FILE, enabled)?.apply()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(LOG_TAG, "保存 VERBOSE 落盘开关失败", e)
+        }
+    }
+
+    private fun readVerbosePreference(): Boolean = try {
+        appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            ?.getBoolean(KEY_VERBOSE_FILE, true) ?: true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        true
     }
 
     /**
@@ -168,12 +296,12 @@ object AppLogger {
      * `跳过(基金净值未更新)`）与失败必须留在 `d()`：排障时「这个标的最后怎么了」
      * 全指望那一行；非 2xx 的 HTTP 行同理（514 排查完全依赖它们）。
      *
-     * 落盘开关见 [isVerboseFile]；logcat 侧沿用 `d/i/w/e` 同一套写法（`if (isDebug)`），
-     * 不为这一档另立风格。
+     * 落盘开关见 [isVerboseFile]（release 也写，但进独立文件 `app.verbose.log`）；
+     * logcat 侧沿用 `d/i/w/e` 同一套写法（`if (isDebug)`），不为这一档另立风格。
      */
     fun v(message: String, tag: String = LOG_TAG) {
         if (isDebug) Log.v(tag, message)
-        if (isVerboseFile) queueLog("VERBOSE", tag, message)
+        if (isVerboseFile) queueLog("VERBOSE", tag, message, verbose = true)
     }
 
     fun d(message: String, tag: String = LOG_TAG) {
@@ -207,6 +335,59 @@ object AppLogger {
         queueLog("WARN", tag, fullMessage)
     }
     
+    /**
+     * 「同一原因连续跳过」的限流日志（2026-12-21）。
+     *
+     * 真机一轮同步里，`跳过(缓存过期)` / 停牌 / 不可交易 这类行会连着出现几十上百条，
+     * 每条信息量近乎为零，却把真正要看的那几行淹掉。这里的口径：
+     * - 同类原因**前 9 只**仍各留一行（每只都能对上号，方便挑单只复核）；
+     * - 连续第 10 只起**折叠成一行**并保留首尾明细（`首=… 尾=…`），之后每满 10 只再补一行
+     *   （`连续 N 只`），既不会刷屏，也不会把「到底跳了多少只」藏起来；
+     * - 单行 ≤200B：明细按 [SKIP_DETAIL_MAX_CHARS] 截断。
+     *
+     * 只用于「已知原因、批量跳过」这种可折叠的场景；失败 / 异常不要走这里——
+     * 那种必须每只一行，否则根因会被折叠掉。
+     */
+    fun skip(reason: String, detail: String, tag: String = LOG_TAG) {
+        val emit: String?
+        synchronized(skipFoldLock) {
+            val shortDetail = truncateKeepingTail(detail, SKIP_DETAIL_MAX_CHARS)
+            emit = if (reason != skipFoldReason) {
+                skipFoldReason = reason
+                skipFoldCount = 1
+                skipFoldFirst = shortDetail
+                skipFoldLast = shortDetail
+                "跳过 reason=$reason $shortDetail"
+            } else {
+                skipFoldCount++
+                skipFoldLast = shortDetail
+                when {
+                    // 前 9 只逐只留一行：挑单只复核时能对上号
+                    skipFoldCount < SKIP_FOLD_THRESHOLD -> "跳过 reason=$reason $shortDetail"
+                    // 第 10 只起折叠，之后每满 10 只补一行，不把「跳了多少」藏起来
+                    skipFoldCount % SKIP_FOLD_THRESHOLD == 0 ->
+                        "跳过折叠 reason=$reason 连续 ${skipFoldCount} 只 " +
+                            "首=$skipFoldFirst 尾=$skipFoldLast"
+                    else -> null
+                }
+            }
+        }
+        // 写入锁外：queueLog 自己会加队锁，别把两把锁套在一起
+        emit?.let { i(it, tag) }
+    }
+
+    private val skipFoldLock = Any()
+    private var skipFoldReason: String? = null
+    private var skipFoldCount = 0
+    private var skipFoldFirst = ""
+    private var skipFoldLast = ""
+
+    /** 折叠阈值：同一原因连续跳过第 10 只起折叠成一行。 */
+    private const val SKIP_FOLD_THRESHOLD = 10
+
+    /** 折叠行里单条明细的字符上限（整行 ≤200B 的约束下取 60）。 */
+    private const val SKIP_DETAIL_MAX_CHARS = 60
+
     fun e(message: String, throwable: Throwable? = null, tag: String = LOG_TAG) {
         val fullMessage = if (throwable != null) {
             "$message\n${throwable.stackTraceToString()}"
@@ -217,70 +398,78 @@ object AppLogger {
         queueLog("ERROR", tag, fullMessage)
     }
     
-    fun api(request: String, response: String?, duration: Long, tag: String = "API") {
-        val safeRequest = sanitizeUrl(request)
-        val msg = "$safeRequest | ${response?.take(100) ?: "FAILED"} | ${duration}ms"
-        if (isDebug) Log.d(tag, msg)
-        queueLog("API", tag, msg)
-    }
-
     /**
-     * 记录 API 请求 URL，已做截断和 query 参数脱敏
+     * 记录 API 请求 URL，已做**按 key 脱敏**与截断。
      */
     fun apiUrl(method: String, url: String, tag: String = "API") {
-        val safeUrl = sanitizeUrl(url)
+        val safeUrl = sanitizeForLog(url)
         d("$method $safeUrl", tag)
     }
 
     /**
-     * 对 URL 进行安全处理：先移除 `?` 及其后的整个 query 串（含 signature、token
-     * 等敏感字段，绝不落盘），再截断到 [MAX_LOG_URL_LENGTH] 安全长度。
-     */
-    private fun sanitizeUrl(url: String): String {
-        return url.substringBefore('?').take(MAX_LOG_URL_LENGTH)
-    }
-
-    /**
-     * 通用脱敏：把日志行里的 URL query 段整段去掉再截断。
+     * 通用脱敏（2026-12-21 改口径）：**只抹凭据类参数的值**，其余 query 原样保留。
      *
-     * [sanitizeUrl] 只 cover「整条消息就是个 URL」的场景；OkHttp 的日志是一整行
-     * （`--> GET https://api.binance.com/api/v3/account?timestamp=…&signature=…`），
-     * 必须按「`?` 到下一个空白」切。否则币安的 signature 会原样落进 app.log ——
-     * debug 包分享日志出去时，等于把一次在时间窗内可重放的签名交出去。
+     * 为什么不再整段删 query：从前 `?…` 整段抹掉，于是「基金代码 / 日期 / 轮次」这些
+     * 排查必需的参数也一起没了——一条 `GET https://…/jjcc` 既看不出查的是哪只基金、
+     * 也看不出哪一期，等于白记。真实风险只在凭据：`signature` / `token` / `apiKey`
+     * （以及 secret 家族）才需要遮蔽。
+     *
+     * 截断改为**保留尾部**：耗时 / 字节 / 状态码这些判断依据都在行尾，
+     * 从前 `take(120)` 恰好把最有用的那段切掉。实现是「头留一小段 + 省略号 + 尾部」，
+     * 头部那段只为辨认「这是哪个请求」，超长时优先保尾巴。
      */
     internal fun sanitizeForLog(message: String): String =
-        QUERY_IN_LOG_REGEX.replace(message, "").take(MAX_LOG_URL_LENGTH)
+        truncateKeepingTail(maskCredentialParams(message))
 
     /**
-     * 只去 URL query、**不截断**的脱敏版（崩溃报告这类需要保留完整异常文案的场景）。
-     *
-     * 崩溃报告会被用户主动分享，异常 message 里可能带请求 URL（含 signature/token），
-     * 去掉 `?` 到空白之间的整段即可，其余信息一字不丢。
+     * 只抹凭据参数、**不截断**的脱敏版（崩溃报告这类需要保留完整异常文案的场景）。
      */
-    internal fun sanitizeMessage(message: String): String =
-        QUERY_IN_LOG_REGEX.replace(message, "")
+    internal fun sanitizeMessage(message: String): String = maskCredentialParams(message)
 
-    /** 匹配 URL 的 `?` 到下一个空白字符（日志行里 query 后面是空格/换行/协议尾巴） */
-    private val QUERY_IN_LOG_REGEX = Regex("\\?[^\\s]*")
+    /**
+     * 凭据类 query 参数：`key=value` 整对替换成 `key=***`，其余参数一字不动。
+     *
+     * 覆盖 `signature` / `token` / `apiKey` / `api_key` / `secret` 家族与 `access_token`，
+     * 大小写不敏感；值到 `&` / 空白 / `#` 为止（日志里后面常接空格再接其他字段）。
+     */
+    private fun maskCredentialParams(message: String): String =
+        CREDENTIAL_PARAM_REGEX.replace(message) { match ->
+            "${match.groupValues[1]}=***"
+        }
 
-    private const val MAX_LOG_URL_LENGTH = 120
-    
-    fun db(operation: String, table: String, duration: Long, tag: String = "Database") {
-        val msg = "$operation on $table | ${duration}ms"
-        if (isDebug) Log.d(tag, msg)
-        queueLog("DB", tag, msg)
+    private val CREDENTIAL_PARAM_REGEX = Regex(
+        "(?i)\\b(signature|sign|token|access_token|refresh_token|api_?key|secret|secretkey)=([^&\\s#]*)"
+    )
+
+    /**
+     * 超长行截断：**优先保留尾部**（耗时 / 字节 / 状态都在末尾），
+     * 头部只留 [TRUNCATE_HEAD_CHARS] 个字符用于辨认「这是哪个请求」。
+     */
+    private fun truncateKeepingTail(text: String, max: Int = MAX_LOG_URL_LENGTH): String {
+        if (text.length <= max) return text
+        val head = text.take(TRUNCATE_HEAD_CHARS)
+        val tailLen = (max - TRUNCATE_HEAD_CHARS - 1).coerceAtLeast(0)
+        return head + "…" + text.takeLast(tailLen)
     }
+
+    private const val MAX_LOG_URL_LENGTH = 160
+    private const val TRUNCATE_HEAD_CHARS = 40
     
-    private fun queueLog(level: String, tag: String, message: String) {
+    private fun queueLog(level: String, tag: String, message: String, verbose: Boolean = false) {
         try {
             // 时间戳在构造 LogRecord 时取（毫秒）：交给写盘线程统一取会把整批压成同一时刻
-            val record = LogRecord(level, tag, message)
+            val record = LogRecord(level, tag, message, verbose = verbose)
 
             // 达到上限：丢弃最旧、保留最新（崩溃前后最新段最该保留），并立即落盘一次，
             // 把「爆发期持续丢最早日志」的窗口压到最小——否则要等 2 秒窗口。
+            // 丢掉的条数累加，下一次 flush 补一条 WARN：**丢弃本身必须可见**，
+            // 否则「日志里没有某行」与「那行被丢了」无从区分（2026-12-21）。
             val reachedLimit = synchronized(queueLock) {
                 val full = logQueue.size >= MAX_QUEUE_SIZE
-                if (full) logQueue.removeFirst()
+                if (full) {
+                    logQueue.removeFirst()
+                    droppedRecords.incrementAndGet()
+                }
                 logQueue.addLast(record)
                 full
             }
@@ -346,10 +535,9 @@ object AppLogger {
             return false
         }
 
-        // 这两项必须在 try 之外声明：意外异常时要把「还没写下去的行」放回队列，
+        // 必须在 try 之外声明：意外异常时要把「还没写下去的行」放回队列，
         // 否则一次非 IO 异常（如 OOM 之外的意外）就等于整批日志蒸发。
         val logsToWrite = ArrayList<LogRecord>()
-        var written = 0
         try {
             synchronized(queueLock) {
                 while (logQueue.isNotEmpty()) {
@@ -361,46 +549,47 @@ object AppLogger {
                 return true
             }
 
-            val logFile = getLogFileSafe()
-            if (logFile == null) {
-                requeue(logsToWrite, written = 0)
+            val dir = getLogDirSafe()
+            if (dir == null) {
+                requeue(logsToWrite, 0)
                 // 目录还没就绪（init 之前 / 外部存储暂不可用）：排一次重试，别等下一批日志
                 scheduleFlushDelayed()
                 return true
             }
 
+            // 两条通道分开写：主线 app.log（保留 4 份），VERBOSE 高频流水写 app.verbose.log
+            // （保留 2 份，独立 8MB 配额）。同一批若某条通道写失败，只回队该通道的行。
+            val mainRecords = logsToWrite.filterNot { it.verbose }
+            val verboseRecords = logsToWrite.filter { it.verbose }
+            var failed = false
             synchronized(fileLock) {
-                // 超过 8MB 先轮转（归档保留 4 份），再追加本批日志
-                prepareLogFile(logFile)
-                try {
-                    // 时间戳逐条取各自入队时刻（见 LogRecord）：同批 1000 行曾共用同一毫秒，
-                    // 同批内的先后与每步耗时全部失真。格式化仍在写盘线程做，不占调用方线程。
-                    val timestamps = allocateTimestamps(logsToWrite)
-                    FileWriter(logFile, true).use { fileWriter ->
-                        BufferedWriter(fileWriter).use { writer ->
-                            for (index in logsToWrite.indices) {
-                                writer.write(logsToWrite[index].render(timestamps[index]))
-                                writer.newLine()
-                            }
-                            writer.flush()
-                            // written 的语义必须是「已 flush 成功的行数」，不是「已塞进
-                            // BufferedWriter 缓冲区的行数」。默认 8KB 缓冲下，1000 行完全可能
-                            // 一行都还没真正落盘：此时 flush() 抛 IOException 而 written 已经
-                            // 是 size，下面的 `if (written < size)` 不成立 → 整批静默丢弃，
-                            // 日志里看不出任何异常（复盘时最要命的正是这条）。
-                            written = logsToWrite.size
+                if (!appendRecords(mainRecords, logFileAt(dir, 0), KEEP_LOG_FILES)) {
+                    requeue(mainRecords, 0)
+                    failed = true
+                } else {
+                    // 主通道写成功才补「丢弃计数」那一行：写失败时先保留计数，下轮再说。
+                    val dropped = droppedRecords.getAndSet(0)
+                    if (dropped > 0) {
+                        val notice = LogRecord(
+                            level = "WARN",
+                            tag = LOG_TAG,
+                            message = "队列溢出丢弃 $dropped 条（保最新，旧行已被丢弃）"
+                        )
+                        if (!appendRecords(listOf(notice), logFileAt(dir, 0), KEEP_LOG_FILES)) {
+                            // 补不上就把计数还回去，别让「丢了多少」凭空消失
+                            droppedRecords.addAndGet(dropped)
+                            failed = true
                         }
                     }
-                } catch (e: IOException) {
-                    // 磁盘满 / 文件被占用：缓冲区里到底落了几行无从得知，
-                    // 一律整批回队。宁可下次重复几行（日志重复无害），也绝不丢行。
-                    written = 0
                 }
-                if (written < logsToWrite.size) {
-                    requeue(logsToWrite, written)
-                    // 写失败（磁盘满/文件被占用）也排一次重试：否则回队的行要等下一条日志才再尝试
-                    scheduleFlushDelayed()
+                if (!appendRecords(verboseRecords, verboseLogFileAt(dir, 0), KEEP_VERBOSE_FILES)) {
+                    requeue(verboseRecords, 0)
+                    failed = true
                 }
+            }
+            if (failed) {
+                // 写失败（磁盘满/文件被占用）也排一次重试：否则回队的行要等下一条日志才再尝试
+                scheduleFlushDelayed()
             }
             return true
         } catch (e: CancellationException) {
@@ -412,10 +601,41 @@ object AppLogger {
             // 本该可存活的低内存状态变成闪退，且崩溃现场还会二次触发日志与落盘。
             // 日志绝不能成为崩溃源：Error 在这里就地吞掉，只把没写下去的回队。
             Log.w(LOG_TAG, "日志刷新失败", t)
-            requeue(logsToWrite, written)
+            requeue(logsToWrite, 0)
             return true
         } finally {
             isWriting.set(false)
+        }
+    }
+
+    /**
+     * 把一批记录**追加**到指定文件，必要时先轮转。
+     *
+     * 全成功返回 true；IO 失败返回 false（由调用方决定回队还是丢弃），
+     * 语义是「要么整批都写进去了，要么一条都没算数」——中途 flush 失败时
+     * 缓冲区里落了几行无从得知，宁可下次重复几行（日志重复无害）也绝不丢行。
+     */
+    private fun appendRecords(records: List<LogRecord>, logFile: File, keepFiles: Int): Boolean {
+        if (records.isEmpty()) return true
+        prepareLogFile(logFile, keepFiles)
+        return try {
+            // 时间戳逐条取各自入队时刻（见 LogRecord）：同批 1000 行曾共用同一毫秒，
+            // 同批内的先后与每步耗时全部失真。格式化仍在写盘线程做，不占调用方线程。
+            val timestamps = allocateTimestamps(records)
+            FileWriter(logFile, true).use { fileWriter ->
+                BufferedWriter(fileWriter).use { writer ->
+                    for (index in records.indices) {
+                        writer.write(records[index].render(timestamps[index]))
+                        writer.newLine()
+                    }
+                    // flush 之后才算写成功：默认 8KB 缓冲下，1000 行完全可能一行都还没真正落盘，
+                    // 此时 flush() 抛 IOException —— 必须把「成功」定义在 flush 之后。
+                    writer.flush()
+                }
+            }
+            true
+        } catch (e: IOException) {
+            false
         }
     }
 
@@ -432,8 +652,10 @@ object AppLogger {
             for (i in pending.indices.reversed()) {
                 logQueue.addFirst(pending[i])
             }
+            // 回队超限同样要「丢得可见」：与 queueLog 那条路径共用同一个计数。
             while (logQueue.size > MAX_QUEUE_SIZE) {
                 logQueue.removeFirst()
+                droppedRecords.incrementAndGet()
             }
         }
     }
@@ -449,17 +671,27 @@ object AppLogger {
     /** 保留份数：app.log + app.log.1/.2/.3，合计磁盘占用上限 32MB */
     internal const val KEEP_LOG_FILES = 4
 
+    /** VERBOSE 独立通道的保留份数：app.verbose.log + .1，配额 8MB×2（2026-12-21）。 */
+    internal const val KEEP_VERBOSE_FILES = 2
+
     /**
      * 单份文件的行数兜底。
      *
      * 字节上限管不住「行很短」的日志（纯坐标/时间戳行可能只有十几字节，8MB 能装几十万行），
      * 界面过滤、导出、grep 都会被行数拖慢。轮转时把刚归档那份裁到最后 [MAX_LOG_LINES] 行：
      * 归档文件已不再追加，裁一次即可，不会造成持续写放大。
+     *
+     * 2026-12-21 从 80_000 提到 200_000：轮转阈值内的**短行请求流水**（`code=… http=200
+     * bytes=… costMs=…` 这类）本来就没到 8MB，却先被行数上限裁掉——裁的方向是反的
+     * （短行更该保留，它们才是请求流水）。200_000 行 × 约 40B ≈ 8MB，与字节上限同量级。
      */
-    internal const val MAX_LOG_LINES = 80_000
+    internal const val MAX_LOG_LINES = 200_000
 
     /** 活跃日志文件名（其余归档为 app.log.1 ... app.log.N） */
     private const val LOG_FILE_NAME = "app.log"
+
+    /** VERBOSE 通道的活跃文件名（归档为 app.verbose.log.1）。 */
+    private const val VERBOSE_LOG_FILE_NAME = "app.verbose.log"
 
     /**
      * [clearLog] 等待清理任务完成的超时（秒）。
@@ -524,9 +756,9 @@ object AppLogger {
      * 随后把归档的 `.1` 裁到最后 [MAX_LOG_LINES] 行（归档文件不再追加，裁一次即可）。
      * 轮转失败（例如文件被占用无法 rename）时就地裁剪活跃文件，保证不会无限增长。
      */
-    internal fun prepareLogFile(logFile: File) {
+    internal fun prepareLogFile(logFile: File, keepFiles: Int = KEEP_LOG_FILES) {
         if (logFile.length() < MAX_FILE_BYTES) return
-        if (rotateLogFiles(logFile)) return
+        if (rotateLogFiles(logFile, keepFiles)) return
         // 退化路径：轮转失败时就地保留尾部行数，至少不至于涨到磁盘满
         trimLogFile(logFile, MAX_LOG_LINES, force = true)
     }
@@ -535,22 +767,28 @@ object AppLogger {
      * 轮转日志文件：`app.log` → `app.log.1`，其余依次后移，最旧的丢弃。
      *
      * 刻意做成「入参只有 File」的纯磁盘操作，便于 JVM 单测（无需 Context）。
-     * @return true = 至少完成了从 `app.log` 到 `app.log.1` 的改名
+     *
+     * @param keepFiles 该通道保留几份（含活跃文件）：主线 4 份、VERBOSE 2 份。
+     *   归档名按**同一个活跃文件名**派生（`app.log` → `.1/.2/.3`、`app.verbose.log` → `.1`），
+     *   所以两个通道的归档不会互相覆盖。
+     * @return true = 至少完成了从活跃文件到 `.1` 的改名
      */
-    internal fun rotateLogFiles(logFile: File): Boolean {
+    internal fun rotateLogFiles(logFile: File, keepFiles: Int = KEEP_LOG_FILES): Boolean {
         val dir = logFile.parentFile ?: return false
+        val base = logFile.name
+        fun fileAt(index: Int) = File(dir, if (index == 0) base else "$base.$index")
         return try {
-            // 先删最旧的一份（保留 KEEP_LOG_FILES 份，含活跃文件）
-            logFileAt(dir, KEEP_LOG_FILES - 1).delete()
+            // 先删最旧的一份（保留 keepFiles 份，含活跃文件）
+            fileAt(keepFiles - 1).delete()
             // 由旧到新依次后移：.2→.3、.1→.2
-            for (index in KEEP_LOG_FILES - 2 downTo 1) {
-                val from = logFileAt(dir, index)
-                if (from.exists()) from.renameTo(logFileAt(dir, index + 1))
+            for (index in keepFiles - 2 downTo 1) {
+                val from = fileAt(index)
+                if (from.exists()) from.renameTo(fileAt(index + 1))
             }
-            val rotated = logFile.renameTo(logFileAt(dir, 1))
+            val rotated = logFile.renameTo(fileAt(1))
             if (rotated) {
                 // 刚归档的这份裁到行数上限：归档后不再追加，不存在持续写放大
-                trimArchivedLog(logFileAt(dir, 1))
+                trimArchivedLog(fileAt(1))
             }
             rotated
         } catch (e: CancellationException) {
@@ -586,6 +824,10 @@ object AppLogger {
     internal fun logFileAt(dir: File, index: Int): File =
         File(dir, if (index == 0) LOG_FILE_NAME else "$LOG_FILE_NAME.$index")
 
+    /** VERBOSE 通道：`index=0` 是 `app.verbose.log`，`index=1` 是它的归档。 */
+    internal fun verboseLogFileAt(dir: File, index: Int): File =
+        File(dir, if (index == 0) VERBOSE_LOG_FILE_NAME else "$VERBOSE_LOG_FILE_NAME.$index")
+
     /**
      * 磁盘上现有的全部日志文件，**新的在前**（活跃文件 → .1 → .2 → .3）。
      *
@@ -613,6 +855,20 @@ object AppLogger {
         val present = dir.list()?.toSet() ?: return null
         return (0 until KEEP_LOG_FILES)
             .map { logFileAt(dir, it) }
+            .filter { it.name in present }
+    }
+
+    /**
+     * VERBOSE 通道的磁盘文件，**新的在前**（`app.verbose.log` → `.1`）。
+     *
+     * 与 [getLogFiles] 同一套 null 语义：null = 读不到目录，空列表 = 确实没有。
+     * 诊断导出要把两份通道都带上——只导 app.log 会丢掉「逐请求 / 逐标的」那半边事实。
+     */
+    fun getVerboseLogFiles(): List<File>? {
+        val dir = getLogDirSafe() ?: return null
+        val present = dir.list()?.toSet() ?: return null
+        return (0 until KEEP_VERBOSE_FILES)
+            .map { verboseLogFileAt(dir, it) }
             .filter { it.name in present }
     }
 
@@ -676,9 +932,17 @@ object AppLogger {
      */
     internal fun resetForTesting() {
         appContext = null
-        // VERBOSE 落盘开关同样是 object 级状态：上一个用例开了不关，下一个用例断言
+        // VERBOSE 落盘开关同样是 object 级状态：上一个用例改了不还原，下一个用例断言
         // 「v() 不落盘」就会飘红，而且红不红取决于执行顺序（与上面 logQueue 同一个坑）。
-        isVerboseFile = false
+        // 复位到**出厂默认 = 开**（2026-12-21 起 release 也落盘）。
+        isVerboseFile = true
+        droppedRecords.set(0)
+        synchronized(skipFoldLock) {
+            skipFoldReason = null
+            skipFoldCount = 0
+            skipFoldFirst = ""
+            skipFoldLast = ""
+        }
         synchronized(queueLock) { logQueue.clear() }
     }
 
@@ -787,7 +1051,10 @@ object AppLogger {
                     Log.w(LOG_TAG, "列不出日志目录（不是目录或 I/O 错误），无法确认已清空")
                     false
                 } else {
-                    deleteFiles(logFiles)
+                    // VERBOSE 通道一起清：用户点的是「清空日志」，不能留下 app.verbose.log
+                    // 里的旧流水（它同样含持仓代码与请求参数）。
+                    val verboseFiles = getVerboseLogFiles() ?: emptyList()
+                    deleteFiles(logFiles + verboseFiles)
                 }
             }
         } catch (e: CancellationException) {

@@ -621,7 +621,15 @@ object AssetSyncManager {
             } else {
                 emptyMap()
             }
-            AppLogger.i("批量预取 STOCK/场内基金 ${batchStockCodes.size} 个代码，命中 ${batchPriceMap.size} 个", TAG)
+            // 改口径（2026-12-21）：标明**源**与未命中数。同一轮里股票批走新浪、
+            // 加密批走币安，两行长得一样时无法回答「哪一路没命中」，补 `源=` 即可；
+            // 未命中数 = 随后逐标的回落要补的请求量，直接决定这一轮的耗时。
+            AppLogger.i(
+                "批量预取 源=${PriceSourceCatalog.preferredBatchStockSource()?.apiName ?: "unknown"} " +
+                    "codes=${batchStockCodes.size} hit=${batchPriceMap.size} " +
+                    "miss=${batchStockCodes.size - batchPriceMap.size}",
+                TAG
+            )
             // 整体 0 命中且批里有普通股票：不是「这些代码此源不支持」，而是源在返回空报价。
             // 真机日志坐实过：新浪 44 次请求全 41 字节、0 成功，却因为逐只被判成符号级
             // （代码不在此源支持范围）而熔断器永不开，导致每轮每个标的白打一次新浪。
@@ -683,7 +691,8 @@ object AssetSyncManager {
                     emptyMap()
                 }
             AppLogger.i(
-                "批量预取加密货币 ${batchCryptoCodes.size} 个代码，命中 ${cryptoPriceMap.size} 个",
+                "批量预取 源=币安 codes=${batchCryptoCodes.size} hit=${cryptoPriceMap.size} " +
+                    "miss=${batchCryptoCodes.size - cryptoPriceMap.size}",
                 TAG
             )
 
@@ -1150,7 +1159,9 @@ object AssetSyncManager {
                 // 停牌不是同步失败：计进 failedCount 会让 PriceSyncWorker 走到
                 // 「同步多次失败，请检查网络」的通知，用户被一条根本不是故障的事骚扰。
                 // 价格保持上次的值不动（AssetRepository 也不会写入 0 价）。
-                AppLogger.i("跳过停牌标的: ${asset.name}（${lastError?.message}）", TAG)
+                // 同原因连续跳过 ≥10 只由 AppLogger.skip 折叠（每只一行会刷屏，且这类行
+                // 逐条看没有信息增量；折叠行保留首尾明细，见 AppLogger.skip）
+                AppLogger.skip("停牌", "${asset.name}（${lastError?.message}）", TAG)
                 skipReason = "停牌"; stats.countSkip("停牌")
             } else if (com.example.stockdiary.network.NonTradableAssetException.isNonTradable(lastError)) {
                 // 币安理财/锁仓产品剥不掉底层交易对（如稳定币壳 LDUSDT）：不是网络故障、
@@ -1158,14 +1169,14 @@ object AssetSyncManager {
                 // （见 BinanceAPI.earnUnderlyingPair），走到这里只剩真正无行情的。
                 // 手动刷新等没走上面 CRYPTO 分支短路的路径也会走到这里，同样不计失败，
                 // 价格保持上次的值。
-                AppLogger.i("跳过不可交易标的: ${asset.name}（${lastError?.message}）", TAG)
+                AppLogger.skip("不可交易", "${asset.name}（${lastError?.message}）", TAG)
                 skipReason = "不可交易"; stats.countSkip("不可交易")
             } else if (com.example.stockdiary.network.BinanceHostUnavailableException.isUnavailable(lastError)) {
                 // 币安主机级熔断（BinanceHostGate）：临时暂停访问、不是故障，也不是
                 // 标的的问题。熔断期内每个加密货币都会走到这里，计进 failedCount
                 // 会推高「同步多次失败，请检查网络」通知，用户被一条与真实原因
                 // 无关的提示骚扰。价格保持上次的值，冷却过去后自然恢复。
-                AppLogger.i("币安接口临时熔断，跳过: ${asset.name}（${lastError?.message}）", TAG)
+                AppLogger.skip("币安熔断", "${asset.name}（${lastError?.message}）", TAG)
                 skipReason = "币安熔断"; stats.countSkip("币安熔断")
             } else if (com.example.stockdiary.network.StalePriceCacheException.isStaleCache(lastError)) {
                 // 断网 / 行情源全挂且 PriceCacheManager 判定旧价已过 TTL：

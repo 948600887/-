@@ -1,6 +1,7 @@
 package com.example.stockdiary.utils
 
 import android.content.Context
+import android.content.SharedPreferences
 import io.mockk.every
 import io.mockk.mockk
 import java.io.File
@@ -201,11 +202,13 @@ class AppLoggerTest {
     }
 
     @Test
-    fun formatEpochMillis_格式为yyyy_MM_dd_HH_mm_ss_SSS() {
+    fun formatEpochMillis_格式为yyyy_MM_dd_HH_mm_ss_SSS_带时区偏移() {
         val formatted = AppLogger.formatEpochMillis(1_763_000_000_123L)
+        // 2026-12-21 起带 `+08:00` 这样的时区偏移：日志里只有本地时间时，
+        // 与服务器时间/另一份日志对齐全靠猜，偏移让一切可逆。
         assertTrue(
             "实际输出: $formatted",
-            Regex("""^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$""").matches(formatted)
+            Regex("""^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2}$""").matches(formatted)
         )
     }
 
@@ -393,24 +396,30 @@ class AppLoggerTest {
         val context = mockk<Context>(relaxed = true)
         every { context.applicationContext } returns context
         every { context.getExternalFilesDir(null) } returns dir
+        // VERBOSE 落盘开关落在 SharedPreferences（默认 true）。relaxed mock 的
+        // getBoolean 恒返 false，不显式桩的话「默认开」这条语义在测试里会被悄悄反转。
+        val prefs = mockk<SharedPreferences>(relaxed = true)
+        every { prefs.getBoolean(any(), true) } returns true
+        every { context.getSharedPreferences(any(), any()) } returns prefs
         return context
     }
 
-    // ---- VERBOSE 的落盘开关（日志降噪方案 C 的核心语义）----
+    // ---- VERBOSE 的落盘开关 ----
     //
-    // 回归背景：真机 2 份 app.log 共 93581 行 / 约 11MB，其中 DEBUG/AssetSyncManager 48174 行
-    // （52.1%）、DEBUG/OkHttp 6174 行（6.7%），真正的 WARN 只有 2233 行（2.4%）。
-    // 根因是落盘完全没有级别过滤（isDebug 只管 logcat）。现在把「逐标的/逐请求的成功流水」
-    // 挪进 v()，默认不落盘；d/i/w/e 的落盘语义一个字都不能变——这是下面每条用例守的东西。
+    // 回归背景（2026-12-21）：从前 isVerboseFile 是 debug 的镜像，release 一行 VERBOSE 都不写，
+    // 于是真机上「逐请求 / 逐标的」的上下文永远缺失。现在 release 也落盘，但写**独立文件**
+    // app.verbose.log（独立 8MB×2 配额）；d/i/w/e 的落盘语义与写向 app.log 一个字都不能变。
 
-    /** 跑完 init + [block] 后读回 app.log（目录临时、用例结束即删） */
-    private fun withLogFile(debug: Boolean, block: () -> Unit): String {
+    /** 跑完 init + [block] 后读回 (app.log, app.verbose.log)；目录临时、用例结束即删 */
+    private fun withLogFile(debug: Boolean, block: () -> Unit): Pair<String, String> {
         val root = Files.createTempDirectory("applog-verbose").toFile()
         return try {
             AppLogger.init(contextWithFilesDir(root), debug = debug)
             block()
             AppLogger.forceFlush()
-            File(File(root, "GoldVault"), "app.log").let { if (it.exists()) it.readText() else "" }
+            val dir = File(root, "GoldVault")
+            fun read(name: String) = File(dir, name).let { if (it.exists()) it.readText() else "" }
+            read("app.log") to read("app.verbose.log")
         } finally {
             AppLogger.resetForTesting()
             root.deleteRecursively()
@@ -419,18 +428,30 @@ class AppLoggerTest {
 
     @Test
     fun v_开关关闭时一行都不落盘() {
-        val text = withLogFile(debug = false) {
+        val (main, verbose) = withLogFile(debug = false) {
+            AppLogger.setVerboseFileForTesting(false)
             AppLogger.v("逐标的成功流水 line", "VerboseTag")
         }
-        assertFalse("VERBOSE 关闭时不得写进 app.log，实际内容:\n$text", text.contains("逐标的成功流水 line"))
-        // 级别串也不能出现：降级失败的典型形态就是「写成了 DEBUG」
-        assertFalse("不得以 DEBUG 身份落盘", text.contains("[DEBUG/VerboseTag]"))
+        // 两个通道都要干净：VERBOSE 行只能进 app.verbose.log，绝不能漏进主线
+        assertFalse("VERBOSE 关闭时不得写进 app.log，实际内容:\n$main", main.contains("逐标的成功流水 line"))
+        assertFalse("VERBOSE 关闭时不得写进 app.verbose.log", verbose.contains("逐标的成功流水 line"))
+        assertFalse("不得以 DEBUG 身份落盘", main.contains("[DEBUG/VerboseTag]"))
     }
 
     @Test
-    fun v_开关打开时以VERBOSE级别落盘() {
-        val text = withLogFile(debug = true) { AppLogger.v("逐标的成功流水 line", "VerboseTag") }
-        assertTrue("VERBOSE 打开时必须落盘，实际内容:\n$text", text.contains("[VERBOSE/VerboseTag] 逐标的成功流水 line"))
+    fun v_开关打开时写进独立的verbose文件而不是app_log() {
+        val (main, verbose) = withLogFile(debug = false) {
+            // debug=false（release 口径）也必须落盘：这正是 2026-12-21 改的那条
+            AppLogger.v("逐标的成功流水 line", "VerboseTag")
+        }
+        assertTrue(
+            "VERBOSE 必须落进 app.verbose.log，实际内容:\n$verbose",
+            verbose.contains("[VERBOSE/VerboseTag] 逐标的成功流水 line")
+        )
+        assertFalse(
+            "VERBOSE 不得再挤占 app.log 的主线，实际内容:\n$main",
+            main.contains("[VERBOSE/VerboseTag]")
+        )
     }
 
     /**
@@ -441,23 +462,23 @@ class AppLoggerTest {
      */
     @Test
     fun d_落盘行为不受verbose开关影响() {
-        val text = withLogFile(debug = true) {
+        val (main, _) = withLogFile(debug = true) {
             AppLogger.setVerboseFileForTesting(false)   // 即使 VERBOSE 关着
             AppLogger.d("DEBUG 仍须落盘", "DebugTag")
         }
-        assertTrue("VERBOSE 关闭不得牵连 DEBUG，实际内容:\n$text", text.contains("[DEBUG/DebugTag] DEBUG 仍须落盘"))
+        assertTrue("VERBOSE 关闭不得牵连 DEBUG，实际内容:\n$main", main.contains("[DEBUG/DebugTag] DEBUG 仍须落盘"))
     }
 
-    /** `init(debug=…)` 的绑定关系：debug 包默认开 VERBOSE 落盘，release 默认关 */
+    /** `init(debug=…)` **不再**决定 VERBOSE 落盘：release 也写，默认开（2026-12-21） */
     @Test
-    fun init_按debug值置位verbose落盘开关() {
+    fun init_不再把verbose落盘绑到debug上() {
         val root = Files.createTempDirectory("applog-verbose-init").toFile()
         try {
             AppLogger.init(contextWithFilesDir(root), debug = true)
-            assertTrue("debug=true 应默认开启 VERBOSE 落盘", AppLogger.isVerboseFileForTesting())
+            assertTrue("debug=true 默认开启 VERBOSE 落盘", AppLogger.isVerboseFileForTesting())
 
             AppLogger.init(contextWithFilesDir(root), debug = false)
-            assertFalse("debug=false 应默认关闭 VERBOSE 落盘", AppLogger.isVerboseFileForTesting())
+            assertTrue("debug=false（release）也必须默认开启", AppLogger.isVerboseFileForTesting())
         } finally {
             AppLogger.resetForTesting()
             root.deleteRecursively()
@@ -467,8 +488,25 @@ class AppLoggerTest {
     /** [AppLogger.resetForTesting] 必须把开关也复位，否则用例互相串味且取决于执行顺序 */
     @Test
     fun resetForTesting_复位verbose落盘开关() {
-        AppLogger.setVerboseFileForTesting(true)
+        AppLogger.setVerboseFileForTesting(false)
         AppLogger.resetForTesting()
-        assertFalse(AppLogger.isVerboseFileForTesting())
+        assertTrue("出厂默认 = 开", AppLogger.isVerboseFileForTesting())
+    }
+
+    /** 同一原因连续跳过 ≥10 只折叠成一行，并保留首尾明细（2026-12-21） */
+    @Test
+    fun skip_同原因连续跳过十只起折叠且保留首尾() {
+        val (main, _) = withLogFile(debug = true) {
+            repeat(12) { AppLogger.skip("停牌", "标的$it", "SkipTag") }
+        }
+        // 前 9 只仍各留一行，单只复核时能对上号
+        assertTrue("第 1 只需单独成行:\n$main", main.contains("跳过 reason=停牌 标的0"))
+        assertTrue("第 9 只仍需单独成行:\n$main", main.contains("跳过 reason=停牌 标的8"))
+        // 第 10 只起折叠：不再逐只输出，折叠行保留首尾
+        assertFalse("第 10 只应被折叠:\n$main", main.contains("跳过 reason=停牌 标的9"))
+        assertTrue(
+            "第 10 只应产出折叠行（首尾明细）:\n$main",
+            main.contains("跳过折叠 reason=停牌 连续 10 只 首=标的0 尾=标的9")
+        )
     }
 }

@@ -7,13 +7,20 @@ import android.net.Uri
 import android.os.Build
 import androidx.core.content.FileProvider
 import com.example.stockdiary.data.export.DataExporter
+import com.example.stockdiary.data.export.dedupedFileName
 import com.example.stockdiary.data.export.diagnosticsFileName
+import com.example.stockdiary.data.export.fileNameStamp
 import com.example.stockdiary.data.export.writeAtomically
 import com.example.stockdiary.data.price.PriceCacheManager
 import com.example.stockdiary.network.BinanceHostGate
 import com.example.stockdiary.data.sync.AssetSyncManager
 import com.example.stockdiary.utils.ExchangeRateManager
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.time.ZoneId
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.CancellationException
 
 /**
@@ -128,7 +135,15 @@ object LogDiagnostics {
          */
         val logFiles: List<LogFile> = emptyList(),
         /** 因 [EXPORT_MAX_BYTES] 预算被省略的总字节数；0 = 没有截断 */
-        val omittedLogBytes: Long = 0L
+        val omittedLogBytes: Long = 0L,
+        /**
+         * 磁盘上 VERBOSE 通道（`app.verbose.log*`）的文件份数。
+         *
+         * **文本导出刻意不含它的正文**：文本导出的承诺是「整份 ≤10MB」，
+         * 再塞一份 8MB 高频流水就必然超限；完整流水走 zip 诊断包
+         * （[exportZip]），报告头部写明这一点，避免用户以为「VERBOSE 没在记」。
+         */
+        val verboseLogFileCount: Int = 0
     )
 
     /**
@@ -182,7 +197,9 @@ object LogDiagnostics {
             crashFileCount = crashFiles.size,
             deviceState = collectDeviceState(context),
             logFiles = logFiles,
-            omittedLogBytes = omittedBytes
+            omittedLogBytes = omittedBytes,
+            // 只取份数，不读正文：文本导出不背 8MB 高频流水（见 Report.verboseLogFileCount）
+            verboseLogFileCount = AppLogger.getVerboseLogFiles()?.size ?: 0
         )
     }
 
@@ -363,6 +380,16 @@ object LogDiagnostics {
             )
         }
         report.appLogPath?.let { appendLine("日志路径: $it") }
+        // VERBOSE 通道只报份数 + 指明出口：文本导出不含它（10MB 承诺），完整流水在 zip 里。
+        // 不写这一行的话，用户会以为「VERBOSE 根本没记」——那恰好是这次要解决的问题。
+        appendLine(
+            "详细流水: ${report.verboseLogFileCount} 份 app.verbose.log" +
+                if (report.verboseLogFileCount > 0) {
+                    "（文本导出不含正文，请用「分享诊断包(zip)」取完整流水）"
+                } else {
+                    "（未记录；设置页可打开「记录完整日志」）"
+                }
+        )
         // 排障摘要放在设备状态快照之前：第一屏就给出「最近一轮发生了什么」，不必再从
         // 几 MB 日志里 grep + 手工算分类计数。界面展示与分享出口都走 composeReport，自动生效。
         val triageLog = report.logFiles.joinToString("\n") { it.content }
@@ -566,7 +593,18 @@ object LogDiagnostics {
      * 报告头部已有 [environmentInfo] 给出版本/机型，这里补出「这轮数据来自哪次刷新」，
      * 两者合起来才能判断「这份诊断是不是装了新包之后刷出来的」。
      */
-    private val LOG_TS_REGEX = Regex("^\\[(\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d{3})]")
+    /**
+     * 日志行首时间戳：`yyyy-MM-dd HH:mm:ss.SSS` + **可选**的时区偏移 `+08:00`。
+     *
+     * 2026-12-21 起 AppLogger 写的是带偏移的形态（`...[2026-12-21 23:40:11.123+08:00]`），
+     * 而旧文件里没有偏移段。正则把偏移做成**可选**：同一份包里混着新旧两代日志时，
+     * 老文件仍能解析出时间，不会因为升级后第一次导出就「未解析到」。
+     *
+     * 字典序仍等于时间序的前提：同一设备偏移恒定（中国无夏令时）；
+     * 跨时区混排时该前提不成立——单机日志不会跨时区，这是刻意取舍。
+     */
+    private val LOG_TS_REGEX =
+        Regex("^\\[(\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d{3}(?:[+-]\\d{2}:\\d{2})?)]")
     private const val MARK_PRICE_SUMMARY = "=== 同步轮次 "
     private const val MARK_DIVIDEND_SUMMARY = "[分红预取轮次#"
     private const val MARK_MANUAL_REFRESH = "价格同步开始 [轮次#"
@@ -748,13 +786,111 @@ object LogDiagnostics {
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_STREAM, uri)
+            // 说明「这份东西里到底有什么」：诊断报告同时含资产金额与完整请求流水，
+            // 分享前让用户知道自己交出去的是什么（2026-12-21）。
+            putExtra(
+                Intent.EXTRA_TEXT,
+                "金库诊断报告（含个人资产数据与完整流水，请只发给可信任的人）"
+            )
             // 除了 EXTRA_STREAM 还要带 ClipData：部分接收端（旧版微信/邮件客户端）
             // 只读 ClipData，不设的话附件会静默丢失、只发出去一条空文本。
             // 导出 CSV 的分享同样踩过这个坑，两处口径保持一致。
             clipData = ClipData.newUri(context.contentResolver, "诊断报告", uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(Intent.createChooser(intent, "分享诊断报告（含个人资产信息，请谨慎）"))
+        context.startActivity(
+            Intent.createChooser(intent, "分享诊断报告（含个人资产数据与完整流水，请谨慎）")
+        )
+    }
+
+    /**
+     * **zip 诊断包**（2026-12-21）：`app.log*` + `app.verbose.log*` + 整个 `crash_reports` 目录
+     * + 设备状态头部，一次打包。
+     *
+     * 为什么要在文本导出之外再加一条：文本导出受 10MB 承诺约束，装不下 8MB 的
+     * VERBOSE 高频流水，而「逐请求 / 逐标的」那半边事实恰好只在那里。zip 直接
+     * **流式拷贝磁盘文件**（不读进内存再拼字符串），既没有 10MB 上限，也不会在
+     * 低端机上因为「读 16MB + 拼 16MB」触发 OOM。
+     *
+     * 落在 `cache/exports/`：与文本导出同一个 FileProvider 目录，不新开共享路径。
+     */
+    fun exportZip(context: Context, report: Report): Uri? {
+        return try {
+            val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+            val base = "diagnostics_${fileNameStamp(System.currentTimeMillis())}"
+            val name = dedupedFileName(
+                base = base,
+                extension = "zip",
+                exists = { candidate -> File(dir, candidate).exists() }
+            ) ?: return null
+            val file = File(dir, name)
+            ZipOutputStream(BufferedOutputStream(FileOutputStream(file))).use { zip ->
+                // 头部：没有它，一周后收到包的人分不清「哪个版本、什么机型、哪一轮同步」
+                zip.putNextEntry(ZipEntry("device.txt"))
+                zip.write(buildZipHeader(context, report).toByteArray(Charsets.UTF_8))
+                zip.closeEntry()
+
+                // 两个日志通道全部入包（app.log 与 app.verbose.log 各自轮转的每一份）
+                val logFiles = (AppLogger.getLogFiles().orEmpty()) +
+                    (AppLogger.getVerboseLogFiles().orEmpty())
+                logFiles.forEach { logFile ->
+                    zip.putNextEntry(ZipEntry("logs/${logFile.name}"))
+                    logFile.inputStream().use { it.copyTo(zip) }
+                    zip.closeEntry()
+                }
+
+                // 崩溃报告全带上（磁盘上最多 50 份，由 pruneCrashFiles 控制）
+                val crashDir = GlobalExceptionHandler.crashReportsDir(context)
+                val crashFiles = runCatching { crashDir?.listFiles()?.toList() }
+                    .getOrNull().orEmpty()
+                    .sortedByDescending { it.name }
+                crashFiles.forEach { crashFile ->
+                    zip.putNextEntry(ZipEntry("crash_reports/${crashFile.name}"))
+                    runCatching { crashFile.inputStream().use { it.copyTo(zip) } }
+                }
+            }
+            DataExporter.getInstance(context).pruneExports()
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.e("导出 zip 诊断包失败: ${e.message}", e, "LogDiagnostics")
+            null
+        }
+    }
+
+    /** zip 包里的设备状态头部（纯文本、几百字节，不做任何截断）。 */
+    private fun buildZipHeader(context: Context, report: Report): String = buildString {
+        appendLine("=== 金库诊断包 ===")
+        appendLine("生成时间: ${java.time.LocalDateTime.now()} (${ZoneId.systemDefault().id})")
+        appendLine("环境: ${environmentInfo(context)}")
+        appendLine("崩溃报告: ${report.crashFileCount} 份")
+        appendLine("运行日志: ${report.logFiles.size} 份（logs/app.log*）")
+        appendLine("详细流水: ${report.verboseLogFileCount} 份（logs/app.verbose.log*）")
+        appendLine("说明: 本包含个人资产数据与完整请求流水，请只发给可信任的人")
+        if (report.deviceState.isNotBlank()) {
+            appendLine()
+            appendLine("--- 设备状态快照 ---")
+            appendLine(report.deviceState)
+        }
+    }
+
+    /** zip 包的分享出口：MIME 必须是 application/zip，否则接收端会当文本打开。 */
+    fun shareZip(context: Context, uri: Uri) {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/zip"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(
+                Intent.EXTRA_TEXT,
+                "金库诊断包（含个人资产数据与完整流水，请只发给可信任的人）"
+            )
+            // 同 [share]：旧版微信/邮件只读 ClipData，不带的话附件会静默丢失
+            clipData = ClipData.newUri(context.contentResolver, "诊断包", uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(
+            Intent.createChooser(intent, "分享诊断包（含个人资产数据与完整流水，请谨慎）")
+        )
     }
 
     /**

@@ -560,12 +560,44 @@ class DividendRepository private constructor(
         answered: AtomicBoolean,
         block: suspend () -> List<DividendRecord>
     ): List<DividendRecord> = try {
+        recordSourceSegment(sourceName)
         block().also { answered.set(true) }
     } catch (e: CancellationException) {
         throw e
     } catch (e: DividendSourceUnavailableException) {
         AppLogger.w("${sourceName}分红源未应答[$code]: ${e.message}", "DividendRepository")
         emptyList()
+    }
+
+    // ==========================================================================
+    // 分红级联「每源分段计数」（2026-12-21，纯观测）
+    //
+    // 从前只能从逐标的 WARN 里肉眼看「这一轮新浪基金打了几次、东财年度库兜了几次」，
+    // 一轮 100+ 标的根本还原不出来。这里只在每个源真正发起时 +1，轮次收尾读一次并清零。
+    // 计数器**不参与**任何抓取 / 退避 / 缓存决策，读空也只是少一行数字。
+    // ==========================================================================
+    private val sourceSegmentCounts =
+        java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+
+    private fun recordSourceSegment(source: String) {
+        sourceSegmentCounts
+            .getOrPut(source) { java.util.concurrent.atomic.AtomicInteger(0) }
+            .incrementAndGet()
+    }
+
+    /**
+     * 读并清零本轮各源分段计数（只观测）。
+     *
+     * 返回 `源名=发起次数`，次数为 0 的源不列出（避免固定输出一串 0）。
+     * 读即清零的语义与 [FundDividendApiService] 的 514 信号一致：一轮一次，不累计跨轮。
+     */
+    internal fun consumeSourceSegmentCounts(): Map<String, Int> {
+        val out = LinkedHashMap<String, Int>()
+        sourceSegmentCounts.forEach { (source, counter) ->
+            val count = counter.getAndSet(0)
+            if (count > 0) out[source] = count
+        }
+        return out
     }
 
     internal suspend fun fetchFromFundApiFresh(fundCode: String): FundDividendFetchOutcome =
@@ -673,6 +705,7 @@ class DividendRepository private constructor(
         var sinaAnsweredEmpty = false
         var sinaHasSplit = false
         try {
+            recordSourceSegment("新浪基金")
             val sina = fetchFromSinaFund(fundCode, onExchange)
             sinaHasSplit = sina.hasSplit
             if (sina.records.isNotEmpty()) {
@@ -699,6 +732,7 @@ class DividendRepository private constructor(
         var annualAnswered = false
         var annualNoRecord = false
         try {
+            recordSourceSegment("东财年度库")
             val annual = fetchFromEastmoneyAnnual(fundCode)
             annualAnswered = true
             if (annual.records.isNotEmpty()) {
@@ -726,6 +760,7 @@ class DividendRepository private constructor(
         // 已知整只基金缺失（110011 返回 0 条），所以空记录**不能**作为可信空依据，
         // 只允许「有则用、无则继续落 fhsp」。
         if (isFuyaoConfigured()) {
+            recordSourceSegment("扶摇")
             when (val fuyao = fetchFromFuyao(fundCode, onExchange)) {
                 is FuyaoFetchOutcome.Success -> {
                     if (fuyao.records.isNotEmpty()) {
@@ -785,6 +820,7 @@ class DividendRepository private constructor(
 
         // 5. 最后一道：保留现有 fhsp HTML 链路（含熔断/退避/身份校验）
         try {
+            recordSourceSegment("fhsp")
             val outcome = if (onExchange) {
                 fetchFromFundApiForETF(fundCode)
             } else {
@@ -900,7 +936,14 @@ class DividendRepository private constructor(
             fetchSingle = { symbol, force, batchResults ->
                 getDividendsBySymbol(symbol, force, batchResults)
             },
-            onOtcRateLimited = { _otcRateLimitedThisCycle = true }
+            onOtcRateLimited = { _otcRateLimitedThisCycle = true },
+            // 每源分段计数（读即清零）：只拼一行文本，不参与任何抓取/退避决策
+            sourceSegments = {
+                consumeSourceSegmentCounts()
+                    .entries
+                    .sortedByDescending { it.value }
+                    .joinToString(",") { "${it.key}=${it.value}" }
+            }
         )
     }
 

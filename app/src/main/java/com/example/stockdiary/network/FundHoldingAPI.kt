@@ -1102,8 +1102,19 @@ object FundHoldingAPI : FundHoldingLoader {
             .addHeader("Referer", APIEndpoints.Headers.EASTMONEY_REFERER)
             .build()
 
+        val mobileStartedAt = System.currentTimeMillis()
         val response = client.newCall(request).execute()
         response.use {
+            // 移动端请求级一行（2026-12-21）：与档案那行同形（http/bytes/costMs）。
+            // 空档案分支现在会问**两次**移动端，没有这一行就分不清「第二次补 ETFCODE 也空」
+            // 到底是回了 200 但没代码，还是直接 5xx/超时——决定该改解析还是改重试。
+            // 频度同样被 1 次/秒的令牌桶封顶，不会刷屏。
+            AppLogger.i(
+                "移动端持仓 code=$code fcode=$fcode http=${it.code} " +
+                    "bytes=${it.body?.contentLength() ?: -1L} " +
+                    "costMs=${System.currentTimeMillis() - mobileStartedAt}",
+                TAG
+            )
             if (!it.isSuccessful) {
                 throw FundHoldingParser.FundHoldingParseException(
                     "持仓源 HTTP ${it.code}: fundCode=$code",

@@ -73,7 +73,15 @@ internal class DividendPrefetchScheduler(
         /** 单标的抓取入口；同上，按调用传入以保持可测性。 */
         fetchSingle: suspend (String, Boolean, Map<String, List<DividendRecord>>?) -> List<DividendRecord>,
         /** 本轮撞到天天基金限流（514/429）时回调，由仓库记下供 UI 只提示一次。 */
-        onOtcRateLimited: () -> Unit
+        onOtcRateLimited: () -> Unit,
+        /**
+         * 读并清零「本轮各源分段计数」的文本（2026-12-21）。
+         *
+         * 按调用传入而不是构造时捕获：调度器只拿到几个 lambda，拿不到仓库实例；
+         * 默认 null = 不采集（测试替身 / 旧调用方），此时汇总行不追加 `源分段` 段，
+         * 既有断言与口径完全不变。
+         */
+        sourceSegments: (() -> String)? = null
     ) {
         if (!prefetchGate.tryLock()) {
             AppLogger.i("已有分红预取在进行，本轮跳过（避免与前台/定期任务重复请求）", "DividendRepository")
@@ -85,7 +93,7 @@ internal class DividendPrefetchScheduler(
         try {
             prefetchLocked(
                 symbols, forceRefresh, timeBudgetMs,
-                prefetchBatch, fetchSingle, onOtcRateLimited
+                prefetchBatch, fetchSingle, onOtcRateLimited, sourceSegments
             )
         } finally {
             // 正常结束、预算用尽、取消、抛异常都要落盘；NonCancellable 保证取消后
@@ -104,7 +112,9 @@ internal class DividendPrefetchScheduler(
         timeBudgetMs: Long,
         prefetchBatch: suspend (List<String>, Boolean) -> Map<String, List<DividendRecord>>,
         fetchSingle: suspend (String, Boolean, Map<String, List<DividendRecord>>?) -> List<DividendRecord>,
-        onOtcRateLimited: () -> Unit
+        onOtcRateLimited: () -> Unit,
+        /** 每源分段计数入口，见 [prefetch] 同名参数 */
+        sourceSegments: (() -> String)? = null
     ) {
         withContext(Dispatchers.IO) {
             // 本轮观测标识与起点：prefetch 也会被日历页直接调用（不经价格同步
@@ -242,7 +252,11 @@ internal class DividendPrefetchScheduler(
                         success = successCount.get(),
                         unavailable = unavailableCount.get(),
                         rateLimitDelta = rateLimitDelta,
-                        skippedCodes = skippedCodes.toList()
+                        skippedCodes = skippedCodes.toList(),
+                        // 每源分段计数（读即清零）：回答「这一轮请求花在哪个源上」。
+                        // 未传采集入口时为空串 → 汇总行不追加该段（既有口径不变）。
+                        sourceSegments = runCatching { sourceSegments?.invoke() ?: "" }
+                            .getOrDefault("")
                     ),
                     "DividendRepository"
                 )

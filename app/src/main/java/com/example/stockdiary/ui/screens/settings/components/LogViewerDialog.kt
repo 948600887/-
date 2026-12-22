@@ -245,6 +245,31 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
                             Spacer(Modifier.width(8.dp))
                             Text("分享给我排查（完整日志，≤10MB）")
                         }
+                        Spacer(Modifier.height(8.dp))
+                        // zip 诊断包（2026-12-21）：文本导出受 10MB 承诺约束装不下 VERBOSE
+                        // 高频流水，逐请求/逐标的的事实全在那一份里，所以单开一个出口。
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    val current = report ?: return@launch
+                                    val uri = withContext(Dispatchers.IO) {
+                                        LogDiagnostics.exportZip(context, current)
+                                    }
+                                    if (uri != null) {
+                                        LogDiagnostics.shareZip(context, uri)
+                                    } else {
+                                        AppLogger.e("诊断包导出失败", null, "LogViewer")
+                                        message = "没能生成 zip 诊断包，请重试。"
+                                    }
+                                }
+                            },
+                            enabled = !loading && report != null,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.Share, null, modifier = Modifier.height(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("分享诊断包（含完整流水，zip）")
+                        }
                     }
                 }
             ) { padding ->

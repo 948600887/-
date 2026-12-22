@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.stockdiary.di.LocalAppContainer
+import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.ui.components.AppSnackbarController
 import com.example.stockdiary.ui.components.LocalAppSnackbar
 import com.example.stockdiary.ui.theme.AppTheme
@@ -141,6 +142,19 @@ fun GoldVaultNavHost() {
                 }
             }
         }
+    }
+
+    // 崩溃报告要写「崩在哪个页面」（2026-12-21）：路由是 rememberSaveable 的普通状态，
+    // 没有全局可观测点，所以在这里把「当前页」同步给 AppLogger。只在切换时写一次，
+    // 开销可以忽略；拿不到路由时如实写 unknown。
+    LaunchedEffect(selectedScreenRoute, currentDetailId, showPortfolioLookthrough) {
+        AppLogger.setCurrentPage(
+            when {
+                showPortfolioLookthrough -> "portfolio_lookthrough"
+                currentDetailId != null -> "asset_detail"
+                else -> selectedScreenRoute
+            }
+        )
     }
 
     CompositionLocalProvider(LocalAppSnackbar provides appSnackbar) {

@@ -195,7 +195,27 @@ class SnapshotRepository private constructor(
                 val previousSnapshot = snapshotDao.getLatestSnapshot()
                 val snapshot = AssetSnapshot.fromAssets(assets, date, previousSnapshot)
                 val snapshotId = snapshotDao.insertSnapshot(snapshot)
-                AppLogger.i("Snapshot created: ${snapshot.date}, netAssets=${snapshot.netAssets}, totalAssets=${snapshot.totalAssets}")
+                // 快照写入上下文（2026-12-21）：只记金额无法回答「这个点是拿哪一轮价格算的、
+                // 有几只被跳过了」。这三项都能从内存态/偏好直接取，不额外查库不额外发请求：
+                // - priceRound = 最近一次成功同步的时间戳（0 = 还没跑过，属冷启动首落点）
+                // - currencies = 组合里出现的币种数（>1 说明含汇率折算）
+                // - skipped = 上一轮被跳过标的的原因归集（Top 3，够判断「为什么少了几只」）
+                val prefs = PriceSyncPreferencesManager.getInstance(context)
+                val lastFullSync = runCatching { prefs.getLastFullSyncResult() }.getOrNull()
+                val skippedText = lastFullSync?.skippedByReason
+                    ?.entries
+                    ?.sortedByDescending { it.value }
+                    ?.take(3)
+                    ?.joinToString(",") { "${it.key}=${it.value}" }
+                    ?.ifBlank { "none" }
+                    ?: "unknown"
+                AppLogger.i(
+                    "快照写入 date=$date net=${snapshot.netAssets} total=${snapshot.totalAssets} " +
+                        "assets=${assets.count { !it.isDebt }} " +
+                        "currencies=${assets.map { (it.currency ?: "CNY").uppercase() }.distinct().size} " +
+                        "priceRound=${prefs.getLastSyncTimeMillis()} skipped=$skippedText",
+                    "SnapshotRepository"
+                )
                 snapshot.copy(id = snapshotId)
             }
         } catch (e: CancellationException) {

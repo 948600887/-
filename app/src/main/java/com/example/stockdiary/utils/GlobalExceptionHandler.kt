@@ -63,14 +63,6 @@ object GlobalExceptionHandler {
 
         AppLogger.e("未捕获异常: ${throwable.message}", throwable, "CrashHandler")
 
-        try {
-            showCrashNotification(throwable)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            AppLogger.e("记录崩溃通知失败", e, "CrashHandler")
-        }
-
         // 崩溃堆栈必须**同步**落盘，再交给系统默认处理器。
         //
         // AppLogger.e 只是把这一行放进队列，由后台守护线程异步 flush；而
@@ -94,7 +86,7 @@ object GlobalExceptionHandler {
         val timestamp = LocalDateTime.now().format(DateFormats.ISO_DATETIME_MILLIS_FORMATTER)
         val writer = StringWriter()
         throwable.printStackTrace(PrintWriter(writer))
-        
+
         return buildString {
             appendLine("=== Crash Report ===")
             appendLine("Time: $timestamp")
@@ -102,6 +94,12 @@ object GlobalExceptionHandler {
             appendLine("App Version: ${getAppVersion()}")
             appendLine("Android Version: ${Build.VERSION.RELEASE}")
             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}")
+            // 现场水位（2026-12-21）：崩在「内存不足」与崩在「空指针」的排查方向完全不同，
+            // 而从前报告里连一行内存信息都没有，只能靠猜。下列取值本身要兜底——
+            // ActivityManager 在 OOM 现场也可能抛（DeathObject 等），绝不能让它把报告打断。
+            appendLine("Process Uptime: ${AppLogger.processUptimeSeconds()}s")
+            appendLine("Current Page: ${AppLogger.currentPageForDiagnostics()}")
+            appendMemoryWatermark()
             appendLine()
             appendLine("Exception: ${throwable::class.java.name}")
             // 崩溃报告会被用户主动分享：异常文案里的请求 URL 可能带 signature/token，先去 query 再落盘
@@ -118,8 +116,60 @@ object GlobalExceptionHandler {
                 cause.printStackTrace(PrintWriter(causeWriter))
                 appendLine(causeWriter.toString())
             }
+
+            // 最近 50 行日志快照：崩溃前最后一段上下文（多半还没 async flush 到 app.log）
+            appendLine()
+            appendLine("Recent Log Tail:")
+            val tail = try {
+                AppLogger.recentQueuedLines(RECENT_LOG_TAIL_LINES)
+            } catch (t: Throwable) {
+                emptyList()
+            }
+            if (tail.isEmpty()) {
+                appendLine("(内存队列已空：最近日志请见日志目录下 app.log 尾部)")
+            } else {
+                tail.forEach { appendLine(it) }
+            }
+            appendLine()
+            // 说清边界：开发与用户都会以为「进了崩溃报告 = 所有异常都记了」，
+            // 而 ANR（主线程阻塞）根本不抛未捕获异常，这份报告里永远不会有它。
+            appendLine("Note: ANR 不经过本 handler（主线程阻塞不会抛未捕获异常），")
+            appendLine("      需另看 /data/anr 或系统「应用无响应」记录。")
         }
     }
+
+    /** 当前进程内存水位（崩溃报告头部用）：可用 / 低内存标志 / 系统阈值。 */
+    private fun StringBuilder.appendMemoryWatermark() {
+        // Runtime 口径兜底（无 Context 也能给个可用堆数字），ActivityManager 的
+        // availMem/lowMemory/threshold 更贴近「系统会不会杀我」，优先用它。
+        try {
+            val runtime = Runtime.getRuntime()
+            appendLine(
+                "Heap: used=${(runtime.totalMemory() - runtime.freeMemory()) / MB}MB " +
+                    "max=${runtime.maxMemory() / MB}MB"
+            )
+        } catch (t: Throwable) {
+            // 现场取不到就不写，绝不让报告构建失败
+        }
+        try {
+            val ctx = appContext ?: return
+            val am = ctx.getSystemService(Context.ACTIVITY_SERVICE)
+                as? android.app.ActivityManager ?: return
+            val info = android.app.ActivityManager.MemoryInfo()
+            am.getMemoryInfo(info)
+            appendLine(
+                "Memory: availMem=${info.availMem / MB}MB " +
+                    "threshold=${info.threshold / MB}MB lowMemory=${info.lowMemory}"
+            )
+        } catch (t: Throwable) {
+            // 同上：这是「补充证据」，不是必须项
+        }
+    }
+
+    private const val MB = 1024L * 1024L
+
+    /** 崩溃报告里附带的内存队列日志行数上限。 */
+    private const val RECENT_LOG_TAIL_LINES = 50
     
     private fun saveCrashLog(crashInfo: String) {
         // 崩溃现场随时可能是 OOM / StackOverflow：这里 catch 的是 Throwable。
@@ -205,18 +255,6 @@ object GlobalExceptionHandler {
         } catch (t: Throwable) {
             AppLogger.e("裁剪崩溃日志失败", t, "CrashHandler")
         }
-    }
-    
-    private fun showCrashNotification(throwable: Throwable) {
-        val message = when {
-            throwable is OutOfMemoryError -> "内存不足，应用即将关闭"
-            throwable is StackOverflowError -> "程序执行超时，应用即将关闭"
-            throwable is NullPointerException -> "应用遇到错误，正在重启..."
-            throwable.message?.contains("Network", true) == true -> "网络连接失败，请检查网络"
-            else -> "应用遇到问题，正在重启..."
-        }
-        
-        AppLogger.w(message, "CrashHandler")
     }
     
     private fun invokeDefaultHandler(thread: Thread?, throwable: Throwable?) {

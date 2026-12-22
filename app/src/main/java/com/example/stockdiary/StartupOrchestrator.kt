@@ -15,6 +15,8 @@ import com.example.stockdiary.data.sync.PriceSyncCoordinator
 import com.example.stockdiary.data.sync.PriceSyncRequest
 import com.example.stockdiary.data.sync.PriceSyncScheduler
 import com.example.stockdiary.data.sync.STALE_ON_COLD_START_MS
+import com.example.stockdiary.data.sync.STALE_FUND_NAV_RETRY_MS
+import com.example.stockdiary.data.sync.FUND_NAV_PUBLISH_HOUR
 import com.example.stockdiary.data.sync.SnapshotScheduler
 import com.example.stockdiary.data.sync.StartupSteps
 import com.example.stockdiary.data.sync.SyncScenario
@@ -221,7 +223,14 @@ class StartupOrchestrator(
                 AppLogger.i(
                     "距上次同步 ${(nowMillis - lastSyncMillis) / 60_000} 分钟" +
                         "（阈值 ${STALE_ON_COLD_START_MS / 60_000} 分钟" +
-                        (if (lastFundNavStale) "；上一轮基金仍为 T-1，20:00 后 10 分钟即可重试" else "") +
+                        // 小时 / 分钟一律从常量插值（2026-12-21）：写死「20:00 后 10 分钟」
+                        // 会在改 NAV_PUBLISH_HOUR 或重试窗口后变成假话，日志与判据必须同源。
+                        (if (lastFundNavStale) {
+                            "；上一轮基金仍为 T-1，${FUND_NAV_PUBLISH_HOUR}:00 后 " +
+                                "${STALE_FUND_NAV_RETRY_MS / 60_000} 分钟即可重试"
+                        } else {
+                            ""
+                        }) +
                         "），跳过冷启动补刷",
                     "StockDiaryApplication"
                 )

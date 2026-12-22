@@ -82,6 +82,7 @@ import com.example.stockdiary.ui.viewmodels.HoldingSnapshotViewModel
 import com.example.stockdiary.ui.viewmodels.SettingsViewModel
 import com.example.stockdiary.ui.viewmodels.createSettingsViewModelFactory
 
+import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.format
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -146,6 +147,10 @@ fun SettingsScreen(
     var showFundSnapshotDialog by remember { mutableStateOf(false) }
     var showBinanceImportDialog by remember { mutableStateOf(false) }
     var showLogViewerDialog by remember { mutableStateOf(false) }
+    // VERBOSE 落盘开关（2026-12-21，默认开）：值由 AppLogger 持久化在 SharedPreferences，
+    // 页面只做展示与写回。release 也落盘，但写独立文件 app.verbose.log（8MB×2），
+    // 关掉它不影响 app.log 的主线（d/i/w/e 一个字节都不少）。
+    var verboseLogEnabled by remember { mutableStateOf(AppLogger.isVerboseFileEnabled()) }
 
     // B2：Uri **不再**留在本页的 remember 里。旋转屏幕（未声明 orientation 的 configChanges）
     // 会重建 Activity 丢掉 remember，而 ViewModel 里的摘要还在，确认框重新弹出却无 Uri 可用，
@@ -453,8 +458,23 @@ fun SettingsScreen(
                 SettingsItemData(
                     icon = Icons.Default.BugReport,
                     title = "运行日志与崩溃报告",
-                    subtitle = "闪退排查用，可一键分享出来",
+                    subtitle = "闪退排查用，可一键分享出来（文本 ≤10MB 或 zip 完整包）",
                     onClick = { showLogViewerDialog = true }
+                ),
+                SettingsItemData(
+                    icon = Icons.Default.BugReport,
+                    title = "记录完整日志",
+                    subtitle = if (verboseLogEnabled) {
+                        "开：逐请求 / 逐标的流水另存 app.verbose.log（8MB×2，不影响主日志）"
+                    } else {
+                        "关：只记主日志 app.log，不再记录逐请求流水"
+                    },
+                    isSwitch = true,
+                    switchChecked = verboseLogEnabled,
+                    onSwitchCheckedChange = { enabled ->
+                        verboseLogEnabled = enabled
+                        AppLogger.setVerboseFileEnabled(enabled)
+                    }
                 ),
                 SettingsItemData(
                     icon = Icons.Default.Info,

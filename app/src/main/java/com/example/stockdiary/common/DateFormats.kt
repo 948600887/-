@@ -33,6 +33,8 @@ object DateFormats {
     const val DISPLAY_DATETIME = "yyyy-MM-dd HH:mm"
     /** ISO 日期时间（毫秒）：日志用 */
     const val ISO_DATETIME_MILLIS = "yyyy-MM-dd HH:mm:ss.SSS"
+    /** ISO 日期时间（毫秒）+ 时区偏移：运行日志时间戳（`2026-12-21 23:40:11.123+08:00`） */
+    const val ISO_DATETIME_MILLIS_OFFSET = "yyyy-MM-dd HH:mm:ss.SSSXXX"
     /** 紧凑日期：部分基金/行情接口用 yyyyMMdd */
     const val COMPACT_DATE = "yyyyMMdd"
     /** 斜杠日期：部分第三方数据源 */
@@ -78,6 +80,8 @@ object DateFormats {
     val ISO_DATE_FORMATTER: DateTimeFormatter = ofPattern(ISO_DATE)
     val ISO_DATETIME_FORMATTER: DateTimeFormatter = ofPattern(ISO_DATETIME)
     val ISO_DATETIME_MILLIS_FORMATTER: DateTimeFormatter = ofPattern(ISO_DATETIME_MILLIS)
+    val ISO_DATETIME_MILLIS_OFFSET_FORMATTER: DateTimeFormatter =
+        ofPattern(ISO_DATETIME_MILLIS_OFFSET)
     val COMPACT_DATE_FORMATTER: DateTimeFormatter = ofPattern(COMPACT_DATE)
     val SLASH_DATE_FORMATTER: DateTimeFormatter = ofPattern(SLASH_DATE)
     val CN_DATE_FORMATTER: DateTimeFormatter = ofPattern(CN_DATE)

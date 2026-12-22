@@ -6,10 +6,10 @@ import android.os.PowerManager
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.await
+import com.example.stockdiary.common.DateFormats
 import com.example.stockdiary.utils.AppLogger
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.time.Instant
+import java.time.ZoneId
 
 /**
  * 周期任务的「为什么没跑」诊断。
@@ -69,7 +69,9 @@ internal object WorkDiagnostics {
     private fun formatNextSchedule(info: WorkInfo): String {
         val next = info.nextScheduleTimeMillis
         if (next <= 0L) return "无"
-        val formatted = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(next))
+        val formatted = DateFormats.ISO_DATETIME_FORMATTER.format(
+            Instant.ofEpochMilli(next).atZone(ZoneId.systemDefault())
+        )
         val delayedMinutes = (next - System.currentTimeMillis()) / 60_000L
         return "$formatted（距现在 ${delayedMinutes} 分钟）"
     }

@@ -64,6 +64,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.stockdiary.common.DateFormats
 import com.example.stockdiary.data.calculator.IndexWeightReconciler
 import com.example.stockdiary.data.calculator.PortfolioLookthroughCalculator
 import com.example.stockdiary.network.FundHoldingTtlPolicy
@@ -79,7 +80,8 @@ import java.util.Locale
 private fun formatAmount(value: Double): String =
     String.format(Locale.CHINA, "%,.2f", value)
 
-private val FETCH_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm")
+private val FETCH_TIME_FORMATTER: DateTimeFormatter =
+    DateFormats.ofPattern(DateFormats.MONTH_DAY_TIME)
 
 /** 抓取时刻展示；时间戳异常时给 `—`，不让格式化异常崩页面。 */
 private fun formatFetchTime(epochMillis: Long): String = try {

@@ -102,8 +102,8 @@ internal object FundHoldingTtlPolicy {
     /**
      * 这份快照的有效截止时刻（epoch ms，**不含**该时刻本身）。
      *
-     * 永远返回一个有限值：移动端是 `fetchedAt + 6h`，档案类是「下一份报告披露截止日次日 0 点」，
-     * 报告期不可解析时回落到旧的 7 天 / 1 天。
+     * 永远返回一个有限值：移动端是 `fetchedAt + 7 天`（限流回落 3 小时），档案类是
+     * 「30 天上限」与「下一份报告披露截止日次日 0 点」取更早，报告期不可解析时回落到旧的 7 天 / 1 天。
      */
     fun validUntil(snapshot: FundHoldingParser.Snapshot, fetchedAt: Long): Long {
         // 空档案（档案两表都没回报告期、移动端也没有明细）且**没补到 ETFCODE**：
@@ -152,7 +152,7 @@ internal object FundHoldingTtlPolicy {
      * 且 `ETFCODE` 为空。这正是 `FundHoldingAPI.withFeederInfo` 补问失败的那批
      * （它只在 `coveragePercent <= LOW_COVERAGE_FEEDER_PROBE` 时才问）。
      *
-     * 只认档案来源：移动端前十大（6 小时）与 zqcc 债券表（6 小时）本来就不是披露周期，
+     * 只认档案来源：移动端前十大（7 天 / 限流回落 3 小时）与 zqcc 债券表（6 小时）本来就不是披露周期，
      * 不在这条里重复降级。
      *
      * 代价：低覆盖的非联接基金也会按 24 小时重试一次。可接受——请求量被 1 次/秒的令牌桶

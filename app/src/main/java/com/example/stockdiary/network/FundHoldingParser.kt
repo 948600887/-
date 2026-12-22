@@ -51,12 +51,12 @@ object FundHoldingParser {
      * 快照的来源标识：决定缓存 TTL、覆盖率卡文案与「数据来源」汇总。
      *
      * - [SOURCE_ARCHIVE_FULL]：网页端档案接口的半年报 / 年报**全部持仓**（覆盖率 90%+，
-     *   但一年只刷新两次，TTL 7 天）；档案接口明确返回空表（货币 ETF 等）也用这个来源，
+     *   按披露周期最长 30 天）；档案接口明确返回空表（货币 ETF 等）也用这个来源，
      *   由快照自身的「无持仓」把状态归为「无股票持仓」，不再单设来源常量（2026-12-19 产品裁决）；
      * - [SOURCE_ARCHIVE_QUARTER]：网页端档案接口的**季报明细**（行数远多于前十大，
-     *   TTL 1 天）；
-     * - [SOURCE_ARCHIVE_BOND]：债券 ETF 的 `zqcc` 债券持仓（无股票行）；
-     * - [SOURCE_MOBILE]：移动端 `FundMNInverstPosition` 回落（前十大，TTL 6 小时）。
+     *   按披露周期最长 30 天）；
+     * - [SOURCE_ARCHIVE_BOND]：债券 ETF 的 `zqcc` 债券持仓（无股票行，6 小时短 TTL）；
+     * - [SOURCE_MOBILE]：移动端 `FundMNInverstPosition` 回落（前十大，7 天；514 限流回落 3 小时）。
      */
     const val SOURCE_ARCHIVE_FULL = "archive_full"
     const val SOURCE_ARCHIVE_QUARTER = "archive_quarter"

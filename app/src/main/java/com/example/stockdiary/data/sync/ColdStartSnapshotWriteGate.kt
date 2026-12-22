@@ -21,7 +21,7 @@ import java.time.LocalDateTime
  * ## 判据本身一个字都没改
  *
  * 默认 [judge] 就是 [shouldWriteSnapshotAfterColdStartRefresh]（取消 / 异常 /
- * 截断 / 全跳过 / 失败率过半 / 20:00 后基金仍 T-1 一律拒绝）。
+ * 截断 / 全跳过 / 失败率过半一律拒绝；20:00 后基金仍 T-1 自 12-16 起不再拦落点）。
  * 允许注入只是为了测试能记录「判定发生了、而且早于写库」。
  */
 internal class ColdStartSnapshotWriteGate(

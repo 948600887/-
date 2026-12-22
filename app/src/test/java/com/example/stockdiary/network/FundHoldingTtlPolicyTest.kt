@@ -31,7 +31,11 @@ class FundHoldingTtlPolicyTest {
                 industry = "食品饮料"
             )
         ),
-        etfCode: String = ""
+        etfCode: String = "",
+        // 默认按**全量口径**的覆盖率：2026-12-22 起「覆盖率 ≤ 20% 且没有 ETFCODE」的
+        // 档案快照按 20 分钟短 TTL（见 [FundHoldingTtlPolicy.isFeederCodeMissing]），
+        // 夹具若留 0.0，本组「半年报 / 年报 / 季报留到披露截止日」会全被那条抢走。
+        coveragePercent: Double = 92.0
     ) = FundHoldingParser.Snapshot(
         fundCode = "510300",
         reportDate = reportDate,
@@ -39,7 +43,8 @@ class FundHoldingTtlPolicyTest {
         bondCount = 0,
         fofCount = 0,
         etfCode = etfCode,
-        source = source
+        source = source,
+        coveragePercent = coveragePercent
     )
 
     @Test
@@ -152,6 +157,50 @@ class FundHoldingTtlPolicyTest {
         assertTrue(
             FundHoldingTtlPolicy.validUntil(withFeeder, fetchedAt) - fetchedAt >
                 FundHoldingTtlPolicy.THROTTLED_TTL_MS
+        )
+    }
+
+    @Test
+    fun `有股票行但补不到ETFCODE的低覆盖快照只留二十分钟`() {
+        val fetchedAt = at("2026-12-22T10:00:00+08:00")
+        // fund_007467 形态：自己前十大只有 1.88%（中国银行），档案接口不回 ETFCODE、
+        // 移动端补问也没给到。这份快照若按披露周期锁死，这只联接在整个报告期里都只能
+        // 显示成「几乎空仓」，二次穿透再也接不回来（2026-12-22）。
+        val noFeeder = snapshot(
+            FundHoldingParser.SOURCE_ARCHIVE_FULL,
+            reportDate = "2026-06-30",
+            coveragePercent = 1.88
+        )
+        assertEquals(
+            FundHoldingTtlPolicy.THROTTLED_TTL_MS,
+            FundHoldingTtlPolicy.validUntil(noFeeder, fetchedAt) - fetchedAt
+        )
+        // 季报来源同样按短 TTL：季报明细 19%~28% 里贴边的那些也是联接的高发区。
+        val quarter = noFeeder.copy(source = FundHoldingParser.SOURCE_ARCHIVE_QUARTER)
+        assertEquals(
+            FundHoldingTtlPolicy.THROTTLED_TTL_MS,
+            FundHoldingTtlPolicy.validUntil(quarter, fetchedAt) - fetchedAt
+        )
+
+        // 成功补到 ETFCODE：能穿透了，恢复披露周期，不再按 20 分钟重抓。
+        val withFeeder = noFeeder.copy(etfCode = "510050", etfName = "上证50ETF")
+        assertTrue(
+            FundHoldingTtlPolicy.validUntil(withFeeder, fetchedAt) - fetchedAt >
+                FundHoldingTtlPolicy.THROTTLED_TTL_MS
+        )
+        // 高覆盖的普通股票基金本来就没有 ETFCODE：那是数据源就到这里，不是「这次没补到」，
+        // 不能被这条降级（否则全部权益基金都会每 20 分钟回源一次）。
+        assertTrue(
+            FundHoldingTtlPolicy.validUntil(noFeeder.copy(coveragePercent = 92.0), fetchedAt) -
+                fetchedAt > FundHoldingTtlPolicy.THROTTLED_TTL_MS
+        )
+        // 移动端前十大本来就是 6 小时口径，不在这条里重复降级。
+        assertEquals(
+            6 * 60 * 60 * 1000L,
+            FundHoldingTtlPolicy.validUntil(
+                noFeeder.copy(source = FundHoldingParser.SOURCE_MOBILE, coveragePercent = 1.88),
+                fetchedAt
+            ) - fetchedAt
         )
     }
 }

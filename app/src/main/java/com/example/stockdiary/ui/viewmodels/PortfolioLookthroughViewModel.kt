@@ -144,6 +144,33 @@ class PortfolioLookthroughViewModel(
     private var lastProxyFailure: String? = null
 
     /**
+     * **上一次**二次穿透的路径（2026-12-22）。
+     *
+     * 与 [lastProxySnapshot] 同构：首屏 [publish] 用的是**本轮**参数，而
+     * [LookthroughEtfResolver] 要等本轮 15 只抓完（15 × 900ms ≈ 20~45 秒）才跑。不保存
+     * 上一份的话，首屏这一帧联接基金全部退回「自己前十大」——`fund_007467` 的中国银行
+     * 从 1.88%（经目标 ETF 缩放）/¥130.35 掉到 0.01%/¥0.69，整行差 ¥129.66，而且这个
+     * 错帧要持续到本轮抓完才消失（上一版只给代理权重加了 `lastProxySnapshot`，
+     * 穿透路径没有对应的「上一份」，属同类缺陷只修一半）。
+     *
+     * 只在 [lastPathsRound] 对得上「上一轮」时才复用（见 `refresh` 里的首屏那一段）：
+     * 中途取消过一轮就是两轮之前的数据，宁可首屏先不穿透，也不能把旧路径错标到本轮。
+     */
+    private var lastPaths: Map<String, LookthroughEtfResolver.Path> = emptyMap()
+
+    /** [lastPaths] 属于哪一轮；0 = 还没有任何一轮收尾过。 */
+    private var lastPathsRound = 0
+
+    /**
+     * 与 [lastPaths] 配套的**缩放后快照**（= 目标 ETF 持仓 × 本基金持有目标 ETF 的比例）。
+     *
+     * 只接回路径是不够的：`LookthroughEtfResolver.scaleByEtfRatio` 的产物只活在当轮的
+     * 局部变量里（落盘的永远是联接基金**自己**的前十大）。只接路径会得到一帧
+     * 「标着经目标 ETF 穿透、金额却仍是自己前十大」的假数据——比不穿透更糟。
+     */
+    private var lastPenetratedSnapshots: Map<String, FundHoldingParser.Snapshot> = emptyMap()
+
+    /**
      * 进入态补抓被刷新守卫挡下时的**续跑标记**（2026-12-21）。
      *
      * 第一次进入的增量补抓要跑 15~45 秒（15 只 × 900ms 间隔 + 单只 1~2s）。用户在这段时间
@@ -350,7 +377,29 @@ class PortfolioLookthroughViewModel(
                     "（只读命中不上网，未命中的按游标补）",
                 "LookthroughVM"
             )
-            publish(snapshots, missingKeys, emptyMap(), loading = true)
+
+            // 首屏接回上一轮的二次穿透产物：本轮 15 只抓完之前，联接基金不能退回「自己前十大」。
+            // 复用要三条同时成立，缺一就当没有上一份（宁可不穿透，也不张冠李戴）：
+            // 1. 轮次正好是上一轮——中途取消过一轮时旧路径属于两轮之前；
+            // 2. 本轮缓存里这只基金还在，且它声明的目标 ETF 与旧路径一致（同一只联接、
+            //    同一个目标才算同一条路径）；
+            // 3. 成功路径必须配得上那份缩放后的快照——只有标签没有金额比不穿透更糟。
+            val priorPaths = LinkedHashMap<String, LookthroughEtfResolver.Path>()
+            val priorPenetrated = HashMap<String, FundHoldingParser.Snapshot>()
+            if (lastPathsRound == currentRound - 1) {
+                lastPaths.forEach { (key, path) ->
+                    val cached = snapshots[key] ?: return@forEach
+                    if (cached.etfCode.isBlank()) return@forEach
+                    if (StockCodeManager.fundRequestCode(cached.etfCode) != path.etfCode) return@forEach
+                    val scaled = lastPenetratedSnapshots[key]
+                    if (!path.isFallback && scaled == null) return@forEach
+                    priorPaths[key] = path
+                    if (scaled != null) priorPenetrated[key] = scaled
+                }
+            }
+            val firstFrame = HashMap<String, FundHoldingParser.Snapshot>(snapshots)
+            priorPenetrated.forEach { (key, snapshot) -> firstFrame[key] = snapshot }
+            publish(firstFrame, missingKeys, priorPaths, loading = true)
 
             // 2) 增量补一批：
             // - 普通进入页面：先补「没有有效快照」的（按游标从旧到新），**不足一批时按游标
@@ -503,6 +552,15 @@ class PortfolioLookthroughViewModel(
                 .filter { !snapshots.containsKey(it) && it !in attempted }
                 .toSet()
             publish(mergedSnapshots, pendingKeys, resolution.paths, loading = false)
+            // 收尾用本轮结果**覆盖**上一份：下一轮的首屏（包括 `pendingEnter` 的续跑）先拿它算。
+            // 只存成功路径的缩放后快照：回落路径的金额本来就是本基金自己的前十大，
+            // 首屏沿用缓存里那份即可，不必再存一份重复数据。
+            lastPaths = resolution.paths
+            lastPathsRound = currentRound
+            lastPenetratedSnapshots = resolution.paths
+                .filterValues { path -> !path.isFallback }
+                .mapNotNull { (key, _) -> mergedSnapshots[key]?.let { key to it } }
+                .toMap()
 
             // 每轮结束一行：补了几只、成功 / 失败 / 无数据各多少、耗时、下一只该补谁。
             // 配「第 N 轮开始」那一行，release 日志里就能复盘轮转到底有没有推进。

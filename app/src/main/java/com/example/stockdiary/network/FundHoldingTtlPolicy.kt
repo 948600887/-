@@ -30,6 +30,11 @@ import java.time.ZoneId
  * - **空档案且拿不到目标 ETF 代码**的快照同样只留 [THROTTLED_TTL_MS] 20 分钟：
  *   它既无明细、又无法二次穿透，按全量口径锁 7 天等于把「这次没取到」固化一周
  *   （2026-12-21，真机 7 只一直刷不到的成因之一）。
+ * - **有股票行、但补不到 `ETFCODE` 的低覆盖快照**（覆盖率 ≤ 20%，联接基金的形态）也只留
+ *   [THROTTLED_TTL_MS] 20 分钟（2026-12-22）：`fund_007467` 自己前十大只有 1.88%、
+ *   档案接口不回 `ETFCODE`，移动端那次补问又没给到——这份快照若按披露周期锁死，
+ *   这只联接在**整个报告期内**都只能显示成「几乎空仓」，二次穿透再也接不回来。
+ *   补到 `ETFCODE` 后立刻恢复按披露周期，不为「已能穿透」的快照白付重抓成本。
  * - **`archive_bond`（zqcc 债券表）同样按 6 小时短 TTL**：zqcc 只给前十大债券，
  *   不是完整持仓；旧口径按「下一份全量报告」算，会把 2026-09-30 的债券快照留到
  *   2027-09-01，等于一年不刷新。
@@ -51,6 +56,15 @@ internal object FundHoldingTtlPolicy {
      * 进出不会把同一批基金反复打一遍（闸门 1 次/秒，重抓 109 只要近 2 分钟）。
      */
     const val THROTTLED_TTL_MS = 20 * 60 * 1000L
+
+    /**
+     * 低覆盖快照会去补问一次 `ETFCODE` 的门槛（覆盖率不超过它，百分数值）。
+     *
+     * 20.0 与 `FundHoldingAPI.LOW_COVERAGE_FEEDER_PROBE`、
+     * `LookthroughEtfResolver.FEEDER_TOP10_MAX_PERCENT` 同口径（此处不复用常量是为了不让
+     * network 层反向依赖 calculator 层）；三处漂移由单测钉住。
+     */
+    private const val FEEDER_PROBE_COVERAGE_MAX_PERCENT = 20.0
 
     /** 报告期缺失时的兜底：全量 7 天。 */
     private const val FALLBACK_FULL_MS = CacheConfig.FUND_ARCHIVE_FULL_TTL_MS
@@ -78,6 +92,13 @@ internal object FundHoldingTtlPolicy {
         if (snapshot.isEmptyArchive && snapshot.etfCode.isBlank()) {
             return fetchedAt + THROTTLED_TTL_MS
         }
+        // 有股票行、只是**补不到 ETFCODE** 的低覆盖快照：联接基金自己的前十大只有
+        // 0.4%~1.9%，没有目标 ETF 代码就无法二次穿透（`fund_007467` 形态）。按披露周期锁死
+        // 会让这只联接整个报告期都显示成「几乎空仓」，所以同样按 20 分钟重试；
+        // 补到 ETFCODE 的快照不在此列，仍按下面的披露周期。
+        if (isFeederCodeMissing(snapshot)) {
+            return fetchedAt + THROTTLED_TTL_MS
+        }
         if (snapshot.source == FundHoldingParser.SOURCE_MOBILE) {
             // 限流回落是临时产物，只留 20 分钟；真正的前十大兜底仍 6 小时。
             val ttl = if (snapshot.archiveThrottled) {
@@ -103,6 +124,25 @@ internal object FundHoldingTtlPolicy {
         }
         // 截止日当天仍有效，次日 0 点失效。
         return deadline.plusDays(1).atStartOfDay(ZONE).toInstant().toEpochMilli()
+    }
+
+    /**
+     * 「疑似联接、却没补到 `ETFCODE`」：**有股票行**、覆盖率却低到联接基金的区间，
+     * 且 `ETFCODE` 为空。这正是 `FundHoldingAPI.withFeederInfo` 补问失败的那批
+     * （它只在 `coveragePercent <= LOW_COVERAGE_FEEDER_PROBE` 时才问）。
+     *
+     * 只认档案来源：移动端前十大（6 小时）与 zqcc 债券表（6 小时）本来就不是披露周期，
+     * 不在这条里重复降级。
+     *
+     * 代价：低覆盖的非联接基金也会按 20 分钟重试一次。可接受——请求量被 1 次/秒的令牌桶
+     * 与「15 只/轮」封顶，而漏掉一只联接基金会让它在整个报告期里都显示成「几乎空仓」。
+     */
+    private fun isFeederCodeMissing(snapshot: FundHoldingParser.Snapshot): Boolean {
+        if (snapshot.etfCode.isNotBlank()) return false
+        if (snapshot.validStocks.isEmpty()) return false
+        if (snapshot.coveragePercent > FEEDER_PROBE_COVERAGE_MAX_PERCENT) return false
+        return snapshot.source != FundHoldingParser.SOURCE_MOBILE &&
+            snapshot.source != FundHoldingParser.SOURCE_ARCHIVE_BOND
     }
 
     /** 报告期（`yyyy-MM-dd` 或 `yyyy/MM/dd`）→ LocalDate；空 / 脏数据返回 null。 */

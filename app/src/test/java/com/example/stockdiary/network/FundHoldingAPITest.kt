@@ -533,7 +533,10 @@ class FundHoldingAPITest {
             calls++
             snapshot(code).copy(
                 source = FundHoldingParser.SOURCE_ARCHIVE_FULL,
-                reportDate = "2026-06-30"
+                reportDate = "2026-06-30",
+                // 真的全量快照覆盖率是 90%+：夹具若留 0.0，会被 2026-12-22 的
+                // 「低覆盖且没有 ETFCODE → 20 分钟短 TTL」抢走，本用例就测不到披露窗口了。
+                coveragePercent = 92.0
             )
         }
 
@@ -563,7 +566,9 @@ class FundHoldingAPITest {
                 calls++
                 snapshot(code).copy(
                     source = FundHoldingParser.SOURCE_ARCHIVE_FULL,
-                    reportDate = "2026-06-30"
+                    reportDate = "2026-06-30",
+                    // 同上：全量快照的真实覆盖率是 90%+，别让它落进 20 分钟短 TTL。
+                    coveragePercent = 92.0
                 )
             }
 

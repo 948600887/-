@@ -50,6 +50,24 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
+## 本次交接（2026-12-22 · 当天快照写入：午间旧价覆盖 / priceRound 血缘错位 / 取价后不落点）
+
+- **已提交未出包**（出包基线仍是 `28cde92`）。真机日志（1.0.0(11)，2026-12-22）暴露当天快照写入三处问题，本轮全部修掉；未动已定 TTL、穿透编排（5/15 只、900ms、令牌桶、45 分钟熔断）、保底点逻辑、手动修正语义、Room v18、磁盘 VERSION 3。
+- **根因**：
+  1. **15:00 后冷启动拿午间旧价当收盘点**：15:46 冷启动未触发补刷（距 13:50 同步不到 2h）走 `ColdStartSnapshotRoute.LEGACY`，只校验 as-of 日期是今天（股票 quoteDate 只到日），于是 `createSnapshot` 把库里 13:50 的午间价在 15:46 写成当天点，日志还说「收盘后用当前价格覆盖」；直到 15:47 手动刷新才纠成收盘价。
+  2. **`priceRound` 写的是上一轮**：快照日志读 `lastSyncTimeMillis`，但该时间戳只由后台 Worker / 冷启动推进，手动刷新（15:47、19:27、21:33）从不更新它；于是 15:47 写成 13:50、21:33 写成 21:02:58。另有 18:05:48 先用旧轮写入、18:05:51 才被新轮覆盖（同一分钟两次 delete+insert）。
+  3. **取价成功后没有立即落点**：13:50 冷启动同步成功 167 只，但旧构建的 15:00 闸门/HISTORY 手动保存路径让当天第一个点拖到 14:19:54 由 HistoryVM 手动保存；自动链路没有在取价成功当场落点。
+- **修了什么**：
+  1. `ColdStartRefreshPolicy.coldStartSnapshotRoute`：未补刷 / 取消 / 异常一律 `SKIP`（删除 `LEGACY`）；`StartupOrchestrator.fillGuardedSnapshot` 只保留「本轮 Completed 成功 → `saveTodaySnapshotIfEligible`」一条路，不再读库内旧价补当天点。冷启动补刷成功仍在 15:00 前落盘中点、15:00 后落收盘点。
+  2. 价格血缘改由同步轮次自己带出：`SyncResult` 新增 `roundCompletedAtMillis` / `succeededAssetIds`（`SyncRoundStats.toResult` 从本轮统计带出）；`PriceSyncCoordinator.sync` 每轮成功（`successCount > 0`）后把 `PriceRoundLineage` 写进 `PriceSyncPreferencesManager`（新键，带单调完成时刻保护，零成功不覆盖、旧轮不倒退），不再依赖 `lastSyncTimeMillis`。快照日志改为 `priceRound=<本轮完成时刻> roundId=<轮次ID> staleAssets=<本轮没取到新价、只能沿用旧价的行情资产数>`。
+  3. 防同分钟互相覆盖：① `saveTodaySnapshotIfEligible` / `refreshTodaySnapshotAfterImport` 在另一轮全量同步进行中时合并等待（由最后完成那一轮统一写最新价）；② `SnapshotRepository.createSnapshot` 记录每天最近一次写入的价格轮次，旧轮不覆盖新轮、同一轮次且金额未变直接合并跳过（保底点例外，仍允许真写入覆盖并清标记）；③ 同日仍先删后插只留一行、以最后一次为准。
+- **单测钉住**：`ColdStartRefreshPolicyTest`（15:46 未补刷不得用 13:50 午间缓存覆盖，`NotAttempted` 走 `SKIP`）、`SnapshotWriteLineageTest`（`priceRound` 用本轮而非旧 `lastSyncTime`、`staleAssets=N`、同日多次写入最后为准、同轮同值合并、旧轮不倒退）、`PriceSyncLineageTest`（协调器落账本轮完成时刻与成功资产、零成功不覆盖血缘）、`SyncSnapshotWriteGuardTest`（取价成功自动链路当场落点，不依赖切历史页）。
+- **验证**：完整 `bash tools/check_gate.sh` → **GATE PASSED，2818 例 / 失败 0 / 错误 0 / 跳过 0（255 个结果文件）**（本轮实跑；首次因 Windows 测试结果 binary 文件被占用导致 `testDebugUnitTest` 删除目录失败，按 `./gradlew.bat --stop` 后重跑即恢复）。
+- **待真机复验点**：
+  1. 15:00 后冷启动（且距上次同步 <2h 未触发补刷）：日志不再出现「今日已有午间价快照，收盘后用当前价格覆盖」，不会用 13:50 午间价覆盖当天快照；只有手动刷新/后续成功轮次才写入收盘价；
+  2. 手动刷新成功后的快照写入日志 `priceRound` 等于本轮完成时间戳（并能对上 `轮次#...` 与 `roundId=`），不再是上一轮；有资产本轮没取到新价时日志显式出现 `staleAssets=N`；
+  3. 盘中同步成功（如 13:50 冷启动补刷）后无需切到历史页，当天快照立刻落点；15:00 前为盘中点、15:00 后为收盘点，同日仍只有一行且以最新一次为准。
+
 ## 本次交接（2026-12-22 · 诊断导出只有 90 字节：分享 Intent 的 EXTRA_TEXT 顶掉了附件）
 
 - **已提交未出包**（出包基线仍是 `28cde92`）。用户从「分享给我排查」拿到的 txt 只有 90 字节，内容恰好一行「金库诊断报告（含个人资产数据与完整流水，请只发给可信任的人）」，正文（triage 头、app.log、设备状态）全都没有。

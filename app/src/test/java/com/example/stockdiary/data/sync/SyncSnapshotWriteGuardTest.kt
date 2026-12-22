@@ -454,4 +454,54 @@ class SyncSnapshotWriteGuardTest {
         assertFalse(saved)
         coVerify(exactly = 1) { repository.replaceSnapshotForDate("2026-12-04") }
     }
+
+    @Test
+    fun `取价成功后自动链路立即落点_不依赖切到历史页`() = runBlocking {
+        // 2026-12-22 真机：13:50 冷启动同步成功 167 只，当天第一个点却等到 14:19
+        // 用户切到历史页手动保存才有。落点必须由取价成功这条自动链路当场完成。
+        val repository = mockk<AssetRepository>(relaxed = true)
+        coEvery { repository.replaceSnapshotForDate("2026-12-22") } returns AssetSnapshot(
+            date = "2026-12-22",
+            totalAssets = 100.0,
+            totalLiabilities = 0.0,
+            netAssets = 100.0
+        )
+        val now = LocalDateTime.of(2026, 12, 22, 13, 50)
+        val result = SyncResult(
+            successCount = 167,
+            failedCount = 0,
+            roundId = 118_751_233,
+            roundCompletedAtMillis = now.atZone(com.example.stockdiary.common.MarketClock.zone)
+                .toInstant().toEpochMilli(),
+            succeededAssetIds = setOf(1L)
+        )
+        val route = coldStartSnapshotRoute(
+            outcome = ColdStartRefreshOutcome.Completed(result),
+            assets = listOf(
+                Asset(
+                    id = 1L,
+                    name = "测试股票",
+                    type = AssetType.STOCK,
+                    symbol = "sh600519",
+                    account = "测试",
+                    balance = 10.0,
+                    currentPrice = 10.0
+                )
+            ),
+            closeSnapshotExistsToday = false,
+            now = now,
+            quoteAsOfDates = mapOf("sh600519" to "2026-12-22")
+        )
+        assertEquals("15:00 前补刷成功落盘中点", ColdStartSnapshotRoute.SYNC_RESULT, route)
+
+        val saved = saveTodaySnapshotIfEligible(
+            repository = repository,
+            result = result,
+            tag = "test",
+            now = now
+        )
+
+        assertTrue("取价成功后必须立即落点", saved)
+        coVerify(exactly = 1) { repository.replaceSnapshotForDate("2026-12-22") }
+    }
 }

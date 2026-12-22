@@ -842,7 +842,8 @@ object AssetSyncManager {
         // "新浪是否全挂"连跑多次 grep -c）。现在一轮一段，打开日志尾部就能看完。
         // 快照只取一次：日志汇总、返回给 UI 的 SyncResult 必须看到同一份数字，
         // 分两次调用会在并发收尾时产生「日志 8 次失败、提示 7 次」这种对不上。
-        val elapsedMs = System.currentTimeMillis() - startTime
+        val completedAtMillis = System.currentTimeMillis()
+        val elapsedMs = completedAtMillis - startTime
         // 三条链路（股票 / 基金 / 加密）的快照合成一份，顺序稳定：股票在前，基金次之，加密最后
         // 全部按 roundId 取：并发轮次各看各的，轮次汇总只含本轮
         val sourceStats = stockManagerForStats.sourceStatsSnapshot(roundId) +
@@ -850,7 +851,7 @@ object AssetSyncManager {
             UnifiedPriceService.cryptoSourceStatsSnapshot(roundId)
 
         lastRoundSummary = stats.logSummary(elapsedMs, sourceStats)
-        val result = stats.toResult(elapsedMs, sourceStats)
+        val result = stats.toResult(elapsedMs, sourceStats, completedAtMillis)
         AppLogger.i(
             "价格同步结束 [轮次#$roundId][$syncTrigger]：成功 ${result.successCount}，失败 ${result.failedCount}，" +
                 "跳过 ${result.skippedCount}，超时截断=${result.truncatedByTimeLimit}",

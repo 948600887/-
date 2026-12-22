@@ -21,10 +21,7 @@ import com.example.stockdiary.data.sync.SnapshotScheduler
 import com.example.stockdiary.data.sync.StartupSteps
 import com.example.stockdiary.data.sync.SyncScenario
 import com.example.stockdiary.data.sync.SyncResult
-import com.example.stockdiary.data.sync.TodaySnapshotReplaceReason
-import com.example.stockdiary.data.sync.closeTimeMillis
 import com.example.stockdiary.data.sync.coldStartSnapshotRoute
-import com.example.stockdiary.data.sync.isClosePointSnapshot
 import com.example.stockdiary.data.sync.launchStartupPlans
 import com.example.stockdiary.data.sync.nowShanghai
 import com.example.stockdiary.data.sync.saveFloorSnapshotIfDayEmpty
@@ -32,7 +29,6 @@ import com.example.stockdiary.data.sync.saveTodaySnapshotIfEligible
 import com.example.stockdiary.data.sync.shouldAdvanceLastSyncTimeAfterColdStart
 import com.example.stockdiary.data.sync.shouldRefreshOnColdStart
 import com.example.stockdiary.data.sync.snapshotSkipReason
-import com.example.stockdiary.data.sync.todaySnapshotReplaceReason
 import com.example.stockdiary.di.AppContainer
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.ExchangeRateManager
@@ -44,9 +40,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.time.LocalDate
 import java.time.LocalDateTime
-import java.time.temporal.ChronoUnit
 
 /**
  * 启动编排器：`Application.onCreate` 里原来那 17 个私有方法的**实现体**，
@@ -383,143 +377,43 @@ class StartupOrchestrator(
         now: LocalDateTime
     ) {
         val repository = container.assetRepository
-        // 快照读走快照仓库本身（体检第 7 条：不再经 AssetRepository 的一行转发）
-        val snapshotRepository = container.snapshotRepository
         val assets = repository.getAllAssets().first()
         // 与 AssetRepository 同口径：用 isDebt（含负余额加密借币），不能用 type.isLiability
         if (assets.none { !it.isDebt }) {
             AppLogger.i("无持仓，跳过补快照", "StockDiaryApplication")
             return
         }
-        // 只读最新一条快照（按 timestamp DESC LIMIT 1），而不是把整张快照表都 load 进内存
-        // —— 冷启动时这张表可能已有数百行，只为拿「最后一条日期」而全表读取纯属浪费。
-        val latestSnapshot = snapshotRepository.getLatestSnapshot()
-        // 与 SnapshotWorker 完全同一口径（H2 收口）：只有「今天 15:00 之后落下的点」才算
-        // 今日已有收盘点，且**保底点不算**——它 timestamp 也在 15:00 后，但身份是强补点，
-        // 真正的收盘数据必须还能覆盖它。午休价落下的旧点同样不算。
-        val today = now.toLocalDate()
-        val closeSnapshotExistsToday = isClosePointSnapshot(
-            snapshot = latestSnapshot,
-            today = today,
-            floorPointDates = SnapshotFloorPointStore.getInstance(appContext).dates.value
-        )
-        // 落点路由（M1）：本轮补刷完成时交给 saveTodaySnapshotIfEligible，
-        // 它没有 close-exists 拦截，能用今晚的新净值覆盖 15:10 兜底点；
-        // 未补刷时仍走原「收盘点/未来日期」判定。
+        // 落点路由只认本轮（Completed）真正取到的新价；未补刷 / 取消 / 异常一律 SKIP。
+        // 旧实现在未补刷时拿库内缓存价走 LEGACY，2026-12-22 真机上是 15:46 冷启动把
+        // 13:50 午间值写成当天收盘点（直到 15:47 手动刷新才纠正）。
         val route = coldStartSnapshotRoute(
             outcome = outcome,
             assets = assets,
-            closeSnapshotExistsToday = closeSnapshotExistsToday,
+            closeSnapshotExistsToday = false,
             now = now,
             quoteAsOfDates = repository.getQuoteAsOfDates(),
             lastFullSyncResult = lastFullSyncResult
         )
         if (route == ColdStartSnapshotRoute.SKIP) {
             AppLogger.i(
-                "组合里没有达到收盘口径的行情价，跳过冷启动补今日快照" +
+                "本轮未产出新价或组合里没有达到收盘口径的行情价，跳过冷启动补今日快照" +
                     "（${describeColdStartOutcome(outcome)}）",
                 "StockDiaryApplication"
             )
             return
         }
-        if (route == ColdStartSnapshotRoute.SYNC_RESULT) {
-            val completed = outcome as? ColdStartRefreshOutcome.Completed ?: return
-            if (saveTodaySnapshotIfEligible(
-                    repository = repository,
-                    result = completed.result,
-                    tag = "StockDiaryApplication",
-                    now = now
-                )
-            ) {
-                AppLogger.i(
-                    "冷启动补刷成功，已用本轮价格刷新今日快照（可覆盖 15:10 兜底点）",
-                    "StockDiaryApplication"
-                )
-            }
-            return
-        }
-
-        if (latestSnapshot == null) {
-            AppLogger.i("无历史快照，创建今日快照", "StockDiaryApplication")
-            // LocalDate.toString() 本身就是 yyyy-MM-dd，不必再走 DateTimeFormatter
-            repository.createSnapshot(now.toLocalDate().toString())
-            return
-        }
-
-        // 脏日期（非 yyyy-MM-dd）不能让整条「冷启动补今日快照」永久失效：
-        // 从前这里直接 parse，一抛就被外层 catch 吞成一行日志，每次启动都失败、
-        // 要等 Worker 跑一轮才自愈，期间当天净值为空。按「没有可用历史快照」处理。
-        val latestDate = runCatching { LocalDate.parse(latestSnapshot.date) }.getOrNull()
-
-        if (latestDate == null) {
-            val todayKey = today.toString()
-            // 今日已有快照就绝不动它：createSnapshot 是「同日覆盖」语义，会删掉当日旧行。
-            // 脏日期只影响「最后一条是哪天」的判断，不该成为覆盖今天的理由。
-            if (snapshotRepository.getSnapshotByDate(todayKey) != null) {
-                AppLogger.w(
-                    "最新快照日期不可解析（${latestSnapshot.date}），但今日已有快照，跳过重建",
-                    "StockDiaryApplication"
-                )
-                return
-            }
-            AppLogger.w(
-                "最新快照日期不可解析（${latestSnapshot.date}），按无历史快照处理",
-                "StockDiaryApplication"
+        val completed = outcome as? ColdStartRefreshOutcome.Completed ?: return
+        if (saveTodaySnapshotIfEligible(
+                repository = repository,
+                result = completed.result,
+                tag = "StockDiaryApplication",
+                now = now
             )
-            repository.createSnapshot(todayKey)
-            return
-        }
-
-        // 落点层与准入层共用一套口径：今日午间价点允许被今天的收盘价覆盖。
-        // 2026-12-19 起手改点也不再豁免（刷新只改价格，份额由用户自己记）。
-        val todayKey = today.toString()
-        val replaceReason = todaySnapshotReplaceReason(
-            latestDate = latestDate,
-            today = today,
-            closeSnapshotExistsToday = closeSnapshotExistsToday
-        )
-        if (replaceReason != TodaySnapshotReplaceReason.REPLACE) {
-            when (replaceReason) {
-                TodaySnapshotReplaceReason.KEEP_CLOSE_SNAPSHOT -> AppLogger.i(
-                    "今日已有 15:00 后的收盘点，跳过冷启动覆盖",
-                    "StockDiaryApplication"
-                )
-                TodaySnapshotReplaceReason.KEEP_FUTURE_DATE -> AppLogger.i(
-                    "最新快照日期（$latestDate）晚于今天，跳过冷启动补点",
-                    "StockDiaryApplication"
-                )
-                TodaySnapshotReplaceReason.REPLACE -> Unit
-            }
-            return
-        }
-        // 只补今天一条，绝不逐日回填缺口。
-        //
-        // 为什么不能逐日补：repository.createSnapshot(date) 内部取的是
-        // 「当前资产」（assetDao.getAllAssets().first()），并不按 date
-        // 回放历史价格。缺快照的日子如果也补，每天都会拿到同一个
-        // 「今天」的净资产——历史净值曲线在缺口段变成一条直线
-        // （诊断日志里连续四天 netAssets 一模一样即此症状），
-        // 比缺口本身更有害：用户会误以为那几天真的没波动。
-        if (latestDate.isBefore(today)) {
-            val gapDays = ChronoUnit.DAYS.between(latestDate, today)
+        ) {
             AppLogger.i(
-                "跳过历史快照回填：最新为 $latestDate，距今 $gapDays 天（无历史价格，不伪造净值）；已创建今日快照",
+                "冷启动补刷成功，已用本轮价格刷新今日快照（可覆盖 15:10 兜底点）",
                 "StockDiaryApplication"
             )
-        } else {
-            // latestDate == today 且不是收盘点：今日午间价点，收盘后用当前价格覆盖
-            AppLogger.i(
-                "今日已有午间价快照，收盘后用当前价格覆盖",
-                "StockDiaryApplication"
-            )
-        }
-        try {
-            // LocalDate.toString() 本身就是 yyyy-MM-dd，不必再走 DateTimeFormatter
-            repository.createSnapshot(todayKey)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            AppLogger.e("补全今日快照失败: ${e.message}", e, "StockDiaryApplication")
         }
     }
 

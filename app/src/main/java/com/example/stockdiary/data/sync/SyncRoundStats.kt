@@ -126,7 +126,11 @@ internal class SyncRoundStats(
     fun skipReasonsSnapshot(): Map<String, Int> = skipReasons.mapValues { it.value.get() }
 
     /** 组装返回给 UI / Worker 的同步结果（与日志汇总同一份数字） */
-    fun toResult(elapsedMs: Long, sourceStats: List<SourceStats>): SyncResult {
+    fun toResult(
+        elapsedMs: Long,
+        sourceStats: List<SourceStats>,
+        completedAtMillis: Long = System.currentTimeMillis()
+    ): SyncResult {
         val errors = errorTypes.toList()
         return SyncResult(
             successCount = successCount,
@@ -140,7 +144,9 @@ internal class SyncRoundStats(
             skippedByReason = skipReasonsSnapshot(),
             sourceStats = sourceStats,
             elapsedMs = elapsedMs,
-            roundId = roundId
+            roundId = roundId,
+            roundCompletedAtMillis = completedAtMillis,
+            succeededAssetIds = succeededAssetIds.toSet()
         )
     }
 

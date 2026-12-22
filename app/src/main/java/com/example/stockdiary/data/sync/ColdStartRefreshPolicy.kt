@@ -233,10 +233,7 @@ internal enum class ColdStartSnapshotRoute {
     /** 本轮补刷完成：交给 [saveTodaySnapshotIfEligible]，允许覆盖 15:10 兜底点 */
     SYNC_RESULT,
 
-    /** 本轮未补刷（数据仍新鲜）：沿用原有的「收盘点/未来日期」判定 */
-    LEGACY,
-
-    /** 不该补（本轮无价格更新 / 完整性不足，或 15:00 后的价格还没达到收盘口径） */
+    /** 不该补（本轮未取价 / 无价格更新 / 完整性不足，或 15:00 后的价格还没达到收盘口径） */
     SKIP
 }
 
@@ -266,9 +263,10 @@ internal enum class ColdStartSnapshotRoute {
  *   重写只是同值覆盖，用户看到的仍是同一个数；
  * - 完整性不足（取消 / 异常 / 截断 / 失败率过半，见 [shouldWriteSnapshotAfterColdStartRefresh]）。
  *
- * 未补刷（[ColdStartRefreshOutcome.NotAttempted]）、取消、异常仍走原来的
- * 「15:00 闸门 + 收盘口径」判定：这几种情形本轮没有更新任何价格，属于「补历史缺口」，
- * 不是「刷新」，不能拿旧价在盘中造点。
+ * 未补刷（[ColdStartRefreshOutcome.NotAttempted]）、取消、异常一律 **不落点**：
+ * 这几种情形本轮没有产出任何新价，库里的价可能是几小时前的午间值。2026-12-22 真机
+ * 现场就是 15:46 冷启动误走 LEGACY，把 13:50 的午间价写成当天「收盘点」，直到
+ * 15:47 手动刷新才纠正。落点价格必须来自刚刚完成的这次刷新，旧缓存不写。
  */
 internal fun coldStartSnapshotRoute(
     outcome: ColdStartRefreshOutcome,
@@ -279,16 +277,9 @@ internal fun coldStartSnapshotRoute(
     lastFullSyncResult: SyncResult? = null
 ): ColdStartSnapshotRoute {
     if (outcome !is ColdStartRefreshOutcome.Completed) {
-        // 未补刷 / 取消 / 异常：没有本轮价格，沿用原口径（15:00 闸门 + 收盘口径）。
-        if (!isSnapshotGateOpen(now)) return ColdStartSnapshotRoute.SKIP
-        if (!shouldWriteSnapshotAfterColdStartRefresh(outcome, lastFullSyncResult, now)) {
-            return ColdStartSnapshotRoute.SKIP
-        }
-        return if (shouldCreateColdStartSnapshot(assets, closeSnapshotExistsToday, now, quoteAsOfDates)) {
-            ColdStartSnapshotRoute.LEGACY
-        } else {
-            ColdStartSnapshotRoute.SKIP
-        }
+        // 未补刷 / 取消 / 异常：本轮没有产出新价，禁止拿库内旧价（尤其午间缓存）
+        // 在 15:00 后写成收盘点。保底点由 21:40 兜底链路按既有口径负责。
+        return ColdStartSnapshotRoute.SKIP
     }
     // 本轮确实同步过：先过「有没有价格更新」与完整性两道，再分盘中 / 收盘两段判。
     if (outcome.result.successCount <= 0) return ColdStartSnapshotRoute.SKIP

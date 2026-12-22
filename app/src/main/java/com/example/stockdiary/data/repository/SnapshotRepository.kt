@@ -5,9 +5,11 @@ import androidx.room.withTransaction
 import com.example.stockdiary.data.calculator.SnapshotAmountEditor
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
 import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
+import com.example.stockdiary.data.sync.PriceRoundLineage
 import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
 import com.example.stockdiary.data.sync.isSyncResultCompleteForSnapshot
 import com.example.stockdiary.data.sync.nowShanghai
+import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetSnapshot
 import com.example.stockdiary.database.StockDatabase
 import com.example.stockdiary.utils.AppLogger
@@ -151,6 +153,13 @@ class SnapshotRepository private constructor(
      * @return 新建的快照；当天没有任何可计入的持仓时返回 null（主动跳过，不删旧行）
      */
     suspend fun createSnapshot(date: String): AssetSnapshot? = snapshotWriteMutex.withLock {
+        val prefs = runCatching { PriceSyncPreferencesManager.getInstance(context) }.getOrNull()
+        // 血缘只认「真正产出当前库内价格的同步轮次」；0/缺失时退回旧口径（老用户升级）。
+        val priceRound = runCatching { prefs?.getLastPriceRound() }.getOrNull()
+            ?.takeIf { it.completedAtMillis > 0L }
+        val lastWriteLineage = runCatching { prefs?.getLastSnapshotWriteLineage() }.getOrNull()
+            ?.takeIf { it.date.isNotBlank() && it.roundAtMillis > 0L }
+        var committed = false
         val created = try {
             db.withTransaction {
                 // 先取持仓、确认非空，才删同日旧行。
@@ -191,17 +200,50 @@ class SnapshotRepository private constructor(
                             "请先在设置中确认币种或改为人民币"
                     )
                 }
-                snapshotDao.deleteSnapshotsByDate(date)
+                val existingToday = snapshotDao.getSnapshotByDate(date)
                 val previousSnapshot = snapshotDao.getLatestSnapshot()
                 val snapshot = AssetSnapshot.fromAssets(assets, date, previousSnapshot)
+                val existingIsFloorPoint = runCatching {
+                    SnapshotFloorPointStore.getInstance(context).isFloorPoint(date)
+                }.getOrDefault(false)
+                if (priceRound != null && lastWriteLineage != null && lastWriteLineage.date == date) {
+                    // 旧轮次不得覆盖新轮次已经写入的今日点（并发轮/迟到收尾的旧价写入）。
+                    if (priceRound.completedAtMillis < lastWriteLineage.roundAtMillis) {
+                        AppLogger.w(
+                            "快照写入跳过（旧价格轮次不覆盖新轮次）: date=$date " +
+                                "priceRound=${priceRound.completedAtMillis} " +
+                                "已写轮次=${lastWriteLineage.roundAtMillis}",
+                            "SnapshotRepository"
+                        )
+                        return@withTransaction existingToday
+                    }
+                    // 同一价格轮次且金额未变：合并重复触发，不再同日先删后插一遍。
+                    // 保底点例外：必须让真正的收盘写入覆盖它并清掉保底身份，不能因金额相同跳过。
+                    if (!existingIsFloorPoint &&
+                        priceRound.completedAtMillis == lastWriteLineage.roundAtMillis &&
+                        priceRound.roundId == lastWriteLineage.roundId &&
+                        existingToday != null &&
+                        sameSnapshotAmounts(existingToday, snapshot)
+                    ) {
+                        AppLogger.i(
+                            "快照写入跳过（同一价格轮次且金额未变，合并重复写入）: date=$date " +
+                                "priceRound=${priceRound.completedAtMillis} roundId=${priceRound.roundId}",
+                            "SnapshotRepository"
+                        )
+                        return@withTransaction existingToday
+                    }
+                }
+                snapshotDao.deleteSnapshotsByDate(date)
                 val snapshotId = snapshotDao.insertSnapshot(snapshot)
-                // 快照写入上下文（2026-12-21）：只记金额无法回答「这个点是拿哪一轮价格算的、
-                // 有几只被跳过了」。这三项都能从内存态/偏好直接取，不额外查库不额外发请求：
-                // - priceRound = 最近一次成功同步的时间戳（0 = 还没跑过，属冷启动首落点）
+                committed = true
+                // 快照写入上下文：只记金额无法回答「这个点是拿哪一轮价格算的、
+                // 有几只只能用旧价」。这些都能从内存态/偏好直接取，不额外查库/发请求：
+                // - priceRound = 真正产出这批价格的同步轮次完成时刻（0 = 还没跑过，属冷启动首落点）
+                // - roundId = 对应同步轮次，能直接对上 `轮次#xxxx` 日志
+                // - staleAssets = 本轮没取到新价、只能沿用旧价的行情资产数（与新增成功数区分）
                 // - currencies = 组合里出现的币种数（>1 说明含汇率折算）
                 // - skipped = 上一轮被跳过标的的原因归集（Top 3，够判断「为什么少了几只」）
-                val prefs = PriceSyncPreferencesManager.getInstance(context)
-                val lastFullSync = runCatching { prefs.getLastFullSyncResult() }.getOrNull()
+                val lastFullSync = runCatching { prefs?.getLastFullSyncResult() }.getOrNull()
                 val skippedText = lastFullSync?.skippedByReason
                     ?.entries
                     ?.sortedByDescending { it.value }
@@ -209,11 +251,15 @@ class SnapshotRepository private constructor(
                     ?.joinToString(",") { "${it.key}=${it.value}" }
                     ?.ifBlank { "none" }
                     ?: "unknown"
+                val priceRoundMillis = priceRound?.completedAtMillis
+                    ?: (prefs?.getLastSyncTimeMillis() ?: 0L)
+                val staleAssets = countStalePriceAssets(assets, priceRound)
                 AppLogger.i(
                     "快照写入 date=$date net=${snapshot.netAssets} total=${snapshot.totalAssets} " +
                         "assets=${assets.count { !it.isDebt }} " +
                         "currencies=${assets.map { (it.currency ?: "CNY").uppercase() }.distinct().size} " +
-                        "priceRound=${prefs.getLastSyncTimeMillis()} skipped=$skippedText",
+                        "priceRound=$priceRoundMillis roundId=${priceRound?.roundId ?: 0} " +
+                        "staleAssets=$staleAssets skipped=$skippedText",
                     "SnapshotRepository"
                 )
                 snapshot.copy(id = snapshotId)
@@ -227,11 +273,38 @@ class SnapshotRepository private constructor(
             AppLogger.e("Failed to create snapshot: ${e.message}", e)
             throw e
         }
-        // 这一行已被一次新的写入替换，不再是当初那个「当天完全没点、用当时可用数据强补」的
-        // 保底点（补保底点自身的 mark 在写入之后才打）。
-        created?.let { SnapshotFloorPointStore.getInstance(context).clear(date) }
+        if (committed) {
+            // 这一行已被一次新的写入替换，不再是当初那个「当天完全没点、用当时可用数据强补」的
+            // 保底点（补保底点自身的 mark 在写入之后才打）。
+            created?.let {
+                SnapshotFloorPointStore.getInstance(context).clear(date)
+                priceRound?.let { round ->
+                    runCatching {
+                        prefs?.recordSnapshotWriteLineage(date, round.roundId, round.completedAtMillis)
+                    }
+                }
+            }
+        }
         created
     }
+
+    /** 同一价格轮次重复触发时，比较除主键/时间戳外的金额列是否完全一致。 */
+    private fun sameSnapshotAmounts(a: AssetSnapshot, b: AssetSnapshot): Boolean =
+        a.date == b.date &&
+            a.totalAssets == b.totalAssets &&
+            a.totalLiabilities == b.totalLiabilities &&
+            a.netAssets == b.netAssets &&
+            a.totalCost == b.totalCost &&
+            a.totalProfit == b.totalProfit &&
+            a.yieldRate == b.yieldRate &&
+            a.stockValue == b.stockValue &&
+            a.fundValue == b.fundValue &&
+            a.cryptoValue == b.cryptoValue &&
+            a.bankDepositValue == b.bankDepositValue &&
+            a.stockCost == b.stockCost &&
+            a.fundCost == b.fundCost &&
+            a.cryptoCost == b.cryptoCost &&
+            a.bankDepositCost == b.bankDepositCost
 
     /**
      * 快照编辑：直接改写某一天的五个分类金额并重算总资产/净资产。
@@ -316,4 +389,20 @@ class SnapshotRepository private constructor(
             }
         }
     }
+}
+
+/**
+ * 快照里「本轮没取到新价、只能沿用旧价」的行情资产数（写入日志 `staleAssets=N`）。
+ *
+ * 存款/负债没有行情不算 stale；有行情资产按本轮成功落库的资产 id 求差集。
+ * 血缘缺失（老用户升级 / 还没成功同步过）时无法证明任何一只是新价，全部按旧价计。
+ */
+internal fun countStalePriceAssets(assets: List<Asset>, priceRound: PriceRoundLineage?): Int {
+    val priceSynced = assets.filter { !it.isDebt && it.type.isPriceSynced }
+    if (priceSynced.isEmpty()) return 0
+    if (priceRound == null || priceRound.successCount <= 0) return priceSynced.size
+    if (priceRound.updatedAssetIds.isNotEmpty()) {
+        return priceSynced.count { it.id !in priceRound.updatedAssetIds }
+    }
+    return (priceSynced.size - priceRound.successCount).coerceAtLeast(0)
 }

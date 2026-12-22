@@ -73,9 +73,9 @@ private val SNAPSHOT_DATE_FORMATTER: DateTimeFormatter = DateFormats.ISO_DATE_FO
  * 全时段（含 15:00 前、周末、非交易日）落点。本函数**仍保留**：后台兜底链路不是
  * 用户主动触发、且自带「价格 as-of 达到收盘口径」护栏（`hasPriceAfterMarketClose`），
  * 现有两个生产调用方：
- * - `CloseRefreshPolicy.coldStartSnapshotSkipReason`（15:10 / 21:40 兜底 Worker 准入）；
- * - `ColdStartRefreshPolicy.coldStartSnapshotRoute`（冷启动落点路由的**未补刷 / 取消 / 异常**
- *   分支；补刷成功那一支 12-22 起不再看它，见该函数 KDoc）。
+ * - `CloseRefreshPolicy.coldStartSnapshotSkipReason`（15:10 / 21:40 兜底 Worker 准入）。
+ * - 冷启动未补刷 / 取消 / 异常自 2026-12-22 起直接不落点，不再用库内旧价（午间缓存）
+ *   走这条闸门补收盘点。
  * 这两条仍要防「早上打开 App 把隔夜价 / 午间价固化成当日净值」——写入后
  * timestamp ≥ 15:00 会被当成收盘点，挡住后续修正（¥382 那类事故）。
  * （2026-12-22 起 `StartupOrchestrator.fillMissingSnapshots` 不再有统一前置闸门，
@@ -330,6 +330,15 @@ suspend fun saveTodaySnapshotIfEligible(
     // 午间 / 盘中价写进当日快照，15:00 后再刷会按同日覆盖变为收盘价（用户明确接受）。
     // 冷启动 / 15:10 兜底自己的闸门仍在各自入口，不在此处。
     val today = now.toLocalDate().format(SNAPSHOT_DATE_FORMATTER)
+    // 并发全量轮次：本轮收尾时若另一轮还在途，先不写中间态（库里价格才落了一半），
+    // 由最后完成的那轮统一按最新价写一次，避免同一分钟先旧后新互相覆盖。
+    if (PriceSyncCoordinator.isFullSyncInProgress()) {
+        AppLogger.i(
+            "另一轮全量同步进行中，合并本次快照落点（等该轮完成后统一写最新价）: $today",
+            tag
+        )
+        return false
+    }
     val skipReason = snapshotSkipReason(result)
     // 失败率过半（或全失败）是唯一「本该有快照却没有」的静默分支：补一条 WARN，
     // 带上轮次与三项计数，事后能从日志判断当天净值为什么停在前一天，
@@ -358,7 +367,7 @@ suspend fun saveTodaySnapshotIfEligible(
         }
     }
     // 完整性判据收口：截断 / 全跳过 / 失败率过半一律不落点。
-    // 与 [refreshTodaySnapshotAfterImport]、[SnapshotWorker]、冷启动 LEGACY 分支共用
+    // 与 [refreshTodaySnapshotAfterImport]、[SnapshotWorker]、冷启动成功分支共用
     // 同一个 [isSyncResultCompleteForSnapshot]，不再在这里重写一遍条件。
     //
     // 2026-12-16 起「20:00 后基金仍是 T-1」不再是落点门槛（用户拍板，见
@@ -461,6 +470,13 @@ suspend fun refreshTodaySnapshotAfterImport(
     now: LocalDateTime = nowShanghai()
 ) {
     if (result.successCount <= 0) return
+    if (PriceSyncCoordinator.isFullSyncInProgress()) {
+        AppLogger.i(
+            "另一轮全量同步进行中，合并导入后的快照落点（等该轮完成后统一写最新价）",
+            tag
+        )
+        return
+    }
     val today = now.toLocalDate().format(SNAPSHOT_DATE_FORMATTER)
     // 2026-12-18 起导入后刷新与 [saveTodaySnapshotIfEligible] 同一口径：拆掉 15:00 闸门，
     // 全时段（含上午导入拿到的午间价）落点，15:00 后再刷覆盖为收盘价；用户已确认接受

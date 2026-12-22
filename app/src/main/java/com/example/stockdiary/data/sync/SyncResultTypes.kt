@@ -52,7 +52,22 @@ data class SyncResult(
      * 对上具体是哪一轮，否则几轮混在同一份日志里无法归因。
      * 0 表示不属于任何同步轮次（如资产为空的短路返回）。
      */
-    val roundId: Int = 0
+    val roundId: Int = 0,
+    /**
+     * 本轮同步完成时刻（epoch millis），作为快照 `priceRound` 血缘时间。
+     *
+     * 旧实现快照日志读的是 `lastSyncTimeMillis`：手动刷新从不更新它，于是 15:47 的
+     * 快照会写成 13:50 的轮次。现在由同步轮次自己带回完成时刻，由协调器落到
+     * [PriceRoundLineage]，快照只认真正产出这批价格的那一轮。0 表示不属于任何轮次。
+     */
+    val roundCompletedAtMillis: Long = 0L,
+    /**
+     * 本轮确实把新价落到库里的资产 id 集合（与 [successCount] 同口径）。
+     *
+     * 快照写入时用它区分「本轮取到新价」与「本轮没取到、只能沿用旧价」的持仓，
+     * 日志里以 `staleAssets=N` 明示，不再静默混入。
+     */
+    val succeededAssetIds: Set<Long> = emptySet()
 ) {
     val hasRetryableErrors: Boolean
         get() = networkErrorCount > 0 || serverErrorCount > 0 || unknownErrorCount > 0
@@ -173,6 +188,26 @@ data class SyncResult(
             }
         }
 }
+
+/**
+ * 最近一轮真正把价格写入库的同步轮次（快照 `priceRound` / `staleAssets` 血缘来源）。
+ *
+ * 只记录本轮确有价格写入（`successCount > 0`）的轮次；全跳过/全失败不覆盖，
+ * 因为那类轮次没有产出新价，快照仍应用上一轮真正产出价格的轮次归因。
+ */
+data class PriceRoundLineage(
+    val roundId: Int,
+    val completedAtMillis: Long,
+    val successCount: Int,
+    val updatedAssetIds: Set<Long> = emptySet()
+)
+
+/** 某一天最近一次快照写入所使用的价格轮次，用于避免旧轮/同轮重复覆盖。 */
+data class SnapshotWriteLineage(
+    val date: String,
+    val roundId: Int,
+    val roundAtMillis: Long
+)
 
 /**
  * 看门狗取消在途子任务后，收集方（父协程）该不该「吞掉这次 [CancellationException] 继续收尾」。

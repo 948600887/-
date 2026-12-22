@@ -83,6 +83,72 @@ class PriceSyncPreferencesManager(context: Context) {
             .apply()
     }
 
+    /**
+     * 记录最近一轮真正产出新价的同步轮次（快照 `priceRound` / `staleAssets` 血缘）。
+     *
+     * 不能复用 [setLastSyncTimeMillis]：它受冷启动 2 小时节流口径控制（截断/基金 T-1
+     * 时故意不推进），而手动刷新、局部导入等场景从不写它，导致快照把 15:47 的轮次
+     * 记成 13:50。这里只认「本轮确有价格写入」且完成时刻不倒退的轮次。
+     */
+    fun recordPriceRound(
+        roundId: Int,
+        completedAtMillis: Long,
+        successCount: Int,
+        updatedAssetIds: Set<Long>
+    ) {
+        if (successCount <= 0 || completedAtMillis <= 0L) return
+        val existing = getLastPriceRound()
+        if (existing != null && completedAtMillis < existing.completedAtMillis) return
+        prefs.edit()
+            .putInt(KEY_LAST_PRICE_ROUND_ID, roundId)
+            .putLong(KEY_LAST_PRICE_ROUND_AT, completedAtMillis)
+            .putInt(KEY_LAST_PRICE_ROUND_SUCCESS, successCount)
+            .putStringSet(
+                KEY_LAST_PRICE_ROUND_ASSET_IDS,
+                updatedAssetIds.mapTo(HashSet()) { it.toString() }
+            )
+            .apply()
+    }
+
+    /** 最近一轮真正产出新价的同步轮次；null = 尚无血缘记录（升级老用户/从未成功同步） */
+    fun getLastPriceRound(): PriceRoundLineage? {
+        val at = prefs.getLong(KEY_LAST_PRICE_ROUND_AT, 0L)
+        if (at <= 0L) return null
+        val success = prefs.getInt(KEY_LAST_PRICE_ROUND_SUCCESS, 0)
+        val ids = prefs.getStringSet(KEY_LAST_PRICE_ROUND_ASSET_IDS, null)
+            ?.mapNotNull { it.toLongOrNull() }
+            ?.toSet()
+            .orEmpty()
+        return PriceRoundLineage(
+            roundId = prefs.getInt(KEY_LAST_PRICE_ROUND_ID, 0),
+            completedAtMillis = at,
+            successCount = success,
+            updatedAssetIds = ids
+        )
+    }
+
+    /** 记录某天最近一次快照写入的价格轮次，用于避免旧轮/同轮重复覆盖。 */
+    fun recordSnapshotWriteLineage(date: String, roundId: Int, roundAtMillis: Long) {
+        if (date.isBlank() || roundAtMillis <= 0L) return
+        prefs.edit()
+            .putString(KEY_LAST_SNAPSHOT_WRITE_DATE, date)
+            .putInt(KEY_LAST_SNAPSHOT_WRITE_ROUND_ID, roundId)
+            .putLong(KEY_LAST_SNAPSHOT_WRITE_ROUND_AT, roundAtMillis)
+            .apply()
+    }
+
+    /** 某天最近一次快照写入的价格轮次；null = 没有可用的写入血缘 */
+    fun getLastSnapshotWriteLineage(): SnapshotWriteLineage? {
+        val date = prefs.getString(KEY_LAST_SNAPSHOT_WRITE_DATE, null) ?: return null
+        val at = prefs.getLong(KEY_LAST_SNAPSHOT_WRITE_ROUND_AT, 0L)
+        if (date.isBlank() || at <= 0L) return null
+        return SnapshotWriteLineage(
+            date = date,
+            roundId = prefs.getInt(KEY_LAST_SNAPSHOT_WRITE_ROUND_ID, 0),
+            roundAtMillis = at
+        )
+    }
+
     fun getConsecutiveFailureCount(): Int = prefs.getInt(KEY_CONSECUTIVE_FAILURES, 0)
 
     fun setConsecutiveFailureCount(count: Int) {
@@ -167,6 +233,13 @@ class PriceSyncPreferencesManager(context: Context) {
         private const val KEY_LAST_CLOSE_REFRESH_TIME = "last_close_refresh_time"
         private const val KEY_CLOSE_REFRESH_ATTEMPT_DATE = "close_refresh_attempt_date"
         private const val KEY_CLOSE_REFRESH_ATTEMPT_COUNT = "close_refresh_attempt_count"
+        private const val KEY_LAST_PRICE_ROUND_ID = "last_price_round_id"
+        private const val KEY_LAST_PRICE_ROUND_AT = "last_price_round_at"
+        private const val KEY_LAST_PRICE_ROUND_SUCCESS = "last_price_round_success"
+        private const val KEY_LAST_PRICE_ROUND_ASSET_IDS = "last_price_round_asset_ids"
+        private const val KEY_LAST_SNAPSHOT_WRITE_DATE = "last_snapshot_write_date"
+        private const val KEY_LAST_SNAPSHOT_WRITE_ROUND_ID = "last_snapshot_write_round_id"
+        private const val KEY_LAST_SNAPSHOT_WRITE_ROUND_AT = "last_snapshot_write_round_at"
 
         @Volatile
         private var instance: PriceSyncPreferencesManager? = null

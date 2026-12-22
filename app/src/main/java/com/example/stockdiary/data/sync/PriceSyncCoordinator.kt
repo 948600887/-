@@ -2,6 +2,7 @@ package com.example.stockdiary.data.sync
 
 import android.content.Context
 import com.example.stockdiary.data.repository.AssetRepository
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 统一同步入口的薄协调器（G4）。
@@ -20,6 +21,12 @@ import com.example.stockdiary.data.repository.AssetRepository
  */
 object PriceSyncCoordinator {
 
+    /** 进行中的全量同步轮数：用于把并发轮的旧快照写入合并到最后一轮，不再同分钟互覆盖。 */
+    private val activeFullSyncCount = AtomicInteger(0)
+
+    /** 是否有一轮全量同步正在进行（快照落点据此避免用库内半新半旧价抢先写一版）。 */
+    internal fun isFullSyncInProgress(): Boolean = activeFullSyncCount.get() > 0
+
     /**
      * 发起一轮同步：把请求归一化后原样委托给 [AssetSyncManager.syncAllAssets]。
      *
@@ -32,29 +39,53 @@ object PriceSyncCoordinator {
     ): SyncResult {
         val forceRefresh = deriveForceRefresh(request.scenario)
         val syncTrigger = request.scenario.triggerLabel
-        val result = AssetSyncManager.syncAllAssets(
-            context = context,
-            repository = repository,
-            assets = request.assets,
-            onProgress = request.onProgress,
-            forceRefresh = forceRefresh,
-            startTime = request.startTime,
-            timeLimitMs = request.timeLimitMs,
-            correctNames = request.correctNames,
-            syncTrigger = syncTrigger
-        )
-        if (request.scenario.recordsAsLastFullSync) {
-            // 记录失败绝不能影响同步结果本身：兜底落点最坏退回旧口径。
-            runCatching {
-                PriceSyncPreferencesManager.getInstance(context).setLastFullSyncResult(result)
-            }.onFailure {
-                com.example.stockdiary.utils.AppLogger.w(
-                    "记录最近全量同步结果失败（兜底落点退回旧口径）: ${it.message}",
-                    "PriceSyncCoordinator"
-                )
+        val isFullSync = request.scenario.recordsAsLastFullSync
+        if (isFullSync) activeFullSyncCount.incrementAndGet()
+        try {
+            val result = AssetSyncManager.syncAllAssets(
+                context = context,
+                repository = repository,
+                assets = request.assets,
+                onProgress = request.onProgress,
+                forceRefresh = forceRefresh,
+                startTime = request.startTime,
+                timeLimitMs = request.timeLimitMs,
+                correctNames = request.correctNames,
+                syncTrigger = syncTrigger
+            )
+            if (result.successCount > 0) {
+                // 血缘必须由真正产出价格的这一轮自己落账；失败不能影响同步结果本身。
+                runCatching {
+                    val completedAt = result.roundCompletedAtMillis
+                        .takeIf { it > 0L } ?: System.currentTimeMillis()
+                    PriceSyncPreferencesManager.getInstance(context).recordPriceRound(
+                        roundId = result.roundId,
+                        completedAtMillis = completedAt,
+                        successCount = result.successCount,
+                        updatedAssetIds = result.succeededAssetIds
+                    )
+                }.onFailure {
+                    com.example.stockdiary.utils.AppLogger.w(
+                        "记录价格轮次血缘失败（快照 priceRound 退回旧口径）: ${it.message}",
+                        "PriceSyncCoordinator"
+                    )
+                }
             }
+            if (isFullSync) {
+                // 记录失败绝不能影响同步结果本身：兜底落点最坏退回旧口径。
+                runCatching {
+                    PriceSyncPreferencesManager.getInstance(context).setLastFullSyncResult(result)
+                }.onFailure {
+                    com.example.stockdiary.utils.AppLogger.w(
+                        "记录最近全量同步结果失败（兜底落点退回旧口径）: ${it.message}",
+                        "PriceSyncCoordinator"
+                    )
+                }
+            }
+            return result
+        } finally {
+            if (isFullSync) activeFullSyncCount.decrementAndGet()
         }
-        return result
     }
 
     /**

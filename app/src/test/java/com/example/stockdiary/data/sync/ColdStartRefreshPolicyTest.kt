@@ -628,15 +628,36 @@ class ColdStartRefreshPolicyTest {
     }
 
     @Test
-    fun `未触发补刷且无收盘点_走旧落点路径`() {
+    fun `未触发补刷且无收盘点_也不再拿库内旧价落点`() {
+        // 2026-12-22 真机：15:46 冷启动未触发补刷（距 13:50 同步不到 2h），
+        // 旧 LEGACY 分支把库内 13:50 午间价写成当天收盘点，直到 15:47 手动刷新才纠正。
+        // 落点必须来自刚刚完成的这次刷新；未补刷没有本轮新价 → 一律不写。
         assertEquals(
-            ColdStartSnapshotRoute.LEGACY,
+            ColdStartSnapshotRoute.SKIP,
             coldStartSnapshotRoute(
                 outcome = ColdStartRefreshOutcome.NotAttempted,
                 assets = listOf(asset(lastSyncTime = 1L)),
                 closeSnapshotExistsToday = false,
                 now = evening,
                 quoteAsOfDates = todayAsOf
+            )
+        )
+    }
+
+    @Test
+    fun `15点46冷启动未触发补刷_不得用13点50午间缓存价覆盖当天快照`() {
+        // 复现真机日志：15:46:15 NotAttempted，as-of 仍是今天（股票 quoteDate 只到日），
+        // 旧逻辑会判 shouldCreateColdStartSnapshot=true 并写快照。
+        val at1546 = at("2026-12-22", 15, 46)
+        assertEquals(
+            ColdStartSnapshotRoute.SKIP,
+            coldStartSnapshotRoute(
+                outcome = ColdStartRefreshOutcome.NotAttempted,
+                assets = listOf(asset(lastSyncTime = 1_795_198_000_000L)),
+                closeSnapshotExistsToday = false,
+                now = at1546,
+                quoteAsOfDates = mapOf("sh600519" to "2026-12-22"),
+                lastFullSyncResult = syncResult(success = 167)
             )
         )
     }

@@ -9,7 +9,8 @@ import java.time.ZonedDateTime
 /**
  * 持仓有效期按**披露周期 + 最长缓存上限**判定（2026-12-22 口径）。
  *
- * 钉住：全量/季报最长 30 天且不超过下一披露截止日、移动端前十大 7 天、
+ * 钉住：全量/季报从抓取时刻起最长 30 天（下一披露截止日仅在晚于抓取时刻时用于判
+ * 「报告期被更新的报告取代」；抓取时已过去则不再截断 30 天）、移动端前十大 7 天、
  * 空档案/缺 ETFCODE 24 小时、限流回落 3 小时（2~4 小时区间）、债券仍 6 小时、
  * 报告期缺失退回旧的 7 天 / 1 天。
  */
@@ -304,6 +305,97 @@ class FundHoldingTtlPolicyTest {
                 noFeeder.copy(source = FundHoldingParser.SOURCE_MOBILE, coveragePercent = 1.88),
                 fetchedAt
             ) - fetchedAt
+        )
+    }
+
+    @Test
+    fun `同一报告期内距上次抓取两小时九小时二十天都命中缓存`() {
+        // 2026-12-22 真机 005178：15:46:29 抓到 2026-06-30 全量，18:06:10 又回源一次。
+        // 同一报告期内数据是冻结的，30 天内必须命中缓存。
+        val full = snapshot(FundHoldingParser.SOURCE_ARCHIVE_FULL, "2026-06-30")
+        val fetchedAt = at("2026-12-22T15:46:29+08:00")
+
+        assertTrue(
+            "2 小时后仍应命中缓存",
+            FundHoldingTtlPolicy.isFresh(full, fetchedAt, fetchedAt + 2 * 60 * 60 * 1000L)
+        )
+        assertTrue(
+            "9 小时后仍应命中缓存",
+            FundHoldingTtlPolicy.isFresh(full, fetchedAt, fetchedAt + 9 * 60 * 60 * 1000L)
+        )
+        assertTrue(
+            "20 天后仍应命中缓存",
+            FundHoldingTtlPolicy.isFresh(full, fetchedAt, at("2027-01-11T15:46:29+08:00"))
+        )
+
+        // 季报明细同一报告期内同样适用。
+        val quarter = snapshot(FundHoldingParser.SOURCE_ARCHIVE_QUARTER, "2026-09-30")
+        assertTrue(
+            FundHoldingTtlPolicy.isFresh(quarter, fetchedAt, at("2027-01-11T15:46:29+08:00"))
+        )
+    }
+
+    @Test
+    fun `超过30天必须回源`() {
+        val full = snapshot(FundHoldingParser.SOURCE_ARCHIVE_FULL, "2026-06-30")
+        val fetchedAt = at("2026-12-22T15:46:29+08:00")
+        val validUntil = fetchedAt + FundHoldingTtlPolicy.MAX_ARCHIVE_TTL_MS
+
+        assertTrue(FundHoldingTtlPolicy.isFresh(full, fetchedAt, validUntil - 1))
+        assertFalse(FundHoldingTtlPolicy.isFresh(full, fetchedAt, validUntil))
+        assertFalse(
+            FundHoldingTtlPolicy.isFresh(full, fetchedAt, at("2027-01-22T10:00:00+08:00"))
+        )
+    }
+
+    @Test
+    fun `报告期已被更新的报告取代则回源`() {
+        // 2026 半年报的下一份全量是 2026 年报（披露截止日 2027-04-30）：
+        // 截止日次日 0 点起新报告应已披露，旧报告期被取代 → 回源。
+        val full = snapshot(FundHoldingParser.SOURCE_ARCHIVE_FULL, "2026-06-30")
+        val fetchedAt = at("2027-04-10T10:00:00+08:00")
+
+        assertTrue(
+            FundHoldingTtlPolicy.isFresh(full, fetchedAt, at("2027-04-30T23:59:00+08:00"))
+        )
+        assertFalse(
+            FundHoldingTtlPolicy.isFresh(full, fetchedAt, at("2027-05-01T00:00:00+08:00"))
+        )
+    }
+
+    @Test
+    fun `下一披露截止日已过但距上次抓取仍在30天内仍命中缓存`() {
+        // 季报明细 2026-06-30 的下一份定期报告是三季报（截止 2026-10-31），
+        // 抓取时该截止日早已过去：不能把 30 天窗口截成负数（否则缓存一写入就过期），
+        // 仍按抓取时刻起算 30 天。
+        val quarter = snapshot(FundHoldingParser.SOURCE_ARCHIVE_QUARTER, "2026-06-30")
+        val fetchedAt = at("2026-12-22T10:00:00+08:00")
+
+        assertEquals(
+            FundHoldingTtlPolicy.MAX_ARCHIVE_TTL_MS,
+            FundHoldingTtlPolicy.validUntil(quarter, fetchedAt) - fetchedAt
+        )
+        assertTrue(
+            FundHoldingTtlPolicy.isFresh(quarter, fetchedAt, at("2026-12-22T12:00:00+08:00"))
+        )
+        assertTrue(
+            FundHoldingTtlPolicy.isFresh(quarter, fetchedAt, at("2027-01-11T10:00:00+08:00"))
+        )
+        assertFalse(
+            FundHoldingTtlPolicy.isFresh(quarter, fetchedAt, at("2027-01-21T10:00:00+08:00"))
+        )
+
+        // 全量 2025 年报同理：下一份半年报截止 2026-08-31 已过，抓取后 30 天内仍有效。
+        val annual = snapshot(FundHoldingParser.SOURCE_ARCHIVE_FULL, "2025-12-31")
+        assertEquals(
+            FundHoldingTtlPolicy.MAX_ARCHIVE_TTL_MS,
+            FundHoldingTtlPolicy.validUntil(annual, fetchedAt) - fetchedAt
+        )
+        assertTrue(
+            FundHoldingTtlPolicy.isFresh(annual, fetchedAt, at("2027-01-11T10:00:00+08:00"))
+        )
+        assertFalse(
+            FundHoldingTtlPolicy.isFresh(annual, fetchedAt, at("2027-01-21T10:00:00+08:00"))
         )
     }
 }

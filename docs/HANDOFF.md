@@ -9,7 +9,6 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
-| 小伍 | 12-21 23:35 | `network/FundHoldingAPI.kt`、`network/FundHoldingTtlPolicy.kt`、`network/Sp500ProxyApi.kt`、`data/calculator/PortfolioLookthroughCalculator.kt`、`ui/viewmodels/PortfolioLookthroughViewModel.kt`、`ui/screens/PortfolioLookthroughScreen.kt`、`utils/AppLogger.kt`、`utils/LogDiagnostics.kt`、`utils/GlobalExceptionHandler.kt`、`StartupOrchestrator.kt`、`ui/screens/SettingsScreen.kt` | 两批：①穿透空档案/代理权重 ②日志系统优化。不碰 15 只/轮、900ms、令牌桶、45 分钟熔断、20 分钟回落、四项对账口径 |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
@@ -48,7 +47,28 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 当前状态（2026-12-21 22:32）
+## 当前状态（2026-12-22 13:32）
+
+- **两批均已推送**，`git status -sb` 无 ahead，出包基线仍是 **`8602914`**（下面一节内容不变）。这两批**都没进包**，下一包要一起带上。
+- 第①批 `b690a71a` 穿透：空档案补目标 ETF + 代理权重不再每轮丢一次（7 只空档案、IVV 权重、文案分型、空档案排到队尾）。
+- 第②批 `c9f84ab6` 日志系统：VERBOSE 分文件落盘（`app.verbose.log`，8MB×2）+ zip 诊断包 + 关键链路埋点（档案/移动端请求行、快照写入带 priceRound/currencies/skipped、批量预取带源与 miss、分红每源分段计数）+ 同原因跳过折叠 + 队列溢出计数 + `MAX_LOG_LINES` 80k→200k + 脱敏只抹凭据 + 崩溃报告补页面/内存/最近 50 行 + 时间戳带时区 + 启动日志小时分钟改常量插值 + 会话头 logfmt + 删死代码（`api()`/`db()`/`showCrashNotification`/`sanitizeUrl`）。
+- 门禁 **2774 例 / 0 失败 / 0 错误 / 0 跳过 / 250 XML**（13:29 本轮实跑，全部本轮生成；比 `b690a71a` 的 2773 多 1 例）。
+- **真机待验点**（两批首次进包）：
+  1. 设置页多出「记录完整日志」开关（默认开），打开日志目录应出现 `app.verbose.log` / `app.verbose.log.1`，而 `app.log` 里不再有逐请求/逐标的流水；关掉开关后 `app.verbose.log` 不再增长、`app.log` 一个字节不少。
+  2. 运行日志弹窗多出「分享诊断包（含完整流水，zip）」，点一次要真的生成并分享出去（见下方已知边界 1）。
+  3. 一轮分红预取后，`[分红预取轮次#…]` 汇总行末尾应出现 `源分段 新浪基金=…,东财年度库=…`（见已知边界 3）。
+  4. 快照写入行应为 `快照写入 date=… net=… total=… assets=… currencies=… priceRound=… skipped=…`；批量预取行应带 `源=` 与 `miss=`。
+  5. 停牌/不可交易/币安熔断成批出现时，应看到 `跳过 reason=… `（前 9 只）与 `跳过折叠 reason=… 连续 N 只 首=… 尾=…`（第 10 只起），不再逐只刷屏。
+  6. 故意闪退一次：崩溃报告应含 `Process Uptime` / `Current Page` / `Heap` / `Memory` / `Recent Log Tail`（见已知边界 4）。
+  7. 日志行首时间戳应为 `yyyy-MM-dd HH:mm:ss.SSS+08:00`；升级后第一次导出的诊断报告仍能解析旧行（偏移段可选）。
+  8. 第①批的穿透待验点见「最近交接」`2026-12-21 23:45` 那条（本页不重复）。
+- **已知边界（本轮刻意留下，别当成 bug 重报）**：
+  1. **zip 诊断包缺单测**：`LogDiagnostics.exportZip` 依赖 `Context` + `FileProvider` + 真实 zip 写盘，只在 JVM 侧做了编译与人工路径核对（`device.txt` 头部 → `logs/app.log*` → `logs/app.verbose.log*` → `crash_reports/*`），需真机点一次确认能生成并分享。
+  2. **文本导出不含 `app.verbose.log` 正文**：文本导出守「整份 ≤10MB」的承诺，再塞 8MB 高频流水必然超限。完整流水只在 zip 里；报告头部已写明出口（`详细流水: N 份 app.verbose.log（文本导出不含正文…）`），不要据此判「VERBOSE 没在记」。
+  3. **分红「每源分段计数」未覆盖批量预取阶段**：只在单标的级联（`fetchFromSinaFund` / `fetchFromEastmoneyAnnual` / 扶摇 / `fhsp`）处 +1，批量预取那一批请求没有计入，所以 `源分段` 之和会小于本轮真实请求数——它回答的是「分流到哪个级联源」，不是「总共发了几个请求」。
+  4. **崩溃报告的「最近 50 行」取自内存队列**：队列里只有**尚未落盘**的行，崩溃前若刚 flush 过就可能为空；为空时报告写明「`(内存队列已空：最近日志请见日志目录下 app.log 尾部)`」，不要理解成「没有日志」。
+
+## 历史状态（2026-12-21 22:32）
 
 - **出包基线 `8602914`**（2026-12-21 22:32）：`releases/GoldVault-1.0.0-release-arm64-v8a-8602914.apk`，**27,017,626 B**，SHA-256 `c05976e01c35f53b9b2a487a514beff4becfa7965e7f1937617668b16eadc7ca`。含 `a5eefa3` 之后 **1 笔**（已 push，出包时 ahead=0）：`86029141` 断点续跑跨进程 + 空档案回落/不虚高 + jbgk 过闸 + 请求级埋点（9 个生产文件）。
 - 门禁 **2756 例 / 0 失败 / 0 错误 / 0 跳过 / 249 XML**（22:24 本轮实跑，249 个 XML 全部本轮生成；比 09:36 的 a5eefa3 多 15 例）。工具侧 again 报 failed 但 `GATE_EXIT=0` + `GATE PASSED`（第二十三次误报）。
@@ -426,6 +446,25 @@
   - 处置：本轮**不修**，单独立项。**不要**用「重跑到绿」当成已修；谁改了它要在提交正文写清是「修时序」还是「放宽断言」。
 
 ## 最近交接
+
+### 2026-12-22 13:32 · 小伍（本机）— 日志系统：VERBOSE 独立落盘 + zip 诊断包 + 关键链路埋点（`c9f84ab6`）
+
+- **为什么**：release 包一行 VERBOSE 都不写（`isVerboseFile = debug`），真机上「逐请求 / 逐标的」的上下文永远缺失；而 `app.log` 里 52% 是成功流水（真机 2 份 93581 行，`AssetSyncManager` 48174 行），真正的 WARN 只 2.4%。诊断只有文本一路、受 10MB 承诺约束装不下 8MB 流水。另外快照写入 / 批量预取 / 移动端持仓 / 分红级联都缺过程数字，队列丢最旧与跳过刷屏这两件事都不可见，时间戳没有偏移、崩溃报告只有堆栈。
+- **新口径**：
+  1. **VERBOSE 不再绑 debug**：release 也落盘，但写独立 `app.verbose.log`（8MB×2 配额），`app.log`（8MB×4）主线不受影响；`d/i/w/e` 落盘语义一个字节不变。设置页新增「记录完整日志」开关（默认开，落 SharedPreferences）。
+  2. **丢弃可见**：队列溢出与回队超限都累加计数，主通道下次写成功后补一条 `队列溢出丢弃 N 条` WARN；补不上就把计数还回去。
+  3. **跳过折叠**（`AppLogger.skip`）：同原因连续跳过前 9 只各留一行、第 10 只起折叠成一行并保留首尾明细、之后每满 10 只补一行。只用于「已知原因批量跳过」，失败 / 异常不走这里（那种必须每只一行）。已接入停牌 / 不可交易 / 币安熔断三处。
+  4. **时间戳带时区偏移**（`yyyy-MM-dd HH:mm:ss.SSS+08:00`），`LogDiagnostics.LOG_TS_REGEX` 把偏移做成可选，升级后旧文件仍能解析。
+  5. **脱敏改口径**：只抹 `signature` / `token` / `apiKey` / `secret` 家族的值，query 其余参数原样保留；截断改「保头 40 + 保尾」（原来 `take(120)` 恰好切掉行尾的耗时 / 字节）。
+  6. **zip 诊断包**（`LogDiagnostics.exportZip` / `shareZip`）：流式拷贝 `app.log*` + `app.verbose.log*` + 整个 `crash_reports/` + `device.txt` 头部；文本导出仍守 10MB，头部注明「完整流水在 zip 里」。
+  7. **埋点**：档案 / 移动端请求一行（`code` / `http` / `bytes` / `costMs`）、快照写入带 `priceRound` / `currencies` / `skipped` Top3、批量预取带 `源=` 与 `miss=`、分红级联每源分段计数（读即清零、不参与抓取决策）、启动跳过补刷的小时 / 分钟改常量插值、会话头 `logfmt=v1 app=… build=… tz=…`。
+  8. **崩溃报告补上下文**：进程已运行秒数 / 当前页面 / 堆与系统内存水位 / 最近 50 行队列日志，并写明「ANR 不经过本 handler」；当前页由 `GoldVaultNavHost` 的 `LaunchedEffect` 写入 `AppLogger`。
+  9. **其它**：`MAX_LOG_LINES` 80k→200k（短行请求流水原来先被行数上限裁掉，裁的方向是反的）；清空日志一并清 `app.verbose.log*`；删死代码 `AppLogger.api()` / `db()`（无调用方）、`GlobalExceptionHandler.showCrashNotification`（只多打一行日志）、`sanitizeUrl`（被 `sanitizeForLog` 取代）。
+- **没动**：15 只/轮、900ms 间隔、1 次/秒令牌桶、45 分钟 514 熔断、20 分钟回落、四项对账口径、DB 版本。
+- **坑（文件）**：①`AppLoggerTest.contextWithFilesDir` 必须桩 `getSharedPreferences` 且 `getBoolean(any(), true) = true`——relaxed mock 的 `getBoolean` 恒返 false，会把「默认开」这条语义悄悄反转；②`withLogFile` 已改成返回 `(app.log, app.verbose.log)` 二元组，只读 `app.log` 的旧断言会「因为没写进 app.log」而假绿；③`resetForTesting` 复位到「**开**」（不是关），用例顺序相关的老坑仍在；④`rotateLogFiles(logFile, keepFiles)` 的归档名从**活跃文件名**派生，两条通道不会互相覆盖，新增通道必须传自己的 `keepFiles`；⑤`recentQueuedLines` 取的是内存队列（未落盘行），别改成读文件——崩溃现场多一次全文扫描是负收益；⑥`logSessionHeader` 里版本名要先 `replace(' ', '_')`，否则 logfmt 按空格分词会把一个键值对拆成两个；⑦`packageName` / 版本取自 `PackageManager`，`versionName` 为 null 会拼出 `null(0)`，已用 `takeIf { !it.startsWith("null") }` 挡掉。
+- **验证**：完整 `bash tools/check_gate.sh` 全绿 **GATE PASSED**，**2774 例 / 0 失败 / 0 错误 / 0 跳过 / 250 XML**（13:29 本轮实跑，全部本轮生成）。钉住：VERBOSE 写 `app.verbose.log` 且不漏进 `app.log`（release 口径 `debug=false` 也落）、开关关闭时两通道都干净、`init` 不再把 VERBOSE 绑 debug、`resetForTesting` 复位到开、同原因连续跳过 10 只折叠且保留首尾、时间戳正则接受带偏移与不带偏移两代日志。**真机未验**。
+- **真机待验点 + 已知边界**：见「当前状态（2026-12-22 13:32）」的 8 条待验点与 4 条已知边界（zip 诊断包缺单测、文本导出不含 VERBOSE 正文、分红分段不覆盖批量预取、崩溃 50 行取自内存队列）。
+- **环境坑**：上一轮掉线留的两段日志（`gen/gate_batch2.log` 管道写法在本仓库不存在 `gen/` 目录，`Tee-Object` 直接失败）不要照抄；直接 `bash tools/check_gate.sh` 即可，脚本自己保留失败步日志。
 
 ### 2026-12-21 23:45 · 小伍（本机）— 穿透：7 只空档案拿不到目标 ETF + 代理权重每次进页面 20~40 秒「不可用」
 

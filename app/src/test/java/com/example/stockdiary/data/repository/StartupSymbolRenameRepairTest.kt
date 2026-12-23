@@ -373,7 +373,9 @@ class StartupSymbolRenameRepairTest {
         assertTrue("多账户共用必须 WARN：$warnings", warnings.any {
             it.contains("共用") && it.contains("无法区分归属")
         })
-        assertGuardAndNoRetry(f, otcSpec(), RepairGuardKeys.OTC_SYMBOL)
+        // 源符号被共用依赖其它资产行存在（用户删掉/改名另一账户后即可消解），
+        // 不能一次撞键就永久停掉整个修复 spec；改为计入 3 次未收敛上限。
+        assertNoGuardAndRetries(f, otcSpec(), RepairGuardKeys.OTC_SYMBOL)
     }
 
     @Test

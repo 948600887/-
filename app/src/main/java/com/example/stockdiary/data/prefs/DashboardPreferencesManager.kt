@@ -64,7 +64,6 @@ data class DashboardPreferences(
      * 仅当 [hideLowValueCrypto] 开启时才有意义。
      */
     val hideUnknownPriceCrypto: Boolean = false,
-    val defaultExpanded: Set<String> = emptySet(),
     val sortOrder: SortOrder = SortOrder.BY_TYPE,
     val defaultPeriod: String = "1M",
     val monthlyExpense: String = DEFAULT_MONTHLY_EXPENSE,
@@ -144,7 +143,6 @@ class DashboardPreferencesManager(context: Context) {
         private const val KEY_HIDE_LOW_VALUE_CRYPTO = "hide_low_value_crypto"
         private const val KEY_LOW_VALUE_THRESHOLD = "low_value_threshold"
         private const val KEY_HIDE_UNKNOWN_PRICE_CRYPTO = "hide_unknown_price_crypto"
-        private const val KEY_DEFAULT_EXPANDED = "default_expanded"
         private const val KEY_SORT_ORDER = "sort_order"
         private const val KEY_DEFAULT_PERIOD = "default_period"
         private const val KEY_MONTHLY_EXPENSE = "monthly_expense"
@@ -269,7 +267,6 @@ class DashboardPreferencesManager(context: Context) {
             hideLowValueCrypto = prefs.getBoolean(KEY_HIDE_LOW_VALUE_CRYPTO, false),
             lowValueThresholdCny = prefs.getString(KEY_LOW_VALUE_THRESHOLD, "10") ?: "10",
             hideUnknownPriceCrypto = prefs.getBoolean(KEY_HIDE_UNKNOWN_PRICE_CRYPTO, false),
-            defaultExpanded = prefs.getStringSet(KEY_DEFAULT_EXPANDED, emptySet()) ?: emptySet(),
             sortOrder = sortOrderOf(prefs.getString(KEY_SORT_ORDER, null)),
             defaultPeriod = prefs.getString(KEY_DEFAULT_PERIOD, "1M") ?: "1M",
             monthlyExpense = prefs.getString(KEY_MONTHLY_EXPENSE, DEFAULT_MONTHLY_EXPENSE) ?: DEFAULT_MONTHLY_EXPENSE,
@@ -310,7 +307,6 @@ class DashboardPreferencesManager(context: Context) {
             putBoolean(KEY_HIDE_LOW_VALUE_CRYPTO, preferences.hideLowValueCrypto)
             putString(KEY_LOW_VALUE_THRESHOLD, preferences.lowValueThresholdCny)
             putBoolean(KEY_HIDE_UNKNOWN_PRICE_CRYPTO, preferences.hideUnknownPriceCrypto)
-            putStringSet(KEY_DEFAULT_EXPANDED, preferences.defaultExpanded)
             putString(KEY_SORT_ORDER, preferences.sortOrder.name)
             putString(KEY_DEFAULT_PERIOD, preferences.defaultPeriod)
             putString(KEY_MONTHLY_EXPENSE, preferences.monthlyExpense)

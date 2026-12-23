@@ -551,4 +551,34 @@ class AssetInputValidationTest {
             shouldFallbackToFundSource(CodeCategory.CONVERTIBLE_BOND, "sz127110", StockLookupOutcome.NOT_FOUND)
         )
     }
+
+    // ---------- 超长数字串（toDoubleOrNull 溢出成 Infinity）必须被表单拒绝 ----------
+
+    @Test
+    fun 溢出成Infinity的数量单价利率都被拒绝() {
+        val huge = "9".repeat(400)
+        val balanceErrors = errors(balance = huge)
+        assertTrue("Infinity 数量必须报错", balanceErrors.balance != null)
+        assertFalse(balanceErrors.isValid)
+
+        val priceErrors = errors(price = huge)
+        assertTrue("Infinity 参考单价必须报错", priceErrors.price != null)
+        assertFalse(priceErrors.isValid)
+
+        val rateErrors = errors(type = AssetType.LOAN, rate = huge)
+        assertTrue("Infinity 年利率必须报错", rateErrors.rate != null)
+        assertFalse(rateErrors.isValid)
+    }
+
+    @Test
+    fun 含后缀加密行在编辑预览里保持原样() {
+        assertEquals(
+            "USDT#loan",
+            normalizeSymbolForEditType(AssetType.CRYPTO, " USDT#loan ")
+        )
+        assertEquals(
+            "BTCUSDT",
+            normalizeSymbolForEditType(AssetType.CRYPTO, "btc-usdt")
+        )
+    }
 }

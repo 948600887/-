@@ -13,12 +13,15 @@ import com.example.stockdiary.data.backup.BackupSummary
 import com.example.stockdiary.data.backup.InvalidBackupException
 import com.example.stockdiary.data.backup.UnsupportedBackupVersionException
 import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
+import com.example.stockdiary.data.prefs.QuoteAsOfStore
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.prefs.DashboardPreferences
 import com.example.stockdiary.data.prefs.DashboardPreferencesManager
 import com.example.stockdiary.data.export.DataExporter
 import com.example.stockdiary.common.PriceCacheMaintenance
 import com.example.stockdiary.data.sync.AssetSyncFailureStore
+import com.example.stockdiary.data.sync.DividendAuditScheduler
+import com.example.stockdiary.data.sync.DividendPrefetchScheduler
 import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
 import com.example.stockdiary.data.sync.PriceSyncScheduler
 import com.example.stockdiary.data.sync.SnapshotScheduler
@@ -224,10 +227,7 @@ class SettingsViewModel(
                     .distinctUntilChanged()
                     .collect { counts ->
                         _uiState.update {
-                            it.copy(
-                                dividendCount = counts.scoped,
-                                totalDividendCount = counts.total
-                            )
+                            it.copy(totalDividendCount = counts.total)
                         }
                     }
             } catch (e: CancellationException) {
@@ -557,10 +557,6 @@ class SettingsViewModel(
         }
     }
 
-    fun clearBackupResult() {
-        _uiState.update { it.copy(backupResult = null) }
-    }
-
     /**
      * Snackbar 消费动作结果时**一次 update 同时清两个字段**。
      *
@@ -678,6 +674,12 @@ class SettingsViewModel(
         safelyReset("分红抓取状态") { dividendRepository.clearFetchState() }
         safelyReset("汇率") { ExchangeRateManager.resetToDefaultRates() }
         safelyReset("同步失败集合") { AssetSyncFailureStore.getInstance(appContext).clear() }
+        // 行情 as-of 日期（quote_as_of_prefs）不在 7 表备份里，恢复后旧「symbol → 今天」
+        // 会让 hasPriceAfterMarketClose 把备份里的旧价当成今日收盘价落点。与 deleteAllData 同口径清掉。
+        safelyReset("行情 as-of 日期") { QuoteAsOfStore.getInstance(appContext).clearAll() }
+        // 恢复前那一轮的价格血缘 / lastSyncTime / lastFullSyncResult 都指向旧数据集，
+        // 留着会跳过当天首个落点或错误触发 2 小时节流；清派生状态、保留用户的自动同步开关。
+        safelyReset("价格同步派生状态") { priceSyncPreferencesManager.clearDerivedSyncState() }
         // A4：旧备份可能带着历史脏形态，而当前安装的修复守卫早已置位。清掉后下一轮
         // 启动会按既定顺序重跑全部一次性修复；这里只开门、不在此处直接修，幂等无副作用。
         safelyReset("一次性修复守卫") { assetRepository.resetRepairGuards() }
@@ -714,6 +716,10 @@ class SettingsViewModel(
                 // 于是清库后 SnapshotWorker 仍在每天 15:10 运行，对已清空的组合继续建快照
                 // （createSnapshot 不判空），历史净值曲线会多出一串净资产为 0 的点。
                 SnapshotScheduler.cancelDailySnapshot(appContext)
+                // 分红补齐（30 分钟）与分红对账（每日 22:30 + 补跑）同样要取消：
+                // 不取消会继续常驻唤醒；空库虽有 Worker 守卫，但设备没必要被白叫醒。
+                DividendPrefetchScheduler.cancel(appContext)
+                DividendAuditScheduler.cancel(appContext)
                 // 本地文件同样要清：导出的 CSV、诊断报告都在 cacheDir/exports，运行日志在
                 // externalFilesDir。不清的话「清除所有数据」之后，账目快照还躺在手机里。
                 runCatching { dataExporter.clearExportedFiles() }
@@ -835,10 +841,6 @@ class SettingsViewModel(
             .joinToString(" · ") { (category, sources) ->
                 "$category ${sources.count { it.isAvailable }}/${sources.size}"
             } + "（部分源降级）"
-    }
-
-    fun clearExportResult() {
-        _uiState.update { state -> state.copy(exportResult = null) }
     }
 
     fun clearDeleteResult() {

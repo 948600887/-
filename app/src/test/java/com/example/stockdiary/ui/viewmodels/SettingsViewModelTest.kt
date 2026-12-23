@@ -15,6 +15,8 @@ import com.example.stockdiary.data.prefs.SortOrder
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.common.PriceCacheMaintenance
 import com.example.stockdiary.data.sync.AssetSyncFailureStore
+import com.example.stockdiary.data.sync.DividendAuditScheduler
+import com.example.stockdiary.data.sync.DividendPrefetchScheduler
 import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
 import com.example.stockdiary.data.sync.PriceSyncScheduler
 import com.example.stockdiary.data.sync.SnapshotScheduler
@@ -119,6 +121,11 @@ class SettingsViewModelTest {
         mockkObject(SnapshotScheduler)
         every { PriceSyncScheduler.cancelDailySync(any()) } just Runs
         every { SnapshotScheduler.cancelDailySnapshot(any()) } just Runs
+        // deleteAllData 现在同时取消分红补齐（30 分钟）与分红对账（每日 + 补跑）调度
+        mockkObject(DividendPrefetchScheduler)
+        mockkObject(DividendAuditScheduler)
+        every { DividendPrefetchScheduler.cancel(any()) } just Runs
+        every { DividendAuditScheduler.cancel(any()) } just Runs
 
         // init 里的三个 Flow 收集必须给确定性数据源，否则会挂住或落到未初始化实现上抛异常
         every { assetRepository.getAllAssets() } returns flowOf(emptyList())
@@ -198,9 +205,11 @@ class SettingsViewModelTest {
         coVerify { assetRepository.deleteAllData() }
         // 派生缓存必须走数据层门面清理（设置页不再直接认识各数据源单例）
         coVerify { priceCacheMaintenance.clearDerivedCaches() }
-        // 两个后台任务必须被取消（这是此前漏掉的快照取消 + 价格同步）
+        // 四个后台任务必须被取消（价格同步 / 每日快照 / 分红补齐 / 分红对账）
         verify { PriceSyncScheduler.cancelDailySync(any()) }
         verify { SnapshotScheduler.cancelDailySnapshot(any()) }
+        verify { DividendPrefetchScheduler.cancel(any()) }
+        verify { DividendAuditScheduler.cancel(any()) }
         // 终态应为成功
         assertTrue(vm.uiState.value.deleteResult?.isSuccess == true)
     }
@@ -264,8 +273,7 @@ class SettingsViewModelTest {
     private val diskLatest = DashboardPreferences(
         monthlyExpense = "8888",
         annualDividendCache = 1234.5,
-        annualDividendSymbols = setOf("SH600519"),
-        defaultExpanded = setOf("股票")
+        annualDividendSymbols = setOf("SH600519")
     )
 
     /**
@@ -291,11 +299,10 @@ class SettingsViewModelTest {
         hideUnknownPriceCrypto = true,
         sortOrder = SortOrder.BY_VALUE_DESC,
         defaultPeriod = "ALL",
-        // ↓ 这四个是构造期快照，必须被磁盘最新值盖掉
+        // ↓ 这三个是构造期快照，必须被磁盘最新值盖掉
         monthlyExpense = "5000",
         annualDividendCache = 0.0,
-        annualDividendSymbols = emptySet(),
-        defaultExpanded = emptySet()
+        annualDividendSymbols = emptySet()
     )
 
     /**
@@ -368,12 +375,11 @@ class SettingsViewModelTest {
         assertEquals("defaultPeriod", expected.defaultPeriod, actual.defaultPeriod)
     }
 
-    /** 断言 sheet **不负责**的四个字段保持磁盘最新值 */
+    /** 断言 sheet **不负责**的三个字段保持磁盘最新值 */
     private fun assertNonSheetFieldsFrom(expected: DashboardPreferences, actual: DashboardPreferences) {
         assertEquals("monthlyExpense", expected.monthlyExpense, actual.monthlyExpense)
         assertEquals("annualDividendCache", expected.annualDividendCache, actual.annualDividendCache, 0.0)
         assertEquals("annualDividendSymbols", expected.annualDividendSymbols, actual.annualDividendSymbols)
-        assertEquals("defaultExpanded", expected.defaultExpanded, actual.defaultExpanded)
     }
 
     @Test

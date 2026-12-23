@@ -6,6 +6,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.lifecycle.viewModelScope
 import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.data.repository.AssetWriteSanitizer
 import com.example.stockdiary.data.prefs.DashboardPreferencesManager
 import com.example.stockdiary.data.prefs.DEFAULT_MONTHLY_EXPENSE
 import com.example.stockdiary.data.dividend.DividendIncomeUseCase
@@ -915,7 +916,7 @@ internal fun aggregateAssetsBySymbol(assets: List<Asset>): Map<String, Asset> =
     assets.mapNotNull { asset ->
         // 读侧聚合按**归一键**分组：库里的存量符号可能还有 fund_/纯数字、大小写等旧形态，
         // 直接按原始 symbol 分组会把同一只基金算成两笔、日历金额翻倍。
-        asset.symbol?.let { StockCodeManager.normalizeSymbolForType(asset.type, it) to asset }
+        asset.symbol?.let { AssetWriteSanitizer.normalizeStoredSymbol(asset.type, it) to asset }
     }
         .groupBy({ it.first }, { it.second })
         .mapValues { (key, group) ->

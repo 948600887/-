@@ -221,9 +221,9 @@ internal class SymbolRepairRunner(
             plan.skipped.isNotEmpty() ->
                 recordRepairAttempt(spec.doneKey, spec.label, plan.skipped)
             recoverableAbandoned.isNotEmpty() ->
-                // ASSET_CHANGED / TARGET_TAKEN 是并发竞态：不置任何守卫，
-                // 下次启动重算计划可能就已消失；也不计 attempt，避免 3 次后永久停掉
-                Unit
+                // ASSET_CHANGED / TARGET_TAKEN / SymbolTaken / SymbolShared 可由后续操作消解：
+                // 不置永久撞键守卫，但计入「连续未收敛」次数（3 次后停，避免每轮启动反复刷 WARN）。
+                recordRepairAttempt(spec.doneKey, spec.label, recoverableAbandoned.map { it.first })
             else -> markRepairDone(spec.doneKey)
         }
         return RepairSummary(updated = applied, skipped = plan.skipped.size + abandoned.size)

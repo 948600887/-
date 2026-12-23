@@ -792,9 +792,27 @@ fun buildAssetFromInput(
         purchasePrice.toDoubleOrNull() ?: fundPrice ?: stockPrice ?: 0.0
     }
     require(trimmedName.isNotBlank()) { "资产名称不能为空" }
+    // toDoubleOrNull 对超长数字串返回 Infinity；require 只判 >= 0 会放行。
+    // 与 validateAssetInput 同口径在构造侧再拦一次，避免任何调用方绕过表单校验。
+    require(finalBalance.isFinite()) { "数量超出范围" }
     // 加密货币允许负余额（币安借币 / 组合保证金欠币是合法状态），其它类型不允许
     require(finalBalance >= 0 || effectiveType == AssetType.CRYPTO) { "数量不能为负数" }
+    require(finalPurchasePrice.isFinite()) { "参考单价超出范围" }
     require(finalPurchasePrice >= 0) { "参考单价不能为负数" }
+    val finalCurrentPrice = if (effectiveType == AssetType.BANK_DEPOSIT) {
+        1.0
+    } else {
+        fundPrice ?: stockPrice ?: purchasePrice.toDoubleOrNull()
+    }
+    require(finalCurrentPrice == null || (finalCurrentPrice.isFinite() && finalCurrentPrice >= 0)) {
+        "参考单价超出范围"
+    }
+    val finalInterestRate = if (effectiveType == AssetType.BANK_DEPOSIT || effectiveType == AssetType.LOAN) {
+        interestRate.toDoubleOrNull()
+    } else {
+        null
+    }
+    require(finalInterestRate == null || finalInterestRate.isFinite()) { "年利率超出范围" }
 
     return Asset(
         // 名称/账户/备注统一 trim（#13）：账户尾随空格会让 (symbol+account) 精确匹配失效，
@@ -806,17 +824,9 @@ fun buildAssetFromInput(
         balance = finalBalance,
         // 存款的「单价」没有意义，恒定为 1，让 totalValue 直接等于本金
         purchasePrice = finalPurchasePrice,
-        currentPrice = if (effectiveType == AssetType.BANK_DEPOSIT) {
-            1.0
-        } else {
-            fundPrice ?: stockPrice ?: purchasePrice.toDoubleOrNull()
-        },
+        currentPrice = finalCurrentPrice,
         // 利率：存款与贷款都可能有；存款新增时必填（由校验保证），贷款可选
-        interestRate = if (effectiveType == AssetType.BANK_DEPOSIT || effectiveType == AssetType.LOAN) {
-            interestRate.toDoubleOrNull()
-        } else {
-            null
-        },
+        interestRate = finalInterestRate,
         // 币种 / 到期日：一一对应改造新增写入（原本 Asset 有这两字段但表单没暴露）
         currency = currency,
         dueDate = dueDate?.takeIf { it.isNotBlank() },

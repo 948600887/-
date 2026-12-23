@@ -37,6 +37,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
+import com.example.stockdiary.data.repository.AssetWriteSanitizer
 import com.example.stockdiary.di.LocalAppContainer
 import com.example.stockdiary.ui.components.DialogSectionHeader
 import com.example.stockdiary.utils.StockCodeManager
@@ -576,22 +577,17 @@ internal fun duplicateHoldingWarning(
     existingAssets: List<Asset>
 ): String? {
     if (symbol.isBlank() || account.isBlank()) return null
-    val normalized = when (selectedType) {
-        AssetType.STOCK, AssetType.FUND -> StockCodeManager.normalizeSymbol(symbol)
-        AssetType.CRYPTO -> symbol.uppercase().filter { it.isLetterOrDigit() }
-        else -> symbol
-    }
+    // 与落库侧 AssetWriteSanitizer.normalizeStoredSymbol 同一口径：
+    // 否则 USDT#loan 这类带后缀的加密行会被当成 USDT，提示「已有将覆盖」但实际查不中、新建一行。
+    val normalized = AssetWriteSanitizer.normalizeStoredSymbol(selectedType, symbol)
     val exists = existingAssets.any {
         // 存量行的 symbol 可能是历史形态（`spy` / `SPY` / `600519`），
         // 这里按它自己的类型再归一一次，否则新输入的 `usSPY` 会漏判重复，
         // 保存后同一持仓变成两行。
-        val existingSymbol = when (it.type) {
-            AssetType.STOCK, AssetType.FUND ->
-                StockCodeManager.normalizeSymbol(it.symbol.orEmpty())
-            AssetType.CRYPTO ->
-                it.symbol.orEmpty().uppercase().filter { c -> c.isLetterOrDigit() }
-            else -> it.symbol.orEmpty()
-        }
+        val existingSymbol = AssetWriteSanitizer.normalizeStoredSymbol(
+            it.type,
+            it.symbol.orEmpty()
+        )
         existingSymbol.equals(normalized, ignoreCase = true) &&
             it.account.equals(account.trim(), ignoreCase = true)
     }

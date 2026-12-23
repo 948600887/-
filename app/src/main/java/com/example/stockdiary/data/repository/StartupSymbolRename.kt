@@ -77,10 +77,13 @@ internal suspend fun applyCheckedStartupRename(
         newDividendDates = newDividendDates
     )
     if (verdict != RenameVerdict.Allowed) {
-        // 判定层看到的都是确定性的撞键结论，重试不会变
+        // 同日分红撞唯一索引是旧数据决定的，重试不会变 → 永久放弃。
+        // SymbolTaken / SymbolShared 依赖其它资产行的存在（用户删掉/改名占位行即可消解），
+        // 一次撞键就永久停掉整个 spec 会让清理后的脏 symbol 再也不被自动修；
+        // 标为可恢复，由 SymbolRepairRunner 按 3 次未收敛上限处理。
         return StartupRenameOutcome.Abandoned(
             describeStartupRenameVerdict(verdict),
-            permanent = true
+            permanent = verdict is RenameVerdict.DividendConflict
         )
     }
 

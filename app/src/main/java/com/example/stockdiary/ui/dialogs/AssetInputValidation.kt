@@ -1,6 +1,7 @@
 package com.example.stockdiary.ui.dialogs
 
 import com.example.stockdiary.database.AssetType
+import com.example.stockdiary.data.repository.AssetWriteSanitizer
 import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.utils.SymbolPolicy
 
@@ -84,8 +85,9 @@ internal fun normalizeSymbolForEditType(type: AssetType, raw: String): String =
         // 证券 / 基金：与保存时同一份 SymbolPolicy，避免 chip 预览与落库形态分叉
         AssetType.STOCK, AssetType.FUND ->
             SymbolPolicy.resolve(type, raw, explicitType = true).symbol
-        // 其它类型沿用原口径：加密货币去分隔符转大写，存款/负债原样（保存时再清空）
-        else -> StockCodeManager.normalizeSymbolForType(type, raw.trim())
+        // 其它类型沿用落库侧同一口径：加密货币豁免 #loan/#collateral 后缀、
+        // 其余去分隔符转大写，存款/负债原样（保存时再清空）。
+        else -> AssetWriteSanitizer.normalizeStoredSymbol(type, raw.trim())
     }
 
 /**
@@ -254,6 +256,9 @@ fun validateAssetInput(
 
         balance = when {
             balanceValue == null -> FieldError(qty, "请输入有效数字")
+            // toDoubleOrNull 对超长数字串返回 Infinity 而不是 null（如 400 个 9），
+            // 必须显式判有限，否则 Infinity 通过校验落库后快照/备份被永久污染。
+            !balanceValue.isFinite() -> FieldError(qty, "数值过大，请检查输入")
             // Asset 的 init 里有 require(balance >= 0)，这里必须同口径挡在前面。
             // 但加密货币允许负余额（币安借币/欠币，Asset.kt 已放开），故仅对其它类型拦负数。
             balanceValue < 0 && selectedType != AssetType.CRYPTO -> FieldError(qty, "不能为负数")
@@ -265,6 +270,7 @@ fun validateAssetInput(
             !priceApplies -> null
             purchasePrice.isBlank() -> null
             priceValue == null -> FieldError("参考单价", "请输入有效数字")
+            !priceValue.isFinite() -> FieldError("参考单价", "数值过大，请检查输入")
             priceValue < 0 -> FieldError("参考单价", "不能为负数")
             else -> null
         },
@@ -279,6 +285,7 @@ fun validateAssetInput(
                 null
             }
             rateValue == null -> FieldError("年利率", "请输入有效数字")
+            !rateValue.isFinite() -> FieldError("年利率", "数值过大，请检查输入")
             rateValue < 0 -> FieldError("年利率", "不能为负数")
             else -> null
         }

@@ -36,14 +36,16 @@ internal class TransactionRecorder(private val context: Context) {
         type: String,
         quantity: Double,
         price: Double,
-        fee: Double = 0.0
+        fee: Double = 0.0,
+        account: String = ""
     ) {
         val db = StockDatabase.getInstance(context)
         // 交易日期是写入型日期：按北京时间归属，不跟随设备时区
         val date = MarketClock.todayKey()
         // 只在极短时间窗内去重
         val now = System.currentTimeMillis()
-        val key = "$symbol|$type|$quantity|$price|$date|$fee"
+        // account 纳入指纹：同 5 秒内两个不同账户的同参数交易不能互相误杀
+        val key = "$symbol|$type|$quantity|$price|$date|$fee|$account"
         if (!markRecent(key, now)) {
             AppLogger.d("跳过重复交易记录: $symbol $type $quantity@$price $date", "AssetRepository")
             return
@@ -57,7 +59,19 @@ internal class TransactionRecorder(private val context: Context) {
             date = date,
             fee = fee
         )
-        db.transactionDao().insertAll(listOf(transaction))
+        try {
+            db.transactionDao().insertAll(listOf(transaction))
+        } catch (e: Throwable) {
+            // 写库失败（磁盘满 / 约束 / 取消）必须撤掉刚登记的指纹：
+            // 否则用户 5 秒内重试会被当成「重复交易」静默跳过，资产写成功、流水却永久少一条。
+            unmarkRecent(key)
+            throw e
+        }
+    }
+
+    /** 撤销一次尚未成功落库的指纹登记。 */
+    private fun unmarkRecent(key: String) {
+        synchronized(recentKeys) { recentKeys.remove(key) }
     }
 
     /**

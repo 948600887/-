@@ -35,8 +35,6 @@ data class SettingsUiState(
      * 不要拿它给导出对话框用——导出是全量的，见 [totalTransactionCount]。
      */
     val transactionCount: Int = 0,
-    /** 分红条数（同上，展示口径：孤儿不计） */
-    val dividendCount: Int = 0,
     /**
      * 交易流水**全表**行数（含孤儿），专供导出对话框：导出写的是整张表，
      * 对话框的「(N 条)」与「选项是否出现」必须与真实导出服从同一口径，

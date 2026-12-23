@@ -30,6 +30,9 @@ internal object AssetWriteSanitizer {
      */
     private const val MAX_SANE_BALANCE = 1e18
 
+    /** 年利率上界（10000%）：真实存款/贷款利率远低于此，超过视为脏输入。 */
+    private const val MAX_SANE_RATE = 1e4
+
     /**
      * 落库符号的统一归一（所有写入入口共用这一份，含 [AssetRepository.upsertCryptoAsset] 的去重键）。
      *
@@ -69,6 +72,26 @@ internal object AssetWriteSanitizer {
         // 这里补的是数量/参考价这一侧 —— 同一份代码里两侧口径要一致。
         if (!a.purchasePrice.isFinite() || a.purchasePrice > MAX_SANE_PRICE || a.purchasePrice < 0) {
             a = a.copy(purchasePrice = 0.0)
+        }
+        // 现价同样决定 totalValue（balance × currentPrice）；表单/编辑页会把输入直接落到
+        // currentPrice，粘贴超长数字可解析成 Infinity，一旦写进快照就会让 BackupCodec
+        // 永久拒绝导出该用户的备份。异常现价按「无行情」处理（回落 purchasePrice 兜底）。
+        val currentPrice = a.currentPrice
+        if (currentPrice != null &&
+            (!currentPrice.isFinite() || currentPrice > MAX_SANE_PRICE || currentPrice < 0)
+        ) {
+            a = a.copy(currentPrice = null)
+        }
+        // 年利率参与年化收入计算，非有限值同样会污染派生金额。
+        val rate = a.interestRate
+        if (rate != null && (!rate.isFinite() || rate > MAX_SANE_RATE || rate < 0)) {
+            a = a.copy(interestRate = null)
+        }
+        val millionCopiesIncome = a.millionCopiesIncome
+        if (millionCopiesIncome != null &&
+            (!millionCopiesIncome.isFinite() || millionCopiesIncome <= 0)
+        ) {
+            a = a.copy(millionCopiesIncome = null)
         }
         if (!a.balance.isFinite() || abs(a.balance) > MAX_SANE_BALANCE) {
             a = a.copy(balance = 0.0)

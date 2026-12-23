@@ -69,6 +69,13 @@ object DividendAuditScheduler {
         catchUpIfMissed(context)
     }
 
+    /** 「清除所有数据」时取消每日任务与补跑任务（两者是不同的 unique work）。 */
+    fun cancel(context: Context) {
+        val workManager = WorkManager.getInstance(context)
+        workManager.cancelUniqueWork(DividendAuditWorker.WORK_NAME)
+        workManager.cancelUniqueWork(CATCH_UP_WORK_NAME)
+    }
+
     /**
      * 启动追赶：今天的 22:30 已经过了、但对账还没成功跑过，就补一个一次性任务。
      *

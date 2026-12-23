@@ -135,12 +135,16 @@ class AssetRepository private constructor(
                     symbol = normalizedSymbol,
                     name = asset.name,
                     balance = asset.balance,
-                    purchasePrice = asset.purchasePrice,
-                    currentPrice = asset.currentPrice,
+                    // 再次「添加」同一加密货币是补录/加仓语义：表单在 CRYPTO 类型下拿不到行情，
+                    // currentPrice 恒等于参考单价（留空则 null）、purchasePrice 留空回落 0。
+                    // 无条件覆盖会把既有现价清空（市值当场变 0）并把成本价清 0，
+                    // 所以只在表单确实给了有效值时更新，其余保留既有值（与股票合并分支同口径）。
+                    purchasePrice = if (asset.purchasePrice > 0.0) asset.purchasePrice else existing.purchasePrice,
+                    currentPrice = asset.currentPrice ?: existing.currentPrice,
                     currency = asset.currency,
-                    dueDate = asset.dueDate,
-                    notes = asset.notes,
-                    interestRate = asset.interestRate,
+                    dueDate = asset.dueDate ?: existing.dueDate,
+                    notes = asset.notes?.takeIf { it.isNotBlank() } ?: existing.notes,
+                    interestRate = asset.interestRate ?: existing.interestRate,
                     lastUpdateTime = now
                 )
                 assetDao.updateAsset(AssetWriteSanitizer.sanitize(updated))
@@ -345,6 +349,9 @@ class AssetRepository private constructor(
             // 净值持久化缓存也算「所有数据」：留着它，清完数据后下一次刷新
             // 会直接复用库里的旧净值 —— 用户以为清干净了，数字却原样回来。
             db.fundNavCacheDao().clear()
+            // 基金名称→代码字典同样属于用户数据（恢复备份时 BackupManager 会清并写回），
+            // 清库两路保持对称，避免重录同一标的时仍命中旧库学到的名称。
+            db.stockBasicDao().clearAll()
             // 分红"抓过/没分红"的负缓存同样要清：否则旧标的被认为 7 天内抓过且无分红，
             // 清完库后最长 7 天不再真正重抓，分红一直空白（见 DividendRepository.clearFetchState）。
             DividendRepository.getInstance(context).clearFetchState()
@@ -655,15 +662,26 @@ class AssetRepository private constructor(
                     lastSyncTime = if (currentPrice != null && currentPrice > 0.0) now else 0L,
                     lastUpdateTime = now
                 )
-                val newId = assetDao.insertAsset(newAsset)
-                newAsset.copy(id = newId)
+                // 与 insertAsset / updateAsset / upsertCryptoAsset 同口径：
+                // 新建分支此前整条绕过 sanitize，balance/purchasePrice/currentPrice 的数值钳制全不生效。
+                val sanitized = AssetWriteSanitizer.sanitize(newAsset)
+                // currentPrice 被钳掉时不能保留「已同步」的 lastSyncTime（否则自动快照新鲜度误判）。
+                val safeNewAsset = if (sanitized.currentPrice != null && sanitized.currentPrice > 0.0) {
+                    sanitized
+                } else {
+                    sanitized.copy(lastSyncTime = 0L)
+                }
+                val newId = assetDao.insertAsset(safeNewAsset)
+                safeNewAsset.copy(id = newId)
             }
 
             // 在同一事务中写入交易记录，失败时整体回滚。
             // recordTransaction 默认 true（加仓/补仓记交易）；手动「添加」路径传 false，
             // 否则补录历史持仓会被记成「今天按市价买入」，误导对账单（#5）。
             if (recordTransaction) {
-                transactionRecorder.record(normalizedSymbol, name, TransactionType.BUY.value, balance, price, fee)
+                transactionRecorder.record(
+                    normalizedSymbol, name, TransactionType.BUY.value, balance, price, fee, account = account
+                )
             }
             resultAsset
         }
@@ -688,7 +706,8 @@ class AssetRepository private constructor(
                     TransactionType.SELL.value,
                     asset.balance,
                     asset.currentPrice ?: asset.purchasePrice,
-                    fee
+                    fee,
+                    account = asset.account
                 )
                 null
             } else {
@@ -700,7 +719,8 @@ class AssetRepository private constructor(
                     TransactionType.SELL.value,
                     quantity,
                     asset.currentPrice ?: asset.purchasePrice,
-                    fee
+                    fee,
+                    account = asset.account
                 )
                 asset.copy(balance = newBalance, lastUpdateTime = now)
             }

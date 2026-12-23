@@ -50,4 +50,42 @@ class AssetWriteSanitizerSymbolTest {
             AssetWriteSanitizer.normalizeStoredSymbol(AssetType.FUND, "FUND_110022")
         )
     }
+
+    @Test
+    fun `非有限现价与利率被钳掉_不污染快照与备份`() {
+        val dirty = Asset(
+            name = "脏数据",
+            type = AssetType.STOCK,
+            symbol = "sh600519",
+            account = "券商",
+            balance = Double.POSITIVE_INFINITY,
+            purchasePrice = Double.NaN,
+            currentPrice = Double.POSITIVE_INFINITY,
+            interestRate = Double.POSITIVE_INFINITY,
+            millionCopiesIncome = Double.NaN
+        )
+        val clean = AssetWriteSanitizer.sanitize(dirty)
+        assertEquals(0.0, clean.balance, 0.0)
+        assertEquals(0.0, clean.purchasePrice, 0.0)
+        assertEquals("Infinity 现价应回落为无行情", null, clean.currentPrice)
+        assertEquals("Infinity 利率应清空", null, clean.interestRate)
+        assertEquals("NaN 万份收益应清空", null, clean.millionCopiesIncome)
+    }
+
+    @Test
+    fun `合法现价与利率保持不变`() {
+        val ok = Asset(
+            name = "正常",
+            type = AssetType.BANK_DEPOSIT,
+            account = "银行",
+            balance = 10000.0,
+            currentPrice = 1.0,
+            interestRate = 2.5,
+            millionCopiesIncome = 0.5
+        )
+        val clean = AssetWriteSanitizer.sanitize(ok)
+        assertEquals(1.0, clean.currentPrice ?: 0.0, 0.0)
+        assertEquals(2.5, clean.interestRate ?: 0.0, 0.0)
+        assertEquals(0.5, clean.millionCopiesIncome ?: 0.0, 0.0)
+    }
 }

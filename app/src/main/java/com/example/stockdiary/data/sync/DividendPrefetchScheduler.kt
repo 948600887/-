@@ -61,4 +61,9 @@ object DividendPrefetchScheduler {
         // 本方法已是分红周期任务的统一启动点，避免再改 Application 的启动挂点。
         DividendAuditScheduler.schedule(context)
     }
+
+    /** 「清除所有数据」时取消周期任务：不取消会继续每 30 分钟唤醒设备（Worker 空库即退）。 */
+    fun cancel(context: Context) {
+        WorkManager.getInstance(context).cancelUniqueWork(DividendPrefetchWorker.WORK_NAME)
+    }
 }

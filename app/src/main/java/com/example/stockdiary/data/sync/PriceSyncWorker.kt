@@ -6,6 +6,7 @@ import com.example.stockdiary.data.contract.SyncStrategy
 
 import com.example.stockdiary.common.DateFormats
 import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.data.repository.SQL_IN_CHUNK
 import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
@@ -364,7 +365,10 @@ class PriceSyncWorker(
             // 数据源没给 payDate 时才退回除息日。
             // 与日历/进度条同一套日期校验：脏的 payDate/date 直接不参与通知，
             // 不要用原始字符串比较（可能带时间或日历上不存在的日期）。
-            val todayDividends = db.dividendDao().getBySymbols(symbols)
+            // 分片 IN 查询：SQLite 绑定变量有上限（999），持仓 symbol 数极多时单次
+            // getBySymbols 会抛 too many SQL variables，导致当天分红到账通知整段失败。
+            val todayDividends = symbols.chunked(SQL_IN_CHUNK)
+                .flatMap { chunk -> db.dividendDao().getBySymbols(chunk) }
                 .filter { d ->
                     (DividendDateValidator.normalizeOrNull(d.payDate)
                         ?: DividendDateValidator.normalizeOrNull(d.date)) == today

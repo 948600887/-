@@ -215,6 +215,37 @@ class PriceSyncPreferencesManager(context: Context) {
             .apply()
     }
 
+    /**
+     * 清掉与「上一份数据集」绑定的派生同步状态：恢复备份后下一轮判定不能沿用恢复前的
+     * 价格轮次血缘 / 写入血缘 / 2 小时节流时间戳 / 上次全量结果（否则旧轮次会跳过当天首个落点，
+     * 或旧 as-of 让备份里的旧价被当成今日收盘价）。
+     *
+     * 保留用户显式设置（自动同步三个开关）与通知降频时间戳。
+     */
+    fun clearDerivedSyncState() {
+        prefs.edit()
+            .remove(KEY_LAST_SYNC_TIME)
+            .remove(KEY_LAST_FULL_SYNC_SUCCESS)
+            .remove(KEY_LAST_FULL_SYNC_FAILED)
+            .remove(KEY_LAST_FULL_SYNC_SKIPPED)
+            .remove(KEY_LAST_FULL_SYNC_STALE_FUNDS)
+            .remove(KEY_LAST_FULL_SYNC_TRUNCATED)
+            .remove(KEY_CONSECUTIVE_FAILURES)
+            .remove(KEY_LAST_ERROR_TYPE)
+            .remove(KEY_LAST_ERROR_TIME)
+            .remove(KEY_LAST_PRICE_ROUND_ID)
+            .remove(KEY_LAST_PRICE_ROUND_AT)
+            .remove(KEY_LAST_PRICE_ROUND_SUCCESS)
+            .remove(KEY_LAST_PRICE_ROUND_ASSET_IDS)
+            .remove(KEY_LAST_SNAPSHOT_WRITE_DATE)
+            .remove(KEY_LAST_SNAPSHOT_WRITE_ROUND_ID)
+            .remove(KEY_LAST_SNAPSHOT_WRITE_ROUND_AT)
+            .remove(KEY_CLOSE_REFRESH_ATTEMPT_DATE)
+            .remove(KEY_CLOSE_REFRESH_ATTEMPT_COUNT)
+            .remove(KEY_LAST_CLOSE_REFRESH_TIME)
+            .apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "price_sync_prefs"
         private const val KEY_ENABLED = "auto_price_sync_enabled"

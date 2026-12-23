@@ -11,6 +11,28 @@ object PerformanceMonitor {
     private val performanceMetrics = ConcurrentHashMap<String, MutableList<Long>>()
     private val startTimeMap = ConcurrentHashMap<String, Long>()
     private val startTimestampMap = ConcurrentHashMap<String, Long>()
+
+    /** 会话计时：并发请求各持一个 id，避免同名 tag 互相覆盖 / 提前删除 startTime。 */
+    private val nextSessionId = java.util.concurrent.atomic.AtomicLong(0)
+    private val sessionStartTimes = ConcurrentHashMap<Long, Long>()
+    private val sessionTags = ConcurrentHashMap<Long, String>()
+
+    /** 开启一次独立计时会话，返回 sessionId（供并发调用各自持有，不共享 tag）。 */
+    fun startSession(tag: String): Long {
+        val id = nextSessionId.incrementAndGet()
+        sessionTags[id] = tag
+        sessionStartTimes[id] = SystemClock.elapsedRealtime()
+        return id
+    }
+
+    /** 结束会话计时并按 tag 记账；会话不存在返回 0。 */
+    fun endSession(sessionId: Long): Long {
+        val startTime = sessionStartTimes.remove(sessionId) ?: return 0
+        val tag = sessionTags.remove(sessionId) ?: return 0
+        val duration = SystemClock.elapsedRealtime() - startTime
+        recordMetric(tag, duration)
+        return duration
+    }
     
     /**
      * 开始计时
@@ -31,14 +53,7 @@ object PerformanceMonitor {
         if (startTime == null) return 0
         
         val duration = SystemClock.elapsedRealtime() - startTime
-        val metricList = performanceMetrics.getOrPut(tag) { mutableListOf() }
-        metricList.add(duration)
-        
-        // 限制每个标签的记录数量
-        if (metricList.size > 100) {
-            metricList.removeAt(0)
-        }
-        
+        recordMetric(tag, duration)
         return duration
     }
     
@@ -48,12 +63,16 @@ object PerformanceMonitor {
      * @param value 指标值
      */
     fun recordMetric(tag: String, value: Long) {
-        val metricList = performanceMetrics.getOrPut(tag) { mutableListOf() }
-        metricList.add(value)
-        
-        // 限制每个标签的记录数量
-        if (metricList.size > 100) {
-            metricList.removeAt(0)
+        val metricList = performanceMetrics.getOrPut(tag) {
+            java.util.Collections.synchronizedList(mutableListOf())
+        }
+        // 并发取价会同时写同一 tag：列表加锁后再 add / 裁剪，避免丢更新或越界。
+        synchronized(metricList) {
+            metricList.add(value)
+            // 限制每个标签的记录数量
+            if (metricList.size > 100) {
+                metricList.removeAt(0)
+            }
         }
     }
     
@@ -63,7 +82,10 @@ object PerformanceMonitor {
      * @return 统计结果
      */
     fun getMetricStats(tag: String): MetricStats? {
-        val metrics = performanceMetrics[tag]
+        // 拷贝一份快照再统计：其他线程同时在 recordMetric 写同一 tag
+        val metrics = performanceMetrics[tag]?.let { list ->
+            synchronized(list) { list.toList() }
+        }
         if (metrics == null || metrics.isEmpty()) return null
         
         val min = metrics.minOrNull() ?: 0

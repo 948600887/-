@@ -74,7 +74,8 @@ class FailureClassifierTest {
             "代码不存在或已退市",
             "无效的代码: abcd",
             "HTTP 403",
-            "响应异常 code=429"
+            "响应异常 code=429",
+            "响应体过大 20971520B，已放弃：https://example.com"
         ).forEach { message ->
             assertTrue("$message 应判为确定性失败", FailureClassifier.isDeterministicBusinessFailure(message))
         }

@@ -192,6 +192,14 @@ internal fun correctedTypeForEdit(assetType: AssetType, symbol: String?): AssetT
     return category.toAssetType()
 }
 
+/** 5 位纯数字或 hk + 5 位数字：行情层无港股请求通道，录入侧拒收。 */
+private fun isUnsupportedHkCode(symbol: String): Boolean {
+    val s = symbol.trim()
+    if (s.length == 5 && s.all { it.isDigit() }) return true
+    return s.length == 7 && s.startsWith("hk", ignoreCase = true) &&
+        s.substring(2).all { it.isDigit() }
+}
+
 /** 数量字段在不同类型下的叫法，错误提示要跟界面标签保持一致。 */
 internal fun balanceLabel(type: AssetType): String = when (type) {
     AssetType.STOCK -> "持股数量"
@@ -245,6 +253,10 @@ fun validateAssetInput(
 
         symbol = if (isSymbolRequired(selectedType) && symbol.isBlank()) {
             FieldError("代码", "请填写代码，否则无法同步行情价格")
+        } else if (isSymbolRequired(selectedType) && isUnsupportedHkCode(symbol)) {
+            // 5 位港股代码在行情层没有 hk/rt_hk 请求通道，保存后只会永久取价失败且无提示。
+            // 与其静默失败，不如在录入侧明确拒收。
+            FieldError("代码", "暂不支持港股代码（5 位），请输入 6 位 A 股 / 基金代码")
         } else if (preserveSelectedType && isAmbiguousConvertibleBondSymbol(symbol)) {
             // 撞码且两个源都没查到时，用户已选类型是唯一依据，不再用号段否掉
             null

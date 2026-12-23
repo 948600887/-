@@ -40,4 +40,12 @@ class FundDataParserTest {
         val fake = """var fS_name = "测试";"""
         assertEquals(0.0, FundDataParser.parseNawData(fake).naw, 0.0001)
     }
+
+    @Test
+    fun 末条equityReturn为null时仍取末条而不是回退到上一条() {
+        val fake = """var Data_netWorthTrend = [{"x":1700000000000,"y":2.345,"equityReturn":1.2},{"x":1700086400000,"y":2.400,"equityReturn":null}];"""
+        val result = FundDataParser.parseNawData(fake)
+        assertEquals("末条净值必须命中，不能回退到上一条", 2.400, result.naw, 0.0001)
+        assertNull("null 回报解析为 null", result.equityReturn)
+    }
 }

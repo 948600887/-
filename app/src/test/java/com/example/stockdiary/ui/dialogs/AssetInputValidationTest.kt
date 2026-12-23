@@ -581,4 +581,14 @@ class AssetInputValidationTest {
             normalizeSymbolForEditType(AssetType.CRYPTO, "btc-usdt")
         )
     }
+
+    @Test
+    fun 五位数港股代码在录入侧被拒收() {
+        val fiveDigit = errors(symbol = "00700")
+        assertTrue("5 位纯数字港股代码必须报错", fiveDigit.symbol != null)
+        assertFalse(fiveDigit.isValid)
+        val hkPrefixed = errors(symbol = "hk00700")
+        assertTrue("hk+5 位代码同样不支持", hkPrefixed.symbol != null)
+        assertTrue("正常 6 位 A 股不受影响", errors(symbol = "600519").isValid)
+    }
 }

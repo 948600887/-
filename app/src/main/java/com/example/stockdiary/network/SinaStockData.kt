@@ -10,6 +10,10 @@ data class SinaStockData(
     val prevClose: Double = 0.0,
     val high: Double = 0.0,
     val low: Double = 0.0,
+    /**
+     * 成交量 / 成交额：**口径按来源不同，禁止跨源比较**——
+     * 新浪为「股 / 元」，腾讯为「手 / 万元」，同一字段名历史遗留未归一（当前无展示消费方）。
+     */
     val volume: Long = 0L,
     val amount: Double = 0.0,
     val date: String = "",

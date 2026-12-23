@@ -187,6 +187,24 @@ object FundArchivesParser {
         return Parsed(periods, sawReportPeriods)
     }
 
+    /**
+     * 从表头找「占净值比例」列下标（0 基）。表头缺失或没有该列时返回 null，
+     * 由调用方回退旧的从后往前扫描（兼容历史单位夹具）。
+     */
+    private fun ratioColumnIndex(table: Element): Int? {
+        val headerRow = table.selectFirst("thead tr")
+            ?: table.selectFirst("tr")?.takeIf { it.select("th").isNotEmpty() }
+            ?: return null
+        val headers = headerRow.select("th")
+        if (headers.isEmpty()) return null
+        // 归一掉空白后匹配「占净值比例」或「占净值」；避开「占净值比例」以外的百分数列。
+        val index = headers.indexOfFirst { th ->
+            val text = th.text().replace(Regex("\\s+"), "")
+            text.contains("占净值")
+        }
+        return index.takeIf { it >= 0 }
+    }
+
     private fun parseBlock(
         block: Element,
         fundCode: String,
@@ -205,6 +223,8 @@ object FundArchivesParser {
     ): Period? {
         val rows = table.select("tbody tr").ifEmpty { table.select("tr") }
         if (rows.isEmpty()) return null
+        // 优先按表头「占净值比例」列定位；表头缺失/不规范时才回退旧「从后往前找 %」。
+        val ratioColumn = ratioColumnIndex(table)
 
         val stocks = ArrayList<FundHoldingParser.StockHolding>(rows.size)
         var bondCount = 0
@@ -216,12 +236,18 @@ object FundArchivesParser {
             val code = cells[1].text().trim()
             if (code.isEmpty()) return@forEach
             val name = cells[2].text().trim()
-            // 从后往前找第一个百分号单元格 = 占比列（见文件头「列布局不统一」）。
-            val ratio = (cells.size - 1 downTo 3)
-                .asSequence()
-                .mapNotNull { index -> parsePercent(cells[index].text()) }
-                .firstOrNull()
-                ?: return@forEach
+            // 表头声明了占比列就只认那一列（占比缺失时直接跳过该行，不能拿涨跌幅列的
+            // 正百分数当权重）；没有表头时退回「从后往前找第一个 %」的兜底。
+            val ratio = if (ratioColumn != null) {
+                cells.getOrNull(ratioColumn)?.let { parsePercent(it.text()) }
+                    ?: return@forEach
+            } else {
+                (cells.size - 1 downTo 3)
+                    .asSequence()
+                    .mapNotNull { index -> parsePercent(cells[index].text()) }
+                    .firstOrNull()
+                    ?: return@forEach
+            }
             if (!ratio.isFinite() || ratio <= 0.0) return@forEach
 
             if (bondOnly) {

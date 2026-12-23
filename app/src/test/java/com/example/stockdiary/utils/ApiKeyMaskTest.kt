@@ -30,4 +30,13 @@ class ApiKeyMaskTest {
     fun `前后空格不影响掩码`() {
         assertEquals("sk-fuyao…WXb", maskApiKey("  sk-fuyao-123456789WXb  "))
     }
+
+    @Test
+    fun `12到15位Key不再露出11位`() {
+        // 12 位若按旧规则前8后3 会露出 11/12 个字符，等于只遮 1 位
+        assertEquals("abcd…kl", maskApiKey("abcdefghijkl"))
+        assertEquals("abcd…no", maskApiKey("abcdefghijklmno"))
+        // 16 位起仍保留前 8 后 3
+        assertEquals("abcdefgh…nop", maskApiKey("abcdefghijklmnop"))
+    }
 }

@@ -43,13 +43,9 @@ internal object AssetWriteSanitizer {
      */
     fun normalizeStoredSymbol(type: AssetType, raw: String): String {
         val trimmed = raw.trim()
-        return when {
-            type == AssetType.STOCK || type == AssetType.FUND ->
-                StockCodeManager.normalizeSymbolForType(type, trimmed)
-            type == AssetType.CRYPTO && '#' !in trimmed ->
-                StockCodeManager.normalizeSymbolForType(type, trimmed)
-            else -> trimmed
-        }
+        // 加密 # 后缀的豁免已收口到 StockCodeManager.normalizeSymbolForType（单一实现），
+        // 所有类型的存储边界归一与读侧归一同源。
+        return StockCodeManager.normalizeSymbolForType(type, trimmed)
     }
 
     fun sanitize(asset: Asset): Asset {

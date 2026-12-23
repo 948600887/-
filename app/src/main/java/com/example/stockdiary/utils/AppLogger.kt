@@ -327,8 +327,9 @@ object AppLogger {
      * 从前只能降级成 e 才带栈，级别口径就被迫跑偏。
      */
     fun w(message: String, throwable: Throwable?, tag: String = LOG_TAG) {
+        // 异常 message / 堆栈可能带完整 URL（含签名参数）：带堆栈的日志统一过凭据脱敏。
         val fullMessage = if (throwable != null) {
-            "$message\n${throwable.stackTraceToString()}"
+            sanitizeMessage("$message\n${throwable.stackTraceToString()}")
         } else {
             message
         }
@@ -390,8 +391,9 @@ object AppLogger {
     private const val SKIP_DETAIL_MAX_CHARS = 60
 
     fun e(message: String, throwable: Throwable? = null, tag: String = LOG_TAG) {
+        // 带堆栈的日志统一脱敏：异常文案里的签名 URL / token 凭据不能进落盘日志。
         val fullMessage = if (throwable != null) {
-            "$message\n${throwable.stackTraceToString()}"
+            sanitizeMessage("$message\n${throwable.stackTraceToString()}")
         } else {
             message
         }

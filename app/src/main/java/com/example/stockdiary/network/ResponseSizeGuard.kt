@@ -41,10 +41,13 @@ internal class ResponseSizeGuard(
         val response = chain.proceed(chain.request())
         val declared = response.body?.contentLength() ?: -1L
         if (declared > maxBytes) {
-            val url = chain.request().url.toString()
+            val url = chain.request().url
+            // 只记 scheme+host+path：完整 query 可能带 signature/token（币安签名接口），
+            // 异常 message 还会随堆栈落盘，不能把凭据带进日志。
+            val safeUrl = "${url.scheme}://${url.host}${url.encodedPath}"
             response.close()
-            AppLogger.w("响应体过大(${declared}B > ${maxBytes}B)，已放弃: $url", "NetworkClient")
-            throw IOException("响应体过大 ${declared}B，已放弃：$url")
+            AppLogger.w("响应体过大(${declared}B > ${maxBytes}B)，已放弃: $safeUrl", "NetworkClient")
+            throw IOException("响应体过大 ${declared}B，已放弃：$safeUrl")
         }
         return response
     }

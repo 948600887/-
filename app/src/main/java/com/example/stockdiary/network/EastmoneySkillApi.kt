@@ -17,6 +17,8 @@ import com.example.stockdiary.common.Result as AppResult
 import com.example.stockdiary.common.Timeouts
 import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 
 object EastmoneySkillApi {
     
@@ -136,9 +138,16 @@ object EastmoneySkillApi {
             throw e
         } catch (e: Exception) {
             AppLogger.e("API请求失败: ${e.message}", e, TAG)
+            // 取消时 OkHttp 也抛 IOException("Canceled")：那不是主机故障，不能因此把 Skill 源
+            // 退回 60s（同 UnifiedPriceService 的 isCancellationArtifact 守卫）。
+            val cancellationArtifact =
+                !currentCoroutineContext().isActive || isCancellationArtifact(e)
             // 超时/连接类失败（弱网典型）：标记主机退避，避免 StockDataManager 的 3 次重试
             // 让每个标的都去猛打同一个已经超时/不可达的主机，请求量瞬间堆叠成雪崩。
-            if (e is ConnectException || e is SocketTimeoutException || e is UnknownHostException || e is IOException) {
+            if (!cancellationArtifact &&
+                (e is ConnectException || e is SocketTimeoutException ||
+                    e is UnknownHostException || e is IOException)
+            ) {
                 AppLogger.w("妙想Skill网络异常（${e.javaClass.simpleName}），本周期进程级退避", TAG)
                 markSkillHostBlocked()
             }

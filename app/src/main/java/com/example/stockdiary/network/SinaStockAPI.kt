@@ -155,13 +155,13 @@ object SinaStockAPI : StockAPI {
         suspendedOut: MutableSet<String>? = null
     ): Result<Map<String, SinaStockData>> {
         return withContext(Dispatchers.IO) {
+            if (stockCodes.isEmpty()) {
+                return@withContext Result.failure(IllegalArgumentException("股票代码列表不能为空"))
+            }
+            // 每次调用独立会话计时：并发扇出共用 "network_request" 会彼此覆盖 startTime、
+            // 先完成者 end 时把 key 删掉导致后完成者耗时丢成 0。
+            val perfSession = PerformanceMonitor.startSession("network_request")
             try {
-                PerformanceMonitor.start("network_request")
-                
-                if (stockCodes.isEmpty()) {
-                    return@withContext Result.failure(IllegalArgumentException("股票代码列表不能为空"))
-                }
-                
                 context?.let { PriceCacheManager.init(it) }
                 
                 val uniqueStockCodes = stockCodes.distinct()
@@ -238,12 +238,12 @@ object SinaStockAPI : StockAPI {
                 }
                 
                 AppLogger.d("API调用成功，返回 ${allResults.size} 条数据", TAG)
-                PerformanceMonitor.end("network_request")
+                PerformanceMonitor.endSession(perfSession)
                 Result.success(allResults)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                PerformanceMonitor.end("network_request")
+                PerformanceMonitor.endSession(perfSession)
                 AppLogger.w("异常: ${e.message}", e, TAG)
                 Result.failure(e)
             }

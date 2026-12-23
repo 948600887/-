@@ -135,8 +135,10 @@ object SymbolPolicy {
                 StockCodeManager.FUND_PREFIX + trimmed
             effectiveType == AssetType.STOCK || effectiveType == AssetType.FUND ->
                 StockCodeManager.normalizeSymbol(trimmed)
-            // 加密货币：去掉 / - 与空白并转大写，与币安交易对形态对齐，否则 ?symbol=BTC/USDT 直接 400。
-            effectiveType == AssetType.CRYPTO -> trimmed.uppercase().filter { it.isLetterOrDigit() }
+            // 加密货币归一路径与写入/读侧共用 StockCodeManager.normalizeSymbolForType
+            // （豁免 #loan/#collateral 后缀；消除第三份内联表达式）。
+            effectiveType == AssetType.CRYPTO ->
+                StockCodeManager.normalizeSymbolForType(AssetType.CRYPTO, trimmed)
             else -> trimmed
         }
         return ResolvedSymbol(effectiveType, normalizedSymbol)

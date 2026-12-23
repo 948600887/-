@@ -592,7 +592,12 @@ object StockCodeManager {
     fun normalizeSymbolForType(type: AssetType, symbol: String): String =
         when (type) {
             AssetType.STOCK, AssetType.FUND -> normalizeSymbol(symbol)
-            AssetType.CRYPTO -> symbol.uppercase().filter { it.isLetterOrDigit() }
+            // 带 #loan/#collateral 后缀的加密行是库内稳定唯一键：剥掉后缀会与现货行撞键合并，
+            // 这里统一保留（仅 trim），其余加密符号仍去分隔符转大写。写入/读侧共用这一份实现。
+            AssetType.CRYPTO -> {
+                val trimmed = symbol.trim()
+                if ('#' in trimmed) trimmed else trimmed.uppercase().filter { it.isLetterOrDigit() }
+            }
             else -> symbol
         }
     

@@ -166,6 +166,8 @@ object Sp500ProxyApi {
             val startedAt = System.currentTimeMillis()
             val text = try {
                 textFetcher(HOLDINGS_URL)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 AppLogger.w("标普500代理权重下载异常: ${e.message}", TAG)
                 null

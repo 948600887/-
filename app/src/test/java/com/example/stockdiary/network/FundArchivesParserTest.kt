@@ -113,6 +113,25 @@ class FundArchivesParserTest {
         FundArchivesParser.parseStockArchive("<html>502 Bad Gateway</html>", "510300")
     }
 
+    @Test
+    fun `表头声明占比列时_占比缺失的行不能拿涨跌幅列当权重`() {
+        val html = "var apidata={ content:\"<div class='box'><div class='boxitem w790'>" +
+            "<h4 class='t'><label class='right'>截止至：<font class='px12'>2026-06-30</font></label></h4>" +
+            "<table><thead><tr><th>序号</th><th>股票代码</th><th>股票名称</th><th>最新价</th>" +
+            "<th>涨跌幅</th><th>相关资讯</th><th>占净值比例</th><th>持股数</th><th>市值</th></tr></thead><tbody>" +
+            // 占比缺失（--），涨跌幅是不带 + 的正百分数：旧「从后往前找 %」会误取 1.23% 当权重
+            "<tr><td>1</td><td>300308</td><td>中际旭创</td><td>100.0</td><td>1.23%</td>" +
+            "<td></td><td>--</td><td>10</td><td>1000</td></tr>" +
+            "<tr><td>2</td><td>600519</td><td>贵州茅台</td><td>1500.0</td><td>1.23%</td>" +
+            "<td></td><td>2.50%</td><td>10</td><td>150000</td></tr>" +
+            "</tbody></table></div></div>\",arryear:[2026],curyear:2026};"
+
+        val period = FundArchivesParser.parseStockArchive(html, "510300").periods.single()
+        assertEquals("占比缺失的行必须跳过，不能误取涨跌幅", 1, period.stocks.size)
+        assertEquals("600519", period.stocks[0].code)
+        assertEquals(2.50, period.stocks[0].ratioPercent, 0.001)
+    }
+
     private companion object {
         const val A_SHARE = "var apidata={ content:\"<div class='box'><div class='boxitem w790'>" +
             "<h4 class='t'><label class='left'><a title='沪深300ETF华泰柏瑞' href='http://fund.eastmoney.com/510300.html'>" +

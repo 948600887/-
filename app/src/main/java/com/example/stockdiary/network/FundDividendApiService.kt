@@ -950,15 +950,19 @@ class FundDividendApiService {
     internal fun parseFundDividendAmount(text: String): Double {
         if (text.isBlank()) return 0.0
 
-        // 标准格式：每10份派现金0.2000元 / 每份派现金0.0200元
-        // 提取"派现金"或"派"后面的数字作为金额
-        val match = Regex("派(?:现金)?([0-9]+(?:\\.[0-9]+)?)").find(text)
+        // 标准格式：每10份派现金0.2000元 / 每份派现金0.0200元（允许「派 0.2」「派现金人民币0.2」）
+        val match = Regex("派(?:现金)?\\s*(?:人民币)?\\s*([0-9]+(?:\\.[0-9]+)?)").find(text)
         val numericValue = if (match != null) {
             match.groupValues[1].toDoubleOrNull() ?: 0.0
         } else {
-            // 兜底：提取所有数字（此时已无法确定单位，按默认每10份处理）
+            // 兜底：先剔除单位词（每10份/每份/现金/人民币/分红/派/元/空白）再取第一个数值。
+            // 旧实现拼全文所有数字，会把「每10份」里的 10 拼成 100.2000 → 超 100 上限整行丢弃。
             AppLogger.w("无法按标准格式解析分红金额: $text，尝试兜底提取", TAG)
-            text.filter { it.isDigit() || it == '.' }.toDoubleOrNull() ?: 0.0
+            val cleaned = text.replace(
+                Regex("每\\s*10\\s*份|每份|人民币|现金|分红|派|元|\\s+"),
+                ""
+            )
+            Regex("[0-9]+(?:\\.[0-9]+)?").find(cleaned)?.value?.toDoubleOrNull() ?: 0.0
         }
 
         if (numericValue <= 0) return 0.0

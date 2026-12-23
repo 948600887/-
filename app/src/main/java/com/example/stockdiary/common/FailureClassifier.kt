@@ -76,7 +76,9 @@ object FailureClassifier {
      */
     private val NON_RETRYABLE_PHRASES: List<String> = listOf(
         "频率过高", "请求过于频繁", "rate limit",
-        "请检查股票代码", "未获取到股票数据", "代码不存在", "无效的代码"
+        "请检查股票代码", "未获取到股票数据", "代码不存在", "无效的代码",
+        // 响应体过大是确定性结论：重试只会重复宣告同样的大响应
+        "响应体过大"
     )
 
     /**

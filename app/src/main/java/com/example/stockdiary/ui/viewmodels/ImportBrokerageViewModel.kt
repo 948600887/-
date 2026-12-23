@@ -57,11 +57,14 @@ open class ImportBrokerageViewModel(
         /** 输入停顿多久后才做校验与查库，避免每敲一个字符查一次库、也避免半截输入闪错误 */
         const val SYMBOL_CHECK_DEBOUNCE_MS = 450L
 
-        /** 6 位数字（可带 sh/sz/bj 前缀），或 5 位港股代码 */
-        val SYMBOL_PATTERN = Regex("^(?:(?:sh|sz|bj)\\d{6}|\\d{6}|\\d{5})$", RegexOption.IGNORE_CASE)
+        /**
+         * 6 位数字（可带 sh/sz/bj 前缀）。
+         * 不再收 5 位港股代码：行情层没有 hk/rt_hk 请求通道，收进来只会落成永远取不到价的持仓。
+         */
+        val SYMBOL_PATTERN = Regex("^(?:(?:sh|sz|bj)\\d{6}|\\d{6})$", RegexOption.IGNORE_CASE)
 
         const val ERR_SYMBOL_FORMAT_PREFIX = "证券代码格式不正确"
-        const val SYMBOL_HINT = "应为 6 位数字，如 515080"
+        const val SYMBOL_HINT = "应为 6 位数字，如 515080（暂不支持 5 位港股代码）"
 
         /**
          * 工厂统一用 lifecycle 的 viewModelFactory DSL：initializer 按请求的 modelClass 自动匹配，

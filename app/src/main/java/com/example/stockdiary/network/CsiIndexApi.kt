@@ -239,6 +239,8 @@ internal object CsiIndexApi {
         val url = "${APIEndpoints.Csindex.WEIGHT_BASE_URL}/${indexCode}closeweight.xls"
         val bytes = try {
             bytesFetcher(url)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             AppLogger.v("指数权重下载失败: $indexCode ${e.message}", TAG)
             null
@@ -259,6 +261,8 @@ internal object CsiIndexApi {
 
     private suspend fun fetchText(url: String): String? = try {
         textFetcher(url)
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         AppLogger.v("指数信息下载失败: ${e.message}", TAG)
         null

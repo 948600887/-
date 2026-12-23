@@ -173,6 +173,16 @@ class FundDividendApiServiceTest {
         assertEquals(0.0, service.parseFundDividendAmount("abc"), 1e-9)
     }
 
+    @Test
+    fun `parseFundDividendAmount 非标准文案不把每10份的10当金额`() {
+        // 旧兜底拼全文数字会得到 100.2 / 100.35 → 超 100 上限被丢弃
+        assertEquals(0.2, service.parseFundDividendAmount("每10份分红0.2000元"), 1e-9)
+        assertEquals(0.35, service.parseFundDividendAmount("每10份派 0.3500元"), 1e-9)
+        assertEquals(0.2, service.parseFundDividendAmount("每10份派现金人民币0.2000元"), 1e-9)
+        assertEquals(0.2, service.parseFundDividendAmount("每份派现金0.0200元"), 1e-9)
+        assertEquals(0.2, service.parseFundDividendAmount("每10份分红 0.2000 元"), 1e-9)
+    }
+
     // ---------- 是否真分红页 ----------
 
     @Test

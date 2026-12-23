@@ -23,9 +23,13 @@ object FundDataParser {
         RegexOption.DOT_MATCHES_ALL
     )
     
-    /** 预编译正则：匹配单个净值数据点 */
+    /**
+     * 预编译正则：匹配单个净值数据点。
+     * `equityReturn` 允许缺失或为 `null`（字段可选）：旧正则强制数值会让整条记录不匹配，
+     * `matches.last()` 取到上一条，净值日期悄悄回退一天。
+     */
     private val nawItemRegex = Regex(
-        """\{[^}]*"x":(\d+)[^}]*"y":([0-9.]+)[^}]*"equityReturn":([0-9.\-]+)[^}]*\}"""
+        """\{[^}]*"x":(\d+)[^}]*"y":([0-9.]+)(?:[^}]*"equityReturn":([0-9.\-]+))?[^}]*\}"""
     )
     
     /** 预编译正则：匹配 Data_millionCopiesIncome 数组（货币基金的每万份收益走势） */
@@ -71,7 +75,7 @@ object FundDataParser {
                 val lastItem = matches.last()
                 val timestamp = lastItem.groupValues[1].toLongOrNull() ?: return NawData()
                 val naw = lastItem.groupValues[2].toDoubleOrNull() ?: 0.0
-                val equityReturn = lastItem.groupValues[3].toDoubleOrNull()
+                val equityReturn = lastItem.groupValues.getOrNull(3)?.toDoubleOrNull()
                 val dateStr = formatTrendDate(timestamp)
                 AppLogger.d("最新净值: $naw, 日期: $dateStr, 回报: $equityReturn", TAG)
                 NawData(naw = naw, equityReturn = equityReturn, date = dateStr)

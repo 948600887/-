@@ -16,6 +16,9 @@ import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.utils.getLatest
 import kotlinx.coroutines.CancellationException
 
+/** 东财分红分页上限：20 页 × 500 条远超正常分红历史，防止异常 pages 导致无限翻页。 */
+private const val MAX_DIVIDEND_PAGES = 20
+
 /**
  * 东方财富股票分红API服务
  * 使用 datacenter-web.eastmoney.com 接口获取股票分红数据
@@ -167,7 +170,9 @@ class EastmoneyDividendApiService(private val context: Context) {
                         return@withContext Result.failure(IOException("东财分红接口缺 result 字段"))
                     }
                     
-                    totalPages = result.optInt("pages", 1)
+                    // 分页上限兜底：服务端若忽略 pageNumber / 返回异常大 pages，无上限循环会反复
+                    // 请求同一全量数据并堆出重复项。20 页 × 500 条远超正常分红历史。
+                    totalPages = result.optInt("pages", 1).coerceIn(1, MAX_DIVIDEND_PAGES)
                     val data = result.optJSONArray("data")
                     
                     if (data == null || data.length() == 0) {
@@ -176,7 +181,8 @@ class EastmoneyDividendApiService(private val context: Context) {
                     }
                     
                     for (i in 0 until data.length()) {
-                        val item = data.getJSONObject(i)
+                        // 单行非对象不能拖垮整批（否则整块失败退回逐只查询，请求数放大）
+                        val item = data.optJSONObject(i) ?: continue
                         mapDividendItem(item, securityCode)?.let { allDividendList.add(it) }
                     }
                     
@@ -320,7 +326,7 @@ class EastmoneyDividendApiService(private val context: Context) {
                         break
                     }
 
-                    totalPages = result.optInt("pages", 1)
+                    totalPages = result.optInt("pages", 1).coerceIn(1, MAX_DIVIDEND_PAGES)
                     val data = result.optJSONArray("data")
                     if (data == null || data.length() == 0) {
                         AppLogger.d("批量无分红数据", "EastmoneyDividendBatch")
@@ -330,9 +336,10 @@ class EastmoneyDividendApiService(private val context: Context) {
                     for (i in 0 until data.length()) {
                         // ticker 用**接口返回的** SECURITY_CODE，不是请求时传的 ——
                         // 同一个标的可能靠三种格式之一命中，只有用它才能对回去
-                        val returnedCode = data.getJSONObject(i).optString("SECURITY_CODE", "")
+                        val item = data.optJSONObject(i) ?: continue
+                        val returnedCode = item.optString("SECURITY_CODE", "")
                         if (returnedCode.isNotBlank()) {
-                            mapDividendItem(data.getJSONObject(i), returnedCode)?.let { allDividendList.add(it) }
+                            mapDividendItem(item, returnedCode)?.let { allDividendList.add(it) }
                         }
                     }
 

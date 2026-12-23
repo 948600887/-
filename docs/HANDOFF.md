@@ -12,6 +12,8 @@
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
+- **2026-12-23 20:55** 依据本轮持仓穿透只读复查（7 条发现）与用户原话「全部优化」，用户已授权：本机实施修复，涉及 AI-B 单主清单 `utils/StockCodeManager.kt`（修正 `<US>` 开头美股 ticker 被误当内部 `us` 前缀剥掉的归一缺陷）；范围仅本轮 7 项（StockCodeManager / FundHoldingAPI / FundArchivesParser 注释 / PortfolioLookthroughScreen / PortfolioLookthroughViewModel），不重写其它判定口径与并发常量，不改 DB 版本、不碰 AssetRepository 修复段、不碰 OkHttp 头。
+
 - **2026-12-23 18:15** 依据用户本轮全量排查后授权（原话「全部优化」，针对全面排查报告 40 条 P2/P3），用户已授权：本机实施修复，涉及 AI-B 单主清单 `符号归一`（含 `AssetRepository*.kt`、`AssetInputValidation*.kt`、`AddAssetDialog*.kt`、`EditAssetDialog*.kt` 及其测试）；范围仅报告列出的修复项，不重写修复链判定口径与并发常量。
 - **2026-12-22 19:42** 依据用户本轮全仓关联复查授权（原话「能确定是缺陷或低风险优化的直接改」），用户已授权：在 `data/repository/AssetWriteSanitizer.kt` 抽出 `normalizeStoredSymbol` 并在 `AssetRepository.upsertCryptoAsset` 复用，保证加密行 `#loan` / `#collateral` 后缀在写入与去重时豁免字母数字过滤（不再把 `USDT#loan` 归一成 `USDT` 而误合并现货行）。涉及 AI-B 单主清单内的 `AssetRepository*.kt`（`tools/check_collab.py` 按整文件判定）。
   **范围**：只改加密符号归一口径（与既有 `AssetWriteSanitizer.sanitize` 一致），不碰修复段（`repairLdDirtySymbols` / `repairOtcSymbolForms` / `repairDuplicateSnapshots` 及执行器）、并发常量、OkHttp 头、DB 版本。实施后请 AI-B 复审，保留回滚权。
@@ -50,6 +52,17 @@
 - **2026-12-07 23:04** 依据：**用户在本轮对话明确授权**（原话「按这个把复核出来的问题全部修掉」，含 P2-5「条件 UPDATE 命中 0 行不要计 applied」）。用户已授权，由**本机**实施 `data/repository/SymbolRepairRunner.kt`、`data/repository/AssetRepository.kt`（仅启动修复段）。**属 AI-B 修复链**，只改执行器计数与 `apply` 返回行数，不动判定/三表级联口径；改完请 AI-B 复验。
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
+
+## 本次交接（2026-12-23 · 持仓穿透复查 7 条修复：US 前缀误剥 / 3 月档案期 / 拖动卡死 / 重复强刷，未出包）
+
+- **依据**：用户对持仓穿透只读复查 7 条回复「全部优化」，授权记录见上；本地提交 `9c63e745`（未 push、未出包）。
+- **改了什么**：
+  1. `StockCodeManager`：`usTickerBody` 不再无差别剥 `us` 前缀（USB/USO/USA/USFD 等裸 ticker 归成 `usUSB`/`usUSO` 等，不再与 B/O/A 撞键或被转成 `gb_o` 取错价）。
+  2. `FundHoldingAPI.archivePlan`：3 月回到上年半年报（6 月），删除与 `month>=4` 重复的 `month>=3` 分支；`FundArchivesParser.pickForQuery` 注释示例同步改 4 月初。
+  3. `PortfolioLookthroughScreen`：快速滚动条手势用 try/finally 复位 `dragging/dragIndex`；首帧读取中用 `LoadingCoverageCard`（仍占 1 个 item，快速滚动下标不变）；补抓顺序文案改「最久未更新优先」。
+  4. `PortfolioLookthroughViewModel`：失败名单拆无快照（未穿透）与有缓存沿用两类并分型提示；`resolveDirect(force)` 显式传 `force`，续补后第二次解析传 `force=false` 且把抓到的目标 ETF 记进 `knownByRequestCode`；自持目标 ETF 时按 6 位请求码→归一键映射取数，避免 `510300`/`sh510300` 双份缓存；修正 `onEnter` 过时注释。
+- **坑（文件:行）**：`StockCodeManager.kt:122-150` 的判据——全大写 `US...` 视为裸 ticker；小写/混合 `us` 前缀仅在本体含大写或全小写简写本体 ≥3 字母时剥，`USSPY` 不再当 `usSPY`（规范形态仍是 `usSPY`）。目标 ETF 未自持时仍用 6 位请求码（既有测试契约不动）；历史 6 位目标缓存首次可能多命中一次后自然统一。冒烟重点：搜 `USB` / `USO` 是否显示 `usUSB`/`usUSO` 且不再显示 `usB`/`usO`；旋转/刷新中拖滚动条不卡标签；手动刷新期间退回再进时日志不再出现第二轮 `510300` 目标请求。
+- **验证**：定向 9 个测试类 215 例全绿（新增 4 例 + 3 处断言扩展）；`bash tools/check_gate.sh` → GATE PASSED，**2837 例 / 失败 0 / 错误 0 / 跳过 0 / 256 XML**。未真机复验、未出包。
 
 ## 本次交接（2026-12-23 · 虚拟货币自动同步对齐股票 + 设置副标题改准确，未出包）
 

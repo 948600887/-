@@ -51,6 +51,18 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
+## 本次交接（2026-12-23 · 虚拟货币自动同步对齐股票 + 设置副标题改准确，未出包）
+
+- **依据**：用户先问「加密货币现在有自动刷新吗 / 自动刷新的时间呢」，对照两张设置页截图确认后拍板「把虚拟货币改成与股票一样」，并在选项中选了「保留独立开关但规则同股」，另补充「副标题要改准确一些」。
+- **改了什么**（`db4e8e74`，未 push、未出包）：
+  - `SyncStrategy.shouldAutoSyncType`：`CRYPTO = cryptoAutoSync || !inTradingHours`，与 STOCK/FUND 同形——非交易时段（含 21:30 收盘补偿轮）默认随自动同步每 4 小时刷；交易时段默认不刷，只有「盘中同步虚拟货币」打开才纳入 15 分钟档。盘中 15 分钟档仍要求交易时段且任一盘中同步开关打开。
+  - 设置页：标题「自动同步虚拟货币」→「盘中同步虚拟货币」；副标题与股票对称（开=盘中每 15 分钟也刷新；关=盘中不自动刷新、非交易时段随自动同步每 4 小时刷新；股票关的副标题也改为同口径并注明含 21:30 收盘补偿）。
+  - 主开关副标题抽成纯函数 `autoRefreshCadenceText(stockIntraday, cryptoIntraday)`：两关 / 仅股票 / 仅虚拟货币 / 两开分别写明刷哪些类型，不再用笼统的「盘中每 15 分钟」。
+  - 偏好键 `crypto_auto_sync_enabled`、ViewModel 方法名（`isCryptoAutoSyncEnabled` / `setCryptoAutoSyncEnabled`）与 `SettingsUiState.cryptoAutoSyncEnabled` 全部沿用：老用户开着=保留盘中刷，关着=新增非交易时段自动刷，无迁移。
+  - 同步更新 `AI_GUIDE.md` 第 11 条、`docs/PROJECT_MEMORY.md` 该决策注记、Worker/Scheduler/Preferences 注释与错误提示。
+- **测试**：`SyncStrategyTypePolicyTest` 改口径（加密盘后默认刷、盘中只受自身开关控制、不动股票开关语义）+ 新增 `AutoRefreshCadenceTextTest` 4 例。全量 `bash tools/check_gate.sh` 通过：**2833 例 / 0 失败 / 0 错误 / 0 跳过 / 256 XML**。
+- **取舍 / 未做**：不改键名避免迁移；`SettingsScreen` 仍是 Composable，文案靠纯函数单测+编译，不跑 UI 截图测试；未真机复验、未出包。
+
 ## 本次交接（2026-12-23 · 全量排查 40 条问题修复：4 笔代码提交，未出包）
 
 - **依据与范围**：用户对 2026-12-23 只读排查报告（40 条：P2×13、P3×27）回复「全部优化」，用户已授权（授权行见上「跨链路授权记录」）。本机分 4 笔按主题提交（**未 push、未出包**，出包基线仍 `f24bf30`）：

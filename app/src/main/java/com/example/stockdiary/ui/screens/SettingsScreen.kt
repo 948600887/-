@@ -237,6 +237,9 @@ fun SettingsScreen(
             viewModel.clearDeleteResult()
             if (result.isSuccess) {
                 showClearDataDialog = false
+                // 清空数据会把 VERBOSE 开关复位成默认开（AppLogger.setVerboseFileEnabled(true)），
+                // 这里是页面本地状态，必须回读，否则「记录完整日志」仍显示清除前的值。
+                verboseLogEnabled = AppLogger.isVerboseFileEnabled()
                 // 部分完成（日志没能确认清掉）单独提示：不把它塞进 result，
                 // 否则「数据清干净了但日志还在清」会被读成「清除失败」，用户会反复点。
                 uiState.deletePartialNotice?.let { notice ->
@@ -281,6 +284,9 @@ fun SettingsScreen(
         assetCount,
         snapshotCount,
         transactionCount,
+        // 日志开关本身不回显：列表由本 remember 缓存，漏了这个 key 时拨动开关只改状态、
+        // switchChecked / subtitle 仍是旧值（点了像没反应）。
+        verboseLogEnabled,
         uiState.isExporting
     ) {
         listOf(

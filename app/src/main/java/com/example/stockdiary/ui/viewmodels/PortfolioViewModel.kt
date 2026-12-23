@@ -530,7 +530,9 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
                     request = PriceSyncRequest(
                         scenario = SyncScenario.PORTFOLIO_BATCH_REFRESH,
                         assets = assets,
-                        onProgress = { }
+                        onProgress = { progress ->
+                            _uiState.update { it.copy(syncProgress = progress) }
+                        }
                     )
                 )
                 // 批量同步同样可能被时间预算截断：勾选的标的只同步了一部分，
@@ -551,6 +553,9 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
                     val income = incomeUseCase.load(allAssets, forceRefresh = false, tag = "PortfolioVM")
                     _uiState.update { it.copy(estimatedAnnualDividend = income.totalAnnualIncome) }
                 }
+                // 与整页刷新同一套反馈：把本轮结果交给页面弹「刷新完成：成功 N…」。
+                // 原先只写 isRefreshing，成功时用户只看到转圈闪停，无从得知刷成几个。
+                _uiState.update { it.copy(pendingSyncResult = result) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -563,7 +568,7 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
                         it.copy(dividendWarning = "今日部分场外基金分红因天天基金限流未能抓取完整，可稍后手动重试")
                     }
                 }
-                _uiState.update { it.copy(isRefreshing = false) }
+                _uiState.update { it.copy(isRefreshing = false, syncProgress = null) }
             }
         }
     }

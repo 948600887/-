@@ -479,6 +479,15 @@ private fun DividendEditDialog(
         text = {
             Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(assetName, style = MaterialTheme.typography.bodySmall, color = AppTheme.colors.onSurfaceVariant)
+                // 编辑自动抓取的记录会被转成手动记录（不再被自动结果覆盖），这是用户看不到的副作用，
+                // 在保存前明说。
+                if (existing != null && !existing.isManual) {
+                    Text(
+                        "保存后该条将标记为手动记录，不再被自动抓取结果覆盖。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AppTheme.colors.onSurfaceVariant
+                    )
+                }
                 OutlinedTextField(
                     value = date,
                     onValueChange = { date = it; dateTouched = true },
@@ -569,10 +578,16 @@ private fun buildDividend(
     assetName: String,
     amountText: String,
     date: String
-): Dividend = Dividend(
-    id = existing?.id ?: 0,
-    symbol = symbol,
-    name = assetName,
-    amount = amountText.toDouble(),
-    date = date
-)
+): Dividend = if (existing != null) {
+    // 编辑既有记录时只改用户能改的两项：整行重建会把自动抓取带来的发放日（payDate）
+    // 等字段静默丢掉，列表「到账 MM-DD」与导出「到账日」列随之变空。
+    existing.copy(symbol = symbol, name = assetName, amount = amountText.toDouble(), date = date)
+} else {
+    Dividend(
+        id = 0,
+        symbol = symbol,
+        name = assetName,
+        amount = amountText.toDouble(),
+        date = date
+    )
+}

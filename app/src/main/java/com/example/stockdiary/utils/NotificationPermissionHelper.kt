@@ -140,7 +140,7 @@ fun NotificationPermissionGate(
             content()
             RequestNotificationPermissionDialog(
                 title = "开启通知",
-                message = "及时获取 remind、快照完成等提醒，需要通知权限。",
+                message = "价格更新、股息到账、同步结果会以通知提醒你，需要通知权限。",
                 confirmText = "去开启",
                 onConfirm = {
                     launcher.launch(Manifest.permission.POST_NOTIFICATIONS)

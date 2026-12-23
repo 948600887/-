@@ -106,6 +106,14 @@ fun ExportDataDialog(
                     .heightIn(max = 440.dp)
                     .verticalScroll(rememberScrollState())
             ) {
+                if (contents.isEmpty()) {
+                    Text(
+                        text = "当前没有可导出的数据。可先添加资产或从下方「恢复备份」导入，再回来导出。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
                 Text(
                     text = "1. 选择导出内容",
                     style = MaterialTheme.typography.labelLarge,

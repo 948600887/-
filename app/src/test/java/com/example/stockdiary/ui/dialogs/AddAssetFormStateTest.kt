@@ -717,4 +717,45 @@ class AddAssetFormStateTest {
             errors.summary
         )
     }
+
+    // ==================== 配置变更恢复：草稿往返 ====================
+
+    @Test
+    fun `旋屏重建后用户输入与交互标记从草稿恢复`() = runTest {
+        val prefs = FakePrefs()
+        val first = newState(prefs = prefs)
+        first.onTypeSelected(AssetType.FUND)
+        first.onNameChanged("易方达蓝筹")
+        first.onSymbolChanged("005827")
+        first.onAccountChanged("支付宝")
+        first.onBalanceChanged("123.45")
+        first.onPriceChanged("2.5000")
+        first.onNotesChanged("备注")
+        first.onCurrencyChanged("USD")
+
+        val draft = first.snapshotDraft()
+        val restored = AddAssetFormState(
+            quotes = FakeQuotes(),
+            prefs = prefs,
+            dispatcher = StandardTestDispatcher(testScheduler),
+            debounceMs = 0L,
+            restored = draft
+        )
+        val ui = restored.ui.value
+        assertEquals(AssetType.FUND, ui.selectedType)
+        assertEquals("易方达蓝筹", ui.name)
+        assertEquals("005827", ui.symbol)
+        assertEquals("支付宝", ui.account)
+        assertEquals("123.45", ui.balance)
+        assertEquals("2.5000", ui.purchasePrice)
+        assertEquals("备注", ui.notes)
+        assertEquals("USD", ui.currency)
+        assertTrue("手选类型标记必须保留", ui.userPickedType)
+        assertTrue("手改币种标记必须保留", ui.currencyTouched)
+        assertTrue("手改账户标记必须保留", ui.accountTouched)
+        assertTrue("恢复后的表单仍算脏，返回键应弹放弃确认", restored.isFormDirty())
+        // 行情结果不进草稿：恢复后由首帧查询重新拉取
+        assertNull(ui.stockInfo)
+        assertNull(ui.fundInfo)
+    }
 }

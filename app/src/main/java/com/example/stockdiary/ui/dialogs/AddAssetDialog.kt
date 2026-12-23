@@ -24,6 +24,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,11 +65,13 @@ fun AddAssetDialog(
     // 行情/基金查询收口层（审计 H1：UI 不再直接调 network 层）。
     // 状态机自己持有端口，这里只负责把真实实现塞进去。
     val container = LocalAppContainer.current
-    val state = remember {
-        AddAssetFormState(
-            quotes = AssetQuoteLookupAdapter(container.assetQuoteRepository),
-            prefs = FormPreferencesAdapter(container.dashboardPreferencesManager)
-        )
+    // 弹窗开关宿主是 rememberSaveable（重建后会重开弹窗）：表单状态也必须是 saveable，
+    // 否则旋屏后同一个弹窗以空表单重新打开，用户填了半天的字段全部消失。
+    // 只保存用户输入草稿，行情结果由重建后首帧的代码查询重新拉取。
+    val stateQuotes = remember(container) { AssetQuoteLookupAdapter(container.assetQuoteRepository) }
+    val statePrefs = remember(container) { FormPreferencesAdapter(container.dashboardPreferencesManager) }
+    val state = rememberSaveable(saver = addAssetFormStateSaver(stateQuotes, statePrefs)) {
+        AddAssetFormState(quotes = stateQuotes, prefs = statePrefs)
     }
     // 单向数据流：Composable 只读快照，所有写入都走 state.onXxx()。
     // 下面这批 val 是"只读投影"，让 UI 树的绑定表达式一个字都不用改。
@@ -599,3 +603,17 @@ internal fun duplicateHoldingWarning(
     }
 }
 
+
+/**
+ * 表单状态的 Saver：保存用户输入草稿，恢复时按原端口重建状态机。
+ *
+ * 行情端口是重建后重新注入的（不参与序列化）；恢复后的首帧 `LaunchedEffect(state)` 会按
+ * 已有代码重新查询行情，因此草稿里不需要也不应该带旧行情结果。
+ */
+private fun addAssetFormStateSaver(
+    quotes: QuoteLookup,
+    prefs: FormPreferences
+): Saver<AddAssetFormState, AddAssetFormDraft> = Saver(
+    save = { it.snapshotDraft() },
+    restore = { draft -> AddAssetFormState(quotes = quotes, prefs = prefs, restored = draft) }
+)

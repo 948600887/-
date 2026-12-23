@@ -177,12 +177,38 @@ internal data class AddAssetFormUi(
  *   `StandardTestDispatcher` —— 这是本类唯一需要的"测试注入"。
  * @param debounceMs 代码查询防抖时长，测试传 0。
  */
+/**
+ * 旋屏 / Activity 重建时保存的表单草稿：只含用户可编辑字段与交互标记。
+ *
+ * 行情结果（stockInfo / fundInfo / ambiguousChoice）不保存——重建后首帧的代码查询会重新拉取；
+ * 保存它们既要处理不可序列化类型，也会让旧价跨重建常驻。
+ */
+internal data class AddAssetFormDraft(
+    val selectedType: AssetType = AssetType.STOCK,
+    val name: String = "",
+    val symbol: String = "",
+    val account: String = "",
+    val balance: String = "",
+    val purchasePrice: String = "",
+    val notes: String = "",
+    val interestRate: String = "",
+    val currency: String = "CNY",
+    val dueDate: String? = null,
+    val autoFilledName: String? = null,
+    val autoFilledPrice: String? = null,
+    val detectedCategory: CodeCategory? = null,
+    val userPickedType: Boolean = false,
+    val currencyTouched: Boolean = false,
+    val accountTouched: Boolean = false
+) : java.io.Serializable
+
 internal class AddAssetFormState(
     private val quotes: QuoteLookup,
     private val prefs: FormPreferences,
     initialType: AssetType = AssetType.STOCK,
     private val dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
-    private val debounceMs: Long = DEFAULT_SYMBOL_DEBOUNCE_MS
+    private val debounceMs: Long = DEFAULT_SYMBOL_DEBOUNCE_MS,
+    restored: AddAssetFormDraft? = null
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -197,12 +223,54 @@ internal class AddAssetFormState(
     private var lastUsedAccount: String = prefs.loadLastAssetAccount(initialType)
 
     private val _ui = MutableStateFlow(
-        AddAssetFormUi(
+        restored?.let { draft ->
+            AddAssetFormUi(
+                selectedType = draft.selectedType,
+                name = draft.name,
+                symbol = draft.symbol,
+                account = draft.account,
+                balance = draft.balance,
+                purchasePrice = draft.purchasePrice,
+                notes = draft.notes,
+                interestRate = draft.interestRate,
+                currency = draft.currency.ifBlank { defaultCurrencyForType(draft.selectedType) },
+                dueDate = draft.dueDate,
+                autoFilledName = draft.autoFilledName,
+                autoFilledPrice = draft.autoFilledPrice,
+                detectedCategory = draft.detectedCategory,
+                userPickedType = draft.userPickedType,
+                currencyTouched = draft.currencyTouched,
+                accountTouched = draft.accountTouched
+            )
+        } ?: AddAssetFormUi(
             selectedType = initialType,
             currency = defaultCurrencyForType(initialType),
             account = lastUsedAccount
         )
     )
+
+    /** 保存当前用户输入，供 rememberSaveable 在配置变更 / 进程重建后还原。 */
+    fun snapshotDraft(): AddAssetFormDraft {
+        val s = _ui.value
+        return AddAssetFormDraft(
+            selectedType = s.selectedType,
+            name = s.name,
+            symbol = s.symbol,
+            account = s.account,
+            balance = s.balance,
+            purchasePrice = s.purchasePrice,
+            notes = s.notes,
+            interestRate = s.interestRate,
+            currency = s.currency,
+            dueDate = s.dueDate,
+            autoFilledName = s.autoFilledName,
+            autoFilledPrice = s.autoFilledPrice,
+            detectedCategory = s.detectedCategory,
+            userPickedType = s.userPickedType,
+            currencyTouched = s.currencyTouched,
+            accountTouched = s.accountTouched
+        )
+    }
 
     /** 表单快照。Composable 用 `collectAsState()` 读它。 */
     val ui: StateFlow<AddAssetFormUi> = _ui.asStateFlow()

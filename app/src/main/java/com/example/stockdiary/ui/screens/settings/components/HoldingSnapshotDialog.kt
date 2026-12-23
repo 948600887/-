@@ -149,8 +149,15 @@ fun HoldingSnapshotDialog(
                     updated = state.result?.updated ?: 0,
                     skipped = state.result?.skipped ?: 0,
                     conflicts = state.result?.conflicts ?: 0,
-                    extraNote = "持仓截图里没有价格信息，参考单价留空是为了不凭空造出市值。" +
-                        "点下面的按钮拉一次行情，市值才会显示出来。"
+                    // 结果页说明按来源分派：场外基金导入的是基金E账户导出表，不是截图。
+                    extraNote = when (source) {
+                        HoldingSnapshotViewModel.Source.FUND_EXPORT ->
+                            "基金E账户导出表不含参考单价，参考单价留空是为了不凭空造出市值。" +
+                                "点下面的按钮拉一次行情，市值才会按最新净值显示出来。"
+                        HoldingSnapshotViewModel.Source.STOCK_SNAPSHOT ->
+                            "持仓截图里没有价格信息，参考单价留空是为了不凭空造出市值。" +
+                                "点下面的按钮拉一次行情，市值才会显示出来。"
+                    }
                 ),
                 syncAction = syncAction
             )

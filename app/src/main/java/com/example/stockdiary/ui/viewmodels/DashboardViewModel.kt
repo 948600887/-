@@ -256,6 +256,17 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
     private var lastIncomeWriteAt: Long = 0L
 
     init {
+        refreshAccounts()
+    }
+
+    /**
+     * 重读账户列表（供「添加资产」的账户下拉 / 自动补全使用）。
+     *
+     * 只在 init 读一次会让下拉停留在进程启动那一刻：清空数据后仍列出已删账户、
+     * 首页连加两笔时第二笔看不到第一笔新建的账户。与持仓页 [PortfolioViewModel.refreshAccounts]
+     * 同口径：进首页与新增成功后各刷新一次。
+     */
+    fun refreshAccounts() {
         viewModelScope.launch {
             try {
                 _existingAccounts.value = repository.getAllAccounts().sorted()
@@ -520,6 +531,8 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
         } else {
             repository.insertAsset(asset)
         }
+        // 新账户名（或改动过的账户）立即进入下拉，连加第二笔时可见。
+        refreshAccounts()
     }
 
     companion object {

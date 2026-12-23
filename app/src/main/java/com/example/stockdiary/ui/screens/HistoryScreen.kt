@@ -123,7 +123,8 @@ fun HistoryScreen(
         modifier = modifier,
         topBar = {
             TopAppBar(
-                title = { Text("资产分析", fontWeight = FontWeight.Bold) },
+                // 与底部导航 Label「历史」保持一致（此前页内写「资产分析」，同一入口两个名字）
+                title = { Text("历史", fontWeight = FontWeight.Bold) },
                 actions = {
                     // 只客观陈述状态：已保存 / 未保存。首帧未到（snapshotsFrameReady=false）
                     // 不表态——UiState 初始 hasTodaySnapshot=false，否则会先闪一下「未保存」

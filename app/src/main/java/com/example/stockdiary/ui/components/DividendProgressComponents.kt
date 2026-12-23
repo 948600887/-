@@ -62,7 +62,7 @@ fun DividendProgressCard(
                 Text("今年收息进度", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                 if (progress.receivedCount > 0) {
                     Text(
-                        "已到账 ${progress.receivedCount} 笔",
+                        "已除息 ${progress.receivedCount} 笔",
                         style = MaterialTheme.typography.labelSmall,
                         color = AppTheme.colors.onSurfaceVariant
                     )
@@ -85,7 +85,8 @@ fun DividendProgressCard(
                 verticalAlignment = Alignment.Bottom
             ) {
                 Column {
-                    Text("今年已收", style = MaterialTheme.typography.labelSmall, color = AppTheme.colors.onSurfaceVariant)
+                    // 口径按除息日统计（PROJECT_MEMORY 已拍板），不写成「已收」以免被理解成钱已到账。
+                    Text("今年已除息", style = MaterialTheme.typography.labelSmall, color = AppTheme.colors.onSurfaceVariant)
                     Text(
                         "¥${progress.yearReceived.format(2)}",
                         style = MaterialTheme.typography.titleLarge,

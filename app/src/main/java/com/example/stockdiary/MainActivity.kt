@@ -123,6 +123,12 @@ class MainActivity : ComponentActivity() {
         // 退后台取消在途**手动**同步：用户切走后不该留一个挂死的刷新占着信号量与互斥锁，
         // 否则切回来面对的是「恢复后立刻超时截断、只零星更新几个标的」的僵尸轮。
         // 用 onStop 不用 onPause：分屏 / 权限弹窗只触发 onPause，不能误伤正在进行的刷新。
+        // 但配置变更（旋屏 / 改字号 / 语言）也会走 onStop —— manifest 只声明了 uiMode，
+        // 这类重建不是「用户切走」，取消会把在途刷新整轮掐掉且无提示（转圈莫名停了、数字没变）。
+        if (isChangingConfigurations) {
+            GlobalExceptionHandler.logSafe("Lifecycle", "MainActivity onStop: 配置变更重建，保留在途刷新")
+            return
+        }
         // 后台 Worker（传 startTime）从不登记，不受影响。取消后用户下次下拉刷新即可重新同步。
         AssetSyncManager.cancelActiveManualSync("MainActivity onStop，应用进入后台")
     }

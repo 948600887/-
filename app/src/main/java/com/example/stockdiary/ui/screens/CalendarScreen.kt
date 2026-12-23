@@ -1,6 +1,7 @@
 package com.example.stockdiary.ui.screens
 
 import com.example.stockdiary.data.dividend.DividendRecord
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -235,6 +236,8 @@ fun CalendarScreen(
 
     if (showFireDialog) {
         val fireAssets = uiState.fireAssets
+        // 未就绪占位不是 Dialog，系统返回键不会自动关它：补一个返回处理，避免把用户困在卡片上。
+        BackHandler { showFireDialog = false }
         if (fireAssets.isNotEmpty()) {
             FireCalculationDialog(
                 // FIRE 必须用全量资产（含负债与加密货币）
@@ -247,6 +250,7 @@ fun CalendarScreen(
         } else {
             // 全量资产（含负债/加密）尚未加载完：宁显示加载占位，也不回退到不完整的日历资产
             // （日历 assets 缺负债/加密会让净资产口径变大、FIRE 目标被低估，C③）。
+            // 加载可能因 Room 读取异常而一直为空：占位卡必须给「重试 / 取消」出口。
             Box(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center
@@ -255,13 +259,21 @@ fun CalendarScreen(
                     shape = RoundedCornerShape(12.dp),
                     colors = CardDefaults.cardColors(containerColor = AppTheme.colors.surfaceContainer)
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier.padding(20.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        CircularProgressIndicator(modifier = Modifier.size(20.dp))
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text("正在加载资产…", color = AppTheme.colors.onSurface)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text("正在加载资产…", color = AppTheme.colors.onSurface)
+                        }
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row {
+                            TextButton(onClick = { showFireDialog = false }) { Text("取消") }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            TextButton(onClick = { viewModel.refreshLiveAssets() }) { Text("重试") }
+                        }
                     }
                 }
             }

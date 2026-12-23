@@ -52,6 +52,9 @@ fun DashboardScreen(
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val existingAccounts by viewModel.existingAccounts.collectAsStateWithLifecycle()
 
+    // 回首页补读一次账户列表：详情页改名 / 清空数据 / 恢复备份后，弹窗里的下拉不能停在旧集合。
+    LaunchedEffect(Unit) { viewModel.refreshAccounts() }
+
     // rememberSaveable：旋屏/配置变更后对话框不会凭空消失
     var showAddDialog by rememberSaveable { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -287,7 +290,9 @@ fun DashboardScreen(
                             showTotalAssets = preferences.showTotalAssets,
                             showNetAssets = preferences.showNetAssets,
                             showProfit = preferences.showProfit,
-                            showLiabilities = preferences.showLiabilities,
+                            // 「显示负债」归「持仓页面」分组，只控制持仓列表；首页总负债列始终展示，
+                            // 否则用户在持仓页关掉负债开关，首页指标栏会莫名少一列。
+                            showLiabilities = true,
                             totalAssets = totalAssets,
                             totalLiabilities = totalLiabilities,
                             netAssets = netAssets,

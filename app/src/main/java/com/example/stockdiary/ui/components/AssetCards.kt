@@ -419,8 +419,9 @@ fun StockAssetItem(
                         style = MaterialTheme.typography.bodySmall, color = AppTheme.colors.onSurfaceVariant)
                 }
             }
-            // 分红入口只对能分红的类型有意义，负债点了也是空列表
-            if (!selectionMode && !isLiability) {
+            // 分红入口只对能分红的类型（股票 / 基金）有意义；存款没有代码、加密无分红口径，
+            // 露出来点开只会得到「无有效代码」空弹窗（与详情页分红信息卡条件保持一致）。
+            if (!selectionMode && (asset.type == AssetType.STOCK || asset.type == AssetType.FUND)) {
                 // 触摸目标从 32dp 放大到 40dp：这是每行都要点的次高频入口，32dp 明显偏小，
                 // 而且紧贴卡片右缘容易点空。图标同步放大到 20dp，右侧留 4dp 不让按钮贴边。
                 IconButton(onClick = { onDividendClick(asset.id) }, modifier = Modifier.size(40.dp)) {

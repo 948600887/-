@@ -157,6 +157,10 @@ class HistoryViewModel(
      */
     private val retryTrigger = MutableStateFlow(0)
 
+    /** 最近一次构建窗口/「今日」标记时使用的北京日期；用于切回页面时判断是否跨天。 */
+    @Volatile
+    private var lastBuiltDay: LocalDate? = null
+
     init {
         // 资产、快照、周期合并成**一条**流：原来两个 collector 各自写 _uiState，
         // 周期变化与数据变化并发时会互相覆盖（后者拿到的 assets 可能还是旧值），
@@ -285,6 +289,18 @@ class HistoryViewModel(
     }
 
     /**
+     * 每次进入历史页（Tab 切回 / 首次进入）调用。
+     *
+     * ON_RESUME 观察者只在「页面已经在组合里」时注册：跨天发生在别的 Tab 时，次回历史页
+     * 不会触发 ON_RESUME（Activity 早已 resume）；这里按构建日判断是否跨天，跨了才重订阅，
+     * 否则沿用已有窗口并只应用默认周期。
+     */
+    fun onScreenEntered() {
+        reloadDefaultPeriod()
+        if (lastBuiltDay != MarketClock.today()) refreshForNewDay()
+    }
+
+    /**
      * 跨天/回前台：重新订阅读取流，让「周期窗口起点」和「今天」按新日期重算。
      * 仅用内存旧列表重算不够——窗口下界仍是昨天的，Room 查询需要带上新的日期重新执行。
      * 不置 isLoading：已有数据时安静刷新，避免回前台闪一屏加载态。
@@ -390,7 +406,9 @@ class HistoryViewModel(
             )
         }
         // 「今日是否已保存」按北京时间判断，与快照写入的 date 同源
-        val today = MarketClock.today().format(dateFormatter)
+        val todayDate = MarketClock.today()
+        lastBuiltDay = todayDate
+        val today = todayDate.format(dateFormatter)
         val hasToday = filtered.any { it.date == today }
         _uiState.update { current ->
             current.copy(

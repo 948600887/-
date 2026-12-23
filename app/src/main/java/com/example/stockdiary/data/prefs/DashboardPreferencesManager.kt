@@ -49,6 +49,7 @@ data class DashboardPreferences(
     val showStocks: Boolean = true,
     val showFunds: Boolean = true,
     val showCrypto: Boolean = true,
+    /** 是否在持仓页列表展示负债类资产；首页总负债列不受它影响，始终展示。 */
     val showLiabilities: Boolean = true,
     /**
      * 隐藏低价值虚拟货币：开启后，已知价且人民币市值低于 [lowValueThresholdCny] 的

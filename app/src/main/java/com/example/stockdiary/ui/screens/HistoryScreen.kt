@@ -78,9 +78,9 @@ fun HistoryScreen(
         viewModel.setSnapshotManagerVisible(showSnapshotManager)
     }
 
-    // 每次进入历史页重读「默认历史周期」：VM 常驻、默认周期只在构造时读一次，
-    // 设置页改完不重进应用的话本页永远用旧周期。
-    LaunchedEffect(Unit) { viewModel.reloadDefaultPeriod() }
+    // 每次进入历史页：应用默认周期；若构建日不是今天（跨天发生在别的 Tab，ON_RESUME
+    // 观察者当时不在组合里）则重新订阅读取流，让窗口上界与「今日已保存」标记跟上新日期。
+    LaunchedEffect(Unit) { viewModel.onScreenEntered() }
 
     // 回前台补一次「今天」重算：进程被冻结后午夜协程可能被推迟，
     // 否则零点后回到本页，「今日快照已保存」标记与周期窗口还停在昨天。

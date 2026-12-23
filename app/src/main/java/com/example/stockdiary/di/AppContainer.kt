@@ -102,11 +102,12 @@ class AppContainer(private val context: Context) {
         }
     }
     /**
-     * 基金前十大持仓的取数入口：**只有内存缓存，没有持久化 store 装配**。
+     * 基金前十大持仓的取数入口：**有文件级持久化缓存（`FundHoldingDiskStore` 落盘到
+     * `filesDir/lookthrough/holdings/` 下的 json 文件，见 `StockDiaryApplication` 的 `FundHoldingAPI.init`），
+     * 但不建 Room 表**（派生数据，避免 v18→v19 迁移）。
      *
-     * 持仓是可重抓的派生数据（纯 JSON 约 2KB/只），为它建表就要 v18→v19 migration，
-     * 而 A7 门禁锁死 v19（本机无 adb 做真机端到端验证）。进程重启后缓存清空、
-     * 进页面重抓即可。这里暴露接口类型，VM 只依赖契约，便于单测替换假源。
+     * 持仓是可重抓的派生数据（纯 JSON 约 2KB/只）；进程重启后由磁盘缓存读回，
+     * 缓存过期才回源。这里暴露接口类型，VM 只依赖契约，便于单测替换假源。
      */
     val fundHoldingLoader: FundHoldingLoader by lazy { FundHoldingAPI }
 

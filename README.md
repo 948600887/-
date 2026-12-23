@@ -1,6 +1,6 @@
 # 金库 GoldVault
 
-个人资产记账 Android App：持仓与账户管理、行情同步、分红日历与收息进度、资产快照与历史曲线、币安持仓导入、OCR 导入。
+个人资产记账 Android App：持仓与账户管理、行情同步、分红日历与收息进度、资产快照与历史曲线、币安持仓导入、持仓截图 OCR 导入。
 
 - 应用名：金库（`android:label="金库"`）
 - 包名：`com.example.stockdiary`（早期项目名「新股日记」，部分文档仍沿用旧称）
@@ -51,8 +51,9 @@ app/src/main/java/com/example/stockdiary/
 ├── data/       Repository、AssetSyncManager 同步、分红服务、快照调度
 ├── network/    各数据源客户端（含 BinanceHostGate 主机级熔断器）
 ├── ui/         Compose 页面（screens/）、组件（components/）、主题（theme/）
-├── utils/      工具类（StockCodeManager 代码分类、AppLogger、汇率）
-└── common/     常量、APIEndpoints、Timeouts、Result 封装
+├── utils/      工具类（StockCodeManager 代码分类、SymbolPolicy、AppLogger、汇率）
+└── common/     共享内核（MarketClock / PriceFreshnessPolicy / TradingCalendar /
+                BoundedTtlCache / FailureClassifier / ThreeStateCircuitBreaker / Result 等）
 ```
 
 配套文档：
@@ -60,7 +61,7 @@ app/src/main/java/com/example/stockdiary/
 - **`AI_GUIDE.md` —— 首选入口**：操作 + 阅读手册（30 秒定位、命令速查、四条核心链路、改功能对照表、已知坑、怎么加测试、提交约定、从零构建 APK）。
 - **`docs/PROJECT_MEMORY.md` —— 项目记忆**：关键决策表、7 条不变量、开发流水（含提交号）、未解决限制。**动手前先看，别推翻已拍板的决策。**
 - `docs/system_design.md` —— 系统设计（附 `.mermaid` 图）
-- ⚠️ `CODE_ARCHITECTURE.md` —— **部分过时**：导航实际是 `ui/navigation/GoldVaultNavHost.kt`（不是 `StockDiaryNavHost.kt`）；`common/` 现在只有 `APIConfig.kt` 和 `Result.kt`。以实际代码为准。
+- ⚠️ `CODE_ARCHITECTURE.md` —— **部分过时**：导航实际是 `ui/navigation/GoldVaultNavHost.kt`（不是 `StockDiaryNavHost.kt`）；`common/` 已扩展为 16 个共享内核文件（时钟 / 交易日历 / 价格新鲜度 / 缓存 / 熔断 / 失败分类等，见目录）。以实际代码为准。
 - 🟡 `BUILD_INSTRUCTIONS.md` —— 步骤没错但**没提上面的 `local.properties` 坑**，照它做新克隆会失败。
 - 📜 根目录其余 `*.md`（体检/诊断/review 报告等）均为**历史快照**，不代表现状。
 

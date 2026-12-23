@@ -19,6 +19,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.stockdiary.di.LocalAppContainer
 import com.example.stockdiary.utils.AppLogger
@@ -70,12 +73,6 @@ fun GoldVaultNavHost() {
     val dashboardViewModel: DashboardViewModel = viewModel(factory = DashboardViewModel.factory(container))
     val portfolioViewModel: PortfolioViewModel = viewModel(factory = PortfolioViewModel.factory(container))
 
-    val detailViewModel = currentDetailId?.let { id ->
-        viewModel<AssetDetailViewModel>(
-            key = "detail_$id",
-            factory = AssetDetailViewModel.factory(container, id)
-        )
-    }
     // 只在子页真正打开时创建 VM。注意它挂在 Activity 的 ViewModelStore 上，**不会**
     // 随页面关闭而销毁：所以「进页面即抓」由页面自己的 onEnter() 触发，不能只靠 init。
     val lookthroughViewModel = if (showPortfolioLookthrough) {
@@ -198,7 +195,6 @@ fun GoldVaultNavHost() {
             }
         ) { padding ->
             val detailId = currentDetailId
-            val detailVm = detailViewModel
             val lookthroughVm = lookthroughViewModel
             if (showPortfolioLookthrough && lookthroughVm != null) {
                 PortfolioLookthroughScreen(
@@ -206,13 +202,26 @@ fun GoldVaultNavHost() {
                     onNavigateBack = { showPortfolioLookthrough = false },
                     modifier = Modifier.padding(padding)
                 )
-            } else if (detailId != null && detailVm != null) {
-                AssetDetailScreen(
-                    assetId = detailId,
-                    viewModel = detailVm,
-                    onNavigateBack = { currentDetailId = null },
-                    modifier = Modifier.padding(padding)
-                )
+            } else if (detailId != null) {
+                // 详情页 VM 改为「详情子页作用域」：返回时随 DisposableEffect 清掉它的
+                // ViewModelStore，不再按 assetId 常驻 Activity（此前每看一只资产就多一个
+                // 永不回收的 VM，删除资产后也还留着引用）。
+                val detailOwner = remember(detailId) { DetailViewModelStoreOwner() }
+                DisposableEffect(detailOwner) {
+                    onDispose { detailOwner.viewModelStore.clear() }
+                }
+                CompositionLocalProvider(LocalViewModelStoreOwner provides detailOwner) {
+                    val detailVm: AssetDetailViewModel = viewModel(
+                        key = "detail_$detailId",
+                        factory = AssetDetailViewModel.factory(container, detailId)
+                    )
+                    AssetDetailScreen(
+                        assetId = detailId,
+                        viewModel = detailVm,
+                        onNavigateBack = { currentDetailId = null },
+                        modifier = Modifier.padding(padding)
+                    )
+                }
             } else {
                 when (selectedScreen) {
                     Screen.Dashboard -> DashboardScreen(
@@ -242,4 +251,9 @@ fun GoldVaultNavHost() {
             }
         }
     }
+}
+
+/** 资产详情子页的专属 ViewModelStore：返回（离开组合）即 clear，详情 VM 不再常驻 Activity。 */
+private class DetailViewModelStoreOwner : ViewModelStoreOwner {
+    override val viewModelStore: ViewModelStore = ViewModelStore()
 }

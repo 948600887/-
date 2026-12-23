@@ -115,7 +115,8 @@ fun CalendarScreen(
 
     // 进页补一次全量实时资产：FIRE 需要负债/加密货币（日历那份资产被裁过），
     // 「今天」格需要最新价（日历签名去重不含价格）。只查一次 Room，不触发分红抓取。
-    LaunchedEffect(Unit) { viewModel.refreshLiveAssets() }
+    // 进页/切回：跨天则重新生成（不只刷新今天格），同一天只补一次全量实时资产。
+    LaunchedEffect(Unit) { viewModel.onScreenEntered() }
 
     // 天天基金限流提示：手动刷新撞 514 时，部分场外基金分红没抓全，给个非阻塞 Snackbar + 可稍后重试。
     // 与下面的 errorMessage（ErrorMessagCard，代表「同步失败」）分开，避免混淆。

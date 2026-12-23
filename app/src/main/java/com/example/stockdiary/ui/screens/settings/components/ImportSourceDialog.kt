@@ -27,7 +27,7 @@ import androidx.compose.ui.text.font.FontWeight
  * 功能一个不少，只是入口多一层抽屉。
  */
 enum class ImportSource {
-    /** 券商 CSV / 对账单截图 → [ImportBrokerageDialog] */
+    /** 券商 CSV 交割单 → [ImportBrokerageDialog]（对账单截图 OCR 已下线） */
     BROKERAGE,
 
     /** 中国结算「一码通持有查询」截图 → [HoldingSnapshotDialog]（source = STOCK_SNAPSHOT） */

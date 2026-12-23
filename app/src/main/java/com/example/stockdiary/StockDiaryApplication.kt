@@ -46,8 +46,8 @@ class StockDiaryApplication : Application() {
         private set
 
     // 应用级协程作用域：SupervisorJob 保证子协程失败不影响其他任务。
-    // 必须与 StartupOrchestrator 复用**同一个**实例——onTerminate 取消它，
-    // MainActivity.onStop 也靠它取消上一轮冷启动补刷。
+    // 与 StartupOrchestrator 复用同一个实例；onTerminate 仅模拟环境会调用（真机不触发），
+    // 退后台取消在途手动/补刷走 MainActivity.onStop → AssetSyncManager.cancelActiveManualSync。
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {

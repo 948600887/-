@@ -239,6 +239,21 @@ class CalendarViewModel(
      * 到解锁后才跑。回前台这一刻补查「生成日是否还是今天」，过期就立即重算，
      * 保证用户切回日历页看到的第一眼就是新一天的数。
      */
+    /**
+     * 每次进入日历页（Tab 切回）调用：与 ON_RESUME 同口径判断是否跨天。
+     *
+     * 跨天发生在别的 Tab 时，本页观察者尚未注册，切回来不会触发 ON_RESUME；
+     * 这里按 generatedOnDate 判断：跨天则整体失效重算，同一天只刷新今天格实时值。
+     */
+    fun onScreenEntered(today: LocalDate = MarketClock.today()) {
+        val generated = generatedOnDate
+        if (generated != null && generated != today) {
+            onScreenResumed(today)
+        } else {
+            refreshLiveAssets(today)
+        }
+    }
+
     fun onScreenResumed(today: LocalDate = MarketClock.today()) {
         val generated = generatedOnDate
         if (generated != null && generated != today) {

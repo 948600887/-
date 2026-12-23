@@ -12,6 +12,7 @@
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
+- **2026-12-23 18:15** 依据用户本轮全量排查后授权（原话「全部优化」，针对全面排查报告 40 条 P2/P3），用户已授权：本机实施修复，涉及 AI-B 单主清单 `符号归一`（含 `AssetRepository*.kt`、`AssetInputValidation*.kt`、`AddAssetDialog*.kt`、`EditAssetDialog*.kt` 及其测试）；范围仅报告列出的修复项，不重写修复链判定口径与并发常量。
 - **2026-12-22 19:42** 依据用户本轮全仓关联复查授权（原话「能确定是缺陷或低风险优化的直接改」），用户已授权：在 `data/repository/AssetWriteSanitizer.kt` 抽出 `normalizeStoredSymbol` 并在 `AssetRepository.upsertCryptoAsset` 复用，保证加密行 `#loan` / `#collateral` 后缀在写入与去重时豁免字母数字过滤（不再把 `USDT#loan` 归一成 `USDT` 而误合并现货行）。涉及 AI-B 单主清单内的 `AssetRepository*.kt`（`tools/check_collab.py` 按整文件判定）。
   **范围**：只改加密符号归一口径（与既有 `AssetWriteSanitizer.sanitize` 一致），不碰修复段（`repairLdDirtySymbols` / `repairOtcSymbolForms` / `repairDuplicateSnapshots` 及执行器）、并发常量、OkHttp 头、DB 版本。实施后请 AI-B 复审，保留回滚权。
 
@@ -49,6 +50,22 @@
 - **2026-12-07 23:04** 依据：**用户在本轮对话明确授权**（原话「按这个把复核出来的问题全部修掉」，含 P2-5「条件 UPDATE 命中 0 行不要计 applied」）。用户已授权，由**本机**实施 `data/repository/SymbolRepairRunner.kt`、`data/repository/AssetRepository.kt`（仅启动修复段）。**属 AI-B 修复链**，只改执行器计数与 `apply` 返回行数，不动判定/三表级联口径；改完请 AI-B 复验。
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
+
+## 本次交接（2026-12-23 · 全量排查 40 条问题修复：4 笔代码提交，未出包）
+
+- **依据与范围**：用户对 2026-12-23 只读排查报告（40 条：P2×13、P3×27）回复「全部优化」，用户已授权（授权行见上「跨链路授权记录」）。本机分 4 笔按主题提交（**未 push、未出包**，出包基线仍 `f24bf30`）：
+  - `6f73c947` fix(ui) 批次1：旋屏 onStop 保留在途刷新、设置页日志开关回显、添加资产草稿可保存（`AddAssetFormDraft` + Saver）、批量同步结果/进度反馈、首页账户重读、存款/加密行收起分红入口、通知权限文案、场外基金导入结果文案按源、编辑分红保留 payDate、空导出提示、FIRE 占位卡取消/重试、历史页标题与装饰文案对齐。
+  - `12a9262c` fix(data) 批次2：sanitize 补 `currentPrice/interestRate/millionCopiesIncome`、`addOrUpdateStockAsset` 新建分支过 sanitize、表单 `isFinite` 校验、加密再添加保留现价/成本、恢复备份清 `QuoteAsOfStore` + 价格派生偏好、SymbolTaken/Shared 改 3 次可恢复、TransactionRecorder 写失败回滚指纹（补 account 维度）、分红通知 IN 分片、清库取消分红两调度器并清 `stock_basic`、读侧 # 后缀归一、删除 `defaultExpanded` 与死方法/未消费 `dividendCount`。
+  - `c646480b` fix(network) 批次3：5 位港股代码录入侧拒收（导入正则去掉 `\d{5}` + 表单提示）、基金分红兜底先剔单位词、档案占比按表头定位、两处 API 取消重抛、响应过大不可重试、大小闸/异常堆栈脱敏、东财分页上限 + 单行 `optJSONObject`、12–15 位 Key 掩码收窄、`PerformanceMonitor` 会话计时 + 线程安全、妙想取消守卫、净值正则 `equityReturn` 可选、CRYPTO 归一收口到 `StockCodeManager.normalizeSymbolForType`（`SymbolPolicy` / `AssetWriteSanitizer` 共用）。
+  - `d192fdc1` fix(ui) 批次4：历史/日历 `onScreenEntered` 跨天判断（历史 `lastBuiltDay`、日历 `onScreenEntered`→`onScreenResumed`）；详情 VM 改详情子页专属 `ViewModelStore` 返回即 clear；`AppContainer`/`StockDiaryApplication`/`ImportSourceDialog`/README 过时注释与文档校准。
+- **取舍/已知局限**：
+  - 港股选择「录入侧拒收 + 明确提示」，未实现未经验证的 `rt_hk` 请求与解析。
+  - 编辑自动分红仍会转手动记录（弹窗已明示副作用），仅保留 `payDate`。
+  - `upsertCryptoAsset` 的 notes/dueDate/interestRate 采用非空才覆盖；`TransactionRecorder` 外层事务在 record 之后提交失败的窄窗口未另开事务处理。
+  - `defaultExpanded` 直接删除（未实现记住展开态）；`PerformanceMonitor` 仅修并发安全与会话计时，未接入告警。
+  - 剩余低风险观察项未改：`AssetDao.updatePriceBySymbol` 未按 type 过滤、`MIGRATION_17_18` 无 hasColumn 守卫、`SyncStrategy` 11:30/15:00 瞬时边界、`XlsxTableReader` 未限 zip 条目数；穿透 VM 仍挂 Activity（进入态由 onEnter 管理）、三个导入向导 VM 实例跨弹窗留存（状态已由 onDispose reset）。
+- **验证**：`bash tools/check_gate.sh` 全绿：静态不变量/协作/迁移校验全 PASS，compileDebugKotlin + compileDebugAndroidTestKotlin PASS，**2828 例 / 0 失败 / 0 错误 / 0 跳过 / 255 XML**（较基线 2818 增 10 例）。新增/更新用例覆盖 sanitize 非有限值、Infinity 表单拒绝、港股拒收、# 后缀编辑预览、SymbolShared 可恢复、清库新增调度器断言、非标准分红文案、档案表头占比缺失、equityReturn:null、12/15 位掩码、响应过大不可重试、旋屏草稿恢复。
+- **未做**：未真机复验、未出包、未 push（`ahead 6`：4 笔代码 + 本文档等）；待梦瑶确认后再按发布流程出包。
 
 ## 本次交接（2026-12-22 · 穿透持仓 30 天 TTL 被已过的披露截止日截成负数 + 空档案连发两次移动端）
 

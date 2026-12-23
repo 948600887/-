@@ -955,7 +955,7 @@ class SettingsViewModel(
         }
     }
 
-    /** 是否自动刷虚拟货币。关=只手动刷(默认)。改完由调用方重排后台周期 */
+    /** 盘中是否也自动刷虚拟货币（与股票同口径：非交易时段始终随自动同步刷新）。改完由调用方重排后台周期 */
     fun setCryptoAutoSyncEnabled(enabled: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -967,9 +967,9 @@ class SettingsViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                AppLogger.e("保存自动同步虚拟货币设置失败: ${e.message}", e, "SettingsVM")
+                AppLogger.e("保存盘中同步虚拟货币设置失败: ${e.message}", e, "SettingsVM")
                 _uiState.update {
-                    it.copy(errorMessage = "保存自动同步虚拟货币设置失败：${e.message ?: "未知错误"}")
+                    it.copy(errorMessage = "保存盘中同步虚拟货币设置失败：${e.message ?: "未知错误"}")
                 }
             }
         }

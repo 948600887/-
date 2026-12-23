@@ -336,7 +336,8 @@ fun SettingsScreen(
                 )
             )),
             // 「数据」分区：两个自动同步子开关收纳进主开关——
-            // 仅当「自动刷新价格与分红」开启时才渲染「盘中同步股票」「自动同步虚拟货币」，
+            // 仅当「自动刷新价格与分红」开启时才渲染「盘中同步股票」「盘中同步虚拟货币」，
+            // 两者同口径：非交易时段都随自动刷新每 4 小时刷新；盘中各自开关打开才 15 分钟刷。
             // 关闭时只留主开关一行，子项自身的勾选/点击逻辑保持不变
             SettingsSectionData("数据", buildList {
                 add(SettingsItemData(
@@ -371,14 +372,14 @@ fun SettingsScreen(
                 add(SettingsItemData(
                     icon = Icons.Default.Sync,
                     title = "自动刷新价格与分红",
-                    // 文案跟随 SyncStrategy 的实际间隔：15 分钟档只在打开「盘中同步股票」或
-                    // 「自动同步虚拟货币」后启用；两个都关时盘中不刷新，只按 4 小时一轮。
+                    // 文案跟随 SyncStrategy 的实际行为：非交易时段三类资产都按 4 小时档刷新；
+                    // 盘中只有打开了对应「盘中同步」开关的类型才刷，且轮询升到 15 分钟档。
+                    // 只开其中一个时明确写出「刷哪类」，避免「盘中每 15 分钟」被误读为全类型。
                     subtitle = buildString {
-                        val cadence = if (stockIntradaySyncEnabled || cryptoAutoSyncEnabled) {
-                            "盘中每 ${SyncStrategy.TRADING_INTERVAL_MINUTES} 分钟、其余时段每 ${SyncStrategy.NON_TRADING_INTERVAL_HOURS} 小时"
-                        } else {
-                            "盘中不自动刷新、其余时段每 ${SyncStrategy.NON_TRADING_INTERVAL_HOURS} 小时"
-                        }
+                        val cadence = autoRefreshCadenceText(
+                            stockIntraday = stockIntradaySyncEnabled,
+                            cryptoIntraday = cryptoAutoSyncEnabled
+                        )
                         append(
                             when {
                                 !autoPriceSyncEnabled -> "已关闭"
@@ -412,9 +413,9 @@ fun SettingsScreen(
                         icon = Icons.Default.Schedule,
                         title = "盘中同步股票",
                         subtitle = if (stockIntradaySyncEnabled)
-                            "盘中每 ${SyncStrategy.TRADING_INTERVAL_MINUTES} 分钟也刷新"
+                            "盘中每 ${SyncStrategy.TRADING_INTERVAL_MINUTES} 分钟也刷新股票/基金"
                         else
-                            "每晚 21:30 后自动刷新一次并写入当日快照（含当日基金净值），盘中不刷（更省）",
+                            "盘中不自动刷新；非交易时段随自动同步刷新（每 ${SyncStrategy.NON_TRADING_INTERVAL_HOURS} 小时，含 21:30 收盘补偿）",
                         isSwitch = true,
                         switchChecked = stockIntradaySyncEnabled,
                         onSwitchCheckedChange = { enabled ->
@@ -424,11 +425,11 @@ fun SettingsScreen(
                     ))
                     add(SettingsItemData(
                         icon = Icons.Default.CurrencyBitcoin,
-                        title = "自动同步虚拟货币",
+                        title = "盘中同步虚拟货币",
                         subtitle = if (cryptoAutoSyncEnabled)
-                            "跟随自动同步周期刷新"
+                            "盘中每 ${SyncStrategy.TRADING_INTERVAL_MINUTES} 分钟也刷新虚拟货币"
                         else
-                            "不自动刷新，仅手动点刷新时更新",
+                            "盘中不自动刷新；非交易时段随自动同步刷新（每 ${SyncStrategy.NON_TRADING_INTERVAL_HOURS} 小时）",
                         isSwitch = true,
                         switchChecked = cryptoAutoSyncEnabled,
                         onSwitchCheckedChange = { enabled ->
@@ -794,4 +795,28 @@ private fun formatBackupTime(timeMillis: Long): String {
     if (timeMillis <= 0L) return "未知"
     val sdf = java.text.SimpleDateFormat(DateFormats.DISPLAY_DATETIME, java.util.Locale.getDefault())
     return sdf.format(java.util.Date(timeMillis))
+}
+
+/**
+ * 「自动刷新价格与分红」主副标题里的频率说明（纯函数，便于单测钉住各组合口径）。
+ *
+ * 非交易时段：股票/基金/虚拟货币都随自动刷新每 4 小时刷；
+ * 交易时段：只有各自打开了「盘中同步」开关的类型才刷，且轮询间隔升到 15 分钟。
+ */
+internal fun autoRefreshCadenceText(
+    stockIntraday: Boolean,
+    cryptoIntraday: Boolean
+): String {
+    val trading = SyncStrategy.TRADING_INTERVAL_MINUTES
+    val nonTrading = SyncStrategy.NON_TRADING_INTERVAL_HOURS
+    return when {
+        stockIntraday && cryptoIntraday ->
+            "盘中每 $trading 分钟刷新股票/基金/虚拟货币、其余时段每 $nonTrading 小时"
+        stockIntraday ->
+            "盘中每 $trading 分钟刷新股票/基金、其余时段每 $nonTrading 小时"
+        cryptoIntraday ->
+            "盘中每 $trading 分钟刷新虚拟货币、其余时段每 $nonTrading 小时"
+        else ->
+            "盘中不自动刷新、其余时段每 $nonTrading 小时"
+    }
 }

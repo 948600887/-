@@ -76,10 +76,10 @@ class PriceSyncWorker(
                 lastSuccessMillis = prefs.getLastCloseRefreshTimeMillis(),
                 attemptsToday = attemptsToday
             )
-            // 按用户偏好 + 交易时段分频：盘中默认不刷股票/基金、加密默认不自动刷（见 SyncStrategy.shouldAutoSyncType）。
+            // 按用户偏好 + 交易时段分频：股票/基金/虚拟货币在非交易时段都自动刷；
+            // 盘中默认都不刷，各自的「盘中同步」开关打开才纳入（见 SyncStrategy.shouldAutoSyncType）。
             // 手动刷新不受此约束——用户显式点刷新，照旧全类型强制刷。
-            // 补偿轮发生在非交易时段，STOCK/FUND 自然全部纳入；加密仍尊重用户的
-            // 「自动同步虚拟货币」开关（收盘补偿不该替用户打开他明确关掉的加密同步）。
+            // 补偿轮发生在非交易时段，三类资产自然全部纳入，虚拟货币开关只控制盘中。
             val inTradingHours = SyncStrategy.isInTradingHours(now)
             val stockIntradaySync = prefs.isStockIntradaySyncEnabled()
             val cryptoAutoSync = prefs.isCryptoAutoSyncEnabled()
@@ -100,13 +100,13 @@ class PriceSyncWorker(
                 // 特判「是否该通知 / 是否更新时间戳」，徒增噪声。
                 AppLogger.i(
                     "按同步偏好与交易时段无可同步资产，跳过本轮" +
-                        "（交易时段=$inTradingHours, 盘中同步股票=$stockIntradaySync, 自动同步加密=$cryptoAutoSync）",
+                        "（交易时段=$inTradingHours, 盘中同步股票=$stockIntradaySync, 盘中同步虚拟货币=$cryptoAutoSync）",
                     "PriceSyncWorker"
                 )
                 // 没有可刷的行情资产时，只有「本来就不该有快照」才算今晚完成：
                 // 空组合 / 纯负债 / 纯存款没有需要收盘价的持仓，标记完成不会掩盖缺口。
-                // 但若组合里明明有非债务行情资产（典型：只有加密货币且用户关了自动同步），
-                // 这一轮只是被偏好过滤掉，今日快照并没有落点——此时写完成标记会让
+                // 但若组合里明明有非债务行情资产（典型：交易时段、有股票/基金/加密持仓但对应
+                // 的盘中同步开关都没开），这一轮只是被偏好过滤掉，今日快照并没有落点——此时写完成标记会让
                 // 21:30 补偿永久放弃，历史页当天/长期都没有点。只记一次尝试，不写完成。
                 if (isCloseRefresh) {
                     val hasSkippedPriceHolding = allAssets.any { !it.isDebt && it.type.isPriceSynced }

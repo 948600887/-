@@ -96,6 +96,6 @@ data class SettingsUiState(
     val lastPriceSyncTime: Long = 0L,
     /** 盘中是否也自动刷股票/场内基金。关=仅盘后刷(默认) */
     val stockIntradaySyncEnabled: Boolean = false,
-    /** 是否自动刷虚拟货币。关=只手动刷(默认) */
+    /** 盘中是否也自动刷虚拟货币。关=非交易时段随自动同步刷新，交易时段不刷(默认) */
     val cryptoAutoSyncEnabled: Boolean = false
 )

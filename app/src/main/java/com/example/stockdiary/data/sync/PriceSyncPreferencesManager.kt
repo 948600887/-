@@ -29,8 +29,11 @@ class PriceSyncPreferencesManager(context: Context) {
     }
 
     /**
-     * 是否自动同步虚拟货币。默认 false：加密 24/7 交易、与 A 股时钟错拍，
-     * 用户只想在点「刷新」时手动刷，故后台默认不碰。见 [com.example.stockdiary.data.sync.PriceSyncWorker]。
+     * 盘中（9:30–15:00）是否也自动同步虚拟货币（界面「盘中同步虚拟货币」）。
+     *
+     * 默认 false：与股票/基金同口径——非交易时段仍随自动同步刷新（4 小时档），
+     * 只是交易时段不刷。true = 交易时段也按 15 分钟档刷虚拟货币。
+     * 见 [com.example.stockdiary.data.sync.PriceSyncWorker] / SyncStrategy.shouldAutoSyncType。
      */
     fun isCryptoAutoSyncEnabled(): Boolean = prefs.getBoolean(KEY_CRYPTO_AUTO_SYNC, false)
 

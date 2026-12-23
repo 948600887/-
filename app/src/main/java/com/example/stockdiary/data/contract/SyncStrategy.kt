@@ -75,11 +75,11 @@ object SyncStrategy {
      * 15 分钟档只在「这一轮确实有资产要在盘中自动刷」时才用：交易时段 **且**
      * 用户打开了 `stockIntradaySync` 或 `cryptoAutoSync`。
      *
-     * 默认两个开关都关，[shouldAutoSyncType] 会把 STOCK/FUND 全部过滤掉；此时若仍按
-     * 15 分钟唤醒，每轮只是读一遍库、把所有资产过滤掉再睡，纯属白耗电、白扰动系统。
-     * 所以默认盘中直接沿用 4 小时档，与文案「盘中不自动刷新」保持一致。
+     * 默认两个开关都关，[shouldAutoSyncType] 会把 STOCK/FUND/CRYPTO 在交易时段全部过滤掉
+     * （非交易时段三类都刷）；此时若仍按 15 分钟唤醒，每轮只是读一遍库、把所有资产过滤掉再睡，
+     * 纯属白耗电、白扰动系统。所以默认盘中直接沿用 4 小时档，与文案「盘中不自动刷新」保持一致。
      *
-     * 用户打开盘中同步后必须恢复 15 分钟（系统周期下限），这条路径不受影响。
+     * 用户打开任一盘中同步开关后必须恢复 15 分钟（系统周期下限），这条路径不受影响。
      */
     fun getCurrentSyncIntervalMillis(
         isInTradingHours: Boolean = isInTradingHours(),
@@ -98,8 +98,8 @@ object SyncStrategy {
      * 三类的市场时钟本就不同，不该被 A 股时钟一刀切：
      * - **STOCK / FUND**：默认**仅盘后 / 非交易时段**刷（捕获收盘价即止），
      *   盘中要刷需打开 `stockIntradaySync`；
-     * - **CRYPTO**：默认**不自动刷**（24/7 市场，与 A 股时钟错拍），
-     *   要自动刷需打开 `cryptoAutoSync`；
+     * - **CRYPTO**：与股票/基金**同口径**——非交易时段随自动同步刷新（4 小时档），
+     *   交易时段默认不刷，打开 `cryptoAutoSync`（界面「盘中同步虚拟货币」）才盘中刷；
      * - 其它类型：后台从不自动同步。
      *
      * 抽成纯函数便于单测跨时段 / 偏好组合；[com.example.stockdiary.data.sync.PriceSyncWorker]
@@ -112,7 +112,7 @@ object SyncStrategy {
         cryptoAutoSync: Boolean
     ): Boolean = when (type) {
         AssetType.STOCK, AssetType.FUND -> stockIntradaySync || !inTradingHours
-        AssetType.CRYPTO -> cryptoAutoSync
+        AssetType.CRYPTO -> cryptoAutoSync || !inTradingHours
         else -> false
     }
 

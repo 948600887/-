@@ -13,11 +13,12 @@ import kotlin.random.Random
  *
  * 间隔取决于「这一轮是否真有资产要在盘中自动刷」：
  * - 交易时段（**交易日** 9:30-11:30、13:00-15:00；周末与法定节假日不算）且打开了
- *   盘中同步股票 / 自动同步虚拟货币 → 每 15 分钟同步一次（WorkManager 周期下限）
+ *   盘中同步股票 / 盘中同步虚拟货币 → 每 15 分钟同步一次（WorkManager 周期下限）
  * - 其余情况（含默认不刷盘中的组合）→ 每 4 小时同步一次
  *
- * 默认两个开关都关时，盘中把 STOCK/FUND 全过滤掉，按 15 分钟唤醒只是空转，
+ * 默认两个开关都关时，盘中把 STOCK/FUND/CRYPTO 全过滤掉，按 15 分钟唤醒只是空转，
  * 所以盘中同样走 4 小时档（见 [SyncStrategy.getCurrentSyncIntervalMillis]）。
+ * 非交易时段三类资产都随 4 小时档自动同步。
  */
 object PriceSyncScheduler {
 

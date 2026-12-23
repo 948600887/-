@@ -635,6 +635,14 @@ class FundHoldingAPITest {
         val february = planAt("2027-02-01T10:00:00+08:00")
         assertEquals(2026, february[0].year)
         assertEquals(6, february[0].month)
+
+        // 3 月：仍是上年半年报（6 月）；年报 4/30 才截止，不能提前当成已披露全量
+        val march = planAt("2027-03-15T10:00:00+08:00")
+        assertEquals(2026, march[0].year)
+        assertEquals(6, march[0].month)
+        assertEquals(FundHoldingParser.SOURCE_ARCHIVE_FULL, march[0].source)
+        assertEquals(2026, march[1].year)
+        assertEquals(9, march[1].month)
     }
 
     @Test

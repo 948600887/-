@@ -51,6 +51,15 @@ class LookthroughSymbolNormalizerTest {
     fun `美股走统一 ticker 形态`() {
         assertEquals("usSPY", LookthroughSymbolNormalizer.normalizeUnderlying("SPY"))
         assertEquals("usAAPL", LookthroughSymbolNormalizer.normalizeUnderlying("aapl"))
+        // 裸 ticker 本身以 US 开头时不能吞掉 US：与真实 B/O/A 不得撞同一归一键
+        assertEquals("usUSB", LookthroughSymbolNormalizer.normalizeUnderlying("USB"))
+        assertEquals("usUSO", LookthroughSymbolNormalizer.normalizeUnderlying("USO"))
+        assertEquals("usUSB", LookthroughSymbolNormalizer.normalizeUnderlying("USB", "105"))
+        assertEquals("usO", LookthroughSymbolNormalizer.normalizeUnderlying("O"))
+        assertFalse(
+            LookthroughSymbolNormalizer.normalizeUnderlying("USO") ==
+                LookthroughSymbolNormalizer.normalizeUnderlying("O")
+        )
     }
 
     @Test

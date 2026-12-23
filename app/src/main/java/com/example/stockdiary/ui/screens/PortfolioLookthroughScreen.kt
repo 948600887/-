@@ -211,14 +211,27 @@ fun PortfolioLookthroughScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     item {
-                        CoverageCard(
-                            result = result,
-                            fetchedAt = uiState.fetchedAt,
-                            cachedCount = uiState.cachedFundCount,
-                            proxyLoading = uiState.proxyLoading,
-                            proxyFailure = uiState.proxyFailure,
-                            indexWeightChecks = uiState.indexWeightChecks
-                        )
+                        // 首帧还没 publish（进度 / 抓取时刻都为空、也无结果）时不要先渲染
+                        // 一张「0 只基金 / 覆盖率 0」的卡再闪成真实数据；占位仍算 1 个 item，
+                        // 上方 firstExposureIndex 的下标映射不变。
+                        val awaitingFirstFrame = uiState.isLoading &&
+                            uiState.progress == null &&
+                            uiState.fetchedAt == null &&
+                            uiState.error == null &&
+                            result.totalFundCount == 0 &&
+                            result.exposures.isEmpty()
+                        if (awaitingFirstFrame) {
+                            LoadingCoverageCard()
+                        } else {
+                            CoverageCard(
+                                result = result,
+                                fetchedAt = uiState.fetchedAt,
+                                cachedCount = uiState.cachedFundCount,
+                                proxyLoading = uiState.proxyLoading,
+                                proxyFailure = uiState.proxyFailure,
+                                indexWeightChecks = uiState.indexWeightChecks
+                            )
+                        }
                     }
 
                     uiState.error?.let { message ->
@@ -408,34 +421,41 @@ private fun ExposureFastScrollBar(
                 .pointerInput(exposures.size, firstExposureIndex) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
-                        down.consume()
                         dragging = true
-                        fun jumpTo(y: Float) {
-                            val height = size.height.toFloat()
-                            val info = listState.layoutInfo
-                            val thumb = fastScrollThumbHeight(
-                                trackHeight = height,
-                                visibleCount = info.visibleItemsInfo.size,
-                                totalCount = info.totalItemsCount,
-                                minThumb = minThumbPx
-                            )
-                            val index = fastScrollIndexAt(
-                                fraction = fastScrollFractionAt(y, height, thumb),
-                                itemCount = exposures.size
-                            )
-                            dragIndex = index
-                            scope.launch { listState.scrollToItem(firstExposureIndex + index) }
-                        }
-                        jumpTo(down.position.y)
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                            if (!change.pressed) break
-                            jumpTo(change.position.y)
-                            change.consume()
-                        }
-                        dragging = false
                         dragIndex = -1
+                        try {
+                            down.consume()
+                            fun jumpTo(y: Float) {
+                                val height = size.height.toFloat()
+                                val info = listState.layoutInfo
+                                val thumb = fastScrollThumbHeight(
+                                    trackHeight = height,
+                                    visibleCount = info.visibleItemsInfo.size,
+                                    totalCount = info.totalItemsCount,
+                                    minThumb = minThumbPx
+                                )
+                                val index = fastScrollIndexAt(
+                                    fraction = fastScrollFractionAt(y, height, thumb),
+                                    itemCount = exposures.size
+                                )
+                                dragIndex = index
+                                scope.launch { listState.scrollToItem(firstExposureIndex + index) }
+                            }
+                            jumpTo(down.position.y)
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) break
+                                jumpTo(change.position.y)
+                                change.consume()
+                            }
+                        } finally {
+                            // 手势中途被取消（刷新导致 exposures.size / firstExposureIndex 变化，
+                            // pointerInput 按 key 重启）时也要复位：否则 dragging 留在 true，
+                            // 浮出的目标标签与拇指卡在旧位置直到下一次点按。
+                            dragging = false
+                            dragIndex = -1
+                        }
                     }
                 }
         ) {
@@ -486,6 +506,25 @@ private fun ExposureFastScrollBar(
                     )
                 }
             }
+        }
+    }
+}
+
+/** 首帧读取中的覆盖率卡占位：不显示 0 值，避免「0 只基金 / 覆盖率 0」误导。 */
+@Composable
+private fun LoadingCoverageCard() {
+    Card(colors = CardDefaults.cardColors(containerColor = AppTheme.colors.surfaceContainer)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                "覆盖情况",
+                style = MaterialTheme.typography.titleMedium,
+                color = AppTheme.colors.onSurface
+            )
+            Text(
+                "正在读取持仓数据…",
+                style = MaterialTheme.typography.bodyMedium,
+                color = AppTheme.colors.onSurfaceVariant
+            )
         }
     }
 }
@@ -544,7 +583,7 @@ private fun CoverageCard(
             if (result.pendingFundCount > 0) {
                 Text(
                     "本轮未补抓 ${result.pendingFundCount} 只（¥${formatAmount(result.pendingValueCny)}）：" +
-                        "已按市值降序增量补抓，点刷新继续",
+                        "已按最久未更新优先增量补抓，点刷新继续",
                     style = MaterialTheme.typography.bodySmall,
                     color = AppTheme.colors.onSurfaceVariant
                 )

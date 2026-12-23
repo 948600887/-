@@ -362,6 +362,97 @@ class PortfolioLookthroughEnterRefreshTest {
         assertEquals("无数据的不算待补", 0, progress.pending)
     }
 
+    @Test
+    fun `手动刷新续补后目标ETF不重复强刷`() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val feederKey = "fund_110001"
+        val assets = (1..19).map { index -> fund(index.toLong(), code(index)) } +
+            fund(100, feederKey)
+        val cached = mapOf(
+            feederKey to snapshot(
+                feederKey,
+                fetchedAt = 1_000L,
+                etfCode = "510300",
+                etfRatioPercent = 90.0
+            )
+        )
+        val loader = FakeHoldingLoader(cached = cached)
+        loader.gate = CompletableDeferred()
+        val vm = viewModel(assets = assets, loader = loader)
+
+        vm.refresh(forceRefresh = true)
+        runCurrent()
+        assertEquals("手动刷新首批第一只正卡在网络上", 1, loader.fetches().size)
+        // 刷新进行中退回再进：收尾会有续补小批，从而触发第二次 resolveDirect。
+        vm.onEnter()
+        runCurrent()
+        assertEquals(1, loader.fetches().size)
+
+        loader.gate!!.complete(Unit)
+        advanceUntilIdle()
+
+        val targetFetches = loader.fetches().filter { it.code == "510300" }
+        assertEquals("目标 ETF 整轮只应请求一次，续补后不得再次强刷", 1, targetFetches.size)
+        assertTrue("唯一一次目标 ETF 请求来自手动刷新首轮", targetFetches.all { it.forceRefresh })
+        assertFalse(vm.uiState.value.isLoading)
+        assertFalse(vm.uiState.value.backgroundFetching)
+    }
+
+    @Test
+    fun `自持目标ETF时二次穿透沿用自持归一键_不另发6位请求码`() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val feederKey = "fund_110001"
+        val targetSymbol = "sh510300"
+        // 目标 ETF 自持但缓存缺失，且市值最小（进入态首批 5 只轮不到它）；
+        // 二次穿透先于它的首抓发生，必须直接走自持归一键 sh510300。
+        val assets = (3..7).map { index -> fund(index.toLong(), code(index)) } +
+            fund(2, targetSymbol) +
+            fund(1, feederKey)
+        val cached = mapOf(
+            feederKey to snapshot(
+                feederKey,
+                fetchedAt = 1_000L,
+                etfCode = "510300",
+                etfRatioPercent = 90.0
+            )
+        )
+        val loader = FakeHoldingLoader(cached = cached)
+        val vm = viewModel(assets = assets, loader = loader)
+
+        vm.onEnter()
+        advanceUntilIdle()
+
+        val codes = loader.fetchCodes()
+        assertTrue("应复用自持归一键 sh510300 取目标 ETF: $codes", "sh510300" in codes)
+        assertFalse("不得另发裸 6 位请求码形成第二份缓存: $codes", "510300" in codes)
+    }
+
+    @Test
+    fun `有缓存基金刷新失败沿用旧数据_提示不写已列入未穿透列表`() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val key1 = "fund_110022"
+        val key2 = "fund_110023"
+        val cached = mapOf(
+            key1 to snapshot(key1, fetchedAt = 1_000L),
+            key2 to snapshot(key2, fetchedAt = 1_000L)
+        )
+        val loader = FakeHoldingLoader(cached = cached)
+        loader.failKeys = setOf(key1)
+        val vm = viewModel(
+            assets = listOf(fund(1, key1), fund(2, key2)),
+            loader = loader
+        )
+
+        vm.refresh(forceRefresh = true)
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        val error = state.error.orEmpty()
+        assertTrue("有旧快照时提示应写沿用缓存: $error", error.contains("沿用缓存数据"))
+        assertFalse("不得写已列入未穿透列表: $error", error.contains("已列入未穿透列表"))
+        assertTrue("旧快照仍产出敞口，不进未穿透列表", state.result.unpenetrated.isEmpty())
+    }
+
     // ---------- 夹具 ----------
 
     /** 6 位基金码：`fund_11xxxx` 形态（与线上场外基金同形）。 */
@@ -382,7 +473,9 @@ class PortfolioLookthroughEnterRefreshTest {
     private fun snapshot(
         fundCode: String,
         fetchedAt: Long,
-        archiveThrottled: Boolean = false
+        archiveThrottled: Boolean = false,
+        etfCode: String = "",
+        etfRatioPercent: Double = 0.0
     ) = FundHoldingParser.Snapshot(
         fundCode = fundCode,
         reportDate = "2026-06-30",
@@ -398,6 +491,9 @@ class PortfolioLookthroughEnterRefreshTest {
         ),
         bondCount = 0,
         fofCount = 0,
+        etfCode = etfCode,
+        etfName = if (etfCode.isEmpty()) "" else "测试ETF",
+        etfRatioPercent = etfRatioPercent,
         fetchedAt = fetchedAt,
         // 移动端口径：不满足「全量快照」，指数权重对账不会因此发起网络请求。
         source = FundHoldingParser.SOURCE_MOBILE,
@@ -448,6 +544,9 @@ class PortfolioLookthroughEnterRefreshTest {
         /** 这些键的缓存视为已过期：cacheOnly 失败，非强刷也会回源。 */
         var expiredKeys: Set<String> = emptySet()
 
+        /** 这些键回源时失败（用于验证「有缓存沿用」与「无缓存进未穿透」的文案分流）。 */
+        var failKeys: Set<String> = emptySet()
+
         var onFetch: (String) -> FundHoldingParser.Snapshot = { code ->
             snapshotOf(code, fetchedAtSeed++)
         }
@@ -477,6 +576,9 @@ class PortfolioLookthroughEnterRefreshTest {
             maxInFlightFetches = maxOf(maxInFlightFetches, inFlightFetches)
             try {
                 gate?.await()
+                if (fundCode in failKeys) {
+                    return Result.failure(IllegalStateException("模拟持仓抓取失败：$fundCode"))
+                }
                 val snapshot = if (fundCode in emptyArchiveKeys) {
                     emptyArchiveOf(fundCode)
                 } else {

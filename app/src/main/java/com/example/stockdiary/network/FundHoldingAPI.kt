@@ -1013,7 +1013,9 @@ object FundHoldingAPI : FundHoldingLoader {
         val full = when {
             month >= 9 -> ArchiveQuery(year, 6, FundHoldingParser.SOURCE_ARCHIVE_FULL)
             month >= 4 -> ArchiveQuery(year - 1, 12, FundHoldingParser.SOURCE_ARCHIVE_FULL)
-            month >= 3 -> ArchiveQuery(year - 1, 12, FundHoldingParser.SOURCE_ARCHIVE_FULL)
+            // 1~3 月：上年年报要 4/30 才截止，3 月还不能当「已披露」；最近的全量是上年半年报
+            // （6/30，次年 8/31 已截止）。2026-12-23 前 3 月误与 4 月同支，提前请求年报，
+            // 未披露时只能退到 Q3 季报（覆盖率 19%~28%）或移动端前十大。
             else -> ArchiveQuery(year - 1, 6, FundHoldingParser.SOURCE_ARCHIVE_FULL)
         }
         val quarter = when {

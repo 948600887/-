@@ -118,15 +118,38 @@ object StockCodeManager {
     /** 转成内部规范形态 `us` + 大写 ticker；调用前应先用 [isUsSymbol] 判定。 */
     fun toUsSymbol(input: String): String = US_PREFIX + usTickerBody(input.trim()).uppercase()
 
-    /** 去掉可能存在的 `us` 前缀，取出 ticker 本体。 */
+    /**
+     * 是否带**内部** `us` 前缀，可从其左侧剥掉取出 ticker 本体。
+     *
+     * 不能对所有 `ignoreCase` 的 `us` 开头字符串剥前缀：`USB`（U.S. Bancorp）、
+     * `USO`（原油 ETF）、`USA` 等是**裸 ticker 本身以 US 开头**。旧实现一律剥掉
+     * `US`，把 `USB → usB`、`USO → usO`、`USA → usA`，既显示错代码，又与真实
+     * ticker `B`/`O`/`A` 撞归一键；取价还会转成 `gb_o` 把别的股票价格安到 `USO` 上。
+     *
+     * 判据（内部规范形态恒为小写 `us` + 大写 ticker，如 `usSPY`、`usB`）：
+     * - 全大写 `US...` 视为裸 ticker，不剥（`USB`/`USO`/`USFD` 都是合法美股 ticker）；
+     * - 小写/混合的 `us` 前缀：ticker 本体含大写（`usSPY` / `usB`）即认；全小写简写
+     *   （`usspy`）仅在本体 ≥3 个字母时认，避免 `usb`/`uso` 这类小写裸 ticker 被误剥。
+     */
+    private fun hasInternalUsPrefix(trimmed: String): Boolean {
+        if (trimmed.length <= US_PREFIX.length) return false
+        if (!trimmed.startsWith(US_PREFIX, ignoreCase = true)) return false
+        if (trimmed.startsWith("US")) return false
+        val body = trimmed.substring(US_PREFIX.length)
+        if (body.isEmpty() || !body.all { it.isLetter() }) return false
+        return body.any { it.isUpperCase() } || body.length >= MIN_LOWER_PREFIX_BODY_LENGTH
+    }
+
+    /** 去掉可能存在的**内部** `us` 前缀，取出 ticker 本体；裸 `US` 开头 ticker 原样返回。 */
     private fun usTickerBody(trimmed: String): String =
-        if (trimmed.length > US_PREFIX.length &&
-            trimmed.startsWith(US_PREFIX, ignoreCase = true)
-        ) {
+        if (hasInternalUsPrefix(trimmed)) {
             trimmed.substring(US_PREFIX.length)
         } else {
             trimmed
         }
+
+    /** 全小写 `us` 前缀简写至少需要 3 个字母本体才认，避免吞掉 `usb` / `uso` 等裸 ticker。 */
+    private const val MIN_LOWER_PREFIX_BODY_LENGTH = 3
 
     /**
      * ETF代码前缀

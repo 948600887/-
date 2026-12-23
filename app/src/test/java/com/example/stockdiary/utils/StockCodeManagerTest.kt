@@ -93,6 +93,30 @@ class StockCodeManagerTest {
     }
 
     @Test
+    fun `以US开头的裸 ticker 不得被当成内部 us 前缀剥掉`() {
+        // 这些是真实美股 ticker：旧实现 USB→usB、USO→usO、USA→usA，会撞 B/O/A 且取错价
+        assertEquals("usUSB", StockCodeManager.normalizeSymbol("USB"))
+        assertEquals("usUSO", StockCodeManager.normalizeSymbol("USO"))
+        assertEquals("usUSA", StockCodeManager.normalizeSymbol("USA"))
+        assertEquals("usUSFD", StockCodeManager.normalizeSymbol("USFD"))
+        assertEquals("usUSB", StockCodeManager.normalizeSymbol("usUSB"))
+        assertEquals("usUSB", StockCodeManager.normalizeSymbol("usb"))
+        assertTrue(StockCodeManager.isUsSymbol("USB"))
+        assertTrue(StockCodeManager.isUsSymbol("usUSB"))
+        assertEquals("gb_usb", StockCodeManager.formatToSinaCode("USB"))
+        assertEquals("gb_uso", StockCodeManager.formatToSinaCode("USO"))
+        assertEquals("gb_usfd", StockCodeManager.formatToSinaCode("usUSFD"))
+
+        // 内部规范形态仍正常剥前缀（usSPY / usB / 小写简写 usspy）
+        assertEquals("usSPY", StockCodeManager.normalizeSymbol("usSPY"))
+        assertEquals("usSPY", StockCodeManager.normalizeSymbol("usspy"))
+        assertEquals("usB", StockCodeManager.toUsSymbol("usB"))
+        assertEquals("usO", StockCodeManager.toUsSymbol("usO"))
+        assertEquals("usB", StockCodeManager.toUsSymbol("B"))
+        assertEquals("usO", StockCodeManager.toUsSymbol("O"))
+    }
+
+    @Test
     fun `美股分类为 US_STOCK 且属于股票类型`() {
         assertEquals(CodeCategory.US_STOCK, StockCodeManager.classifyCode("SPY"))
         assertEquals(CodeCategory.US_STOCK, StockCodeManager.classifyCode("usSPY"))

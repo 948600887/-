@@ -220,8 +220,8 @@ class PortfolioLookthroughViewModel(
      *
      * 交给页面在 `LaunchedEffect(Unit)` 里调用：进入组合即触发，返回再进再触发。
      * 与手动刷新不打架：[refresh] 的 `isActive` 守卫保证不并发起两轮；这里走的是
-     * `forceRefresh=false`，先补「没有有效快照」的，再按 `fetchedAt` 从旧到新补满一批
-     * （缓存全新鲜时也真的补一次），不会打乱手动刷新那套「按 fetchedAt 轮转」的断点续跑语义。
+     * `forceRefresh=false`，只补「没有有效快照」的基金（缓存全新鲜时零回源），
+     * 不会打乱手动刷新那套「按 fetchedAt 轮转」的断点续跑语义。
      *
      * **被守卫挡住时不再静默丢弃**：上一轮还没收尾（第一次补抓要 15~45 秒）就退回再进，
      * 这次进入会记进 [pendingEnter]，等那一轮 `publish` 完自动续跑一次（2026-12-21）。
@@ -297,6 +297,14 @@ class PortfolioLookthroughViewModel(
                 val normalized = LookthroughSymbolNormalizer.normalizeFund(asset.symbol)
                 canonicalKeys[normalized] ?: normalized
             }
+            // 6 位请求码 → 归一键：用户自持目标 ETF（如 sh510300）时，二次穿透与页面主体
+            // 共用同一个缓存键，避免 `510300` / `sh510300` 两份缓存、各发一次请求。
+            val keyByRequestCode = HashMap<String, String>(funds.size)
+            funds.forEach { asset ->
+                StockCodeManager.fundRequestCode(asset.symbol)
+                    .takeIf { it.isNotEmpty() }
+                    ?.let { keyByRequestCode.putIfAbsent(it, keyOf.getValue(asset)) }
+            }
             // 市值降序：增量补抓优先补「最影响结果」的那批。
             // 形态就不是 6 位基金代码的不参与补抓（接口对它们也是 Success=true + 全空），
             // 计算层照旧归「代码无效」，不进待补抓。
@@ -312,14 +320,26 @@ class PortfolioLookthroughViewModel(
             val knownByRequestCode = ConcurrentHashMap<String, FundHoldingParser.Snapshot>()
             // key = 归一键，value = 失败原因：既给未穿透列表写清原因，也用于页面提示。
             val failures = ConcurrentHashMap<String, String>()
+            // 真正没有快照、会进未穿透列表的那批。
             val failedNames = Collections.synchronizedList(ArrayList<String>())
+            // 本有缓存、只是这次刷新失败仍沿用旧快照的那批（不进未穿透列表，文案要分开）。
+            val staleRefreshNames = Collections.synchronizedList(ArrayList<String>())
 
-            fun errorText(): String? = if (failedNames.isEmpty()) {
-                null
-            } else {
-                val preview = failedNames.take(3).joinToString("、")
-                val more = if (failedNames.size > 3) " 等 ${failedNames.size} 只" else ""
-                "$preview$more 持仓抓取失败，已列入未穿透列表"
+            fun previewOf(names: List<String>): String {
+                val preview = names.take(3).joinToString("、")
+                val more = if (names.size > 3) " 等 ${names.size} 只" else ""
+                return "$preview$more"
+            }
+
+            fun errorText(): String? {
+                val parts = ArrayList<String>(2)
+                if (failedNames.isNotEmpty()) {
+                    parts += "${previewOf(failedNames)} 持仓抓取失败，已列入未穿透列表"
+                }
+                if (staleRefreshNames.isNotEmpty()) {
+                    parts += "${previewOf(staleRefreshNames)} 刷新失败，本次沿用缓存数据"
+                }
+                return if (parts.isEmpty()) null else parts.joinToString("；")
             }
 
             /**
@@ -519,7 +539,11 @@ class PortfolioLookthroughViewModel(
                         } else {
                             val reason = outcome.exceptionOrNull()?.message ?: "未知错误"
                             failures[key] = reason
-                            failedNames += fund.name
+                            if (snapshots.containsKey(key)) {
+                                staleRefreshNames += fund.name
+                            } else {
+                                failedNames += fund.name
+                            }
                             AppLogger.w(
                                 "持仓失败 ${fund.symbol} key=$key " +
                                     "costMs=${System.currentTimeMillis() - startedAt} 原因=$reason",
@@ -530,7 +554,11 @@ class PortfolioLookthroughViewModel(
                         throw e
                     } catch (e: Exception) {
                         failures[key] = e.message ?: "未知错误"
-                        failedNames += fund.name
+                        if (snapshots.containsKey(key)) {
+                            staleRefreshNames += fund.name
+                        } else {
+                            failedNames += fund.name
+                        }
                         AppLogger.w("基金持仓抓取异常: $key ${e.message}", "LookthroughVM")
                     }
                     // 每补一只就推进度，不让用户盯着不动的进度条。
@@ -566,14 +594,22 @@ class PortfolioLookthroughViewModel(
                     }
                 }
             }
-            suspend fun resolveDirect(): LookthroughEtfResolver.Resolution =
+            suspend fun resolveDirect(force: Boolean): LookthroughEtfResolver.Resolution =
                 LookthroughEtfResolver.resolve(
                     direct = LinkedHashMap(snapshots),
                     known = knownByRequestCode,
-                    fetch = { code -> holdingLoader.getHoldings(code, forceRefresh) }
+                    fetch = { code ->
+                        // 目标 ETF 若用户自持，走自持归一键（与页面主体共用缓存键）；
+                        // 否则仍用 6 位请求码。结果顺手记进 known：续补批的第二次解析
+                        // 与下一轮同请求码直接复用，不再 force 重打一遍。
+                        val fetchKey = keyByRequestCode[code] ?: code
+                        val outcome = holdingLoader.getHoldings(fetchKey, forceRefresh = force)
+                        outcome.getOrNull()?.let { knownByRequestCode[code] = it }
+                        outcome
+                    }
                 )
 
-            var resolution = resolveDirect()
+            var resolution = resolveDirect(forceRefresh)
             logFallbacks(resolution.paths)
             var mergedSnapshots = resolution.snapshots
             // 待补抓 = 没有快照、且本轮**没被尝试**的基金；尝试过但失败的进未穿透（带原因）。
@@ -609,7 +645,9 @@ class PortfolioLookthroughViewModel(
                     "LookthroughVM"
                 )
                 fetchBatch(supplementBatch, force = false)
-                resolution = resolveDirect()
+                // 续补批同样属于进入态：目标 ETF 不得沿用外层 force=true 再强刷一轮
+                // （第一次 resolveDirect 抓到的已记进 known，这里直接复用）。
+                resolution = resolveDirect(force = false)
                 logFallbacks(resolution.paths)
                 mergedSnapshots = resolution.snapshots
                 pendingKeys = ordered.map { keyOf.getValue(it) }

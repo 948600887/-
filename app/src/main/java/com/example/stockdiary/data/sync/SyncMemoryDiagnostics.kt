@@ -1,10 +1,14 @@
 package com.example.stockdiary.data.sync
 
+import android.app.Activity
 import android.app.ActivityManager
+import android.app.Application
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.Configuration
+import android.os.Bundle
 import com.example.stockdiary.utils.AppLogger
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 同步链路的内存取证（LMK 归因物证）。
@@ -19,6 +23,9 @@ internal object SyncMemoryDiagnostics {
 
     private const val TAG = "AssetSyncManager"
 
+    /** 当前处于 resumed 状态的 Activity 数；只用于判定「前台/后台」，不参与业务调度 */
+    private val resumedActivities = AtomicInteger(0)
+
     /**
      * 进程级内存回收回调（整个进程只注册一次）。
      *
@@ -28,58 +35,196 @@ internal object SyncMemoryDiagnostics {
     @Volatile
     private var memoryTrimCallback: ComponentCallbacks2? = null
 
+    @Volatile
+    private var lifecycleCallbacks: Application.ActivityLifecycleCallbacks? = null
+
     fun ensureTrimLogging(context: Context) {
         if (memoryTrimCallback != null) return
         synchronized(this) {
             if (memoryTrimCallback != null) return
+            val appContext = context.applicationContext
+            registerLifecycleTracker(appContext)
             val cb = object : ComponentCallbacks2 {
                 override fun onTrimMemory(level: Int) {
-                    // 不同 level 含义差很多，措辞必须分级，不能把所有回调都叫「临死前通牒」——
-                    // 那样低级别（切后台、进程入后台 LRU）会被误判成快被杀，反而误导排查。
-                    // 常量定义见 android.content.ComponentCallbacks2（数值是 API 定死的）：
-                    //   5  RUNNING_MODERATE      运行中内存偏低，系统建议释放
-                    //   10 RUNNING_LOW           运行中内存较低
-                    //   15 RUNNING_CRITICAL      运行中内存吃紧，随时可能杀 ← 这才是真压力
-                    //   20 UI_HIDDEN             切后台（最频繁，纯正常事件）
-                    //   40 BACKGROUND            进程进入后台 LRU 列表（正常事件，不是压力）
-                    //   60 MODERATE_BACKGROUND   后台且内存较紧
-                    //   80 COMPLETE              进程即将被回收——最后通牒
-                    //
-                    // ⚠️ 这里曾写成 `in TRIM_MEMORY_BACKGROUND..TRIM_MEMORY_RUNNING_CRITICAL`
-                    // （即 40..15）——**上界小于下界的 IntRange 是空区间**，恒为 false，
-                    // 于是 level=40 掉到 else 被叫成「内存压力通知」，把切后台误报成压力。
-                    // 现已改为逐个常量显式匹配，不再用区间。
-                    val desc = when (level) {
-                        ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ->
-                            "UI 不可见（切后台），正常事件"
-                        ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE ->
-                            "运行中内存偏低，系统建议释放资源"
-                        ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ->
-                            "运行中内存较低，系统建议释放资源"
-                        ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ->
-                            "运行中内存吃紧，随时可能被杀——真压力"
-                        ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ->
-                            "进程进入后台 LRU 列表，正常事件（非内存压力）"
-                        // 60 = TRIM_MEMORY_MODERATE_BACKGROUND（API 34 才引入该常量，
-                        // 但编译环境的 android.jar 里取不到，故用数值 + 注释）
-                        60 -> "后台且内存较紧，可能被回收"
-                        ComponentCallbacks2.TRIM_MEMORY_COMPLETE ->
-                            "进程即将被回收——最后通牒"
-                        else -> "onTrimMemory(level=$level)"
+                    val inForeground = isProcessForeground(appContext)
+                    val classification = classifyTrimMemory(level, inForeground)
+                    val line = "onTrimMemory — ${classification.categoryTag} ${classification.message}" +
+                        "（进程前台=$inForeground）"
+                    when {
+                        classification.memoryPressure -> AppLogger.w(line, TAG)
+                        else -> AppLogger.i(line, TAG)
                     }
-                    AppLogger.w("onTrimMemory — $desc", TAG)
                 }
 
                 override fun onConfigurationChanged(newConfig: Configuration) = Unit
 
                 override fun onLowMemory() {
-                    AppLogger.w("onLowMemory — 系统全局内存紧张", TAG)
+                    AppLogger.w("onLowMemory — [内存压力] 系统全局内存紧张", TAG)
                 }
             }
             // 挂在 Application 上，避免持有 Activity 造成泄漏
-            context.applicationContext.registerComponentCallbacks(cb)
+            appContext.registerComponentCallbacks(cb)
             memoryTrimCallback = cb
         }
+    }
+
+    /**
+     * 跟踪 Activity resumed 数作为前后台判定的一部分。
+     *
+     * 单靠 trim level 无法区分「真正进入后台」与「系统延迟/异常投递的后台等级回调」
+     * （真机出现过前台 onResume 后 68ms 就收到 level=40 的日志）；结合 resumed 状态
+     * 与系统进程 importance 才能把前台误报拦下来。
+     */
+    private fun registerLifecycleTracker(appContext: Context) {
+        val app = appContext as? Application ?: return
+        if (lifecycleCallbacks != null) return
+        val tracker = object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityResumed(activity: Activity) {
+                resumedActivities.incrementAndGet()
+            }
+
+            override fun onActivityPaused(activity: Activity) {
+                // 用 updateAndGet 避免减到负数（重复 pause / 初始化时序）
+                resumedActivities.updateAndGet { current -> (current - 1).coerceAtLeast(0) }
+            }
+
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+            override fun onActivityStarted(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+            override fun onActivityDestroyed(activity: Activity) = Unit
+        }
+        app.registerActivityLifecycleCallbacks(tracker)
+        lifecycleCallbacks = tracker
+    }
+
+    /**
+     * 进程是否处于前台：resumed Activity 存在，或系统进程 importance 仍属可见级。
+     *
+     * 只用于给 trim 回调分类；取不到 ActivityManager 时保守按后台处理（不影响任何调度）。
+     */
+    private fun isProcessForeground(context: Context): Boolean {
+        if (resumedActivities.get() > 0) return true
+        return runCatching {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                ?: return@runCatching false
+            val info = ActivityManager.RunningAppProcessInfo()
+            ActivityManager.getMyMemoryState(info)
+            info.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
+        }.getOrDefault(false)
+    }
+
+    /** 回调归类：生命周期事件（进入后台）与内存压力必须分开，前台误投的后台等级也要显式降级。 */
+    internal enum class TrimCategory { ENTER_BACKGROUND, MEMORY_PRESSURE, IGNORED_BACKGROUND_SIGNAL, UNKNOWN }
+
+    internal data class TrimClassification(
+        val category: TrimCategory,
+        val categoryTag: String,
+        val message: String,
+        val memoryPressure: Boolean
+    )
+
+    /**
+     * 把 [ComponentCallbacks2.onTrimMemory] 的 level + 当前前后台状态翻成可读结论（纯函数）。
+     *
+     * 常量定义见 android.content.ComponentCallbacks2（数值是 API 定死的）：
+     *   5  RUNNING_MODERATE      运行中内存偏低
+     *   10 RUNNING_LOW           运行中内存较低
+     *   15 RUNNING_CRITICAL      运行中内存吃紧，随时可能杀
+     *   20 UI_HIDDEN             切后台（纯生命周期事件，非压力）
+     *   40 BACKGROUND            进程进入后台 LRU 列表（仅后台时成立）
+     *   60 MODERATE_BACKGROUND   后台且内存较紧（内存压力）
+     *   80 COMPLETE              进程即将被回收（内存压力）
+     *
+     * 前台收到 40（或前台收到 UI_HIDDEN 延迟回调）时不再报「进程进入后台 LRU」：
+     * 真机日志出现过 onResume 后 68ms 就打「进程进入后台 LRU」，把生命周期误报成
+     * 后台/压力会误导刷新调度排查。
+     */
+    internal fun classifyTrimMemory(level: Int, inForeground: Boolean): TrimClassification = when (level) {
+        ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> if (inForeground) {
+            TrimClassification(
+                TrimCategory.IGNORED_BACKGROUND_SIGNAL,
+                "[忽略后台判定]",
+                "UI_HIDDEN(20) 延迟回调，但进程已在前台（不当作进入后台）",
+                memoryPressure = false
+            )
+        } else {
+            TrimClassification(
+                TrimCategory.ENTER_BACKGROUND,
+                "[进入后台]",
+                "UI 不可见（UI_HIDDEN/20），正常生命周期事件，非内存压力",
+                memoryPressure = false
+            )
+        }
+
+        ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> if (inForeground) {
+            TrimClassification(
+                TrimCategory.IGNORED_BACKGROUND_SIGNAL,
+                "[忽略后台判定]",
+                "前台收到 BACKGROUND(40)，忽略后台 LRU 判定（不当作进入后台/内存压力）",
+                memoryPressure = false
+            )
+        } else {
+            TrimClassification(
+                TrimCategory.ENTER_BACKGROUND,
+                "[进入后台]",
+                "进程进入后台 LRU 列表（BACKGROUND/40），非内存压力",
+                memoryPressure = false
+            )
+        }
+
+        ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> TrimClassification(
+            TrimCategory.MEMORY_PRESSURE,
+            "[内存压力]",
+            "前台运行中内存偏低（RUNNING_MODERATE/5），系统建议释放资源",
+            memoryPressure = true
+        )
+
+        ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> TrimClassification(
+            TrimCategory.MEMORY_PRESSURE,
+            "[内存压力]",
+            "前台运行中内存较低（RUNNING_LOW/10），系统建议释放资源",
+            memoryPressure = true
+        )
+
+        ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> TrimClassification(
+            TrimCategory.MEMORY_PRESSURE,
+            "[内存压力]",
+            "前台运行中内存吃紧（RUNNING_CRITICAL/15），随时可能被杀",
+            memoryPressure = true
+        )
+
+        // 60 = TRIM_MEMORY_MODERATE_BACKGROUND（API 34 才引入该常量，
+        // 但编译环境的 android.jar 里取不到，故用数值 + 注释）
+        60 -> if (inForeground) {
+            TrimClassification(
+                TrimCategory.IGNORED_BACKGROUND_SIGNAL,
+                "[忽略后台判定]",
+                "前台收到 MODERATE_BACKGROUND(60)，忽略后台等级（不当作内存压力）",
+                memoryPressure = false
+            )
+        } else {
+            TrimClassification(
+                TrimCategory.MEMORY_PRESSURE,
+                "[内存压力]",
+                "后台且内存较紧（MODERATE_BACKGROUND/60），可能被回收",
+                memoryPressure = true
+            )
+        }
+
+        ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> TrimClassification(
+            TrimCategory.MEMORY_PRESSURE,
+            "[内存压力]",
+            "进程即将被回收（COMPLETE/80），最后通牒",
+            memoryPressure = true
+        )
+
+        else -> TrimClassification(
+            TrimCategory.UNKNOWN,
+            "[未知等级]",
+            "onTrimMemory(level=$level)",
+            memoryPressure = false
+        )
     }
 
     /**

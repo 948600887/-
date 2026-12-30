@@ -58,7 +58,7 @@ internal object WorkDiagnostics {
             AppLogger.i(
                 "[分红补齐诊断][$stage] WorkInfo 状态=${info.state}" +
                     " 尝试次数=${info.runAttemptCount}" +
-                    " 下次计划=${formatNextSchedule(info)}",
+                    " 下次计划=${formatNextSchedule(info.nextScheduleTimeMillis)}",
                 TAG
             )
         } catch (e: Exception) {
@@ -66,14 +66,26 @@ internal object WorkDiagnostics {
         }
     }
 
-    private fun formatNextSchedule(info: WorkInfo): String {
-        val next = info.nextScheduleTimeMillis
-        if (next <= 0L) return "无"
+    /**
+     * WorkManager 的「未排期」哨兵值是 [Long.MAX_VALUE]（不是 0 / -1）：
+     * 直接 `Instant.ofEpochMilli(Long.MAX_VALUE)` 会得到 +292278994 年这种溢出展示。
+     * 同样把 0、负数以及超出 9999 年的异常值都归为「未知/未排期」，只格式化合理区间。
+     */
+    private const val MAX_REASONABLE_EPOCH_MILLIS = 253_402_300_799_000L // 9999-12-31T23:59:59Z
+
+    internal fun formatNextSchedule(next: Long, now: Long = System.currentTimeMillis()): String {
+        if (next <= 0L || next == Long.MAX_VALUE || next > MAX_REASONABLE_EPOCH_MILLIS) {
+            return "未知（未排期）"
+        }
         val formatted = DateFormats.ISO_DATETIME_FORMATTER.format(
             Instant.ofEpochMilli(next).atZone(ZoneId.systemDefault())
         )
-        val delayedMinutes = (next - System.currentTimeMillis()) / 60_000L
-        return "$formatted（距现在 ${delayedMinutes} 分钟）"
+        val delayedMinutes = (next - now) / 60_000L
+        return if (delayedMinutes >= 0L) {
+            "$formatted（距现在 $delayedMinutes 分钟）"
+        } else {
+            "$formatted（已过 ${-delayedMinutes} 分钟，等待调度）"
+        }
     }
 
     private const val TAG = "WorkDiagnostics"

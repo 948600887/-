@@ -417,6 +417,11 @@ class FundNavParserTest {
         assertNotNull(active)
         assertEquals("QDII-普通股票", active!!.fundType)
         assertEquals("", active.indexCode)
+
+        val money = FundNavParser.parseMeta(moneyFundJson)
+        assertNotNull(money)
+        assertEquals("货币型-普通货币", money!!.fundType)
+        assertEquals("005", money.fundTypeCode)
     }
 
     @Test

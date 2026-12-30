@@ -140,16 +140,6 @@ object FundHoldingAPI : FundHoldingLoader {
      */
     private const val LOW_COVERAGE_FEEDER_PROBE = 20.0
 
-    /**
-     * 债券 / FOF 占比已经达到画像门槛时，不再为「类型文案」多打一次基本信息请求。
-     *
-     * 15.0 / 60.0 与 `PortfolioLookthroughCalculator` 的 `BOND_PROFILE_MIN_PERCENT` /
-     * `FOF_PROFILE_MIN_PERCENT` 同口径（此处不复用常量是为了不让 network 层反向依赖
-     * calculator 层）；两处漂移由单测钉住。
-     */
-    private const val PROFILE_PROBE_MAX_BOND_PERCENT = 15.0
-    private const val PROFILE_PROBE_MAX_FOF_PERCENT = 60.0
-
     private val client = NetworkClient.fundClient
     private val cache = BoundedTtlCache<String, FundHoldingParser.Snapshot>(MAX_ENTRIES)
     private val failureWindow = ConsecutiveFailureWindow(
@@ -678,7 +668,10 @@ object FundHoldingAPI : FundHoldingLoader {
             if (!archiveThrottled && !FundArchiveTrafficGate.canUseArchive(code)) {
                 archiveThrottled = true
             }
-            if (!archiveThrottled) {
+            // 只有股票侧**完全没回过报告期**时才改问债券表：若股票档案回过报告期、
+            // 只是与本次请求期不匹配（新基金未到披露日 / 只回了旧期），债券表不能抢答，
+            // 否则会丢掉当期股票前十大（应继续走下面的移动端回落）。
+            if (!archiveThrottled && !archiveReturnedPeriods) {
                 val bondQuery = plan.first()
                 val bond = try {
                     FundArchiveTrafficGate.acquire()
@@ -850,20 +843,23 @@ object FundHoldingAPI : FundHoldingLoader {
     }
 
     /**
-     * 补基金画像（`FTYPE` / `INDEXCODE`）：只在**没有可用股票行**且占比还不足以定性的
+     * 补基金画像（`FTYPE` / `FUNDTYPE` / `INDEXCODE`）：只在**没有可用股票行**的
      * 基金上问一次，替代「名称里有没有 REIT / 黄金」这类启发式。
      *
-     * 债券占比已 ≥15% 或 FOF 占比已 ≥60% 时画像不会改变归因结论，直接跳过——
-     * 这条门槛正是为了不让「已经能判定的纯债 / FOF」再多付一次请求。
+     * 不再按债券 / FOF 占比跳过：货币基金在 `zqcc` 里常有 10 行存款 / 债券类持仓
+     * （占比可达 100%），只靠持仓内容会被归成纯债；`FTYPE = 货币型-普通货币` /
+     * `FUNDTYPE = 005` 是唯一权威判据，必须补这一次画像请求。
      */
     private suspend fun withFundProfile(
         snapshot: FundHoldingParser.Snapshot,
         code: String
     ): FundHoldingParser.Snapshot {
-        if (snapshot.fundType.isNotBlank() || snapshot.indexCode.isNotBlank()) return snapshot
+        if (snapshot.fundType.isNotBlank() || snapshot.indexCode.isNotBlank() ||
+            snapshot.fundTypeCode.isNotBlank()
+        ) {
+            return snapshot
+        }
         if (snapshot.validStocks.isNotEmpty()) return snapshot
-        if (snapshot.bondRatioPercent >= PROFILE_PROBE_MAX_BOND_PERCENT) return snapshot
-        if (snapshot.fofRatioPercent >= PROFILE_PROBE_MAX_FOF_PERCENT) return snapshot
         val meta = try {
             profileFetcher(code)
         } catch (e: CancellationException) {
@@ -873,7 +869,11 @@ object FundHoldingAPI : FundHoldingLoader {
             null
         }
         if (meta == null || !meta.isUsable) return snapshot
-        return snapshot.copy(fundType = meta.fundType, indexCode = meta.indexCode)
+        return snapshot.copy(
+            fundType = meta.fundType,
+            fundTypeCode = meta.fundTypeCode,
+            indexCode = meta.indexCode
+        )
     }
 
     /**
@@ -891,7 +891,9 @@ object FundHoldingAPI : FundHoldingLoader {
         if (snapshot.validStocks.isNotEmpty()) return snapshot
         if (snapshot.bondCount > 0 || snapshot.fofCount > 0) return snapshot
         if (snapshot.etfCode.isNotBlank()) return snapshot
-        if (snapshot.fundType.contains("货币") || snapshot.fundType.contains("债券")) {
+        if (snapshot.fundType.contains("货币") || snapshot.fundType.contains("债券") ||
+            snapshot.fundTypeCode == FundNavParser.MONEY_FUND_TYPE_CODE
+        ) {
             return snapshot
         }
         val ratio = try {

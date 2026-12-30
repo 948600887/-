@@ -4,6 +4,7 @@ import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.network.FundHoldingParser
 import com.example.stockdiary.network.FundHoldingTtlPolicy
+import com.example.stockdiary.network.FundNavParser
 import com.example.stockdiary.network.Sp500ProxyApi
 import com.example.stockdiary.utils.totalValueCny
 import java.util.Locale
@@ -57,6 +58,9 @@ object PortfolioLookthroughCalculator {
 
         /** 请求失败 / 拿不到（网络、网关、单只基金接口异常）。 */
         FETCH_FAILED("抓取失败"),
+
+        /** 货币基金（单位净值恒为 1，无股票持仓）。 */
+        MONEY_FUND("货币基金"),
 
         /** 债券型（纯债）。 */
         PURE_BOND("纯债基金"),
@@ -496,7 +500,9 @@ object PortfolioLookthroughCalculator {
             val validRows = snapshot?.validStocks.orEmpty()
 
             if (snapshot != null) {
-                val (status, _) = describe(fund.name, fund.symbol, snapshot, null, path)
+                val (status, _) = describe(
+                    fund.name, fund.symbol, snapshot, null, path, fund.millionCopiesIncome
+                )
                 offerComposition(compositions, fundKey, fund.name, snapshot, status)
             }
 
@@ -507,7 +513,10 @@ object PortfolioLookthroughCalculator {
                     pendingValue += marketValue
                 }
                 snapshot == null -> {
-                    val (status, reason) = describe(fund.name, fund.symbol, null, failureReasons[fundKey], path)
+                    val (status, reason) = describe(
+                        fund.name, fund.symbol, null, failureReasons[fundKey], path,
+                        fund.millionCopiesIncome
+                    )
                     markUnpenetrated(fundKey, fund.name, marketValue, reason, status)
                 }
                 marketValue <= 0.0 -> {
@@ -516,7 +525,10 @@ object PortfolioLookthroughCalculator {
                     )
                 }
                 validRows.isEmpty() -> {
-                    val (status, reason) = describe(fund.name, fund.symbol, snapshot, failureReasons[fundKey], path)
+                    val (status, reason) = describe(
+                        fund.name, fund.symbol, snapshot, failureReasons[fundKey], path,
+                        fund.millionCopiesIncome
+                    )
                     markUnpenetrated(fundKey, fund.name, marketValue, reason, status)
                 }
                 validRows.sumOf { it.ratioPercent } > MAX_TOTAL_RATIO_PERCENT + 1e-6 -> {
@@ -737,7 +749,8 @@ object PortfolioLookthroughCalculator {
         fundSymbol: String?,
         snapshot: FundHoldingParser.Snapshot?,
         failureReason: String?,
-        path: LookthroughEtfResolver.Path?
+        path: LookthroughEtfResolver.Path?,
+        millionCopiesIncome: Double? = null
     ): Pair<LookthroughStatus, String> {
         if (snapshot == null) {
             if (!LookthroughSymbolNormalizer.isValidFundCode(fundSymbol)) {
@@ -753,8 +766,7 @@ object PortfolioLookthroughCalculator {
 
         if (snapshot.validStocks.isNotEmpty()) {
             if (path != null && path.isFallback) {
-                return LookthroughStatus.VIA_ETF_FALLBACK to
-                    "目标 ETF ${path.etfName.ifBlank { path.etfCode }.ifBlank { "目标 ETF" }} 抓取失败（${path.fallbackReason}），已回落本基金直接持股"
+                return LookthroughStatus.VIA_ETF_FALLBACK to fallbackWithOwnHoldingsReason(path)
             }
             if (path != null) {
                 return LookthroughStatus.VIA_ETF to
@@ -764,10 +776,24 @@ object PortfolioLookthroughCalculator {
             return LookthroughStatus.PENETRATED to ""
         }
 
-        // 没有可用股票行：如果目标 ETF 也失败，仍归「拿不到」，不要伪装成未披露。
-        if (path != null && path.isFallback) {
+        // 持仓占比 >100% 的异常报文：必须在「空档案」分支之前判，否则 validStocks 为空
+        // 会被当成档案空表归成「无股票持仓」，异常被静默吞掉。
+        if (snapshot.stocks.any { it.ratioPercent > FundHoldingParser.MAX_RATIO_PERCENT }) {
+            return LookthroughStatus.UNKNOWN to "持仓占比异常（>100%）"
+        }
+
+        // 只有真正取数失败才判 FETCH_FAILED；目标 ETF 自己无股票行 / 超上限未尝试
+        // 不算取数失败，必须继续按商品 / QDII / 指数联接 / 债券等归因。
+        if (path != null && path.isFallback && path.isFetchFailure) {
             return LookthroughStatus.FETCH_FAILED to
                 "目标 ETF ${path.etfName.ifBlank { path.etfCode }.ifBlank { "目标 ETF" }} 抓取失败（${path.fallbackReason}），且本基金无股票前十大"
+        }
+
+        // 货币基金：FTYPE / FUNDTYPE 权威字段，或资产侧万份收益已确认是货基。
+        // 必须在债券 / 空档案归因之前判：货基 zqcc 的存款 / 债券行会被误归成纯债。
+        if (isMoneyFund(snapshot, millionCopiesIncome)) {
+            return LookthroughStatus.MONEY_FUND to
+                "货币基金无股票持仓（单位净值恒为 1，收益按每万份收益计）"
         }
 
         // 名称已经能确认是 REIT / 商品 QDII 的，先按名称归因：
@@ -957,6 +983,7 @@ object PortfolioLookthroughCalculator {
         }
         val bondRatio = snapshot.bondRatioPercent
         val fofRatio = snapshot.fofRatioPercent
+        if (status == LookthroughStatus.MONEY_FUND) return
         val profile = profileOf(fundName, stockRatio, bondRatio, fofRatio)
         if (profile == FundProfile.EQUITY) return
         val bondLike = status == LookthroughStatus.PURE_BOND ||
@@ -1015,6 +1042,38 @@ object PortfolioLookthroughCalculator {
         } else {
             "（按持有目标 ETF ${formatPercent(ratio)} 缩放）"
         }
+    }
+
+    /** 目标 ETF 已回落、本基金自己有股票行时的状态文案（区分真正取数失败与目标无股票行）。 */
+    private fun fallbackWithOwnHoldingsReason(path: LookthroughEtfResolver.Path): String {
+        val target = path.etfName.ifBlank { path.etfCode }.ifBlank { "目标 ETF" }
+        return when (path.fallbackKind) {
+            LookthroughEtfResolver.FallbackKind.TARGET_NO_HOLDINGS ->
+                "目标 ETF $target 未披露股票持仓，已回落本基金直接持股"
+            LookthroughEtfResolver.FallbackKind.TARGET_LIMIT ->
+                "目标 ETF $target 本轮未发起二次穿透（${path.fallbackReason}），已回落本基金直接持股"
+            else ->
+                "目标 ETF $target 抓取失败（${path.fallbackReason}），已回落本基金直接持股"
+        }
+    }
+
+    /**
+     * 是否货币基金：只认权威信号，不靠名称 / 持仓内容猜。
+     *
+     * 1. 资产侧已有万份收益（净值链路已按 `FUNDTYPE=005` / `FTYPE` 确认过，货基专属）；
+     * 2. 快照画像 `FUNDTYPE = 005`；
+     * 3. 快照画像 `FTYPE` 含「货币」。
+     *
+     * 纯债基金三者皆不命中（`FTYPE` 是「债券型…」、`FUNDTYPE=003`、无万份收益），
+     * 不会被误归成货币基金。
+     */
+    private fun isMoneyFund(
+        snapshot: FundHoldingParser.Snapshot,
+        millionCopiesIncome: Double?
+    ): Boolean {
+        if (millionCopiesIncome != null) return true
+        if (snapshot.fundTypeCode == FundNavParser.MONEY_FUND_TYPE_CODE) return true
+        return snapshot.fundType.contains("货币")
     }
 
     private fun isReit(fundName: String): Boolean = fundName.contains("REIT", ignoreCase = true)

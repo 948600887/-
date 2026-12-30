@@ -104,12 +104,18 @@ object FundHoldingParser {
          */
         val etfRatioPercent: Double = 0.0,
         /**
-         * 基金类型文案（移动端基本信息的 `FTYPE`，如「指数型-海外股票」「QDII-普通股票」）。
+         * 基金类型文案（移动端基本信息的 `FTYPE`，如「指数型-海外股票」「QDII-普通股票」「货币型-普通货币」）。
          *
          * 只在**没有可用股票行**时补抓一次（`FundHoldingAPI.withFundProfile`），
-         * 用于替代名称启发式判断「指数/联接」「QDII 基金中基金」。空串 = 未取得。
+         * 用于替代名称启发式判断「指数/联接」「QDII 基金中基金」「货币基金」。空串 = 未取得。
          */
         val fundType: String = "",
+        /**
+         * 基金类型码（移动端基本信息的 `FUNDTYPE`，如 `005` = 货币型）。
+         *
+         * 与 [fundType] 一起作为货币基金的权威判据；空串 = 未取得（旧缓存 / 请求失败）。
+         */
+        val fundTypeCode: String = "",
         /** 跟踪指数代码（`INDEXCODE`，如 `NDX100` / `HSTECH`）；无跟踪指数时为空串。 */
         val indexCode: String = "",
         /**

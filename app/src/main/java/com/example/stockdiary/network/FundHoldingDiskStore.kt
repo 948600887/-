@@ -125,6 +125,7 @@ internal class FundHoldingDiskStore(filesDir: File) {
             .put("etfName", snapshot.etfName)
             .put("etfRatioPercent", snapshot.etfRatioPercent)
             .put("fundType", snapshot.fundType)
+            .put("fundTypeCode", snapshot.fundTypeCode)
             .put("indexCode", snapshot.indexCode)
             .put("fundInvestmentPercent", snapshot.fundInvestmentPercent)
             .put("fetchedAt", snapshot.fetchedAt)
@@ -162,6 +163,7 @@ internal class FundHoldingDiskStore(filesDir: File) {
             etfName = body.optString("etfName"),
             etfRatioPercent = body.optDouble("etfRatioPercent", 0.0),
             fundType = body.optString("fundType"),
+            fundTypeCode = body.optString("fundTypeCode"),
             indexCode = body.optString("indexCode"),
             fundInvestmentPercent = body.optDouble("fundInvestmentPercent", 0.0),
             fetchedAt = body.optLong("fetchedAt", 0L),
@@ -194,6 +196,10 @@ internal class FundHoldingDiskStore(filesDir: File) {
          * v3（2026-12-20）：新增 `fundType` / `indexCode` / `fundInvestmentPercent`
          * （指数/联接与 QDII 基金中基金的归因依据）。同上：旧全量快照会一直缺画像，
          * 必须换代重抓一次，否则新状态对老用户永远不生效。
+         *
+         * 2026-12-22 新增的 `fundTypeCode`（`FUNDTYPE`，货币基金判据）是**可选增强字段**，
+         * 按约束不再动 VERSION：旧文件读回为空串，计算层另有 `Asset.millionCopiesIncome`
+         * 兜底识别货币基金，下次回源自然补齐。
          */
         const val VERSION = 3
 

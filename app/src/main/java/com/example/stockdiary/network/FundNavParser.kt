@@ -49,16 +49,19 @@ object FundNavParser {
     private const val MONEY_FUND_UNIT_NAV = 1.0
 
     /**
-     * 基金画像：类型文案 `FTYPE` 与跟踪指数代码 `INDEXCODE`。
+     * 基金画像：类型文案 `FTYPE`、类型码 `FUNDTYPE` 与跟踪指数代码 `INDEXCODE`。
      *
-     * 只服务穿透页的状态归因（指数/联接、QDII 基金中基金），**不参与**净值解析与计价。
-     * 两个字段都可能缺失：无跟踪指数的主动基金 `INDEXCODE` 实测为 `--`。
+     * 只服务穿透页的状态归因（指数/联接、QDII 基金中基金、货币基金），**不参与**净值解析与计价。
+     * 字段都可能缺失：无跟踪指数的主动基金 `INDEXCODE` 实测为 `--`；货币基金
+     * `FUNDTYPE = 005` / `FTYPE = 货币型-普通货币`，是识别货币基金的权威字段。
      */
     data class FundMeta(
         val fundType: String,
-        val indexCode: String
+        val indexCode: String,
+        val fundTypeCode: String = ""
     ) {
-        val isUsable: Boolean get() = fundType.isNotEmpty() || indexCode.isNotEmpty()
+        val isUsable: Boolean
+            get() = fundType.isNotEmpty() || indexCode.isNotEmpty() || fundTypeCode.isNotEmpty()
     }
 
     /**
@@ -182,7 +185,8 @@ object FundNavParser {
         val datas = root.optJSONObject("Datas") ?: return null
         val meta = FundMeta(
             fundType = readMetaText(datas, "FTYPE"),
-            indexCode = readMetaText(datas, "INDEXCODE")
+            indexCode = readMetaText(datas, "INDEXCODE"),
+            fundTypeCode = readMetaText(datas, "FUNDTYPE")
         )
         return meta.takeIf { it.isUsable }
     }

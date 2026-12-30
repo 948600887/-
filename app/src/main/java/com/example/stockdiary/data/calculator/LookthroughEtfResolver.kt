@@ -54,6 +54,18 @@ object LookthroughEtfResolver {
     /** 单轮最多为多少只不同的目标 ETF 发起二次穿透；防止脏数据把请求量放大。 */
     const val MAX_ETF_TARGETS = 32
 
+    /** 目标 ETF 回落的原因分类：只有真正取数失败才算「抓取失败」。 */
+    enum class FallbackKind {
+        /** 目标 ETF 请求失败 / 抛异常：真正的取数失败。 */
+        FETCH_FAILED,
+
+        /** 目标 ETF 拿到了，但自己没有可用股票行（未披露 / 空表）：不是取数失败。 */
+        TARGET_NO_HOLDINGS,
+
+        /** 本轮目标 ETF 数量超过 [MAX_ETF_TARGETS]，未发起二次穿透：不是取数失败。 */
+        TARGET_LIMIT
+    }
+
     /** 一只联接基金的二次穿透路径。 */
     data class Path(
         val etfCode: String,
@@ -77,9 +89,19 @@ object LookthroughEtfResolver {
          * 非空 = 没拿到目标 ETF 的可用持仓，已**回落**到本基金自己的前十大。
          * 值为给用户看的原因（请求失败 / 代码无法识别 / 超出上限 / 目标也没披露）。
          */
-        val fallbackReason: String? = null
+        val fallbackReason: String? = null,
+        /**
+         * 回落原因分类；`null`（旧路径 / 单测手构 Path）按 [FallbackKind.FETCH_FAILED] 处理，
+         * 保持既有「目标 ETF 失败」语义。
+         */
+        val fallbackKind: FallbackKind? = null
     ) {
         val isFallback: Boolean get() = fallbackReason != null
+
+        /** 是否真正的取数失败；目标 ETF 自己无股票行 / 超上限未尝试都不算。 */
+        val isFetchFailure: Boolean
+            get() = isFallback &&
+                (fallbackKind == null || fallbackKind == FallbackKind.FETCH_FAILED)
     }
 
     /** 解析结果：快照换成目标 ETF 的，路径留给计算层标注来源。 */
@@ -142,7 +164,8 @@ object LookthroughEtfResolver {
                     paths[key] = Path(
                         etfCode = code,
                         etfName = own.etfName,
-                        fallbackReason = "本轮目标 ETF 超过 $MAX_ETF_TARGETS 只，未发起二次穿透"
+                        fallbackReason = "本轮目标 ETF 超过 $MAX_ETF_TARGETS 只，未发起二次穿透",
+                        fallbackKind = FallbackKind.TARGET_LIMIT
                     )
                 }
                 continue
@@ -159,16 +182,19 @@ object LookthroughEtfResolver {
                             etfCode = code,
                             etfName = own.etfName,
                             fallbackReason = outcome.exceptionOrNull()?.message
-                                ?: "目标 ETF 持仓抓取失败"
+                                ?: "目标 ETF 持仓抓取失败",
+                            fallbackKind = FallbackKind.FETCH_FAILED
                         )
                     }
                     // 目标拿到了但没有可用股票行（例如它自己也没披露）：回落，
                     // 否则会把这只联接基金算成「已穿透、零敞口」。
+                    // 这是「目标本身没有股票行」，不是取数失败，不能据此判抓取失败。
                     target.validStocks.isEmpty() -> {
                         paths[key] = Path(
                             etfCode = code,
                             etfName = own.etfName.ifBlank { target.etfName },
-                            fallbackReason = "目标 ETF 未披露股票持仓"
+                            fallbackReason = "目标 ETF 未披露股票持仓",
+                            fallbackKind = FallbackKind.TARGET_NO_HOLDINGS
                         )
                     }
                     else -> {

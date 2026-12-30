@@ -438,11 +438,11 @@ class FundHoldingAPITest {
 
     @Test
     fun `债券早退分支补上ETFCODE与联接比例_不再掐断二次穿透`() = runBlocking {
-        // 015299 形态：jjcc 只有 0% 打新行（被丢弃）→ 转 zqcc 拿到 1 条国债 3.03%。
+        // 股票表完全空表（没回过报告期）→ 转 zqcc 拿到 1 条国债 3.03%。
         // 旧实现这里直接 return，ETFCODE / 联接比例全丢，计算层只能归成纯债。
         FundHoldingAPI.nowProvider = { at("2026-12-19T10:00:00+08:00") }
         FundHoldingAPI.archiveFetcher = { _, _, _, bond ->
-            if (bond) LOW_RATIO_BOND_BODY else ZERO_RATIO_BODY
+            if (bond) LOW_RATIO_BOND_BODY else EMPTY_BODY
         }
         FundHoldingAPI.mobileFetcher = { code ->
             snapshot(code).copy(
@@ -689,6 +689,52 @@ class FundHoldingAPITest {
         assertEquals("2026-09-30", snap.reportDate)
         assertFalse(snap.archiveThrottled)
         assertEquals(0, FundArchiveTrafficGate.throttleCount())
+    }
+
+    @Test
+    fun `股票档案回过报告期但未匹配请求期时债券表不抢答_仍回落移动端`() = runBlocking {
+        FundHoldingAPI.nowProvider = { at("2026-12-19T10:00:00+08:00") }
+        var bondCalls = 0
+        FundHoldingAPI.archiveFetcher = { _, _, _, bond ->
+            if (bond) {
+                bondCalls++
+                BOND_BODY
+            } else {
+                NON_MATCHING_PERIOD_BODY
+            }
+        }
+        var mobileCalls = 0
+        FundHoldingAPI.mobileFetcher = { code ->
+            mobileCalls++
+            snapshot(code).copy(reportDate = "2026-09-30")
+        }
+
+        val snap = FundHoldingAPI.getHoldings("fund_110022").getOrNull()!!
+
+        assertEquals("债券表不得抢答", 0, bondCalls)
+        assertEquals(1, mobileCalls)
+        assertEquals(FundHoldingParser.SOURCE_MOBILE, snap.source)
+        assertEquals("2026-09-30", snap.reportDate)
+    }
+
+    @Test
+    fun `货币基金零股票行但债券占比高时仍补画像`() = runBlocking {
+        FundHoldingAPI.archiveFetcher = { _, _, _, bond -> if (bond) BOND_BODY else EMPTY_BODY }
+        FundHoldingAPI.mobileFetcher = { code ->
+            snapshot(code).copy(stocks = emptyList(), reportDate = "", etfCode = "")
+        }
+        var profileCalls = 0
+        FundHoldingAPI.profileFetcher = {
+            profileCalls++
+            FundNavParser.FundMeta("货币型-普通货币", "", "005")
+        }
+
+        val snap = FundHoldingAPI.getHoldings("fund_004972").getOrNull()!!
+
+        assertEquals(1, profileCalls)
+        assertEquals("货币型-普通货币", snap.fundType)
+        assertEquals("005", snap.fundTypeCode)
+        assertEquals(FundHoldingParser.SOURCE_ARCHIVE_BOND, snap.source)
     }
 
     @Test

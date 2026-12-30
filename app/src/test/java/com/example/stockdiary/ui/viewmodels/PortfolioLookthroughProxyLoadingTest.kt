@@ -190,7 +190,15 @@ class PortfolioLookthroughProxyLoadingTest {
         assertEquals("在途下载不得因新一轮刷新取消重下", 1, calls)
 
         proxyGate.complete(Unit)
-        advanceUntilIdle()
+        // 下载在真实 IO 线程恢复，等它把结果切回主线程后再断言（避免测试调度器空转的竞态）。
+        var waited = 0
+        while (waited < 200 &&
+            (vm.uiState.value.proxyLoading || vm.uiState.value.result.proxySource != "IVV")
+        ) {
+            advanceUntilIdle()
+            Thread.sleep(10)
+            waited++
+        }
         assertFalse(vm.uiState.value.proxyLoading)
         assertEquals("回写完成后仍只下载一次", 1, calls)
         assertEquals("IVV", vm.uiState.value.result.proxySource)

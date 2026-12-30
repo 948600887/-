@@ -79,7 +79,7 @@ internal object IndexWeightCheckRunner {
         checks
     }
 
-    /** 场内（sh/sz 前缀）：跟踪指数最明确，对账价值高于同名场外份额。 */
+    /** 场内（仅 sh/sz 前缀；bj 场内基金不在对账口径内）：跟踪指数最明确，对账价值高于同名场外份额。 */
     private fun isOnExchange(key: String): Boolean =
         key.startsWith("sh") || key.startsWith("sz")
 }

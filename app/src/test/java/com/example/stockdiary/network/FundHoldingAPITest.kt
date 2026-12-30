@@ -711,6 +711,46 @@ class FundHoldingAPITest {
     }
 
     @Test
+    fun `零股票行补全时比例只请求一次_外层不重复调用`() = runBlocking {
+        FundHoldingAPI.archiveFetcher = { _, _, _, bond ->
+            if (bond) LOW_RATIO_BOND_BODY else EMPTY_BODY
+        }
+        FundHoldingAPI.mobileFetcher = { code ->
+            snapshot(code).copy(stocks = emptyList(), etfCode = "513300", etfName = "纳斯达克ETF华夏")
+        }
+        var allocationCalls = 0
+        FundHoldingAPI.allocationFetcher = {
+            allocationCalls++
+            null
+        }
+
+        FundHoldingAPI.getHoldings("fund_015299").getOrNull()!!
+
+        assertEquals("withFeederInfo 已调过 withFeederRatio，外层不得再调一次", 1, allocationCalls)
+    }
+
+    @Test
+    fun `限流回落窗口不补比例请求`() = runBlocking {
+        FundHoldingAPI.archiveFetcher = { _, _, _, _ ->
+            throw FundArchiveTrafficGate.ThrottledException("档案源 HTTP 514")
+        }
+        FundHoldingAPI.mobileFetcher = { code ->
+            snapshot(code).copy(etfCode = "510300", etfName = "沪深300ETF")
+        }
+        var allocationCalls = 0
+        FundHoldingAPI.allocationFetcher = {
+            allocationCalls++
+            88.5
+        }
+
+        val snap = FundHoldingAPI.getHoldings("sh510300").getOrNull()!!
+
+        assertTrue(snap.archiveThrottled)
+        assertEquals("514 窗口内不再补持有比例", 0, allocationCalls)
+        assertEquals(0.0, snap.etfRatioPercent, 1e-6)
+    }
+
+    @Test
     fun `档案514立即短路移动端并标记限流回落`() = runBlocking {
         var archiveCalls = 0
         FundHoldingAPI.archiveFetcher = { _, _, _, _ ->

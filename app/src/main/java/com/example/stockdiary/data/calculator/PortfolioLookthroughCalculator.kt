@@ -103,7 +103,7 @@ object PortfolioLookthroughCalculator {
          * 档案接口两张表都明确为空：货币 / 纯债类确实没有股票持仓。
          *
          * 与「尚未披露」区分：这不是没拿到，也不是还没披露，而是**确认没有股票敞口**。
-         * 2026-12-19 起不再回落移动端，直接由档案空表快照得到这个状态。
+         * 2026-12-21 起档案两表都没回报告期时会先回落移动端；移动端也无明细才落成这个状态。
          */
         NO_STOCK_HOLDINGS("无股票持仓"),
 
@@ -575,9 +575,12 @@ object PortfolioLookthroughCalculator {
             .forEach { asset ->
                 val key = LookthroughSymbolNormalizer.normalizeUnderlying(asset.symbol)
                 if (key.isEmpty()) return@forEach
+                val value = asset.totalValueCny
+                // 零市值自持不产生空来源行（origins / sources 全空、合计 ¥0.00 的噪音行）。
+                if (value <= 0.0) return@forEach
                 val acc = accumulators.getOrPut(key) { Accumulator() }
                 acc.offerName(asset.name)
-                acc.directCny += asset.totalValueCny
+                acc.directCny += value
             }
 
         // 标普500 代理（币安 SPY / SPYB）：市值单列、不进基金口径；敞口 = 代理市值 ×

@@ -61,6 +61,61 @@ internal fun fastScrollIndexAt(fraction: Float, itemCount: Int): Int {
     return (clamped * (itemCount - 1)).roundToInt().coerceIn(0, itemCount - 1)
 }
 
+/** 列表可见项的最小几何信息（只给滚动条按「曝光区间」算拇指用）。 */
+internal data class FastScrollItem(
+    val index: Int,
+    val offset: Int,
+    val size: Int
+)
+
+/** 滚动条统一几何：拇指位置比例与可见曝光数（都按曝光区间算，不掺前置 / 尾部卡片）。 */
+internal data class FastScrollExposureGeometry(
+    val fraction: Float,
+    val visibleExposureCount: Int
+)
+
+/**
+ * 按**曝光区间**计算滚动条几何：前置卡 / 尾部卡不参与拇指位置与高度。
+ *
+ * 旧实现显示时用整张列表（含覆盖率卡 / 未穿透卡）的进度与可见项数，按下拖动却按
+ * 曝光下标换算，手指按下的瞬间拇指会跳一下。现在显示与拖动都走同一份曝光区间几何：
+ * - 位置：首个可见曝光项在 [firstExposureIndex, firstExposureIndex + exposureCount - 1]
+ *   里的下标（含该项已滑出视口的比例），映射到 0..1；全是尾部卡时取 1，全在前置卡时取 0；
+ * - 可见数：可见项里落在曝光区间的数量（至少 1），只用于拇指高度比例。
+ */
+internal fun fastScrollExposureGeometry(
+    visibleItems: List<FastScrollItem>,
+    firstExposureIndex: Int,
+    exposureCount: Int,
+    viewportStartOffset: Int
+): FastScrollExposureGeometry {
+    if (exposureCount <= 0) return FastScrollExposureGeometry(0f, 0)
+    val lastExposureIndex = firstExposureIndex + exposureCount - 1
+    val visibleExposures = visibleItems.filter {
+        it.index in firstExposureIndex..lastExposureIndex
+    }
+    val firstExposure = visibleExposures.minByOrNull { it.index }
+    val fraction = when {
+        exposureCount <= 1 -> 0f
+        firstExposure != null -> {
+            val within = if (firstExposure.size <= 0) {
+                0f
+            } else {
+                ((viewportStartOffset - firstExposure.offset).toFloat() / firstExposure.size)
+                    .coerceIn(0f, 1f)
+            }
+            val position = (firstExposure.index - firstExposureIndex) + within
+            (position / (exposureCount - 1)).coerceIn(0f, 1f)
+        }
+        visibleItems.isNotEmpty() && visibleItems.all { it.index > lastExposureIndex } -> 1f
+        else -> 0f
+    }
+    return FastScrollExposureGeometry(
+        fraction = fraction,
+        visibleExposureCount = visibleExposures.size.coerceAtLeast(1)
+    )
+}
+
 /**
  * 手指纵坐标 → 可滑动区间内的比例。
  *

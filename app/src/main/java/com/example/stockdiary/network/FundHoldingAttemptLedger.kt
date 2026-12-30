@@ -27,7 +27,9 @@ import java.io.File
  * - 文件损坏 / 版本不符 → 当作空表（不删文件，下一次 `record` 会覆盖）；
  * - 上限 [MAX_ENTRIES] 条，超限淘汰**时刻最旧**的（换过基金也不会让文件无限长）；
  * - 读写在调用方的 IO 上下文里发生（[FundHoldingAPI] 的 `ensureDiskLoaded` 与回源段），
- *   本类自己不做线程切换；[lastAttemptAt] 只读内存，可由任意线程调用。
+ *   本类自己不做线程切换；[warmUp] 用于在 IO 上下文预加载，加载完成后 [lastAttemptAt]
+ *   只读内存、可由任意线程调用；若未 [warmUp] 就首次调用 [lastAttemptAt] / [record]，
+ *   那次调用会同步读一次盘。
  */
 internal class FundHoldingAttemptLedger(filesDir: File) {
 
@@ -41,7 +43,12 @@ internal class FundHoldingAttemptLedger(filesDir: File) {
 
     private var loaded = false
 
-    /** 读回整表（IO 上下文里调用一次）。之后 [lastAttemptAt] 只碰内存。 */
+    /**
+     * 读回整表（IO 上下文里调用一次）。
+     *
+     * 预加载之后 [lastAttemptAt] 只碰内存；未预加载时 [lastAttemptAt] / [record] 的首次
+     * 调用也会同步读盘（[ensureLoaded] 懒加载），所以生产路径在 IO 上下文先调本方法。
+     */
     fun warmUp() {
         synchronized(lock) { ensureLoaded() }
     }

@@ -822,14 +822,13 @@ object FundHoldingAPI : FundHoldingLoader {
             throw archiveError ?: e
         }
         val mobileSnapshot = if (archiveThrottled) mobile.copy(archiveThrottled = true) else mobile
+        // 限流回落（514 窗口）：不补持有比例 / 画像 / 基金投资占比，直接返回移动端快照。
+        // 二选一的口径是「省请求」：多打一次同域名接口只会延长限流，而且这份快照本就
+        // 3 小时短 TTL、不落盘，下一轮重试时再补齐；正常回落仍按下面的完整链补全。
+        if (archiveThrottled) return mobileSnapshot
         // 移动端快照自己已经带 ETFCODE，不能再走 withFeederInfo——那会重复请求一次移动端。
         val withRatio = withFeederRatio(mobileSnapshot, code)
-        // 限流回落时不再补画像 / 基金投资占比：那会把 514 窗口里的请求量再放大一倍。
-        return if (archiveThrottled) {
-            withRatio
-        } else {
-            withFundInvestment(withFundProfile(withRatio, code), code)
-        }
+        return withFundInvestment(withFundProfile(withRatio, code), code)
     }
 
     /**
@@ -849,10 +848,9 @@ object FundHoldingAPI : FundHoldingLoader {
         code: String
     ): FundHoldingParser.Snapshot {
         val withFeeder = withFeederInfo(snapshot, code)
-        // withFeederInfo 只在拿到 ETFCODE 时才顺手取比例；这里再显式兜一次，
-        // 让「快照本来就有 ETFCODE、只是缺比例」的旧缓存也能补全（取到就跳过）。
-        val withRatio = withFeederRatio(withFeeder, code)
-        return withFundInvestment(withFundProfile(withRatio, code), code)
+        // withFeederInfo 已在拿到 ETFCODE 时调过 withFeederRatio，这里不再重复调一次
+        // （取到比例时 withFeederRatio 自身也会早退，避免多一层无用调用）。
+        return withFundInvestment(withFundProfile(withFeeder, code), code)
     }
 
     /**

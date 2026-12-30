@@ -159,6 +159,78 @@ class LookthroughExposureNavigationTest {
         assertEquals(1000f, fastScrollThumbHeight(1000f, 0, 0, 36f), 0.0001f)
     }
 
+    @Test
+    fun `滚动条几何按曝光区间算_前置与尾部卡片不参与`() {
+        // 曝光从下标 1 开始、共 100 只；可见区里还有下标 0 的前置覆盖率卡。
+        val atTop = fastScrollExposureGeometry(
+            visibleItems = listOf(
+                FastScrollItem(index = 0, offset = 0, size = 200),
+                FastScrollItem(index = 1, offset = 200, size = 80)
+            ),
+            firstExposureIndex = 1,
+            exposureCount = 100,
+            viewportStartOffset = 0
+        )
+        assertEquals("顶部：首个曝光还没滑出视口 → 0", 0f, atTop.fraction, 0.0001f)
+        assertEquals("可见曝光数只数曝光区间（不计前置卡）", 1, atTop.visibleExposureCount)
+
+        // 滚到第 50 个曝光项滑出一半：下标 51（曝光序号 50）+ 0.5，共 100 项。
+        val mid = fastScrollExposureGeometry(
+            visibleItems = listOf(
+                FastScrollItem(index = 51, offset = -50, size = 100),
+                FastScrollItem(index = 52, offset = 50, size = 100),
+                FastScrollItem(index = 53, offset = 150, size = 100),
+                FastScrollItem(index = 54, offset = 250, size = 100)
+            ),
+            firstExposureIndex = 1,
+            exposureCount = 100,
+            viewportStartOffset = 0
+        )
+        assertEquals(50.5f / 99f, mid.fraction, 0.0001f)
+        assertEquals(4, mid.visibleExposureCount)
+
+        // 尾部卡片区域：可见项全在最后一个曝光之后 → 1。
+        val footer = fastScrollExposureGeometry(
+            visibleItems = listOf(
+                FastScrollItem(index = 102, offset = 0, size = 200),
+                FastScrollItem(index = 103, offset = 200, size = 200)
+            ),
+            firstExposureIndex = 1,
+            exposureCount = 100,
+            viewportStartOffset = 0
+        )
+        assertEquals(1f, footer.fraction, 0.0001f)
+        assertEquals(1, footer.visibleExposureCount)
+    }
+
+    @Test
+    fun `按下瞬间拇指位置与显示几何一致_不跳动`() {
+        val geometry = fastScrollExposureGeometry(
+            visibleItems = listOf(
+                FastScrollItem(index = 51, offset = -50, size = 100),
+                FastScrollItem(index = 52, offset = 50, size = 100),
+                FastScrollItem(index = 53, offset = 150, size = 100)
+            ),
+            firstExposureIndex = 1,
+            exposureCount = 100,
+            viewportStartOffset = 0
+        )
+        val track = 1000f
+        val minThumb = 36f
+        val thumb = fastScrollThumbHeight(
+            trackHeight = track,
+            visibleCount = geometry.visibleExposureCount,
+            totalCount = 100,
+            minThumb = minThumb
+        )
+        val thumbTop = (track - thumb) * geometry.fraction
+        val pressFraction = fastScrollFractionAt(thumbTop + thumb / 2f, track, thumb)
+        val index = fastScrollIndexAt(pressFraction, 100)
+        val dragFraction = index / 99f
+        // 按下映射到最近一项，与当前显示位置的偏差不超过半项。
+        assertEquals(geometry.fraction, dragFraction, 0.5f / 99f + 0.0001f)
+    }
+
     private fun keys(query: String): List<String> =
         filterLookthroughExposures(list, query).map { it.key }
 }

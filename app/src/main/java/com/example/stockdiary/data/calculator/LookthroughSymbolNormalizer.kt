@@ -193,7 +193,12 @@ object LookthroughSymbolNormalizer {
         return out
     }
 
-    /** 场内键（`sh` / `sz` / `bj` 前缀）；与 [IndexWeightCheckRunner] 的场内优先同口径。 */
+    /**
+     * 场内键（`sh` / `sz` / `bj` 前缀）。
+     *
+     * 注意 [IndexWeightCheckRunner] 的场内优先只认 `sh` / `sz`（`bj` 不在指数权重对账口径内），
+     * 这里归一键仍认 `bj`。
+     */
     private fun String.isOnExchangeKey(): Boolean =
         startsWith("sh") || startsWith("sz") || startsWith("bj")
 

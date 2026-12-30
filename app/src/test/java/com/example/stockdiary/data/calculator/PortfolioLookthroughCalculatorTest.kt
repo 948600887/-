@@ -513,6 +513,35 @@ class PortfolioLookthroughCalculatorTest {
     }
 
     @Test
+    fun `零市值自持不产生空来源行`() {
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(stock(1, "sh600000", "零市值股票", 0.0, 0.0)),
+            snapshots = emptyMap()
+        )
+        assertTrue(
+            "零市值自持不应产生 origins / sources 全空的 ¥0.00 行",
+            result.exposures.isEmpty()
+        )
+    }
+
+    @Test
+    fun `持仓占比超过100的档案异常报文提示占比异常而不是无股票持仓`() {
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(fund(37, "fund_110022", "异常持仓基金", 100.0, 1.0)),
+            snapshots = mapOf(
+                "fund_110022" to snapshot(
+                    "110022", "2026-06-30",
+                    Triple("600519", "贵州茅台", 150.0)
+                ).copy(source = FundHoldingParser.SOURCE_ARCHIVE_FULL)
+            )
+        )
+        val row = result.unpenetrated.single()
+        assertEquals(PortfolioLookthroughCalculator.LookthroughStatus.UNKNOWN, row.status)
+        assertTrue("应提示占比异常: ${row.reason}", row.reason.contains("占比异常"))
+        assertTrue("不得说成无股票持仓: ${row.reason}", !row.reason.contains("无股票持仓"))
+    }
+
+    @Test
     fun `货币基金按FTYPE或FUNDTYPE或万份收益识别_纯债不误归`() {
         val byTypeText = fund(33, "fund_004972", "长城收益宝货币A", 100.0, 1.0)
         val typeTextResult = PortfolioLookthroughCalculator.calculate(

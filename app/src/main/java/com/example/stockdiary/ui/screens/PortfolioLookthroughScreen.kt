@@ -383,18 +383,19 @@ private fun ExposureFastScrollBar(
     val totalItemCount by remember(listState) {
         derivedStateOf { listState.layoutInfo.totalItemsCount }
     }
-    // 列表真实滚动进度：用首项下沿滑出视口的比例插值，避免「滚一格跳一大段」。
-    val scrollProgress by remember(listState) {
+    // 显示与拖动共用同一份「曝光区间」几何（前置卡 / 尾部卡不参与拇指位置与高度），
+    // 避免按下瞬间从整表进度切到曝光下标时拇指跳动。
+    val exposureGeometry by remember(listState, firstExposureIndex, exposures.size) {
         derivedStateOf {
             val info = listState.layoutInfo
-            val first = info.visibleItemsInfo.firstOrNull() ?: return@derivedStateOf 0f
-            if (info.totalItemsCount <= 1) return@derivedStateOf 0f
-            val within = if (first.size <= 0) {
-                0f
-            } else {
-                ((info.viewportStartOffset - first.offset).toFloat() / first.size).coerceIn(0f, 1f)
-            }
-            ((first.index + within) / (info.totalItemsCount - 1)).coerceIn(0f, 1f)
+            fastScrollExposureGeometry(
+                visibleItems = info.visibleItemsInfo.map {
+                    FastScrollItem(index = it.index, offset = it.offset, size = it.size)
+                },
+                firstExposureIndex = firstExposureIndex,
+                exposureCount = exposures.size,
+                viewportStartOffset = info.viewportStartOffset
+            )
         }
     }
 
@@ -403,14 +404,14 @@ private fun ExposureFastScrollBar(
 
     val thumbHeightPx = fastScrollThumbHeight(
         trackHeight = trackHeightPx,
-        visibleCount = visibleItemCount,
-        totalCount = totalItemCount,
+        visibleCount = exposureGeometry.visibleExposureCount,
+        totalCount = exposures.size,
         minThumb = minThumbPx
     )
     val thumbFraction = if (dragging) {
         if (exposures.size <= 1) 0f else dragIndex.toFloat() / (exposures.size - 1)
     } else {
-        scrollProgress
+        exposureGeometry.fraction
     }
     val thumbTopPx = (trackHeightPx - thumbHeightPx) * thumbFraction
     // 颜色必须在组合期取（`AppTheme.colors` 是 @Composable getter），draw lambda 里不能再读。
@@ -434,10 +435,22 @@ private fun ExposureFastScrollBar(
                             fun jumpTo(y: Float) {
                                 val height = size.height.toFloat()
                                 val info = listState.layoutInfo
+                                val geometry = fastScrollExposureGeometry(
+                                    visibleItems = info.visibleItemsInfo.map {
+                                        FastScrollItem(
+                                            index = it.index,
+                                            offset = it.offset,
+                                            size = it.size
+                                        )
+                                    },
+                                    firstExposureIndex = firstExposureIndex,
+                                    exposureCount = exposures.size,
+                                    viewportStartOffset = info.viewportStartOffset
+                                )
                                 val thumb = fastScrollThumbHeight(
                                     trackHeight = height,
-                                    visibleCount = info.visibleItemsInfo.size,
-                                    totalCount = info.totalItemsCount,
+                                    visibleCount = geometry.visibleExposureCount,
+                                    totalCount = exposures.size,
                                     minThumb = minThumbPx
                                 )
                                 val index = fastScrollIndexAt(

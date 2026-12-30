@@ -3,6 +3,7 @@ package com.example.stockdiary.data.sync
 import android.content.Context
 import com.example.stockdiary.data.repository.AssetRepository
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 统一同步入口的薄协调器（G4）。
@@ -26,6 +27,16 @@ object PriceSyncCoordinator {
 
     /** 是否有一轮全量同步正在进行（快照落点据此避免用库内半新半旧价抢先写一版）。 */
     internal fun isFullSyncInProgress(): Boolean = activeFullSyncCount.get() > 0
+
+    /**
+     * 最近一次写入的「全量同步结果」的完成时间（单调闸门）。
+     *
+     * 旧轮被取消/看门狗截断后若比新轮晚收尾，不能用更旧的 SyncResult 覆盖
+     * [PriceSyncPreferencesManager.setLastFullSyncResult] —— 否则快照兜底会拿旧轮的
+     * 失败率/截断标记否决新轮已经完成的有效同步。
+     */
+    private val lastFullSyncRecordedAt = AtomicLong(0L)
+    private val fullSyncRecordLock = Any()
 
     /**
      * 发起一轮同步：把请求归一化后原样委托给 [AssetSyncManager.syncAllAssets]。
@@ -72,12 +83,29 @@ object PriceSyncCoordinator {
                 }
             }
             if (isFullSync) {
-                // 记录失败绝不能影响同步结果本身：兜底落点最坏退回旧口径。
-                runCatching {
-                    PriceSyncPreferencesManager.getInstance(context).setLastFullSyncResult(result)
-                }.onFailure {
-                    com.example.stockdiary.utils.AppLogger.w(
-                        "记录最近全量同步结果失败（兜底落点退回旧口径）: ${it.message}",
+                val completedAt = result.roundCompletedAtMillis
+                    .takeIf { it > 0L } ?: System.currentTimeMillis()
+                val shouldRecord = synchronized(fullSyncRecordLock) {
+                    if (completedAt < lastFullSyncRecordedAt.get()) {
+                        false
+                    } else {
+                        lastFullSyncRecordedAt.set(completedAt)
+                        true
+                    }
+                }
+                if (shouldRecord) {
+                    // 记录失败绝不能影响同步结果本身：兜底落点最坏退回旧口径。
+                    runCatching {
+                        PriceSyncPreferencesManager.getInstance(context).setLastFullSyncResult(result)
+                    }.onFailure {
+                        com.example.stockdiary.utils.AppLogger.w(
+                            "记录最近全量同步结果失败（兜底落点退回旧口径）: ${it.message}",
+                            "PriceSyncCoordinator"
+                        )
+                    }
+                } else {
+                    com.example.stockdiary.utils.AppLogger.i(
+                        "旧全量轮次晚于更新轮次收尾，跳过覆盖最近全量同步结果 [轮次#${result.roundId}]",
                         "PriceSyncCoordinator"
                     )
                 }

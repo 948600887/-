@@ -7,10 +7,12 @@ import android.app.Application
 import android.content.Context
 import android.os.Build
 import java.io.File
+import java.io.FileOutputStream
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.time.LocalDateTime
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 
 object GlobalExceptionHandler {
     
@@ -57,8 +59,8 @@ object GlobalExceptionHandler {
         // 把完整堆栈写入崩溃恢复状态，下次启动的恢复弹窗直接展示（listener 只记录一句概述，定位不了问题）
         try {
             CrashRecoveryManager.getInstance().recordCrash(crashInfo)
-        } catch (e: Exception) {
-            AppLogger.e("记录崩溃详情失败", e, "CrashHandler")
+        } catch (t: Throwable) {
+            AppLogger.e("记录崩溃详情失败", t, "CrashHandler")
         }
 
         AppLogger.e("未捕获异常: ${throwable.message}", throwable, "CrashHandler")
@@ -176,9 +178,11 @@ object GlobalExceptionHandler {
         // 只 catch Exception 的话，Error 会穿透到 handleUncaughtException，
         // 连 invokeDefaultHandler 都执行不到 —— 表现为 ANR/黑屏卡死而不是重启。
         try {
-            // 外部存储不可用时 crashReportsDir 返 null：没地方写就直接放弃，
-            // 不能落到相对路径 crash_reports（那是进程 CWD，写完用户也找不到）
-            val crashFile = crashReportsDir(appContext ?: return) ?: return
+            val context = appContext ?: return
+            // 外部存储不可用时退回应用内部 filesDir：外部目录不可见/未挂载时
+            // 宁可落到用户暂时看不到的内部目录，也不能一份报告都不留。
+            val crashFile = crashReportsDir(context)
+                ?: File(context.filesDir, "crash_reports")
             if (!crashFile.exists()) crashFile.mkdirs()
 
             // 文件名必须**不覆盖已有报告**：旧命名只到秒，而「启动即崩」的循环里
@@ -196,7 +200,7 @@ object GlobalExceptionHandler {
                 )
                 return
             }
-            File(crashFile, name).writeText(crashInfo)
+            writeTextSync(File(crashFile, name), crashInfo)
 
         } catch (e: CancellationException) {
             throw e
@@ -205,6 +209,56 @@ object GlobalExceptionHandler {
             AppLogger.e("保存崩溃日志失败", t, "CrashHandler")
         }
     }
+
+    /**
+     * 同步写文件并 fsync：进程紧接着会被系统终止，只 write 不 sync 时数据可能还在页缓存里。
+     * 崩溃现场文件很小，一次 fd.sync 的代价可以接受。
+     */
+    private fun writeTextSync(file: File, content: String) {
+        FileOutputStream(file).use { out ->
+            out.write(content.toByteArray(Charsets.UTF_8))
+            out.flush()
+            runCatching { out.fd.sync() }
+        }
+    }
+
+    /**
+     * 非主线程未捕获异常的兜底记录入口（协程作用域显式挂 [CoroutineExceptionHandler] 时用）。
+     *
+     * 与 [handleUncaughtException] 的区别：只做「构建报告 → 同步落盘 → 写入崩溃恢复状态 →
+     * 同步 flush 日志」，**不调用**系统默认处理器，避免把已经由业务 catch 住的
+     * 后台任务异常升级成整进程崩溃；但会保证报告和日志在返回前已经落盘。
+     */
+    fun recordCoroutineCrash(source: String, throwable: Throwable) {
+        if (throwable is CancellationException) return
+        try {
+            val crashInfo = try {
+                buildCrashInfo(Thread.currentThread(), throwable)
+            } catch (t: Throwable) {
+                "=== Crash Report ===\nSource: $source\n" +
+                    "Exception: ${throwable::class.java.name}\n" +
+                    "(report build failed: ${t::class.java.name})"
+            }
+            saveCrashLog(crashInfo)
+            try {
+                CrashRecoveryManager.getInstance().recordCrash(crashInfo)
+            } catch (t: Throwable) {
+                AppLogger.e("记录协程崩溃详情失败", t, "CrashHandler")
+            }
+            AppLogger.e("协程未捕获异常[$source]: ${throwable.message}", throwable, "CrashHandler")
+            try {
+                AppLogger.forceFlush()
+            } catch (t: Throwable) {
+                // 崩溃现场落盘失败不能反过来卡住调用方
+            }
+        } catch (t: Throwable) {
+            // 兜底记录器本身绝不能再抛异常
+        }
+    }
+
+    /** 给独立 CoroutineScope 用的兜底处理器（含 Dispatchers.IO/Default 上的 Error）。 */
+    fun coroutineExceptionHandler(source: String): CoroutineExceptionHandler =
+        CoroutineExceptionHandler { _, throwable -> recordCoroutineCrash(source, throwable) }
 
     /**
      * 崩溃报告目录；**外部存储不可用时返 null**（而不是一个假的路径）。
@@ -262,8 +316,8 @@ object GlobalExceptionHandler {
             onCrashListener?.invoke()
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
-            AppLogger.e("Crash listener failed", e, "CrashHandler")
+        } catch (t: Throwable) {
+            AppLogger.e("Crash listener failed", t, "CrashHandler")
         }
 
         if (thread != null && throwable != null) {
@@ -282,7 +336,7 @@ object GlobalExceptionHandler {
             AppLogger.d(message, tag)
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             // 静默处理，避免日志写入失败
         }
     }
@@ -361,8 +415,8 @@ class CrashRecoveryManager private constructor() {
             
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
-            GlobalExceptionHandler.logSafe("CrashRecovery", "记录崩溃失败: ${e.message}")
+        } catch (t: Throwable) {
+            GlobalExceptionHandler.logSafe("CrashRecovery", "记录崩溃失败: ${t.message}")
         }
     }
     

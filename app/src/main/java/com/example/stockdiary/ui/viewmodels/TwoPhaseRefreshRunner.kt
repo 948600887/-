@@ -18,6 +18,8 @@ import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 
 /**
@@ -43,6 +45,11 @@ internal class TwoPhaseRefreshRunner(
     private val exceptionHandler: CoroutineExceptionHandler
 ) {
 
+    /** 单飞保护：同一页面同时只允许一轮刷新，重复点击合并到在途轮次，不再叠加 phase-2。 */
+    private val refreshLock = Any()
+    @Volatile
+    private var activeRefreshJob: Job? = null
+
     /**
      * 执行一次「同步 → 快照 → 重算收入」。
      *
@@ -59,7 +66,36 @@ internal class TwoPhaseRefreshRunner(
         ui: IncomeRefreshUi,
         incomePolicy: IncomeWritePolicy = IncomeWritePolicy()
     ) {
-        scope.launch(exceptionHandler) {
+        synchronized(refreshLock) {
+            val current = activeRefreshJob
+            if (current != null && current.isActive) {
+                // 连点刷新 / 同步进行中再次触发：合并到在途轮次。
+                // 不能再起一条协程——否则两条 phase-2 会并发重算并互相把 isRefreshing 置 false。
+                AppLogger.i("已有刷新在进行，本次刷新合并到在途轮次（不重复发起）", tag)
+                return
+            }
+            val job = scope.launch(exceptionHandler) {
+                val self = currentCoroutineContext()[Job]
+                try {
+                    runRefresh(tag, scenario, currentAssets, assetsFrameReady, ui, incomePolicy)
+                } finally {
+                    synchronized(refreshLock) {
+                        if (activeRefreshJob === self) activeRefreshJob = null
+                    }
+                }
+            }
+            activeRefreshJob = job
+        }
+    }
+
+    private suspend fun runRefresh(
+        tag: String,
+        scenario: SyncScenario,
+        currentAssets: List<Asset>,
+        assetsFrameReady: Boolean,
+        ui: IncomeRefreshUi,
+        incomePolicy: IncomeWritePolicy
+    ) {
             ui.setRefreshing(true)
             ui.setError(null)
 
@@ -70,7 +106,7 @@ internal class TwoPhaseRefreshRunner(
             if (currentAssets.isEmpty()) {
                 ui.setRefreshing(false)
                 ui.setError(if (assetsFrameReady) "暂无资产可同步" else "资产数据加载中，请稍后再试")
-                return@launch
+                return
             }
 
             // 两个范围，别混：
@@ -176,7 +212,6 @@ internal class TwoPhaseRefreshRunner(
             }
         }
     }
-}
 
 /**
  * 页面状态映射：执行器只负责「什么时候做什么」，具体写到哪个字段由各 ViewModel 决定。

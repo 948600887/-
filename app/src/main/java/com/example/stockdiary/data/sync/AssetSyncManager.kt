@@ -19,10 +19,12 @@ import com.example.stockdiary.network.FundAPI
 import com.example.stockdiary.network.UnifiedPriceService
 import com.example.stockdiary.network.model.AssetPrice
 import com.example.stockdiary.utils.AppLogger
+import com.example.stockdiary.utils.GlobalExceptionHandler
 import com.example.stockdiary.utils.StockCodeManager
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -95,6 +97,30 @@ object AssetSyncManager {
     private val manualSyncMutex = Mutex()
 
     /**
+     * 手动刷新「在途轮次」与「刚完成轮次」的登记锁。
+     *
+     * 2026-12-30 事故形态：取消旧轮后 49ms 就起了新一轮冷启动补刷，随后仪表盘/持仓页
+     * 又各排了一次刷新，三轮意图叠在一起。除了串行执行，还需要**合并去重**：
+     * - 在途轮次已覆盖本次请求的资产集合且刷新强度满足时，直接 await 它的结果；
+     * - 排队期间前一轮刚好完成且覆盖本次请求时，复用刚完成的结果，不再重复强刷。
+     *
+     * 两个字段都只在这把锁内改写；实际网络/落库仍在 [manualSyncMutex] 里串行执行。
+     */
+    private val manualRoundStateLock = Any()
+    @Volatile
+    private var activeManualRound: ActiveManualRound? = null
+    @Volatile
+    private var lastCompletedManualRound: CompletedManualRound? = null
+
+    /** 轮次收尾状态（最近汇总 / 取消收尾 / 失败标记落盘）的单调轮次闸门，防止旧轮晚收尾覆盖新轮。 */
+    private val roundSummaryLock = Any()
+    @Volatile
+    private var lastRoundSummaryRoundId: Int = 0
+    @Volatile
+    private var lastRoundCancelledRoundId: Int = 0
+    private val lastAppliedOutcomeRoundId = AtomicInteger(0)
+
+    /**
      * 同步轮次序号（进程内自增，带进程前缀）。
      *
      * 一轮同步会在日志里留下上百行（逐标的、每源、每个 OkHttp 请求）。没有轮次 ID 时，
@@ -159,7 +185,7 @@ object AssetSyncManager {
      */
     private val dividendPrefetchScope = CoroutineScope(
         SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, e ->
-            AppLogger.e("分红预取后台任务异常: ${e.message}", e, TAG)
+            GlobalExceptionHandler.recordCoroutineCrash("分红预取", e)
         }
     )
 
@@ -173,6 +199,9 @@ object AssetSyncManager {
      */
     @Volatile
     private var dividendPrefetchJob: Job? = null
+
+    /** 保护「取消旧预取 + 启动新预取」的原子性：并发轮次启动时不能各自留下一份未托管 job。 */
+    private val dividendPrefetchLock = Any()
 
     /**
      * 最近一次**被取消**的同步轮次收尾文本，供诊断与单测读取。
@@ -300,9 +329,6 @@ object AssetSyncManager {
         val isManualSync = startTime <= 0L
 
         return if (isManualSync) {
-            if (manualSyncMutex.isLocked) {
-                AppLogger.i("另一次刷新正在进行，本次刷新排队等待", TAG)
-            }
             // 进入 withLock 之前就登记本次手动同步的 job（用集合而非单字段：连点时会有
             // 「正在跑 + 排队」多个 job 同时在途，onStop 退后台要把它们全部取消）。
             // 关键点：登记在 withLock 之前，排队等待期间本 job 也处于「在途」状态——
@@ -310,21 +336,72 @@ object AssetSyncManager {
             // （最多 70s 网络请求），与「退后台即取消」的约定相反。
             val thisJob = currentCoroutineContext()[Job]
             thisJob?.let { manualSyncJobs.add(it) }
+            val requestedAt = System.currentTimeMillis()
+            val requestedKeys = assetSyncKeys(assets)
             try {
-                manualSyncMutex.withLock {
-                    // 预算从真正开跑那一刻起算：在锁上排队的时间不能算进本次刷新，
-                    // 否则第二次刷新拿到的是被第一次吃掉大半的残预算
-                    runSync(
-                        context = context,
-                        repository = repository,
-                        assets = assets,
-                        onProgress = onProgress,
-                        forceRefresh = forceRefresh,
-                        startTime = System.currentTimeMillis(),
-                        timeLimitMs = SyncBudget.MANUAL_SYNC_TIME_LIMIT_MS,
-                        correctNames = correctNames,
-                        syncTrigger = syncTrigger
+                // 1) 在途轮次已覆盖本次请求：直接合并，不再排队起第二轮。
+                val active = synchronized(manualRoundStateLock) { activeManualRound }
+                if (active != null && active.covers(requestedKeys, forceRefresh)) {
+                    AppLogger.i(
+                        "本次刷新与在途手动刷新重合，合并到在途轮次等待结果（不重复发起）",
+                        TAG
                     )
+                    // 在途轮次被取消（退后台/VM 销毁）时把取消继续向上抛：
+                    // 绝不能在这里回退成「自己再起一轮」，那正是取消后 49ms 又起新轮的路径。
+                    return active.result.await()
+                }
+                if (manualSyncMutex.isLocked) {
+                    AppLogger.i("另一次刷新正在进行，本次刷新排队等待", TAG)
+                }
+                manualSyncMutex.withLock {
+                    // 2) 排队期间前一轮刚好完成且覆盖本次请求：复用结果，避免重复强刷。
+                    val completed = synchronized(manualRoundStateLock) { lastCompletedManualRound }
+                    if (completed != null &&
+                        completed.completedAt >= requestedAt &&
+                        completed.covers(requestedKeys, forceRefresh)
+                    ) {
+                        AppLogger.i(
+                            "排队期间前一轮手动刷新已完成且覆盖本次请求，复用其结果（去重）",
+                            TAG
+                        )
+                        return@withLock completed.result
+                    }
+                    val round = ActiveManualRound(requestedKeys, forceRefresh)
+                    synchronized(manualRoundStateLock) { activeManualRound = round }
+                    try {
+                        // 预算从真正开跑那一刻起算：在锁上排队的时间不能算进本次刷新，
+                        // 否则第二次刷新拿到的是被第一次吃掉大半的残预算
+                        val result = runSync(
+                            context = context,
+                            repository = repository,
+                            assets = assets,
+                            onProgress = onProgress,
+                            forceRefresh = forceRefresh,
+                            startTime = System.currentTimeMillis(),
+                            timeLimitMs = SyncBudget.MANUAL_SYNC_TIME_LIMIT_MS,
+                            correctNames = correctNames,
+                            syncTrigger = syncTrigger
+                        )
+                        round.result.complete(result)
+                        val completedAt = result.roundCompletedAtMillis
+                            .takeIf { it > 0L } ?: System.currentTimeMillis()
+                        synchronized(manualRoundStateLock) {
+                            lastCompletedManualRound = CompletedManualRound(
+                                assetKeys = requestedKeys,
+                                forceRefresh = forceRefresh,
+                                completedAt = completedAt,
+                                result = result
+                            )
+                        }
+                        result
+                    } catch (e: Throwable) {
+                        round.result.completeExceptionally(e)
+                        throw e
+                    } finally {
+                        synchronized(manualRoundStateLock) {
+                            if (activeManualRound === round) activeManualRound = null
+                        }
+                    }
                 }
             } finally {
                 thisJob?.let { manualSyncJobs.remove(it) }
@@ -359,7 +436,8 @@ object AssetSyncManager {
     fun cancelActiveManualSync(reason: String) {
         // 后台分红预取独立于手动轮次存活：轮次可能已经结束、预取还在推进，
         // 退后台时也要一起停掉（改造前它是同步链的一部分，本就会随轮次取消）。
-        dividendPrefetchJob?.takeIf { it.isActive }?.let { job ->
+        val prefetchJob = synchronized(dividendPrefetchLock) { dividendPrefetchJob }
+        prefetchJob?.takeIf { it.isActive }?.let { job ->
             AppLogger.i("取消后台分红预取：$reason", TAG)
             job.cancel()
         }
@@ -375,9 +453,21 @@ object AssetSyncManager {
     internal fun resetForTesting() {
         manualSyncJobs.clear()
         // 后台预取也是进程级单例：不复位会让上一条用例的 job 泄漏到下一条
-        dividendPrefetchJob?.cancel()
-        dividendPrefetchJob = null
+        synchronized(dividendPrefetchLock) {
+            dividendPrefetchJob?.cancel()
+            dividendPrefetchJob = null
+        }
         lastRoundCancelledSummary = null
+        synchronized(manualRoundStateLock) {
+            activeManualRound = null
+            lastCompletedManualRound = null
+        }
+        synchronized(roundSummaryLock) {
+            lastRoundSummary = null
+            lastRoundSummaryRoundId = 0
+            lastRoundCancelledRoundId = 0
+        }
+        lastAppliedOutcomeRoundId.set(0)
     }
 
     /** 测试专用读数：当前后台分红预取 job（供「预取不阻塞」用例断言它确实在跑） */
@@ -544,7 +634,12 @@ object AssetSyncManager {
         currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
             if (cause is CancellationException) {
                 val summary = stats.cancellationSummary(cause)
-                lastRoundCancelledSummary = summary
+                synchronized(roundSummaryLock) {
+                    if (roundId >= lastRoundCancelledRoundId) {
+                        lastRoundCancelledRoundId = roundId
+                        lastRoundCancelledSummary = summary
+                    }
+                }
                 AppLogger.i(summary, TAG)
             }
         }
@@ -578,6 +673,36 @@ object AssetSyncManager {
                     if (doing.isNotEmpty()) "（$doing）" else ""
             }
         ) {
+            // ===== 看门狗：强制时间预算 =====
+            // 必须挂在整轮最前面：此前它要等批量预取（新浪/币安）跑完才启动，而预取本身就
+            // 可能卡在 OkHttp 上；一旦卡住，看门狗根本还没开始计时，预算形同虚设。
+            // 现在从进入价格同步阶段起就独立计时，到点无条件取消本轮所有在途工作（含批量预取），
+            // 不依赖 onResume/onStart 等任何生命周期回调。
+            // 取消集合用并发 Set：子任务完成时 invokeOnCompletion 会移除自己，遍历前先快照。
+            val workJobs = ConcurrentHashMap.newKeySet<Job>()
+            val watchdog = if (enforceTimeLimit) {
+                launch {
+                    while (isActive) {
+                        val remaining = startTime + timeLimitMs - System.currentTimeMillis()
+                        if (remaining <= 0L ||
+                            SyncBudget.isExceeded(startTime, timeLimitMs, System.currentTimeMillis())
+                        ) {
+                            if (stats.markTruncated()) {
+                                AppLogger.w(
+                                    "看门狗触发：已达时间预算（${timeLimitMs}ms），取消在途请求并收尾",
+                                    TAG
+                                )
+                            }
+                            workJobs.toList().forEach { it.cancel() }
+                            return@launch
+                        }
+                        delay(minOf(WATCHDOG_INTERVAL_MS, remaining))
+                    }
+                }
+            } else {
+                null
+            }
+
             // 顺序很重要：场外基金是日更净值，且每只都要下 0.5~2MB 历史文件，最重、最不紧急；
             // 把它排到最后，让股票 / 虚拟货币这些轻量、用户最关心的实时行情优先在预算内刷完，
             // 基金被截断也只影响日更数据、下次（或后台 Worker）补上即可。
@@ -612,12 +737,25 @@ object AssetSyncManager {
             // 「~83s 被系统 LMK 静默击毙」线（真机形态：转圈很久然后闪退）。
             val batchDeadline = if (enforceTimeLimit) startTime + timeLimitMs else Long.MAX_VALUE
             val batchPriceMap: Map<String, AssetPrice> = if (batchStockCodes.isNotEmpty()) {
-                UnifiedPriceService.prewarmStockPrices(
-                    batchStockCodes,
-                    forceRefresh,
-                    networkAvailable,
-                    deadlineMs = batchDeadline
-                ).getOrDefault(emptyMap())
+                val prewarmJob = async {
+                    UnifiedPriceService.prewarmStockPrices(
+                        batchStockCodes,
+                        forceRefresh,
+                        networkAvailable,
+                        deadlineMs = batchDeadline
+                    ).getOrDefault(emptyMap())
+                }
+                workJobs.add(prewarmJob)
+                prewarmJob.invokeOnCompletion { workJobs.remove(prewarmJob) }
+                try {
+                    prewarmJob.await()
+                } catch (e: CancellationException) {
+                    // 外部取消必须继续上抛；只是被看门狗取消时按「批量未命中」继续，
+                    // 后续标的会因预算已尽走超时跳过，不影响收尾。
+                    if (!shouldContinueAfterChildCancel(currentCoroutineContext().isActive)) throw e
+                    AppLogger.w("股票批量预取被看门狗取消，按未命中继续逐标的兜底", TAG)
+                    emptyMap()
+                }
             } else {
                 emptyMap()
             }
@@ -673,16 +811,27 @@ object AssetSyncManager {
                 System.currentTimeMillis() < batchDeadline
             val cryptoPriceMap: Map<String, AssetPrice> =
                 if (cryptoBudgetLeft) {
-                    // 必须带上本轮上下文：prewarmCryptoPrices 用 RoundSourceFailureScope
-                    // 读轮次 ID 记源统计。批量预取在逐标的扇出的 withContext 之外，
-                    // 从前没这层 → roundId 取默认 0 → 统计写进 0 号桶，轮次汇总按
-                    // 本轮 ID 读不到，币安的源统计行整条消失（诊断 11-12 起）。
-                    withContext(roundFailureScope) {
-                        UnifiedPriceService.prewarmCryptoPrices(
-                            batchCryptoCodes,
-                            forceRefresh,
-                            deadlineMs = batchDeadline
-                        ).getOrDefault(emptyMap())
+                    val prewarmJob = async {
+                        // 必须带上本轮上下文：prewarmCryptoPrices 用 RoundSourceFailureScope
+                        // 读轮次 ID 记源统计。批量预取在逐标的扇出的 withContext 之外，
+                        // 从前没这层 → roundId 取默认 0 → 统计写进 0 号桶，轮次汇总按
+                        // 本轮 ID 读不到，币安的源统计行整条消失（诊断 11-12 起）。
+                        withContext(roundFailureScope) {
+                            UnifiedPriceService.prewarmCryptoPrices(
+                                batchCryptoCodes,
+                                forceRefresh,
+                                deadlineMs = batchDeadline
+                            ).getOrDefault(emptyMap())
+                        }
+                    }
+                    workJobs.add(prewarmJob)
+                    prewarmJob.invokeOnCompletion { workJobs.remove(prewarmJob) }
+                    try {
+                        prewarmJob.await()
+                    } catch (e: CancellationException) {
+                        if (!shouldContinueAfterChildCancel(currentCoroutineContext().isActive)) throw e
+                        AppLogger.w("加密货币批量预取被看门狗取消，按未命中继续逐标的兜底", TAG)
+                        emptyMap()
                     }
                 } else {
                     if (batchCryptoCodes.isNotEmpty() && networkAvailable) {
@@ -697,7 +846,7 @@ object AssetSyncManager {
             )
 
             val jobs = orderedAssets.map { asset ->
-                async {
+                val job = async {
                     semaphore.withPermit {
                         // 时间预算检查必须放在「拿到信号量之后」：上面的 112 个 async 是一次性
                         // 全部 launch 的，若在 withPermit 之前检查，全都在 t≈0 落空、之后在信号量
@@ -753,34 +902,9 @@ object AssetSyncManager {
                         )
                     }
                 }
-            }
-
-            // ===== 看门狗：强制时间预算 =====
-            // 上面 withPermit 内的快检查只能拦「还没拿到信号量的标的」。可一旦某个在途请求挂死
-            // （实测有请求挂 54 分钟：app 退后台被系统冻结、醒来才恢复），它会一直占着信号量名额，
-            // 后面的标的连 withPermit 都进不去、快检查永远不执行——预算形同虚设，恢复后已耗时数十分钟
-            // 才靠下一个拿到名额的标的触发截断。看门狗按 [WATCHDOG_INTERVAL_MS] 轮询总预算，超了就
-            // **主动取消所有在途子任务**，不依赖它们是否还能拿到信号量。
-            val watchdog = if (enforceTimeLimit) {
-                launch {
-                    while (isActive) {
-                        delay(WATCHDOG_INTERVAL_MS)
-                        if (SyncBudget.isExceeded(startTime, timeLimitMs, System.currentTimeMillis())) {
-                            if (stats.markTruncated()) {
-                                AppLogger.w(
-                                    "看门狗触发：已达时间预算（${timeLimitMs}ms），取消在途请求并收尾",
-                                    TAG
-                                )
-                            }
-                            // 取消打不断同步阻塞在 OkHttp execute() 里的线程，但 await 会立即返回、
-                            // 同步立即收尾；残余阻塞线程由 callTimeout（NetworkClient）兜底回收。
-                            jobs.forEach { it.cancel() }
-                            return@launch
-                        }
-                    }
-                }
-            } else {
-                null
+                workJobs.add(job)
+                job.invokeOnCompletion { workJobs.remove(job) }
+                job
             }
 
             // 逐条 await + try/catch：区分「被看门狗取消的子任务」与「外部取消（退后台 / VM 销毁）」。
@@ -825,12 +949,30 @@ object AssetSyncManager {
                     }
                     // 卡片提示的落盘也必须在 NonCancellable 里：取消时本轮已判定的
                     // 成功 / 失败结果不能丢，否则提示会停在上一轮的旧状态。
-                    try {
-                        AssetSyncFailureStore.getInstance(context)
-                            .applyOutcomes(stats.succeededIds, stats.failedIds)
-                    } catch (e: Exception) {
-                        // 提示状态是纯展示信息，写失败绝不能让整轮同步判失败
-                        AppLogger.e("落盘上次同步失败标记出错: ${e.message}", e, TAG)
+                    // 按轮次单调落盘：旧轮（被取消/看门狗截断）若比新轮晚收尾，
+                    // 不能用旧结果覆盖新轮已经写下的失败标记。
+                    var shouldApplyOutcomes = false
+                    while (true) {
+                        val previous = lastAppliedOutcomeRoundId.get()
+                        if (roundId <= previous) break
+                        if (lastAppliedOutcomeRoundId.compareAndSet(previous, roundId)) {
+                            shouldApplyOutcomes = true
+                            break
+                        }
+                    }
+                    if (shouldApplyOutcomes) {
+                        try {
+                            AssetSyncFailureStore.getInstance(context)
+                                .applyOutcomes(stats.succeededIds, stats.failedIds)
+                        } catch (e: Exception) {
+                            // 提示状态是纯展示信息，写失败绝不能让整轮同步判失败
+                            AppLogger.e("落盘上次同步失败标记出错: ${e.message}", e, TAG)
+                        }
+                    } else {
+                        AppLogger.i(
+                            "轮次#$roundId 收尾晚于更新轮次，跳过旧结果覆盖失败标记",
+                            TAG
+                        )
                     }
                 }
             }
@@ -850,7 +992,13 @@ object AssetSyncManager {
             FundAPI.sourceStatsSnapshot(roundId) +
             UnifiedPriceService.cryptoSourceStatsSnapshot(roundId)
 
-        lastRoundSummary = stats.logSummary(elapsedMs, sourceStats)
+        val summary = stats.logSummary(elapsedMs, sourceStats)
+        synchronized(roundSummaryLock) {
+            if (roundId >= lastRoundSummaryRoundId) {
+                lastRoundSummaryRoundId = roundId
+                lastRoundSummary = summary
+            }
+        }
         val result = stats.toResult(elapsedMs, sourceStats, completedAtMillis)
         AppLogger.i(
             "价格同步结束 [轮次#$roundId][$syncTrigger]：成功 ${result.successCount}，失败 ${result.failedCount}，" +
@@ -884,26 +1032,28 @@ object AssetSyncManager {
         timeBudgetMs: Long,
         roundId: Int
     ) {
-        dividendPrefetchJob?.takeIf { it.isActive }?.let { previous ->
-            AppLogger.i("上一轮分红预取仍在后台推进，先取消再启动本轮 [轮次#$roundId]", TAG)
-            previous.cancel()
-        }
-        dividendPrefetchJob = dividendPrefetchScope.launch {
-            AppLogger.i(
-                "分红预取转入后台 [轮次#$roundId]：${symbols.size} 个代码，" +
-                    "预算=${if (timeBudgetMs > 0) "${timeBudgetMs}ms" else "无"}",
-                TAG
-            )
-            try {
-                repository.prefetchDividends(symbols, forceRefresh, timeBudgetMs)
-                AppLogger.i("分红预取阶段结束（后台）[轮次#$roundId]", TAG)
-            } catch (e: CancellationException) {
-                // 取消是预期路径（退后台 / 新一轮启动），只留一行收尾，不吞信号
-                AppLogger.i("分红预取被取消（后台）[轮次#$roundId]", TAG)
-                throw e
-            } catch (e: Exception) {
-                // 预取失败不该影响已经完成的价格同步；只记一笔，下一轮再补
-                AppLogger.e("分红预取失败（后台）[轮次#$roundId]: ${e.message}", e, TAG)
+        synchronized(dividendPrefetchLock) {
+            dividendPrefetchJob?.takeIf { it.isActive }?.let { previous ->
+                AppLogger.i("上一轮分红预取仍在后台推进，先取消再启动本轮 [轮次#$roundId]", TAG)
+                previous.cancel()
+            }
+            dividendPrefetchJob = dividendPrefetchScope.launch {
+                AppLogger.i(
+                    "分红预取转入后台 [轮次#$roundId]：${symbols.size} 个代码，" +
+                        "预算=${if (timeBudgetMs > 0) "${timeBudgetMs}ms" else "无"}",
+                    TAG
+                )
+                try {
+                    repository.prefetchDividends(symbols, forceRefresh, timeBudgetMs)
+                    AppLogger.i("分红预取阶段结束（后台）[轮次#$roundId]", TAG)
+                } catch (e: CancellationException) {
+                    // 取消是预期路径（退后台 / 新一轮启动），只留一行收尾，不吞信号
+                    AppLogger.i("分红预取被取消（后台）[轮次#$roundId]", TAG)
+                    throw e
+                } catch (e: Exception) {
+                    // 预取失败不该影响已经完成的价格同步；只记一笔，下一轮再补
+                    AppLogger.e("分红预取失败（后台）[轮次#$roundId]: ${e.message}", e, TAG)
+                }
             }
         }
     }
@@ -1260,6 +1410,33 @@ object AssetSyncManager {
      */
     internal fun nameCorrectionOrNull(storedName: String, canonicalName: String?): String? =
         canonicalName?.takeIf { it.isNotBlank() && it != storedName }
+
+    /** 合并去重用的资产集合键：优先 symbol，缺 symbol 时退回 id，避免不同账户/同名冲突。 */
+    private fun assetSyncKeys(assets: List<Asset>): Set<String> =
+        assets.mapTo(HashSet(assets.size)) { asset ->
+            val symbol = asset.symbol?.takeIf { it.isNotBlank() }
+            "${asset.type}:${symbol ?: "#${asset.id}"}"
+        }
+
+    private class ActiveManualRound(
+        val assetKeys: Set<String>,
+        val forceRefresh: Boolean
+    ) {
+        val result = CompletableDeferred<SyncResult>()
+
+        fun covers(requestedKeys: Set<String>, requestedForceRefresh: Boolean): Boolean =
+            assetKeys.containsAll(requestedKeys) && (forceRefresh || !requestedForceRefresh)
+    }
+
+    private class CompletedManualRound(
+        val assetKeys: Set<String>,
+        val forceRefresh: Boolean,
+        val completedAt: Long,
+        val result: SyncResult
+    ) {
+        fun covers(requestedKeys: Set<String>, requestedForceRefresh: Boolean): Boolean =
+            assetKeys.containsAll(requestedKeys) && (forceRefresh || !requestedForceRefresh)
+    }
 
     private suspend fun correctAssetName(asset: Asset, canonicalName: String?, repository: AssetRepository) {
         val corrected = nameCorrectionOrNull(asset.name, canonicalName) ?: return

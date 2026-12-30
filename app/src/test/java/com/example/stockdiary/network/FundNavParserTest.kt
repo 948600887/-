@@ -164,6 +164,17 @@ class FundNavParserTest {
         assertEquals(0.0, info.millionCopiesIncome!!, 0.000001)
     }
 
+    @Test
+    fun 普通基金_日增长率为NaN或Infinity_过滤为非有限值() {
+        val json = """
+            {"Datas":{"FCODE":"110022","SHORTNAME":"某基金","FTYPE":"混合型","FUNDTYPE":"002",
+            "FSRQ":"2026-10-16","RZDF":"Infinity","DWJZ":"1.2340"}}
+        """.trimIndent()
+        val info = FundNavParser.parseBasicInfo(json, "110022")
+        assertNotNull(info)
+        assertNull("Infinity 日增长率不能被下游算成非有限 change", info!!.changePercent)
+    }
+
     // ==================== 无效报文一律 null（触发回退） ====================
 
     @Test

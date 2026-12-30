@@ -140,6 +140,16 @@ object Timeouts {
      * 是唯一能兜住「主机压根不可达」的手段。
      */
     const val CALL_MS = 20000
+
+    /**
+     * 单个可取消网络请求的墙钟硬上限（协程 `withTimeout` 层）。
+     *
+     * 比 [CALL_MS] 略大，正常情况下先由 OkHttp 自己的 callTimeout 结束；
+     * 它兜的是 callTimeout 覆盖不到/不生效的场景（DNS 阻塞、排队、进程解冻后补触发），
+     * 并且与协程取消绑定：看门狗/退后台取消协程时立即 `Call.cancel()`，
+     * 不会把阻塞在 `execute()` 里的 IO 线程和响应体一起留到下一轮。
+     */
+    const val REQUEST_HARD_DEADLINE_MS = 30000L
 }
 
 object CacheConfig {

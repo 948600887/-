@@ -12,6 +12,7 @@ import com.example.stockdiary.network.FundHoldingDiskStore
 import com.example.stockdiary.network.Sp500ProxyApi
 import com.example.stockdiary.network.Sp500ProxyDiskStore
 import com.example.stockdiary.network.UnifiedPriceService
+import com.example.stockdiary.utils.AppExitInfoLogger
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.CrashRecoveryManager
 import com.example.stockdiary.utils.ExchangeRateManager
@@ -48,7 +49,11 @@ class StockDiaryApplication : Application() {
     // 应用级协程作用域：SupervisorJob 保证子协程失败不影响其他任务。
     // 与 StartupOrchestrator 复用同一个实例；onTerminate 仅模拟环境会调用（真机不触发），
     // 退后台取消在途手动/补刷走 MainActivity.onStop → AssetSyncManager.cancelActiveManualSync。
-    private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // 显式挂协程兜底处理器：Dispatchers.IO/Default 上的未捕获异常（含 Error）也会同步落盘，
+    // 不再只依赖线程默认处理器这一条路径。
+    private val applicationScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + GlobalExceptionHandler.coroutineExceptionHandler("applicationScope")
+    )
 
     override fun onCreate() {
         super.onCreate()
@@ -59,6 +64,9 @@ class StockDiaryApplication : Application() {
         // 会话标记：每次启动写一条带环境信息的日志——诊断报告里能看出第几次启动、
         // 装的什么版本、什么机型系统（从前报告头部只有生成时间和行数，看不出环境）
         AppLogger.i("会话开始 · ${LogDiagnostics.environmentInfo(this)}", "AppInit")
+        // 上一次进程如果是被系统/native 杀掉的（没有 Java 堆栈、没有崩溃报告），
+        // 启动时从 ApplicationExitInfo 打一行退出原因/时间戳摘要，下次能区分 ANR/LMK/native crash。
+        AppExitInfoLogger.logPreviousExitSummary(this)
         // 「每日查看提醒」已下线：旧版本注册的 AlarmManager 闹钟不会随应用升级消失，
         // 启动时取消残留闹钟、删除旧通知渠道与旧偏好键，避免升级用户继续被旧闹钟打扰。
         // 幂等操作，旧版残留清完后后续启动为空转。

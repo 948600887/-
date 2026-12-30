@@ -746,4 +746,104 @@ class AssetSyncManagerTest {
             )
         }
     }
+
+    // ---------- 2026-12-30 刷新重叠/看门狗前置回归 ----------
+
+    @Test
+    fun `同一资产的手动刷新并发时合并到在途轮次_只抓一次`() = runBlocking {
+        AssetSyncManager.resetForTesting()
+        val gate = CompletableDeferred<Unit>()
+        stubBlocking("010001", gate)
+
+        val first = async {
+            AssetSyncManager.syncAllAssets(
+                context, repository, listOf(fundAsset("fund_010001")), {}, forceRefresh = true
+            )
+        }
+        awaitUntil { events.contains("enter-010001") }
+
+        val second = async {
+            AssetSyncManager.syncAllAssets(
+                context, repository, listOf(fundAsset("fund_010001")), {}, forceRefresh = true
+            )
+        }
+        delay(200)
+        assertEquals("重复刷新应合并等待，不能再抓一次", listOf("enter-010001"), events)
+
+        gate.complete(Unit)
+        val result1 = withTimeout(5000) { first.await() }
+        val result2 = withTimeout(5000) { second.await() }
+        assertEquals(1, result1.successCount)
+        assertEquals(1, result2.successCount)
+        assertEquals(listOf("enter-010001", "exit-010001"), events)
+    }
+
+    @Test
+    fun `合并等待的刷新在在途轮次被取消后不会另起一轮`() = runBlocking {
+        AssetSyncManager.resetForTesting()
+        val gate = CompletableDeferred<Unit>()
+        stubBlocking("010001", gate)
+
+        val first = async {
+            AssetSyncManager.syncAllAssets(
+                context, repository, listOf(fundAsset("fund_010001")), {}, forceRefresh = true
+            )
+        }
+        awaitUntil { events.contains("enter-010001") }
+        val second = async {
+            AssetSyncManager.syncAllAssets(
+                context, repository, listOf(fundAsset("fund_010001")), {}, forceRefresh = true
+            )
+        }
+        delay(150)
+
+        // 模拟退后台：取消全部在途手动刷新（含合并等待方）
+        AssetSyncManager.cancelActiveManualSync("测试取消")
+        val r1 = runCatching { withTimeout(3000) { first.await() } }
+        val r2 = runCatching { withTimeout(3000) { second.await() } }
+
+        assertTrue("在途轮次应以取消收尾", r1.exceptionOrNull() is kotlinx.coroutines.CancellationException)
+        assertTrue("合并等待方也应收到取消，而不是自己再起一轮", r2.exceptionOrNull() is kotlinx.coroutines.CancellationException)
+        assertEquals("取消后不应再出现第二次抓取", 1, events.count { it == "enter-010001" })
+        gate.complete(Unit)
+        Unit
+    }
+
+    @Test
+    fun `看门狗在批量预取阻塞时也能到点取消并收尾`() = runBlocking {
+        AssetSyncManager.resetForTesting()
+        every { stockDataManager.isNetworkAvailableNow() } returns true
+        every { UnifiedPriceService.resetSourceStats(any()) } returns Unit
+        every { UnifiedPriceService.cryptoSourceStatsSnapshot(any()) } returns emptyList()
+        val prewarmGate = CompletableDeferred<Unit>()
+        coEvery { UnifiedPriceService.prewarmStockPrices(any(), any(), any(), any()) } coAnswers {
+            prewarmGate.await()
+            Result.success(emptyMap<String, AssetPrice>())
+        }
+        val startedAt = System.currentTimeMillis()
+        val result = withTimeout(5000) {
+            AssetSyncManager.syncAllAssets(
+                context = context,
+                repository = repository,
+                assets = listOf(
+                    Asset(
+                        name = "贵州茅台",
+                        type = AssetType.STOCK,
+                        symbol = "600519",
+                        account = "默认",
+                        balance = 100.0
+                    )
+                ),
+                onProgress = {},
+                forceRefresh = true,
+                startTime = startedAt,
+                timeLimitMs = 150L
+            )
+        }
+        val elapsed = System.currentTimeMillis() - startedAt
+        assertTrue("批量预取卡住时也必须由看门狗截断", result.truncatedByTimeLimit)
+        assertTrue("看门狗应在预算附近收尾，实际 ${elapsed}ms", elapsed < 3000)
+        prewarmGate.complete(Unit)
+        Unit
+    }
 }

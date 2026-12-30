@@ -74,8 +74,10 @@ object FundDataParser {
                 if (matches.isEmpty()) return NawData()
                 val lastItem = matches.last()
                 val timestamp = lastItem.groupValues[1].toLongOrNull() ?: return NawData()
-                val naw = lastItem.groupValues[2].toDoubleOrNull() ?: 0.0
+                // 超长数字会被 toDoubleOrNull 解析成 Infinity：净值只接受有限值，否则按解析失败返回 0.0
+                val naw = lastItem.groupValues[2].toDoubleOrNull()?.takeIf { it.isFinite() } ?: 0.0
                 val equityReturn = lastItem.groupValues.getOrNull(3)?.toDoubleOrNull()
+                    ?.takeIf { it.isFinite() }
                 val dateStr = formatTrendDate(timestamp)
                 AppLogger.d("最新净值: $naw, 日期: $dateStr, 回报: $equityReturn", TAG)
                 NawData(naw = naw, equityReturn = equityReturn, date = dateStr)
@@ -100,7 +102,10 @@ object FundDataParser {
         val content = arrMatch.groupValues[1]
         val lastItem = millionCopiesItemRegex.findAll(content).lastOrNull()
         val timestamp = lastItem?.groupValues?.getOrNull(1)?.toLongOrNull()
+        // 万份收益只放行有限且非负的值；格式异常（超长数字→Infinity / 负数）按「无该字段」处理，
+        // 落库侧 millionCopiesIncomeToPersist 仍会过滤 0，口径不变。
         val income = lastItem?.groupValues?.getOrNull(2)?.toDoubleOrNull()
+            ?.takeIf { it.isFinite() && it >= 0.0 }
         val dateStr = timestamp?.let { formatTrendDate(it) }
         return NawData(naw = 1.0, equityReturn = null, date = dateStr, millionCopiesIncome = income)
     }

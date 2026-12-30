@@ -157,7 +157,10 @@ object FundNavParser {
             // 与 legacy 路径一致：netWorth 沿用单位净值，不要在这里改成 LJJZ
             // （累计净值），否则会静默改变下游的口径
             netWorth = nav,
-            changePercent = datas.optString("RZDF", "").trim().toDoubleOrNull(),
+            // 日增长率缺失/占位符 "--" 时 toDoubleOrNull 为 null；"NaN"/"Infinity" 也会被
+            // parseDouble 接受，必须过滤，否则下游 change = price * pct / 100 会变成非有限值
+            changePercent = datas.optString("RZDF", "").trim().toDoubleOrNull()
+                ?.takeIf { it.isFinite() },
             date = navDate,
             millionCopiesIncome = null,
             cumulativeNav = cumulativeNav

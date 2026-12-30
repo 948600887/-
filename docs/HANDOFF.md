@@ -53,6 +53,33 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
+## 本次交接（2026-12-30 · 价格刷新进程死亡排查：请求级可取消超时 / 看门狗前置 / 强刷合并去重 / 退出原因可观测，未出包）
+
+- **依据**：用户反馈 2026-12-30 20:43 左右价格刷新时进程直接消失（前台、无 onPause/onStop，导出 0 份崩溃报告、无 FATAL EXCEPTION）。诊断日志：上一轮 #95039491 跑 1662s，单只 legacy 基金请求挂约 1656s；20:42:37 取消后 49ms 又起冷启动补刷 #95039492（267 资产 / 70s 预算），20:42:44 出现「另一次刷新正在进行，本次刷新排队等待」，20:42:50 仪表盘进场重算被挂起；20:43:32 最后一条「252/267，进行中 6 个」后无进度/汇总/快照，13s 后全新进程。本轮只改同步编排、请求超时与崩溃可观测性；Room v18、磁盘 VERSION、15 只/900ms、令牌桶、45 分钟熔断、快照落点与收盘语义、穿透口径全部未动。
+- **根因判断（区分已确证与推断）**：
+  1. **已从代码确证**：`FundAPI.fetchFundInfoLightweight/Legacy` 用 `withContext(Dispatchers.IO) { client.newCall(request).execute() }` 同步阻塞请求。协程取消（看门狗/退后台）不会中断 `execute()`，旧轮被取消后阻塞线程、连接和 0.5~2MB legacy 响应体仍可能活着；紧接着新轮 49ms 后启动，旧轮资源与新轮叠加。`OkHttp callTimeout=20s` 只约束正常计时，进程被系统冻结时定时器停摆，解冻后才会触发。
+  2. **已从代码确证**：看门狗虽是独立 `delay` 循环（不依赖 onResume），但**在批量预取（新浪/币安）之后才 launch**，预取阻塞时看门狗根本还没开始计时；且只取消 `jobs` 列表，不覆盖预取。
+  3. **已从代码确证**：手动刷新只有 `manualSyncMutex` 串行，排队中的相同/被覆盖刷新仍会完整再跑一轮；`TwoPhaseRefreshRunner.refresh()` 连点会起多条协程，各自跑 phase-2 并互相把 `isRefreshing` 置 false。日志 20:42:44 排队 + 20:42:50 进场重算即此形态。
+  4. **已从代码确证**：跨轮共享可变状态有真实覆盖/竞争风险——`dividendPrefetchJob` 的「取消旧+启动新」未加锁；旧轮晚收尾会覆盖 `lastRoundSummary` / `lastRoundCancelledSummary` / `AssetSyncFailureStore.applyOutcomes` / `PriceSyncCoordinator.setLastFullSyncResult`。未发现下标越界、NPE、并发修改集合的确定性缺陷（`manualSyncJobs`、`inFlightAssets` 原本就是并发集合）；本轮没有用 try/catch 掩盖这些路径。
+  5. **只能推断、无法从代码/现有日志确证**：进程具体死因（LMK / native crash / ANR / 系统杀进程）无法确认——没有 Java 堆栈、0 份崩溃报告。最可能是多轮重叠 + 旧轮阻塞请求未释放导致的内存/资源压力被系统回收，但不排除 native 崩溃；**不能宣称已定位到具体死因**，只能从下次启动的 `AppExitInfo` 摘要确认。
+- **改了什么**：
+  1. 新增 `network/OkHttpCallExt.kt`：`Call.awaitTextResponse(timeoutMs)` 用 `enqueue` + `invokeOnCancellation { call.cancel() }` + `withTimeout`，`Timeouts.REQUEST_HARD_DEADLINE_MS = 30000L`；超时转成 `SocketTimeoutException`（按普通网络失败回落下一源，不把整轮同步当外部取消）。`FundAPI` 的轻量/legacy 两条基金请求改用该入口，并保留响应体字节上限。
+  2. `AssetSyncManager`：看门狗前置到价格阶段最开头，独立计时，到点取消本轮所有在途任务（含批量预取，用并发 `workJobs` 快照），不再依赖预取先结束；预取被看门狗取消时按未命中继续收尾。手动刷新增加「在途轮次合并 + 排队刚完成结果复用」去重（按资产集合覆盖 + 刷新强度判断），在途轮次被取消时合并等待方直接上抛取消、不再自己起新轮；旧轮收尾加单调轮次闸门（汇总/取消摘要/失败标记）；`dividendPrefetchJob` 加锁。`TwoPhaseRefreshRunner` 增加单飞保护，重复触发合并到在途刷新。
+  3. `PriceSyncCoordinator`：`setLastFullSyncResult` 加完成时间单调闸门，旧轮晚收尾不覆盖新轮结果。
+  4. 崩溃可观测性：`GlobalExceptionHandler` 崩溃报告改 `FileOutputStream + flush + fd.sync()` 同步落盘，外部目录不可用时回退 `filesDir/crash_reports`；新增 `recordCoroutineCrash` / `coroutineExceptionHandler`，挂到 `StockDiaryApplication.applicationScope` 与分红预取作用域，兜住 Dispatchers.IO/Default 上的未捕获异常与 Error；`CrashRecoveryManager` 等处 `catch (Exception)` 收紧为 `catch (Throwable)`。新增 `utils/AppExitInfoLogger.kt`，启动时 API 30+ 读取 `ActivityManager.getHistoricalProcessExitReasons`，按 `AppExitInfo` tag 记录退出原因/时间戳/status/rss/pss/描述（失败静默，不影响启动）。
+  5. 货币基金分支只做防御不改口径：`FundDataParser` legacy 的万份收益过滤非有限/负数、净值/equityReturn 过滤非有限；`FundAPI` 拒绝 `!nawData.naw.isFinite()`；`FundNavParser` 过滤 `RZDF` 的 `NaN/Infinity`。`fund_519505` 的挂起属于网络层（legacy 请求），未发现解析空值导致崩溃的证据。
+- **取舍 / 已知局限**：
+  - 看门狗仍是进程内协程定时器：**Android 冻结后台进程时任何进程内计时器都不会运行**（请求级 `withTimeout` 同理），解冻后才补触发；本轮通过「取消真正打断 OkHttp Call + 请求硬截止 + 合并去重」消除解冻后的资源叠加，但无法让冻结中的进程按时触发。真机若仍出现后台长挂，下一步应评估 Worker 前台化/分段或系统冻结策略，而不是继续加进程内计时。
+  - 股票/加密货币批量预取仍走原有阻塞 `execute()`，依赖 OkHttp `callTimeout=20s` 兜底；本轮只对日志点名的 legacy 基金/轻量基金路径做可取消硬截止。若后续日志出现股票/币安挂起，按同一 helper 迁移。
+  - 合并去重只覆盖「在途/刚完成手动轮次资产集合包含本次请求」且刷新强度满足的场景；不同资产子集仍按原语义排队执行。
+  - `AppExitInfo` 只能在**下一次启动**看到上一次退出原因；若系统连记录都不保留（首次/被清理），会记录一行「无历史退出记录」。
+- **验证**：定向单测 `AssetSyncManagerTest`（含新增 3 例：同资产并发合并只抓一次、合并方随在途轮次取消且不另起一轮、批量预取阻塞时看门狗到点截断）、`OkHttpCallExtTest`（硬截止转 SocketTimeoutException 并取消 Call、外部取消立即取消 Call）、`FundDataParserTest`、`FundNavParserTest`、`AppExitInfoLoggerTest`、`AssetSyncManagerWatchdogVerifyTest`、`AssetSyncCancelFailureTest`、`AssetSyncManagerPrefetchNonBlockingTest`、`PriceSyncCoordinatorTest`、`ColdStartCatchUpChainTest`、`ColdStartCatchUpOrderTest`、`PortfolioLookthroughEnterRefreshTest`、`DashboardViewModelTest`、`PortfolioViewModelTest` 全绿；`compileDebugKotlin` PASS；`bash tools/check_gate.sh` → GATE PASSED（全量 2867 例 / 0 失败 / 0 错误 / 0 跳过 / 258 个结果文件；静态不变量 11/11、协作 C1/C2/C4 PASS）。**未真机复验、未出包**。
+- **只能真机验证的点**：
+  1. 下次真机复现/运行后查 `AppExitInfo` 日志：能明确上次退出是 `LOW_MEMORY`、`CRASH_NATIVE`、`ANR` 还是 `CRASH`；若为 `CRASH` 但导出仍无崩溃报告，再查 `GlobalExceptionHandler` 写入路径/内部回退目录。
+  2. 退后台再回前台时，取消旧轮后不再出现 49ms 内新起一轮 + 多轮排队；日志应出现「合并到在途轮次」或「复用刚完成结果」。
+  3. legacy 基金请求卡住时应在约 30s 内失败回落/被看门狗取消，不再出现单请求挂 20+ 分钟；旧轮取消后 `fund_519505` 等请求应快速结束（可用日志时间差验证）。
+  4. 连续点击刷新/仪表盘与持仓页同时刷新时，只出现一轮网络同步与一轮 phase-2 收入重算，`isRefreshing` 不会被另一条协程提前置 false。
+
 ## 本次交接（2026-12-23 · 持仓穿透复查 7 条修复：US 前缀误剥 / 3 月档案期 / 拖动卡死 / 重复强刷，未出包）
 
 - **依据**：用户对持仓穿透只读复查 7 条回复「全部优化」，授权记录见上；本地提交 `9c63e745`（未 push、未出包）。

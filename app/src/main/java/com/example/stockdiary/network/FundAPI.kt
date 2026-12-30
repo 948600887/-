@@ -7,6 +7,7 @@ import com.example.stockdiary.common.PriceCacheClearRegistry
 import com.example.stockdiary.common.PriceFreshnessPolicy
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.common.RoundSourceFailureScope
+import com.example.stockdiary.common.Timeouts
 import com.example.stockdiary.common.TradingCalendar
 import com.example.stockdiary.data.price.SourceStats
 import com.example.stockdiary.utils.AppLogger
@@ -747,48 +748,46 @@ object FundAPI {
                     .addHeader("User-Agent", USER_AGENT)
                     .build()
 
-                val response = client.newCall(request).execute()
-                response.use {
-                    if (!it.isSuccessful) {
-                        lightweightStats.recordSourceFailure(roundId, httpFailureReason(it.code))
-                        val trace = currentCoroutineContext()[NavFetchTrace]
-                        if (it.code == 514 || it.code == 429) {
-                            trace?.failureKind = NavFailureKind.RATE_LIMITED
-                            // 并发撞限流时只有「真正开启冷却」的那一路计入熔断，
-                            // 其余请求在冷却期内失败不重复计数（否则 4 路并发 = 直接熔断）
-                            trace?.countsTowardBreaker = noteRateLimit(lightweightHostCooldown, it.code)
-                        } else {
-                            trace?.failureKind = NavFailureKind.SOURCE
-                        }
-                        AppLogger.w(
-                            FailureLogFormat.failureLine(
-                                roundId, fundCode, SOURCE_LIGHTWEIGHT,
-                                httpFailureReason(it.code) + "，回退旧数据源",
-                                System.currentTimeMillis() - startedAt
-                            ),
-                            TAG
-                        )
-                        return@withContext null
+                val response = client.newCall(request).awaitTextResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
+                if (!response.isSuccessful) {
+                    lightweightStats.recordSourceFailure(roundId, httpFailureReason(response.code))
+                    val trace = currentCoroutineContext()[NavFetchTrace]
+                    if (response.code == 514 || response.code == 429) {
+                        trace?.failureKind = NavFailureKind.RATE_LIMITED
+                        // 并发撞限流时只有「真正开启冷却」的那一路计入熔断，
+                        // 其余请求在冷却期内失败不重复计数（否则 4 路并发 = 直接熔断）
+                        trace?.countsTowardBreaker = noteRateLimit(lightweightHostCooldown, response.code)
+                    } else {
+                        trace?.failureKind = NavFailureKind.SOURCE
                     }
-
-                    val body = it.body?.string().orEmpty()
-                    val info = FundNavParser.parseBasicInfo(body, fundCode)
-                    if (info == null) {
-                        // HTTP 成功但这条代码没有可解析数据：算符号级缺口，不是源故障
-                        lightweightStats.recordSymbolFailure(roundId = roundId)
-                        lightweightStats.recordSkip(roundId, "返回无法解析的内容")
-                        currentCoroutineContext()[NavFetchTrace]?.failureKind = NavFailureKind.SYMBOL
-                        AppLogger.i(
-                            FailureLogFormat.skipLine(
-                                roundId, fundCode, SOURCE_LIGHTWEIGHT,
-                                "返回无法解析的内容，回退旧数据源",
-                                System.currentTimeMillis() - startedAt
-                            ),
-                            TAG
-                        )
-                    }
-                    return@withContext info
+                    AppLogger.w(
+                        FailureLogFormat.failureLine(
+                            roundId, fundCode, SOURCE_LIGHTWEIGHT,
+                            httpFailureReason(response.code) + "，回退旧数据源",
+                            System.currentTimeMillis() - startedAt
+                        ),
+                        TAG
+                    )
+                    return@withContext null
                 }
+
+                val body = response.body.orEmpty()
+                val info = FundNavParser.parseBasicInfo(body, fundCode)
+                if (info == null) {
+                    // HTTP 成功但这条代码没有可解析数据：算符号级缺口，不是源故障
+                    lightweightStats.recordSymbolFailure(roundId = roundId)
+                    lightweightStats.recordSkip(roundId, "返回无法解析的内容")
+                    currentCoroutineContext()[NavFetchTrace]?.failureKind = NavFailureKind.SYMBOL
+                    AppLogger.i(
+                        FailureLogFormat.skipLine(
+                            roundId, fundCode, SOURCE_LIGHTWEIGHT,
+                            "返回无法解析的内容，回退旧数据源",
+                            System.currentTimeMillis() - startedAt
+                        ),
+                        TAG
+                    )
+                }
+                return@withContext info
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -835,98 +834,97 @@ object FundAPI {
                     .addHeader("Referer", LEGACY_REFERER)
                     .build()
 
-                val response = client.newCall(request).execute()
-                response.use {
-                    if (!it.isSuccessful) {
-                        legacyStats.recordSourceFailure(roundId, httpFailureReason(it.code))
-                        // legacy 主机独立退避：不影响轻量源主机
-                        noteRateLimit(legacyHostCooldown, it.code)
-                        // legacy 与轻量源同级：单只基金取不到是「本轮降级、下次可自愈」，
-                        // 不是需要人介入的 ERROR（旧实现这里用 E，与轻量源的 W 口径不一致）
-                        AppLogger.w(
-                            FailureLogFormat.failureLine(
-                                roundId, fundCode, SOURCE_LEGACY,
-                                httpFailureReason(it.code),
-                                System.currentTimeMillis() - startedAt
-                            ),
-                            TAG
-                        )
-                        return@withContext null
-                    }
-
-                    // 限量读：legacy 净值单份就有 0.5~2MB，而 chunked 传输没有
-                    // Content-Length，[ResponseSizeGuard] 的快拒拦不住 —— 这里按字节封顶，
-                    // 超限等同于「响应异常」（走下面的过短/失败分支），不当成正常净值。
-                    val body = ResponseBodyLimits.readTextLimited(it.body)
-                    if (body == null || body.length < 100) {
-                        // 200 但响应过短：通常是反爬/网关拦截，归为源级响应异常
-                        legacyStats.recordSourceFailure(roundId, "响应过短")
-                        AppLogger.w(
-                            FailureLogFormat.failureLine(
-                                roundId, fundCode, SOURCE_LEGACY, "响应过短（疑似反爬/网关拦截）",
-                                System.currentTimeMillis() - startedAt
-                            ),
-                            TAG
-                        )
-                        return@withContext null
-                    }
-
-                    val name = FundDataParser.extractJsVar(body, "fS_name") ?: ""
-                    val code = FundDataParser.extractJsVar(body, "fS_code") ?: fundCode
-
-                    if (SourceIdentityGuard.checkCode(fundCode, code) == SourceIdentity.MISMATCH) {
-                        SourceIdentityGuard.record(
-                            source = "fund_nav_legacy",
-                            requestedCode = fundCode,
-                            observedCode = code,
-                            status = SourceIdentity.MISMATCH,
-                            detail = "legacy 净值响应属于其他基金"
-                        )
-                        return@withContext null
-                    }
-
-                    if (name.isEmpty()) {
-                        // 文件正常但没这个代码：符号级缺口，属「跳过」而非降级
-                        legacyStats.recordSymbolFailure(roundId = roundId)
-                        legacyStats.recordSkip(roundId, "响应里没有该基金代码")
-                        AppLogger.i(
-                            FailureLogFormat.skipLine(
-                                roundId, fundCode, SOURCE_LEGACY, "响应里没有该基金代码，换下一源",
-                                System.currentTimeMillis() - startedAt
-                            ),
-                            TAG
-                        )
-                        return@withContext null
-                    }
-
-                    val nawData = FundDataParser.parseNawData(body)
-
-                    // 净值解析失败时 parseNawData 会返回默认值 0.0。0 净值会让场外基金市值归零，
-                    // 且因为没有明显报错用户很难察觉，所以这里宁可不返回这条数据（触发下一数据源）。
-                    if (nawData.naw <= 0.0) {
-                        // 解析出 0 是数据质量问题，不是「没有这个代码」
-                        legacyStats.recordSourceFailure(roundId, "净值无效")
-                        AppLogger.w(
-                            FailureLogFormat.failureLine(
-                                roundId, fundCode, SOURCE_LEGACY,
-                                "净值无效（naw=${nawData.naw}），丢弃该条",
-                                System.currentTimeMillis() - startedAt
-                            ),
-                            TAG
-                        )
-                        return@withContext null
-                    }
-
-                    return@withContext FundInfo(
-                        name = name,
-                        code = code,
-                        price = nawData.naw,
-                        netWorth = nawData.naw,
-                        changePercent = nawData.equityReturn,
-                        date = nawData.date,
-                        millionCopiesIncome = nawData.millionCopiesIncome
+                val response = client.newCall(request).awaitTextResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
+                if (!response.isSuccessful) {
+                    legacyStats.recordSourceFailure(roundId, httpFailureReason(response.code))
+                    // legacy 主机独立退避：不影响轻量源主机
+                    noteRateLimit(legacyHostCooldown, response.code)
+                    // legacy 与轻量源同级：单只基金取不到是「本轮降级、下次可自愈」，
+                    // 不是需要人介入的 ERROR（旧实现这里用 E，与轻量源的 W 口径不一致）
+                    AppLogger.w(
+                        FailureLogFormat.failureLine(
+                            roundId, fundCode, SOURCE_LEGACY,
+                            httpFailureReason(response.code),
+                            System.currentTimeMillis() - startedAt
+                        ),
+                        TAG
                     )
+                    return@withContext null
                 }
+
+                // 限量读：legacy 净值单份就有 0.5~2MB，而 chunked 传输没有
+                // Content-Length，[ResponseSizeGuard] 的快拒拦不住 —— 这里按字节封顶，
+                // 超限等同于「响应异常」（走下面的过短/失败分支），不当成正常净值。
+                val body = response.body
+                if (body == null || body.length < 100) {
+                    // 200 但响应过短：通常是反爬/网关拦截，归为源级响应异常
+                    legacyStats.recordSourceFailure(roundId, "响应过短")
+                    AppLogger.w(
+                        FailureLogFormat.failureLine(
+                            roundId, fundCode, SOURCE_LEGACY, "响应过短（疑似反爬/网关拦截）",
+                            System.currentTimeMillis() - startedAt
+                        ),
+                        TAG
+                    )
+                    return@withContext null
+                }
+
+                val name = FundDataParser.extractJsVar(body, "fS_name") ?: ""
+                val code = FundDataParser.extractJsVar(body, "fS_code") ?: fundCode
+
+                if (SourceIdentityGuard.checkCode(fundCode, code) == SourceIdentity.MISMATCH) {
+                    SourceIdentityGuard.record(
+                        source = "fund_nav_legacy",
+                        requestedCode = fundCode,
+                        observedCode = code,
+                        status = SourceIdentity.MISMATCH,
+                        detail = "legacy 净值响应属于其他基金"
+                    )
+                    return@withContext null
+                }
+
+                if (name.isEmpty()) {
+                    // 文件正常但没这个代码：符号级缺口，属「跳过」而非降级
+                    legacyStats.recordSymbolFailure(roundId = roundId)
+                    legacyStats.recordSkip(roundId, "响应里没有该基金代码")
+                    AppLogger.i(
+                        FailureLogFormat.skipLine(
+                            roundId, fundCode, SOURCE_LEGACY, "响应里没有该基金代码，换下一源",
+                            System.currentTimeMillis() - startedAt
+                        ),
+                        TAG
+                    )
+                    return@withContext null
+                }
+
+                val nawData = FundDataParser.parseNawData(body)
+
+                // 净值解析失败时 parseNawData 会返回默认值 0.0。0 净值会让场外基金市值归零，
+                // 且因为没有明显报错用户很难察觉，所以这里宁可不返回这条数据（触发下一数据源）。
+                // 同时拒绝非有限值：正则可能从异常报文里抠出超长数字解析成 Infinity。
+                if (!nawData.naw.isFinite() || nawData.naw <= 0.0) {
+                    // 解析出 0 是数据质量问题，不是「没有这个代码」
+                    legacyStats.recordSourceFailure(roundId, "净值无效")
+                    AppLogger.w(
+                        FailureLogFormat.failureLine(
+                            roundId, fundCode, SOURCE_LEGACY,
+                            "净值无效（naw=${nawData.naw}），丢弃该条",
+                            System.currentTimeMillis() - startedAt
+                        ),
+                        TAG
+                    )
+                    return@withContext null
+                }
+
+                return@withContext FundInfo(
+                    name = name,
+                    code = code,
+                    price = nawData.naw,
+                    netWorth = nawData.naw,
+                    changePercent = nawData.equityReturn,
+                    date = nawData.date,
+                    millionCopiesIncome = nawData.millionCopiesIncome
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

@@ -48,4 +48,21 @@ class FundDataParserTest {
         assertEquals("末条净值必须命中，不能回退到上一条", 2.400, result.naw, 0.0001)
         assertNull("null 回报解析为 null", result.equityReturn)
     }
+
+    @Test
+    fun 货币基金_万份收益格式异常_超长数字解析成Infinity时按缺失处理() {
+        val huge = "9".repeat(400)
+        val fake = """var Data_millionCopiesIncome = [[1700000000000,$huge]];"""
+        val result = FundDataParser.parseNawData(fake)
+        assertEquals("单位净值仍恒为 1.0", 1.0, result.naw, 0.0001)
+        assertNull("非有限的万份收益不能落进 FundData", result.millionCopiesIncome)
+    }
+
+    @Test
+    fun 普通基金_净值格式异常_Infinity按解析失败返回0() {
+        val huge = "9".repeat(400)
+        val fake = """var Data_netWorthTrend = [{"x":1700000000000,"y":$huge,"equityReturn":1.2}];"""
+        val result = FundDataParser.parseNawData(fake)
+        assertEquals("非有限净值必须按解析失败处理（上层按 <=0 丢弃）", 0.0, result.naw, 0.0001)
+    }
 }

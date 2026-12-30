@@ -180,6 +180,62 @@ class PortfolioLookthroughFirstFramePathsTest {
         assertEquals(1.786, bankRatio(vm), 1e-6)
     }
 
+    @Test
+    fun `持有比例变化时首屏不复用上一轮缩放快照`() = runTest {
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+        val loader = FakeLoader(mutableMapOf(FEEDER_KEY to feederSnapshot()))
+        val vm = viewModel(loader)
+
+        vm.onEnter()
+        advanceUntilIdle()
+        assertEquals(1.786, bankRatio(vm), 1e-6)
+
+        // 缓存里持有比例从 95% 变成 50%：上一轮按 95% 缩放的快照不能继续复用。
+        loader.put(FEEDER_KEY, feederSnapshot().copy(etfRatioPercent = 50.0))
+        loader.evict(EXTRA_FUND_KEY)
+        loader.gate = CompletableDeferred()
+        vm.onEnter()
+        runCurrent()
+
+        assertEquals("比例不一致时首屏退回自己前十大", 0.01, bankRatio(vm), 1e-6)
+        assertEquals(0, vm.uiState.value.result.etfPenetratedFundCount)
+
+        loader.gate!!.complete(Unit)
+        advanceUntilIdle()
+        assertEquals("收尾按新比例 50% 缩放", 0.94, bankRatio(vm), 1e-6)
+    }
+
+    @Test
+    fun `缓存快照不再满足联接判据时首屏不复用上一轮路径`() = runTest {
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+        val loader = FakeLoader(mutableMapOf(FEEDER_KEY to feederSnapshot()))
+        val vm = viewModel(loader)
+
+        vm.onEnter()
+        advanceUntilIdle()
+        assertEquals(1.786, bankRatio(vm), 1e-6)
+
+        // 股票占比升到 50%，不再满足联接判据（前十大 ≤20%）；旧路径必须作废。
+        loader.put(
+            FEEDER_KEY,
+            feederSnapshot().copy(
+                stocks = listOf(bank(50.0)),
+                coveragePercent = 50.0
+            )
+        )
+        loader.evict(EXTRA_FUND_KEY)
+        loader.gate = CompletableDeferred()
+        vm.onEnter()
+        runCurrent()
+
+        assertEquals("isFeeder 不成立时首屏按自己前十大显示", 50.0, bankRatio(vm), 1e-6)
+        assertNull(bankSource(vm).penetrationNote)
+
+        loader.gate!!.complete(Unit)
+        advanceUntilIdle()
+        assertEquals("收尾也不得再按联接穿透", 50.0, bankRatio(vm), 1e-6)
+    }
+
     // ---------- 夹具 ----------
 
     /** 中国银行这一行的来源明细（整页只有这一只基金、一只标的）。 */
@@ -234,6 +290,10 @@ class PortfolioLookthroughFirstFramePathsTest {
         /** 模拟这一只缓存过期 / 缺失（让新一轮有真实要补的基金，从而可被 gate 卡住）。 */
         fun evict(fundCode: String) {
             cached.remove(fundCode)
+        }
+
+        fun put(fundCode: String, snapshot: FundHoldingParser.Snapshot) {
+            cached[fundCode] = snapshot
         }
 
         override suspend fun getHoldings(

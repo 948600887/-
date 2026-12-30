@@ -428,6 +428,73 @@ class PortfolioLookthroughEnterRefreshTest {
     }
 
     @Test
+    fun `手动刷新进度单列本轮强刷k比15_不冻在已补NN`() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val assets = (1..20).map { index -> fund(index.toLong(), code(index)) }
+        val cached = assets.associate { asset ->
+            val key = asset.symbol!!
+            key to snapshot(key, fetchedAt = asset.id * 1_000L)
+        }
+        val loader = FakeHoldingLoader(cached = cached)
+        // 卡住第一只回源：停在首屏帧，才能观察到「已补 N/N 但本轮强刷 0/15」。
+        loader.gate = CompletableDeferred()
+        val vm = viewModel(assets = assets, loader = loader)
+
+        vm.refresh(forceRefresh = true)
+        runCurrent()
+
+        val start = vm.uiState.value.progress!!
+        assertEquals("强刷首屏：已补仍是 N/N", 20, start.filled)
+        assertEquals(20, start.total)
+        assertEquals("本轮强刷从 0 开始", 0, start.forceDone)
+        assertEquals("本轮强刷批大小 15", 15, start.forceTotal)
+
+        loader.gate!!.complete(Unit)
+        advanceUntilIdle()
+
+        val done = vm.uiState.value.progress!!
+        assertEquals(20, done.filled)
+        assertEquals(15, done.forceDone)
+        assertEquals(15, done.forceTotal)
+    }
+
+    @Test
+    fun `自持目标ETF已被二次穿透抓到时同步进快照_不再计入待补抓`() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val feederKey = "fund_110001"
+        val targetSymbol = "sh510300"
+        // 5 只市值更大的缺失基金占满进入态首批；自持目标 ETF 市值最小，首批轮不到。
+        val assets = (1..5).map { index -> fund(100L + index, code(index + 10)) } +
+            fund(3, targetSymbol) +
+            fund(2, feederKey)
+        val cached = mapOf(
+            feederKey to snapshot(
+                feederKey,
+                fetchedAt = 1_000L,
+                etfCode = "510300",
+                etfRatioPercent = 90.0
+            )
+        )
+        val loader = FakeHoldingLoader(cached = cached)
+        val vm = viewModel(assets = assets, loader = loader)
+
+        vm.onEnter()
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        val targetFetches = loader.fetchCodes().count { it == targetSymbol }
+        assertEquals("自持目标 ETF 经二次穿透只抓一次", 1, targetFetches)
+        assertTrue(
+            "自持目标 ETF 已有快照，不应再进未穿透列表",
+            state.result.unpenetrated.none { it.fundSymbol == targetSymbol }
+        )
+        // 6 只缺失里首批补 5 只，自持目标 ETF 由二次穿透补上 → 不应算待补抓。
+        assertEquals("自持目标 ETF 不再计入待补抓", 0, state.result.pendingFundCount)
+        assertEquals(7, state.progress?.filled)
+        assertEquals(0, state.progress?.pending)
+    }
+
+    @Test
     fun `有缓存基金刷新失败沿用旧数据_提示不写已列入未穿透列表`() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val key1 = "fund_110022"

@@ -186,7 +186,7 @@ object FundHoldingAPI : FundHoldingLoader {
      * 缓存命中判据在此之前，所以这里只覆盖「并发首抓 / 并发刷新」；完成后无论成败都移除，
      * 它只是合并并发，不承担缓存职责。
      */
-    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<Result<FundHoldingParser.Snapshot>>>()
+    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<Result<FundHoldingParser.Snapshot>?>>()
 
     private val gate = ThreeStateCircuitBreaker(
         cooldownMs = COOLDOWN_MS,
@@ -313,21 +313,34 @@ object FundHoldingAPI : FundHoldingLoader {
 
         // 并发去重：多账户持有同一只基金（或刷新与首抓撞车）只发一次请求。
         // 缓存命中已在上面返回，所以这里只合并「真正要回源」的并发。
-        val mine = CompletableDeferred<Result<FundHoldingParser.Snapshot>>()
-        val existing = inFlight.putIfAbsent(code, mine)
-        if (existing != null) {
-            return@withContext existing.await()
+        // forceRefresh 用独立 key：强刷不与普通在途请求合并（普通请求可能刚出发、
+        // 或正要命中旧缓存，强刷必须自己回源）。
+        val inFlightKey = if (forceRefresh) "$code#force" else code
+        while (true) {
+            val mine = CompletableDeferred<Result<FundHoldingParser.Snapshot>?>()
+            val existing = inFlight.putIfAbsent(inFlightKey, mine)
+            if (existing != null) {
+                val shared = existing.await()
+                if (shared != null) return@withContext shared
+                // 领头协程被取消：取消异常不作为 failure 交给等待者，等待者自己重新回源。
+                continue
+            }
+            try {
+                val outcome = fetchAndCache(code, forceRefresh, now, cacheEpoch)
+                mine.complete(outcome)
+                return@withContext outcome
+            } catch (e: CancellationException) {
+                // 先摘掉自己再唤醒等待者，避免等待者重试时又拿到同一个已完成的 null。
+                inFlight.remove(inFlightKey, mine)
+                mine.complete(null)
+                throw e
+            } finally {
+                inFlight.remove(inFlightKey, mine)
+            }
         }
-        try {
-            val outcome = fetchAndCache(code, forceRefresh, now, cacheEpoch)
-            mine.complete(outcome)
-            outcome
-        } catch (e: CancellationException) {
-            mine.complete(Result.failure(e))
-            throw e
-        } finally {
-            inFlight.remove(code, mine)
-        }
+        // while (true) 不会正常退出；显式返回满足 withContext 的 Result 返回类型。
+        @Suppress("UNREACHABLE_CODE")
+        return@withContext Result.failure(IllegalStateException("in-flight 重试未收敛：$code"))
     }
 
     /**

@@ -1,10 +1,13 @@
 package com.example.stockdiary.network
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -607,6 +610,68 @@ class FundHoldingAPITest {
 
         assertEquals(1, calls)
         assertTrue(results.all { it.isSuccess })
+    }
+
+    @Test
+    fun `在途领头取消不把取消异常当失败交给等待者`() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var calls = 0
+        FundHoldingAPI.holdingSource = { code ->
+            calls++
+            if (calls == 1) {
+                started.complete(Unit)
+                release.await()
+            }
+            snapshot(code)
+        }
+
+        val leader = launch(Dispatchers.Default) {
+            FundHoldingAPI.getHoldings("fund_110022")
+        }
+        withTimeout(5_000) { started.await() }
+        val waiter = async(Dispatchers.Default) {
+            FundHoldingAPI.getHoldings("fund_110022")
+        }
+        // 给等待者一点时间挂到同一个 in-flight 上（与既有并发去重用例同口径）。
+        delay(100)
+        leader.cancel()
+        leader.join()
+
+        val result = withTimeout(5_000) { waiter.await() }
+        assertTrue("等待者不得收到取消失败，应自己重试成功", result.isSuccess)
+        assertEquals("领头取消后等待者自己回源一次", 2, calls)
+    }
+
+    @Test
+    fun `forceRefresh不与普通在途请求合并`() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var calls = 0
+        FundHoldingAPI.holdingSource = { code ->
+            calls++
+            if (calls == 1) {
+                started.complete(Unit)
+                release.await()
+            }
+            snapshot(code)
+        }
+
+        val normal = async(Dispatchers.Default) {
+            FundHoldingAPI.getHoldings("fund_110022")
+        }
+        withTimeout(5_000) { started.await() }
+        val forced = withTimeout(5_000) {
+            async(Dispatchers.Default) {
+                FundHoldingAPI.getHoldings("fund_110022", forceRefresh = true)
+            }.await()
+        }
+
+        assertTrue("强刷应自己回源成功，不等普通在途请求", forced.isSuccess)
+        assertEquals(2, calls)
+
+        release.complete(Unit)
+        assertTrue(withTimeout(5_000) { normal.await() }.isSuccess)
     }
 
     private fun at(iso: String): Long =

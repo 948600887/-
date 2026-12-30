@@ -180,8 +180,14 @@ fun PortfolioLookthroughScreen(
                 }
                 // 顶栏 loading 只覆盖首屏缓存读取；后台补抓期间用这行明确告诉用户还在补。
                 val backgroundPrefix = if (uiState.backgroundFetching) "后台补抓中 · " else ""
+                // 强刷时缓存快照仍在「已补 N/N」里，必须单列本轮 k/15，否则进度看起来冻住。
+                val forcePrefix = if (progress.forceTotal > 0) {
+                    "本轮强刷 ${progress.forceDone}/${progress.forceTotal} · "
+                } else {
+                    ""
+                }
                 Text(
-                    "${backgroundPrefix}已补 ${progress.filled}/${progress.total}$noDataSuffix$suffix",
+                    "${backgroundPrefix}${forcePrefix}已补 ${progress.filled}/${progress.total}$noDataSuffix$suffix",
                     style = MaterialTheme.typography.bodySmall,
                     color = AppTheme.colors.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)

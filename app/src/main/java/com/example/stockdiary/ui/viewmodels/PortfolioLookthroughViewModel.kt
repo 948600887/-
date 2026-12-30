@@ -96,7 +96,15 @@ class PortfolioLookthroughViewModel(
          * 它们既没有明细、也不是「这次没抓到」，所以既不进 [filled] 也不进 [pending]；
          * UI 单列一句「其中 N 只档案无数据」，别让「已补 X/Y」把空档案算成补到了。
          */
-        val noData: Int = 0
+        val noData: Int = 0,
+        /**
+         * 手动刷新本轮已处理 / 本轮批大小（强刷时单列「本轮强刷 k/15」）。
+         *
+         * 强刷时缓存快照仍在 [filled] 里，只盯「已补 N/N」会冻住不动；
+         * 非强刷（进入态）这两个字段为 0/0。
+         */
+        val forceDone: Int = 0,
+        val forceTotal: Int = 0
     )
 
     /**
@@ -318,6 +326,11 @@ class PortfolioLookthroughViewModel(
             // 请求码（6 位）→ 本轮已抓到的快照：二次穿透时若目标 ETF 用户自己也持有，
             // 直接复用，不再回源（否则 fund_515080 与 515080 会各打一次）。
             val knownByRequestCode = ConcurrentHashMap<String, FundHoldingParser.Snapshot>()
+            val nameByKey = HashMap<String, String>(ordered.size)
+            funds.forEach { asset ->
+                val key = keyOf.getValue(asset)
+                if (!nameByKey.containsKey(key)) nameByKey[key] = asset.name
+            }
             // key = 归一键，value = 失败原因：既给未穿透列表写清原因，也用于页面提示。
             val failures = ConcurrentHashMap<String, String>()
             // 真正没有快照、会进未穿透列表的那批。
@@ -358,6 +371,10 @@ class PortfolioLookthroughViewModel(
                 return snapshots[key]?.fetchedAt ?: 0L
             }
 
+            // 强刷本轮进度：首屏先 0/N，每补完一只 +1；非强刷保持 0/0。
+            var forceRoundDone = 0
+            var forceRoundTotal = 0
+
             fun progressOf(
                 activeSnapshots: Map<String, FundHoldingParser.Snapshot>,
                 pendingKeys: Set<String>
@@ -368,7 +385,9 @@ class PortfolioLookthroughViewModel(
                     filled = activeSnapshots.size - noData,
                     total = ordered.size,
                     pending = pendingKeys.size,
-                    noData = noData
+                    noData = noData,
+                    forceDone = forceRoundDone,
+                    forceTotal = forceRoundTotal
                 )
             }
 
@@ -451,10 +470,18 @@ class PortfolioLookthroughViewModel(
                     val cached = snapshots[key] ?: return@forEach
                     if (cached.etfCode.isBlank()) return@forEach
                     if (StockCodeManager.fundRequestCode(cached.etfCode) != path.etfCode) return@forEach
-                    val scaled = lastPenetratedSnapshots[key]
-                    if (!path.isFallback && scaled == null) return@forEach
+                    // 缓存快照本身必须仍满足联接判据（股票行占比 ≤20% 等），
+                    // 且成功路径的持有比例要与缓存一致——否则上一轮缩放后的快照已不适用。
+                    if (!LookthroughEtfResolver.isFeeder(cached)) return@forEach
+                    val cachedRatio = cached.etfRatioPercent.takeIf {
+                        it > 0.0 && it <= FundHoldingParser.MAX_RATIO_PERCENT
+                    }
+                    if (!path.isFallback) {
+                        if (cachedRatio != path.etfRatioPercent) return@forEach
+                        val scaled = lastPenetratedSnapshots[key] ?: return@forEach
+                        priorPenetrated[key] = scaled
+                    }
                     priorPaths[key] = path
-                    if (scaled != null) priorPenetrated[key] = scaled
                 }
             }
             val firstFrame = HashMap<String, FundHoldingParser.Snapshot>(snapshots)
@@ -485,6 +512,7 @@ class PortfolioLookthroughViewModel(
             } else {
                 enterCandidates(emptySet())
             }
+            if (forceRefresh) forceRoundTotal = initialBatch.size
 
             // 首屏缓存立刻出屏，同时结束顶栏 loading；有后续补抓时用后台静默态提示进度。
             publish(
@@ -563,6 +591,8 @@ class PortfolioLookthroughViewModel(
                     }
                     // 每补一只就推进度，不让用户盯着不动的进度条。
                     // 「档案无数据」不进 filled（它没有明细），单列在 noData 里。
+                    // 强刷时缓存快照本来就在 filled 里，必须靠 forceDone/forceTotal 显示本轮推进。
+                    if (force) forceRoundDone += 1
                     val noDataSoFar = snapshots.values.count { it.isEmptyArchive }
                     _uiState.update {
                         it.copy(
@@ -570,7 +600,9 @@ class PortfolioLookthroughViewModel(
                                 filled = snapshots.size - noDataSoFar,
                                 total = ordered.size,
                                 pending = (ordered.size - snapshots.size).coerceAtLeast(0),
-                                noData = noDataSoFar
+                                noData = noDataSoFar,
+                                forceDone = forceRoundDone,
+                                forceTotal = forceRoundTotal
                             )
                         )
                     }
@@ -609,9 +641,30 @@ class PortfolioLookthroughViewModel(
                     }
                 )
 
+            // 二次穿透抓到的目标 ETF 若用户自己也持有，把它同步进 snapshots：
+            // 否则这只自持 ETF 明明已经拿到快照，却仍按「没轮到」算进待补抓。
+            fun absorbSelfHeldTargets(
+                res: LookthroughEtfResolver.Resolution
+            ): Map<String, FundHoldingParser.Snapshot> {
+                val merged = LinkedHashMap(res.snapshots)
+                knownByRequestCode.forEach { (requestCode, snap) ->
+                    val heldKey = keyByRequestCode[requestCode] ?: return@forEach
+                    if (snapshots.containsKey(heldKey)) return@forEach
+                    snapshots[heldKey] = snap
+                    merged[heldKey] = snap
+                    if (failures.remove(heldKey) != null) {
+                        nameByKey[heldKey]?.let { name ->
+                            failedNames.remove(name)
+                            staleRefreshNames.remove(name)
+                        }
+                    }
+                }
+                return merged
+            }
+
             var resolution = resolveDirect(forceRefresh)
             logFallbacks(resolution.paths)
-            var mergedSnapshots = resolution.snapshots
+            var mergedSnapshots = absorbSelfHeldTargets(resolution)
             // 待补抓 = 没有快照、且本轮**没被尝试**的基金；尝试过但失败的进未穿透（带原因）。
             var pendingKeys = ordered.map { keyOf.getValue(it) }
                 .filter { !snapshots.containsKey(it) && it !in attempted }
@@ -649,7 +702,7 @@ class PortfolioLookthroughViewModel(
                 // （第一次 resolveDirect 抓到的已记进 known，这里直接复用）。
                 resolution = resolveDirect(force = false)
                 logFallbacks(resolution.paths)
-                mergedSnapshots = resolution.snapshots
+                mergedSnapshots = absorbSelfHeldTargets(resolution)
                 pendingKeys = ordered.map { keyOf.getValue(it) }
                     .filter { !snapshots.containsKey(it) && it !in attempted }
                     .toSet()

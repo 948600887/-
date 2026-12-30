@@ -9,7 +9,6 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
-| 小伍 | 12-30 21:10 | LogDiagnostics/LogViewerDialog、WorkDiagnostics、SyncMemoryDiagnostics、DividendPrefetch*/DividendFetchStateStore/SinaFundDividendApiService、UnifiedPriceService | 修复用户列出的 5 条技术遗留（日志导出/下次计划溢出/onTrimMemory 判定/分红预取续跑与档案接口/币安批量无效交易对） |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
@@ -54,7 +53,24 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
-## 本次交接（2026-12-30 · 价格刷新进程死亡排查：请求级可取消超时 / 看门狗前置 / 强刷合并去重 / 退出原因可观测，未出包）
+## 本次交接（2026-12-30 · 五条技术遗留修复：日志导出 / 下次计划溢出 / onTrimMemory 判定 / 分红预取续跑 / 币安无效交易对，未出包）
+
+- **依据**：用户列出的 5 条此前排查记录、尚未修复的技术问题，要求全部修掉、分笔提交并推 `origin/main`。约束：Room 版本 v18（禁 MIGRATION_18_19）、磁盘 VERSION、穿透 15 只/900ms 与令牌桶、快照落点与收盘语义均未动；只修缺陷不改口径。
+- **改了什么（5 笔）**：
+  1. `81ce7252` 日志导出：文本导出硬上限 10MB → 24MB（日志预算 23.5MB，仍留 512KB 头部余量）；报告头新增「日志出口」行，分别写明文本导出省略的 app.log 字节、app.verbose.log 字节（新增 `Report.verboseLogBytes`，只取文件长度不读正文），以及 zip 诊断包含全部 app.log*/app.verbose.log* 全文、省略 0 字节；UI 主按钮改为 zip（流式写盘、低端机内存峰值不变），文本报告降为备选（≤24MB，不含流水）。
+  2. `61397011` WorkDiagnostics：WorkManager 未排期哨兵 `Long.MAX_VALUE` 被直接格式化出 +292278994 年；抽出纯函数 `formatNextSchedule(next, now)`，把 ≤0、`Long.MAX_VALUE`、超过 9999 年统一展示「未知（未排期）」，已过期显示「已过 N 分钟，等待调度」。
+  3. `cda04ac1` SyncMemoryDiagnostics：旧实现只按 trim level 归类，前台 onResume 后 68ms 收到 level=40 也打「进程进入后台 LRU」。现结合 Activity resumed 计数与系统进程 importance 判前后台，纯函数 `classifyTrimMemory(level, inForeground)` 把 UI_HIDDEN/后台 BACKGROUND 归「[进入后台]」（INFO）、RUNNING_*/MODERATE_BACKGROUND/COMPLETE 归「[内存压力]」（WARN）、前台收到 20/40/60 归「[忽略后台判定]」；onLowMemory 标「[内存压力]」。只用于日志分类，不改调度。
+  4. `312945a8` 分红预取：`DividendFetchStateStore` 新增持久化 `prefetchAt_` 轮次进度（随批次检查点落盘），调度器对每只真正进入抓取的标的无论成败/缓存命中/异常都记进度、排序取「失败时间或进度时间」，预算跳过的留队首；逐条阶段从「一次性 launch 全部 async + Semaphore（恢复顺序不确定）」改为按重排顺序 `maxConcurrentFetch` 个一片顺序推进（保持并发上限 2、接续顺序确定）；互斥闸撞锁先短等 1s 接住取消旧轮收尾窗口，仍被长轮占用则把请求并入待续跑队列（上限 4、超出合并队尾），当前持有者结束后接续执行不再丢弃；档案接口 `fundExists` 改用与 FundAPI 轻量净值一致的 `deviceid=Wap&plat=Wap&product=EFund&version=2.0.0` + `Mozilla/5.0` 口径，解析区分「明确不存在=false / 繁忙限流=null」。预算常量、15 只/900ms、令牌桶、快照/收盘语义未动。
+  5. `8d461eff` 币安批量行情：确认非参数编码问题，而是交易对列表混入无效符号（SPY 类代币化美股批量已剔除但仍每轮单只 400；SHIB2 类坏码仅进程内记忆，冷启动每轮重演 60 片整片 400；≤10 小片 400 还会原样重发）。无效黑名单扩为 code + 交易对两份并持久化 SharedPreferences（7 天 TTL，清缓存同步清黑名单）；批量前按 code 与交易对双重剔除；单只取价所有候选对均已知无效时零请求短路、部分无效则跳过该对继续兜底候选；片 ≤10 不再切小重发，小片 400 记符号级失败。不动 15 只/900ms、令牌桶与收盘语义。
+- **验证**：每笔定向单测 `--rerun` 全绿（LogDiagnosticsTest、WorkDiagnosticsTest、SyncMemoryDiagnosticsTest、DividendPrefetchSchedulerResumeTest/DividendRepositoryPrefetchBudgetTest/DividendFetchStateStoreBatchTest/SinaFundDividendContractTest、UnifiedPriceServiceInvalidPairTest/UnifiedPriceServiceCryptoPrewarmTest/TokenizedUsStockFallbackTest）；`bash tools/check_gate.sh` → GATE PASSED（compileDebugKotlin / compileDebugAndroidTestKotlin / 静态不变量 / 迁移校验全过；单测 **2887 例 / 0 失败 / 0 错误 / 0 跳过 / 262 XML**）。首次全量门禁曾出现 2 例与本批无关的偶发失败（AssetSyncManagerTest 第 279 行、SnapshotRepositoryAssetChangeGuardTest 第 243 行），单独重跑与第二次全量门禁均通过。**未出包**。
+- **只能真机确认的点**：
+  1. 日志导出：真机设置页主按钮直接分享 zip，确认解压含全部 `app.log*` 与 `app.verbose.log*`、报告头「日志出口」省略量与实际一致；低端机大日志导出不 OOM。
+  2. onTrimMemory：真机切后台/回前台、前台停留观察日志，不再出现「前台 onResume 后 68ms 进程进入后台 LRU」；后台 LRU 标「[进入后台]」、前台低内存标「[内存压力]」。
+  3. 分红预取：连续多轮/冷启动后日志不再长期满屏「已有分红预取在进行，本轮跳过」「档案接口=null」；预算跳过的标的下一轮优先接续；跨进程重启后进度延续；档案接口返回非 null 时确认能正常落可信空结论。
+  4. 币安批量：真机冷启动首轮后日志不再反复 60 片整片 400 → 10 片一片；已知无效交易对不再发单只 400；清缓存后若币安上新交易对可恢复重试。
+  5. WorkDiagnostics：触发定期 Worker 诊断日志时，「下次计划」显示日期+分钟或「未知（未排期）」，不再出现溢出年份。
+
+## 历史交接（2026-12-30 · 价格刷新进程死亡排查：请求级可取消超时 / 看门狗前置 / 强刷合并去重 / 退出原因可观测，未出包）
 
 - **依据**：用户反馈 2026-12-30 20:43 左右价格刷新时进程直接消失（前台、无 onPause/onStop，导出 0 份崩溃报告、无 FATAL EXCEPTION）。诊断日志：上一轮 #95039491 跑 1662s，单只 legacy 基金请求挂约 1656s；20:42:37 取消后 49ms 又起冷启动补刷 #95039492（267 资产 / 70s 预算），20:42:44 出现「另一次刷新正在进行，本次刷新排队等待」，20:42:50 仪表盘进场重算被挂起；20:43:32 最后一条「252/267，进行中 6 个」后无进度/汇总/快照，13s 后全新进程。本轮只改同步编排、请求超时与崩溃可观测性；Room v18、磁盘 VERSION、15 只/900ms、令牌桶、45 分钟熔断、快照落点与收盘语义、穿透口径全部未动。
 - **根因判断（区分已确证与推断）**：

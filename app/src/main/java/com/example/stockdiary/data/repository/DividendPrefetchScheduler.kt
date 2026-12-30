@@ -12,11 +12,11 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 分红预取的轮次编排（按 SyncBudget 预算推进）。
@@ -44,11 +44,30 @@ internal class DividendPrefetchScheduler(
     /**
      * 预取互斥闸：前台刷新后的后台预取、日历页预取、定期补齐 Worker 只能有一份在跑。
      *
-     * 用 [Mutex.tryLock] 而不是 `withLock`：抢不到锁的一侧**立即放弃本轮**，
-     * 不排队等待。前台刷新不能被 Worker 的 4 分钟预算拖住；被跳过的一侧下一个周期
-     * 自然会续上，已成功的标的由 markFetched 的跨进程时间戳去重。
+     * 抢不到锁时**不再直接丢弃本轮**：
+     * - 先短等 [GATE_WAIT_MS]：旧轮被取消后 `finally` 里还有一次 NonCancellable 落盘，
+     *   紧接着启动的新轮若立即 tryLock 会撞上这把锁，表现为日志里大量
+     *   「已有分红预取在进行，本轮跳过」——短等即可接住这种毫秒级竞态；
+     * - 若锁仍被长轮（如 Worker 4 分钟预算）持有，则把本次请求**并入待续跑队列**，
+     *   由当前持有者在结束本轮后按顺序接续执行，不再丢弃。
+     * 前台刷新本身不会被 Worker 的剩余预算阻塞（最多等 [GATE_WAIT_MS] 即返回）。
      */
     private val prefetchGate = Mutex()
+
+    /** 一次待执行的分红预取请求（含调用方注入的抓取入口，接续时按各自回调执行） */
+    private data class PrefetchRequest(
+        val symbols: List<String>,
+        val forceRefresh: Boolean,
+        val timeBudgetMs: Long,
+        val prefetchBatch: suspend (List<String>, Boolean) -> Map<String, List<DividendRecord>>,
+        val fetchSingle: suspend (String, Boolean, Map<String, List<DividendRecord>>?) -> List<DividendRecord>,
+        val onOtcRateLimited: () -> Unit,
+        val sourceSegments: (() -> String)?
+    )
+
+    /** 待续跑队列：只在锁外入队、持锁时出队，用独立锁保护 */
+    private val pendingLock = Any()
+    private val pendingRequests = ArrayDeque<PrefetchRequest>()
 
     /**
      * 老入口：逐条抓一批标的的分红（内部先跑一次 [prefetchBatch] 批量预取）。
@@ -83,26 +102,71 @@ internal class DividendPrefetchScheduler(
          */
         sourceSegments: (() -> String)? = null
     ) {
-        if (!prefetchGate.tryLock()) {
-            AppLogger.i("已有分红预取在进行，本轮跳过（避免与前台/定期任务重复请求）", "DividendRepository")
+        val request = PrefetchRequest(
+            symbols = symbols,
+            forceRefresh = forceRefresh,
+            timeBudgetMs = timeBudgetMs,
+            prefetchBatch = prefetchBatch,
+            fetchSingle = fetchSingle,
+            onOtcRateLimited = onOtcRateLimited,
+            sourceSegments = sourceSegments
+        )
+        if (!acquireGate()) {
+            val queued = enqueuePending(request)
+            AppLogger.i(
+                "已有分红预取在进行，本轮并入待续跑队列（队列 $queued 个，当前轮结束后接续，不丢弃）",
+                "DividendRepository"
+            )
             return
         }
-        // 整轮抓取状态改成「内存即时 + 轮末一次 commit」：逐只 apply 的异步落盘
-        // 在进程刚被回收时会丢，导致下一轮冷启动重抓。批次内的读取仍即时准确。
-        fetchStateStore.beginBatch()
         try {
-            prefetchLocked(
-                symbols, forceRefresh, timeBudgetMs,
-                prefetchBatch, fetchSingle, onOtcRateLimited, sourceSegments
-            )
-        } finally {
-            // 正常结束、预算用尽、取消、抛异常都要落盘；NonCancellable 保证取消后
-            // 仍能切到 IO 完成这一次同步 commit（不能在主线程做磁盘写）
-            withContext(NonCancellable + Dispatchers.IO) {
-                fetchStateStore.endBatch()
+            // 持锁期间循环执行：先跑本轮，再依次接续在等待期间入队的请求。
+            // 每个请求独立 begin/endBatch，预算与进度各自结算。
+            var current: PrefetchRequest? = request
+            while (current != null) {
+                val req = current
+                // 整轮抓取状态改成「内存即时 + 轮末一次 commit」：逐只 apply 的异步落盘
+                // 在进程刚被回收时会丢，导致下一轮冷启动重抓。批次内的读取仍即时准确。
+                fetchStateStore.beginBatch()
+                try {
+                    prefetchLocked(
+                        req.symbols, req.forceRefresh, req.timeBudgetMs,
+                        req.prefetchBatch, req.fetchSingle, req.onOtcRateLimited, req.sourceSegments
+                    )
+                } finally {
+                    // 正常结束、预算用尽、取消、抛异常都要落盘；NonCancellable 保证取消后
+                    // 仍能切到 IO 完成这一次同步 commit（不能在主线程做磁盘写）
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        fetchStateStore.endBatch()
+                    }
+                }
+                current = synchronized(pendingLock) { pendingRequests.removeFirstOrNull() }
             }
+        } finally {
             prefetchGate.unlock()
         }
+    }
+
+    /** 先直接抢锁；失败时短等收尾落盘释放，仍拿不到返回 false（由调用方并入待续跑队列） */
+    private suspend fun acquireGate(): Boolean {
+        if (prefetchGate.tryLock()) return true
+        return withTimeoutOrNull(GATE_WAIT_MS) { prefetchGate.lock() } != null
+    }
+
+    private fun enqueuePending(request: PrefetchRequest): Int = synchronized(pendingLock) {
+        if (pendingRequests.size >= MAX_PENDING_REQUESTS) {
+            val tail = pendingRequests.removeLast()
+            pendingRequests.addLast(
+                tail.copy(
+                    symbols = (tail.symbols + request.symbols).distinct(),
+                    forceRefresh = tail.forceRefresh || request.forceRefresh,
+                    timeBudgetMs = maxOf(tail.timeBudgetMs, request.timeBudgetMs)
+                )
+            )
+        } else {
+            pendingRequests.addLast(request)
+        }
+        pendingRequests.size
     }
 
     /** [prefetch] 的加锁实现：互斥与去重只在上一层处理，抓取语义原样保留 */
@@ -142,12 +206,17 @@ internal class DividendPrefetchScheduler(
             val orderedSymbols = prioritizeDividendSymbols(
                 symbols = normalizedSymbols,
                 lastFetchedAt = normalizedSymbols.associateWith { fetchStateStore.lastFetchedAt(it) },
-                lastAttemptAt = normalizedSymbols.associateWith { fetchStateStore.lastFailedAt(it) }
+                // 「最后尝试」同时取失败时间与预取轮次进度时间：本轮真正处理过的标的（含缓存命中/
+                // 通用异常）排到队尾，预算跳过的没有进度标记仍留队首，下一轮从断点接续而不是从头撞预算。
+                lastAttemptAt = normalizedSymbols.associateWith {
+                    val failedAt = fetchStateStore.lastFailedAt(it) ?: 0L
+                    val attemptedAt = fetchStateStore.lastPrefetchAttemptAt(it) ?: 0L
+                    maxOf(failedAt, attemptedAt).takeIf { v -> v > 0L }
+                }
             )
 
             // 预算截止时刻：超时后不再启动新代码的逐条抓取
             val deadline = if (timeBudgetMs > 0L) System.currentTimeMillis() + timeBudgetMs else 0L
-            val semaphore = Semaphore(maxConcurrentFetch)
             val checkedCount = AtomicInteger(0)
 
             // 本轮收尾汇总所需的纯观测簿记。逐标的的 WARN 会被 app.log 的环形缓冲冲掉
@@ -171,65 +240,71 @@ internal class DividendPrefetchScheduler(
                 }
             ) {
                 // 本轮真正发起逐条抓取的标的数（含被时间预算拦下的）。
-                var attempted = 0
+                // 先按重排后的顺序筛出待抓集合，再以 maxConcurrentFetch 个一片顺序推进：
+                // 从前「一次性 launch N 个 async + Semaphore」的恢复顺序不确定，上一轮跳过
+                // 的队首标的可能被并发调度挤到后面；分片顺序执行既保持原并发上限，又保证
+                // 接续顺序严格按 prioritizeDividendSymbols 的队列前进。
+                val toFetch = orderedSymbols.filter { symbol ->
+                    val entry = memoryCache.get(symbol)
+                    val isOtc = StockCodeManager.isOTCFund(symbol)
+                    val ttlExpired = entry == null || !entry.isValid(DIVIDEND_CACHE_TTL_MS)
+                    if (isOtc) {
+                        // 手动刷新(forceRefresh)时，场外基金只补抓「TTL 已过期 且 今天还没成功抓过」的，
+                        // 避免每次刷新把所有场外基金打一遍再踩 514 请求风暴；非手动刷新维持原 TTL 语义。
+                        shouldRefetchOtc(
+                            ttlExpired = ttlExpired,
+                            forceRefresh = forceRefresh,
+                            fetchedToday = isFetchedToday(symbol)
+                        )
+                    } else {
+                        // 非场外基金：forceRefresh 之外，还要求「今天没成功抓过」。
+                        // 缓存是进程内的，进程被杀后必然为空；只看 ttlExpired 会让
+                        // 定期任务在冷启动后把前台今天刚抓过的标的全量重拉一遍。
+                        forceRefresh || (ttlExpired && !isFetchedToday(symbol))
+                    }
+                }
+                val attempted = toFetch.size
                 coroutineScope {
-                    orderedSymbols.map { symbol ->
-                        val entry = memoryCache.get(symbol)
-                        val isOtc = StockCodeManager.isOTCFund(symbol)
-                        val ttlExpired = entry == null || !entry.isValid(DIVIDEND_CACHE_TTL_MS)
-                        val shouldFetch = if (isOtc) {
-                            // 手动刷新(forceRefresh)时，场外基金只补抓「TTL 已过期 且 今天还没成功抓过」的，
-                            // 避免每次刷新把所有场外基金打一遍再踩 514 请求风暴；非手动刷新维持原 TTL 语义。
-                            shouldRefetchOtc(
-                                ttlExpired = ttlExpired,
-                                forceRefresh = forceRefresh,
-                                fetchedToday = isFetchedToday(symbol)
-                            )
-                        } else {
-                            // 非场外基金：forceRefresh 之外，还要求「今天没成功抓过」。
-                            // 缓存是进程内的，进程被杀后必然为空；只看 ttlExpired 会让
-                            // 定期任务在冷启动后把前台今天刚抓过的标的全量重拉一遍。
-                            forceRefresh || (ttlExpired && !isFetchedToday(symbol))
-                        }
-                        if (shouldFetch) {
-                            attempted++
+                    for (chunk in toFetch.chunked(maxConcurrentFetch)) {
+                        chunk.map { symbol ->
                             async {
-                                // 预算检查必须放在「拿到信号量之后」，不能放在 async 开头：
-                                // 上面 N 个 async 是**一次性全部 launch** 的，若在 withPermit 之前检查，
-                                // 它们全都在 t≈0 落空、之后在信号量上排队恢复时早已错过检查点，
-                                // 预算形同虚设（真机日志坐实过：28s 子预算实际跑了 50.3s）。
-                                semaphore.withPermit {
-                                    if (deadline > 0L && System.currentTimeMillis() > deadline) {
-                                        AppLogger.w(
-                                            "分红预取达到时间预算，跳过 $symbol（留待按需抓取）",
-                                            "DividendRepository"
-                                        )
-                                        // 预算跳过的标的本轮同样没取到数，只记进汇总清单，
-                                        // 不额外打一行日志（原有 WARN 保持原样）。
-                                        skippedCodes.add(symbol)
-                                        return@withPermit
-                                    }
-                                    checkedCount.incrementAndGet()
+                                // 预算检查放在真正启动这一片之前（而不是创建协程时）：
+                                // 排在后面的片要等前一片结束才进入，预算耗尽时会被拦下。
+                                if (deadline > 0L && System.currentTimeMillis() > deadline) {
+                                    AppLogger.w(
+                                        "分红预取达到时间预算，跳过 $symbol（留待下轮接续）",
+                                        "DividendRepository"
+                                    )
+                                    // 预算跳过的标的本轮同样没取到数，只记进汇总清单，
+                                    // 不额外打一行日志（原有 WARN 保持原样）。
+                                    skippedCodes.add(symbol)
+                                    return@async
+                                }
+                                checkedCount.incrementAndGet()
+                                try {
                                     fetchSingle(symbol, forceRefresh, batchResults)
+                                } finally {
+                                    // 无论成功/失败/命中缓存/抛异常都记本轮进度，保证每轮推进不同批次
+                                    fetchStateStore.markPrefetchAttempted(symbol)
+                                }
 
-                                    // 纯观测分类：fetchSingle 内部把「源应答」
-                                    // 写进 fetchState（markFetched），把「全源未应答」
-                                    // 写进失败标记（markFailed），两者都在仓库作用域可读。
-                                    // 只比时间戳，不改变任何返回语义、不触发重试 / 退避。
-                                    val fetchedAt = fetchStateStore.lastFetchedAt(symbol)
-                                    if (fetchedAt != null && fetchedAt >= roundStartMs) {
-                                        successCount.incrementAndGet()
-                                    } else {
-                                        skippedCodes.add(symbol)
-                                        val failedAt = fetchStateStore.lastFailedAt(symbol)
-                                        if (failedAt != null && failedAt >= roundStartMs) {
-                                            unavailableCount.incrementAndGet()
-                                        }
+                                // 纯观测分类：fetchSingle 内部把「源应答」
+                                // 写进 fetchState（markFetched），把「全源未应答」
+                                // 写进失败标记（markFailed），两者都在仓库作用域可读。
+                                // 只比时间戳，不改变任何返回语义、不触发重试 / 退避。
+                                val fetchedAt = fetchStateStore.lastFetchedAt(symbol)
+                                if (fetchedAt != null && fetchedAt >= roundStartMs) {
+                                    successCount.incrementAndGet()
+                                } else {
+                                    skippedCodes.add(symbol)
+                                    val failedAt = fetchStateStore.lastFailedAt(symbol)
+                                    if (failedAt != null && failedAt >= roundStartMs) {
+                                        unavailableCount.incrementAndGet()
                                     }
                                 }
                             }
-                        } else null
-                    }.filterNotNull().forEach { it.await() }
+                        }.awaitAll()
+                    }
                 }
 
                 // 轮末做差：只有本轮新增的限流才计入提示；不消费也不清零共享计数，
@@ -268,6 +343,12 @@ internal class DividendPrefetchScheduler(
         isFetchedToday(fetchStateStore.lastFetchedAt(symbol), System.currentTimeMillis())
 
     private companion object {
+        /** 撞锁时的短等待：覆盖「取消旧轮 → 新轮立即启动」的收尾落盘窗口，不长时间阻塞调用方 */
+        const val GATE_WAIT_MS = 1_000L
+
+        /** 待续跑队列上限；超出时与队尾合并（合并 symbols / 强制刷新 / 取较大预算），避免无限堆积 */
+        const val MAX_PENDING_REQUESTS = 4
+
         /**
          * 分红预取轮次序号（进程内自增，仅供收尾汇总日志做归属）。
          *

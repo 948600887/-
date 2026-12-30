@@ -82,8 +82,11 @@ class SinaFundDividendApiService {
      */
     suspend fun fundExists(fundCode: String): Boolean? = withContext(Dispatchers.IO) {
         try {
+            // 与 FundAPI 轻量净值接口同一套 fundmobapi 请求口径（Wap/EFund/2.0.0 + Mozilla UA）：
+            // 旧的 deviceid=1&plat=Android&version=1 会被服务端回 Success=false，解析成 null，
+            // 日志里满屏「档案接口=null」，可信空结论永远确认不了、只能反复回落 fhsp。
             val request = Request.Builder()
-                .url("$PROFILE_URL?FCODE=$fundCode&deviceid=1&plat=Android&product=EFund&version=1")
+                .url("$PROFILE_URL?FCODE=$fundCode&deviceid=Wap&plat=Wap&product=EFund&version=2.0.0")
                 .header("User-Agent", USER_AGENT)
                 .build()
             val response = client.newCall(request).execute()
@@ -106,8 +109,7 @@ class SinaFundDividendApiService {
             "https://stock.finance.sina.com.cn/fundInfo/api/openapi.php/FdFundService.getJJFHAll"
         private const val PROFILE_URL =
             "https://fundmobapi.eastmoney.com/FundMNewApi/FundMNBasicInformation"
-        private const val USER_AGENT =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        private const val USER_AGENT = "Mozilla/5.0"
     }
 }
 
@@ -170,10 +172,21 @@ internal fun parseSinaFundDividendResponse(
     )
 }.getOrNull()
 
-/** 基金档案接口：`Datas` 非空且 FCODE 对得上才算存在。 */
+/**
+ * 基金档案接口：`Datas` 非空且 FCODE 对得上才算存在。
+ *
+ * 返回 null 表示「未知」（网络/业务繁忙等，调用方不得当不存在）；只有响应明确
+ * `Success=true` 但 Datas 为空，或业务错误明确说「基金代码不存在」时才返回 false。
+ */
 internal fun parseFundProfileExists(json: String, fundCode: String): Boolean? = runCatching {
     val root = JSONObject(json)
-    if (!root.optBoolean("Success", false)) return null
+    val errCode = root.optInt("ErrCode", 0)
+    val errMsg = root.optString("ErrMsg")
+    val success = root.optBoolean("Success", errCode == 0)
+    if (!success || errCode != 0) {
+        // 业务错误里明确「基金代码不存在」才是确定性的 false；限流/网络繁忙仍是未知
+        return if (errMsg.contains("不存在")) false else null
+    }
     val datas = root.optJSONObject("Datas") ?: return false
     val code = datas.optString("FCODE")
     if (code.isBlank()) false else code == fundCode

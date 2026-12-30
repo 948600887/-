@@ -109,6 +109,17 @@ class SinaFundDividendContractTest {
     }
 
     @Test
+    fun `基金档案接口_业务繁忙是未知_明确不存在才是false`() {
+        val busy = """{"Datas":null,"ErrCode":61136,"ErrMsg":"网络繁忙","Success":false}"""
+        val notFound = """{"Datas":null,"ErrCode":1,"ErrMsg":"基金代码不存在","Success":false}"""
+        val okWithErrCode = """{"Datas":{"FCODE":"110011"},"ErrCode":0,"Success":true}"""
+
+        assertNull("限流/繁忙不能当不存在", parseFundProfileExists(busy, "110011"))
+        assertEquals("明确不存在才是 false", false, parseFundProfileExists(notFound, "110011"))
+        assertEquals(true, parseFundProfileExists(okWithErrCode, "110011"))
+    }
+
+    @Test
     fun `金额去尾零与非法值`() {
         assertEquals("9", normalizeAmountPerTen("9.0000"))
         assertEquals("0.4", normalizeAmountPerTen("0.4000"))

@@ -89,6 +89,15 @@ internal class DividendFetchStateStore(
     private val pendingDataAt = HashMap<String, Long>()
     private val pendingMissAt = HashMap<String, Long>()
 
+    /**
+     * 待落盘：symbol → 最近一次**预取轮次真正尝试抓取**的时间。
+     *
+     * 与 markFetched / markFailed 独立：缓存命中、通用异常等「尝试过但没写成功/失败」的
+     * 标的也会记一笔，预取排序据此把本轮处理过的标的移到队尾，下一轮从上次停下的地方
+     * 接续，而不是每次从头再撞时间预算。
+     */
+    private val pendingPrefetchAttemptAt = HashMap<String, Long>()
+
     /** 开始一个预取批次；可重入（深度归零时才真正收尾落盘） */
     fun beginBatch() {
         synchronized(lock) {
@@ -145,6 +154,7 @@ internal class DividendFetchStateStore(
             pendingFailureCleared.remove(normalized)
             pendingDataAt.remove(normalized)
             pendingMissAt.remove(normalized)
+            pendingPrefetchAttemptAt.remove(normalized)
         }
         runCatching {
             prefs.edit()
@@ -153,6 +163,7 @@ internal class DividendFetchStateStore(
                 .remove(FAILURE_COUNT_PREFIX + normalized)
                 .remove(DATA_AT_PREFIX + normalized)
                 .remove(MISS_AT_PREFIX + normalized)
+                .remove(PREFETCH_AT_PREFIX + normalized)
                 .remove(PROVENANCE_KEY_PREFIX + normalized)
                 .commit()
         }
@@ -241,6 +252,33 @@ internal class DividendFetchStateStore(
         return value.takeIf { it > 0L }
     }
 
+    /**
+     * 记一次预取轮次内的「已尝试」进度（无论这次是成功、失败还是命中缓存）。
+     *
+     * 只用于 [prioritizeDividendSymbols] 的接续排序：预算耗尽时被跳过的标的不会写这个
+     * 时间戳，下一轮仍排在队首先被处理；本轮真正处理过的则排到队尾，保证轮次推进。
+     */
+    fun markPrefetchAttempted(symbol: String) {
+        val now = clock()
+        synchronized(lock) {
+            if (batchDepth > 0) {
+                pendingPrefetchAttemptAt[symbol] = now
+                maybeCheckpointLocked()
+                return
+            }
+        }
+        runCatching { prefs.edit().putLong(PREFETCH_AT_PREFIX + symbol, now).apply() }
+    }
+
+    /** 最近一次预取轮次尝试该 symbol 的时间；null 表示从未进入过逐条抓取阶段 */
+    fun lastPrefetchAttemptAt(symbol: String): Long? {
+        synchronized(lock) {
+            pendingPrefetchAttemptAt[symbol]?.let { return it.takeIf { value -> value > 0L } }
+        }
+        val value = runCatching { prefs.getLong(PREFETCH_AT_PREFIX + symbol, 0L) }.getOrDefault(0L)
+        return value.takeIf { it > 0L }
+    }
+
     /** 该 symbol 连续抓取失败的次数（成功一次即清零） */
     fun failureCount(symbol: String): Int {
         synchronized(lock) {
@@ -315,7 +353,7 @@ internal class DividendFetchStateStore(
     /** 待落盘「条目」数：失败次数与失败时间按同一 symbol 计一条，不重复累加 */
     private fun pendingEntryCountLocked(): Int =
         pendingFetched.size + pendingFailureAt.size + pendingFailureCleared.size +
-            pendingDataAt.size + pendingMissAt.size
+            pendingDataAt.size + pendingMissAt.size + pendingPrefetchAttemptAt.size
 
     /**
      * 某标的分红数据的新鲜度（只供 UI 提示，不参与抓取 / 缓存 / 退避）。
@@ -452,6 +490,7 @@ internal class DividendFetchStateStore(
             pendingFailureAt.forEach { (symbol, at) -> result[FAILURE_KEY_PREFIX + symbol] = at }
             pendingDataAt.forEach { (symbol, at) -> result[DATA_AT_PREFIX + symbol] = at }
             pendingMissAt.forEach { (symbol, at) -> result[MISS_AT_PREFIX + symbol] = at }
+            pendingPrefetchAttemptAt.forEach { (symbol, at) -> result[PREFETCH_AT_PREFIX + symbol] = at }
             pendingFailureCleared.forEach { symbol ->
                 result.remove(FAILURE_KEY_PREFIX + symbol)
                 result.remove(FAILURE_COUNT_PREFIX + symbol)
@@ -477,12 +516,13 @@ internal class DividendFetchStateStore(
     private fun flushLocked(synchronous: Boolean) {
         val hasPending = pendingFetched.isNotEmpty() || pendingFailureAt.isNotEmpty() ||
             pendingFailureCount.isNotEmpty() || pendingFailureCleared.isNotEmpty() ||
-            pendingDataAt.isNotEmpty() || pendingMissAt.isNotEmpty()
+            pendingDataAt.isNotEmpty() || pendingMissAt.isNotEmpty() ||
+            pendingPrefetchAttemptAt.isNotEmpty()
         if (!hasPending) return
 
         val fetchedCount = pendingFetched.size
         val failedCount = pendingFailureAt.size
-        val auxCount = pendingDataAt.size + pendingMissAt.size
+        val auxCount = pendingDataAt.size + pendingMissAt.size + pendingPrefetchAttemptAt.size
         try {
             val editor = prefs.edit()
             pendingFetched.forEach { (symbol, at) -> editor.putLong(symbol, at) }
@@ -494,6 +534,7 @@ internal class DividendFetchStateStore(
             }
             pendingDataAt.forEach { (symbol, at) -> editor.putLong(DATA_AT_PREFIX + symbol, at) }
             pendingMissAt.forEach { (symbol, at) -> editor.putLong(MISS_AT_PREFIX + symbol, at) }
+            pendingPrefetchAttemptAt.forEach { (symbol, at) -> editor.putLong(PREFETCH_AT_PREFIX + symbol, at) }
 
             if (synchronous) {
                 // 轮末 / 后台线程检查点：一次同步 commit。落盘失败必须留痕
@@ -534,6 +575,7 @@ internal class DividendFetchStateStore(
         pendingFailureCleared.clear()
         pendingDataAt.clear()
         pendingMissAt.clear()
+        pendingPrefetchAttemptAt.clear()
     }
 
     private companion object {
@@ -561,6 +603,9 @@ internal class DividendFetchStateStore(
 
         /** 「最近一次源返回空结果、沿用库内旧记录」的时间（UI 陈旧提示用） */
         const val MISS_AT_PREFIX = "missAt_"
+
+        /** 预取轮次接续进度：symbol → 最近一次进入逐条抓取尝试的时间 */
+        const val PREFETCH_AT_PREFIX = "prefetchAt_"
 
         /** 侧车溯源键前缀：symbol → 抓取来源 / 页面指纹 / 当次记录（JSON） */
         const val PROVENANCE_KEY_PREFIX = "prov_"

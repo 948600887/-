@@ -121,25 +121,23 @@ object Sp500ProxyApi {
      *   回源失败时仍返回磁盘旧快照并把失败原因写进 [Outcome.failureReason]。
      */
     suspend fun load(forceRefresh: Boolean = false): Outcome = withContext(Dispatchers.IO) {
-        mutex.withLock {
-            val now = nowProvider()
+        val now = nowProvider()
 
+        // 1) 读内存 / 磁盘 / 负缓存：只在锁内做缓存与磁盘读，**不持锁跨网络**。
+        // 磁盘旧快照：7 天内直接复用；超过 7 天只留作「回源失败时的兜底 + 可见降级」。
+        val precheck = mutex.withLock {
             if (!forceRefresh) {
                 cache?.let { entry ->
                     if (now - entry.storedAtMillis in 0 until CACHE_TTL_MS) {
-                        return@withLock Outcome(entry.snapshot.copy(fromCache = true), null)
+                        return@withLock Precheck.Hit(Outcome(entry.snapshot.copy(fromCache = true), null))
                     }
                 }
             }
 
-            // 磁盘旧快照：7 天内直接复用；超过 7 天只留作「回源失败时的兜底 + 可见降级」。
-            var stale: Snapshot? = null
-            diskStore?.load()?.let { disk ->
-                stale = disk
-                if (!forceRefresh && now - disk.fetchedAt in 0 until DISK_MAX_AGE_MS) {
-                    cache = CacheEntry(disk, now)
-                    return@withLock Outcome(disk.copy(fromCache = true), null)
-                }
+            val disk = diskStore?.load()
+            if (!forceRefresh && disk != null && now - disk.fetchedAt in 0 until DISK_MAX_AGE_MS) {
+                cache = CacheEntry(disk, now)
+                return@withLock Precheck.Hit(Outcome(disk.copy(fromCache = true), null))
             }
 
             if (!forceRefresh) {
@@ -150,37 +148,48 @@ object Sp500ProxyApi {
                         // 同样是「源不可用」，一次因为刚失败过、一次因为刚回源失败，
                         // 结果却一个有旧快照、一个没有。页面于是从「降级展示」掉成
                         // 「权重不可用」，整笔代理市值被记进未覆盖（2026-12-21）。
-                        val fallback = stale?.copy(fromCache = true)
-                        return@withLock Outcome(
-                            snapshot = fallback,
-                            failureReason = if (fallback != null) {
-                                "更新失败：${entry.reason}"
-                            } else {
-                                entry.reason
-                            }
+                        val fallback = disk?.copy(fromCache = true)
+                        return@withLock Precheck.Hit(
+                            Outcome(
+                                snapshot = fallback,
+                                failureReason = if (fallback != null) {
+                                    "更新失败：${entry.reason}"
+                                } else {
+                                    entry.reason
+                                }
+                            )
                         )
                     }
                 }
             }
+            Precheck.Miss(stale = disk)
+        }
+        val stale = when (precheck) {
+            is Precheck.Hit -> return@withContext precheck.outcome
+            is Precheck.Miss -> precheck.stale
+        }
 
-            val startedAt = System.currentTimeMillis()
-            val text = try {
-                textFetcher(HOLDINGS_URL)
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
+        // 2) 网络下载 + 解析：不持锁，其他调用 / 刷新可以并发读缓存或发起请求。
+        val startedAt = System.currentTimeMillis()
+        val text = try {
+            textFetcher(HOLDINGS_URL)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.w("标普500代理权重下载异常: ${e.message}", TAG)
+            null
+        }
+        val table = text?.let { body ->
+            try {
+                Sp500HoldingsCsvParser.parse(body)
             } catch (e: Exception) {
-                AppLogger.w("标普500代理权重下载异常: ${e.message}", TAG)
+                AppLogger.w("标普500代理权重解析异常: ${e.message}", TAG)
                 null
             }
-            val table = text?.let { body ->
-                try {
-                    Sp500HoldingsCsvParser.parse(body)
-                } catch (e: Exception) {
-                    AppLogger.w("标普500代理权重解析异常: ${e.message}", TAG)
-                    null
-                }
-            }
+        }
 
+        // 3) 写回内存 / 负缓存 / 磁盘：锁内只做内存与落盘，不跨网络。
+        mutex.withLock {
             if (table == null) {
                 val reason = if (text == null) {
                     "代理权重下载失败（网络异常或非 200 响应）"
@@ -215,6 +224,12 @@ object Sp500ProxyApi {
             )
             Outcome(snapshot, null)
         }
+    }
+
+    /** [load] 的前置检查结果：命中缓存直接返回，否则带着磁盘旧快照去回源。 */
+    private sealed class Precheck {
+        class Hit(val outcome: Outcome) : Precheck()
+        class Miss(val stale: Snapshot?) : Precheck()
     }
 
     /** 清空内存缓存与磁盘快照（「清空缓存」联动）。 */

@@ -5,6 +5,7 @@ import com.example.stockdiary.utils.AppLogger
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 
 /**
  * 标普500 代理权重（IVV 持仓表）的**磁盘层**：一个 JSON 文件，把 asOf 一起存下来。
@@ -51,6 +52,18 @@ internal class Sp500ProxyDiskStore(filesDir: File) {
                 )
             }
             if (holdings.isEmpty()) {
+                file.delete()
+                return null
+            }
+            // 与 Sp500HoldingsCsvParser 的合计上限 ≤100 对称：磁盘文件被手改 / 损坏后
+            // 合计超过 100 会让代理敞口大于代理市值（覆盖率 >100%），整表判坏并回源。
+            val totalWeight = holdings.sumOf { it.weightPercent }
+            if (totalWeight <= 0.0 || totalWeight > MAX_TOTAL_WEIGHT_PERCENT + 1e-6) {
+                AppLogger.w(
+                    "标普500代理权重磁盘缓存合计异常: %.4f%%（%d 只）"
+                        .format(Locale.US, totalWeight, holdings.size),
+                    TAG
+                )
                 file.delete()
                 return null
             }
@@ -116,5 +129,8 @@ internal class Sp500ProxyDiskStore(filesDir: File) {
 
         /** 单文件上限：503 行约 30~40KB，4MB 只用来挡脏文件。 */
         const val MAX_FILE_BYTES = 4L * 1024 * 1024
+
+        /** 权重合计上限：与 [Sp500HoldingsCsvParser] 的 ≤100 对称。 */
+        const val MAX_TOTAL_WEIGHT_PERCENT = 100.0
     }
 }

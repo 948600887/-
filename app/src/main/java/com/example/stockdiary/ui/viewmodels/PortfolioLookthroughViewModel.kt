@@ -23,7 +23,9 @@ import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.utils.totalValueCny
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -144,10 +146,14 @@ class PortfolioLookthroughViewModel(
      * 标普500 代理权重（IVV）的独立回填任务。
      *
      * 与 [indexCheckJob] 同因：权重是 96KB 的外部文件，必须**首屏之后**再取；挂在
-     * 刷新主任务上会把「刷新按钮可点但静默无效」的窗口拉长。新一轮刷新会取消它，
-     * 结果按 [round] 校验后回写。
+     * 刷新主任务上会把「刷新按钮可点但静默无效」的窗口拉长。新一轮刷新只取消
+     * 「等待/回写」的 [proxyJob]，**不取消**真正的下载 [proxyLoadTask]——下载跨轮
+     * 复用一个任务，避免每轮点刷新都取消重下 96KB。
      */
     private var proxyJob: Job? = null
+
+    /** 代理权重真正的下载任务：跨轮复用，直到完成 / 无代理资产时才取消。 */
+    private var proxyLoadTask: Deferred<Sp500ProxyApi.Outcome>? = null
 
     /** 轮次号：只允许最新一轮的对账写回 UiState，避免旧轮结果覆盖新结果。 */
     private var round = 0
@@ -273,8 +279,9 @@ class PortfolioLookthroughViewModel(
         // 上一轮只剩「指数权重对账」在跑时不阻塞新刷新：取消它即可（首屏早已展示，
         // 对账只是提示性旁路）。不取消就会让刷新按钮在可点状态下静默无效。
         indexCheckJob?.cancel()
+        // 只取消旧轮的回写协程；真正的代理下载任务 [proxyLoadTask] 保留给本轮复用。
         proxyJob?.cancel()
-        // 取消旧代理任务后立即复位：被取消的协程不会走到它自己的收尾 update，
+        // 旧轮回写协程被取消后不会走到它自己的收尾 update，
         // 不在这里清掉的话 proxyLoading 会残留为 true（2026-12-22）。
         _uiState.update { it.copy(proxyLoading = false) }
         // 手动刷新：**按轮**解除档案闸的熔断遮挡与负缓存一次。每只基金都调会把刚撞上的
@@ -766,10 +773,16 @@ class PortfolioLookthroughViewModel(
                 // 只置「获取中」，不清 proxyFailure：此刻页面用的还是上一份快照，
                 // 它的降级原因要跟着一起留着，否则会闪一下「权重不可用」又变回来。
                 _uiState.update { it.copy(proxyLoading = true) }
+                // 上一轮下载还在途就直接复用，不取消重下（包括手动刷新：在途请求本身就是
+                // 刚发出的网络数据）；已完成的任务 isActive=false，会按 forceRefresh 重新取数。
+                val activeTask = proxyLoadTask?.takeIf { it.isActive }
+                val task = activeTask ?: viewModelScope.async {
+                    Sp500ProxyApi.load(forceRefresh)
+                }.also { proxyLoadTask = it }
                 proxyJob?.cancel()
                 proxyJob = viewModelScope.launch {
                     try {
-                        val outcome = Sp500ProxyApi.load(forceRefresh)
+                        val outcome = task.await()
                         if (currentRound != round) return@launch
                         // 记住本次结果：下一轮首屏（publish）先用它算，不必等这次回源。
                         // 完全没有可用权重时置空，免得页面拿一份过期权重当「仍有数据」。
@@ -810,7 +823,9 @@ class PortfolioLookthroughViewModel(
                     }
                 }
             } else {
-                // 没有代理资产：清掉上一次的权重，避免把无关的旧快照带进下一次计算。
+                // 没有代理资产：取消在途下载并清掉上一次的权重，避免把无关的旧快照带进下一次计算。
+                proxyLoadTask?.cancel()
+                proxyLoadTask = null
                 lastProxySnapshot = null
                 lastProxyFailure = null
                 _uiState.update { it.copy(proxyLoading = false, proxyFailure = null) }

@@ -1,6 +1,10 @@
 package com.example.stockdiary.network
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -212,5 +216,52 @@ class Sp500ProxyApiTest {
         Sp500ProxyApi.load()
         Sp500ProxyApi.load(forceRefresh = true)
         assertEquals(2, calls)
+    }
+
+    @Test
+    fun `磁盘缓存权重合计超过100视为损坏并删除`() {
+        val dir = tempDir()
+        val store = Sp500ProxyDiskStore(dir)
+        store.save(
+            Sp500ProxyApi.Snapshot(
+                holdings = listOf(
+                    Sp500HoldingsCsvParser.Holding("AAPL", "APPLE", 60.0),
+                    Sp500HoldingsCsvParser.Holding("MSFT", "MICROSOFT", 50.0)
+                ),
+                asOfDate = "2026-12-01",
+                fetchedAt = 1_700_000_000_000L
+            )
+        )
+        assertNull("合计 110% 的磁盘快照必须判坏", store.load())
+        assertNull("坏文件删除后再次读取仍为空", store.load())
+    }
+
+    @Test
+    fun `网络下载期间不持锁_并发调用不被互斥阻塞`() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        var calls = 0
+        Sp500ProxyApi.nowProvider = { 1_700_000_000_000L }
+        Sp500ProxyApi.textFetcher = {
+            calls += 1
+            if (calls == 1) {
+                started.complete(Unit)
+                gate.await()
+            }
+            csv("Dec 18, 2026")
+        }
+
+        val first = async(Dispatchers.Default) { Sp500ProxyApi.load() }
+        withTimeout(5_000) { started.await() }
+        // 第一个下载卡在网络里时，第二个调用必须能拿到锁并独立回源；
+        // 若持锁跨网络，这里会一直等到超时。
+        val second = withTimeout(2_000) {
+            async(Dispatchers.Default) { Sp500ProxyApi.load(forceRefresh = true) }.await()
+        }
+        assertNotNull(second.snapshot)
+        assertEquals(2, calls)
+
+        gate.complete(Unit)
+        assertNotNull(withTimeout(5_000) { first.await() }.snapshot)
     }
 }

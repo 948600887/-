@@ -21,8 +21,11 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -120,6 +123,82 @@ class PortfolioLookthroughProxyLoadingTest {
         )
         advanceUntilIdle()
         assertFalse("新一轮没有代理资产时也不得残留", vm.uiState.value.proxyLoading)
+    }
+
+    @Test
+    fun `代理权重下载在途跨轮复用_不取消重下`() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val started = CompletableDeferred<Unit>()
+        val proxyGate = CompletableDeferred<Unit>()
+        gate = proxyGate
+        var calls = 0
+        Sp500ProxyApi.textFetcher = {
+            calls += 1
+            started.complete(Unit)
+            proxyGate.await()
+            """
+            iShares Core S&P 500 ETF
+            Fund Holdings as of,"Dec 18, 2026"
+            Stock,"-"
+            Ticker,Name,Type,Market Weight
+            "AAPL","APPLE","EQUITY","7.79"
+            "GOOGL","ALPHABET CLASS A","EQUITY","2.64"
+            """.trimIndent()
+        }
+
+        val assets = listOf(fundAsset(), proxyAsset())
+        val repository = mockk<AssetRepository>()
+        every { repository.getAllAssets() } returns flowOf(assets)
+        val loader = object : FundHoldingLoader {
+            override suspend fun getHoldings(
+                fundCode: String,
+                forceRefresh: Boolean,
+                cacheOnly: Boolean
+            ) = com.example.stockdiary.common.Result.success(
+                FundHoldingParser.Snapshot(
+                    fundCode = fundCode,
+                    reportDate = "2026-06-30",
+                    stocks = listOf(
+                        FundHoldingParser.StockHolding(
+                            code = "600519",
+                            name = "贵州茅台",
+                            ratioPercent = 9.96,
+                            exchange = "1",
+                            indexCode = "",
+                            industry = "食品饮料"
+                        )
+                    ),
+                    bondCount = 0,
+                    fofCount = 0,
+                    fetchedAt = 1_000L,
+                    coveragePercent = 92.0,
+                    source = FundHoldingParser.SOURCE_MOBILE
+                )
+            )
+        }
+        val vm = PortfolioLookthroughViewModel(repository, loader).also { vm = it }
+
+        vm.onEnter()
+        runCurrent()
+        withTimeout(5_000) { started.await() }
+        assertTrue(vm.uiState.value.proxyLoading)
+        assertEquals(1, calls)
+
+        // 下载还在途时手动刷新：必须复用同一个下载任务，不得取消重下。
+        vm.refresh(forceRefresh = true)
+        runCurrent()
+        assertEquals("在途下载不得因新一轮刷新取消重下", 1, calls)
+
+        proxyGate.complete(Unit)
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.proxyLoading)
+        assertEquals("回写完成后仍只下载一次", 1, calls)
+        assertEquals("IVV", vm.uiState.value.result.proxySource)
+
+        // 内存缓存 48 小时内再进页面：直接命中缓存，不再回源。
+        vm.onEnter()
+        advanceUntilIdle()
+        assertEquals(1, calls)
     }
 
     private fun fundAsset() = Asset(

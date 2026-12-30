@@ -263,8 +263,8 @@ fun StockAssetItem(
 ) {
     val isLiability = asset.type.isLiability
     val currentPrice = asset.currentPrice
-    // 精度口径单点定义（utils/Extensions.pricePrecisionFor）：加减仓弹窗以前硬编成恒 3 位，
-    // 同一只股票列表显示 12.34、弹窗显示 12.340，现在三处共用同一套判定
+    // 精度口径单点定义（utils/Extensions.pricePrecisionFor）：基金 4 位、ETF 3 位、股票 2 位，
+    // 列表、详情页、加减仓弹窗三处共用同一套判定
     val pricePrecision = pricePrecisionFor(asset.type, asset.symbol)
     val unitLabel = if (asset.type == AssetType.STOCK) "股" else "份"
     // 订阅汇率版本：外币标的的「¥」折算在汇率刷新后立即跟着变，不再停留在旧汇率

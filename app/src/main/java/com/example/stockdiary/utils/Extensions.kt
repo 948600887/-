@@ -147,7 +147,7 @@ const val CRYPTO_DECIMALS = 10
 const val CRYPTO_QUANTITY_DISPLAY_DIGITS = 8
 
 /** 报价精度：加密货币给足 [CRYPTO_DECIMALS] 位（低价山寨币可能是 0.0000000001 量级，按 2 位会显示成 ¥0.00），
- * 基金与 ETF 显示到厘（3 位），其余显示到分（2 位）。
+ * 场外基金净值显示 4 位（与基金公司口径一致），ETF 显示到厘（3 位），其余显示到分（2 位）。
  *
  * 原先 AssetCards / PortfolioSearch 各写了一遍同样的判定，AdjustPositionDialog 又硬编成
  * 恒 3 位——同一只股票在列表显示 12.34、在加减仓弹窗显示 12.340。这里单点定义，三处共用。
@@ -155,7 +155,8 @@ const val CRYPTO_QUANTITY_DISPLAY_DIGITS = 8
 fun pricePrecisionFor(type: AssetType, symbol: String?): Int =
     when {
         type == AssetType.CRYPTO -> CRYPTO_DECIMALS
-        type == AssetType.FUND || StockCodeManager.isETF(symbol) -> 3
+        type == AssetType.FUND -> 4
+        StockCodeManager.isETF(symbol) -> 3
         else -> 2
     }
 

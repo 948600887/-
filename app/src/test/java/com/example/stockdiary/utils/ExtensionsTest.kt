@@ -24,7 +24,8 @@ class ExtensionsTest {
     @Test
     fun 加密货币报价精度给足10位_其余不变() {
         assertEquals(10, pricePrecisionFor(AssetType.CRYPTO, "BTCUSDT"))
-        assertEquals(3, pricePrecisionFor(AssetType.FUND, "fund_000001"))
+        assertEquals(4, pricePrecisionFor(AssetType.FUND, "fund_000001"))
+        assertEquals(3, pricePrecisionFor(AssetType.STOCK, "sh510300"))
         assertEquals(2, pricePrecisionFor(AssetType.STOCK, "sh600000"))
     }
 
@@ -182,9 +183,9 @@ class ExtensionsTest {
         // 精度常量本身没被改（它同时驱动价格精度与写库变更判定）
         assertEquals(10, CRYPTO_DECIMALS)
         assertEquals(10, pricePrecisionFor(AssetType.CRYPTO, "BTCUSDT"))
-        // 基金/ETF：3 位价格、2 位数量（format 不 trim，100.5 份仍是 "100.50"）
-        assertEquals(3, pricePrecisionFor(AssetType.FUND, "fund_000001"))
-        assertEquals(3, pricePrecisionFor(AssetType.FUND, "sh510300"))
+        // 场外基金 4 位净值、ETF 3 位价格、基金 2 位数量（format 不 trim，100.5 份仍是 "100.50"）
+        assertEquals(4, pricePrecisionFor(AssetType.FUND, "fund_000001"))
+        assertEquals(3, pricePrecisionFor(AssetType.STOCK, "sh510300"))
         assertEquals("100.50", 100.5.format(quantityPrecisionFor(AssetType.FUND, "fund_000001")))
         // 股票：0 位数量、2 位价格，12.5 股按 HALF_UP 进位成 13
         assertEquals(0, quantityPrecisionFor(AssetType.STOCK, "sh600000"))

@@ -141,7 +141,7 @@ fun AdjustPositionDialog(
                                 else asset.balance.format(quantityPrecisionFor(asset.type, asset.symbol))
                                 DialogInfoItem("持有", holdingText)
                                 // 现价两处修正：
-                                // 1. 精度原来恒写 3 位，而持仓页是「基金/ETF 3 位、其余 2 位」——
+                                // 1. 精度原来恒写 3 位，而持仓页是「基金 4 位、ETF 3 位、其余 2 位」——
                                 //    同一只股票在列表显示 12.34、在这里显示 12.340。现在共用
                                 //    utils.pricePrecisionFor 同一套判定。
                                 // 2. 下面「交易金额」是折算后的人民币，这里却是原币裸数字，

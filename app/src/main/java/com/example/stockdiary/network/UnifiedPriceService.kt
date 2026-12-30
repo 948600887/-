@@ -56,6 +56,10 @@ object UnifiedPriceService {
     @Volatile
     private var stockDataManager: StockDataManager? = null
 
+    /** 应用上下文（仅用于持久化已知无效交易对；单测未 init 时为 null，自动退化为纯内存） */
+    @Volatile
+    private var appContext: Context? = null
+
     init {
         // 清缓存注册制：设置页清缓存由 PriceCacheMaintenance 统一遍历，本层只登记自己的清理动作
         PriceCacheClearRegistry.register("unified-price") { clearCache() }
@@ -64,6 +68,9 @@ object UnifiedPriceService {
     /** 注入股票行情策略。在 Application.onCreate 调用一次。 */
     fun init(context: Context) {
         stockDataManager = StockDataManager.getInstance(context)
+        val app = context.applicationContext
+        appContext = app
+        loadPersistedNonTradable(app)
     }
 
     /**
@@ -95,19 +102,86 @@ object UnifiedPriceService {
     private val pendingRequests = ConcurrentHashMap<String, CompletableDeferred<Result<AssetPrice>>>()
 
     /**
-     * 进程级「已知不可交易」code 黑名单（币安现货无交易对）。
+     * 「已知不可交易」黑名单：code 与交易对两份（币安现货无交易对）。
      *
      * 逐只回落 [getCryptoPrice] 向币安确认某 code 底层无现货盘（400 无效符号 /
-     * LD 理财无底层）后登记；后续 [prewarmCryptoPrices] 构建批量请求前剔除、
-     * [getCryptoPrice] 入口直接判不可交易短路——避免这些 code 每轮污染批量整片
-     * 导致整片 400、吃掉批量预取收益（真机诊断 20261026/1029 实锤：1MBBDOGE /
-     * SHIB2 类底层无盘标的每轮都触发整片 400 → 切小重试 → 逐只白打网络）。
+     * LD 理财无底层）后登记 code 与实际请求过的交易对；后续 [prewarmCryptoPrices]
+     * 构建批量请求前按 code **和交易对**双重剔除、[getCryptoPrice] 入口直接短路——
+     * 避免这些标的每轮污染批量整片导致整片 400 → 切小重试 → 逐只白打网络
+     * （真机诊断 20261026/1029/20261230：SPY / SHIB2 类标的反复 400）。
      *
-     * 进程级、非持久化：重启即清。不持久化是刻意的——币安上新交易对时持久化黑名单
-     * 会误杀需手动清缓存；进程内「首轮脏、后续轮干净」已足够（自动同步每轮都预热）。
-     * 线程安全：getCryptoPrice 被同步扇出 6 并发调用，写入点并发，故用 ConcurrentHashMap 集合。
+     * 与旧版仅进程内不同：现在持久化到 SharedPreferences（7 天 TTL），冷启动后第一轮
+     * 批量就能先剔除已知无效交易对，不再每次启动都重演 60 个一片整片 400；
+     * 清价格缓存（[clearCache]）会同时清掉持久化黑名单，币安上新交易对后可恢复重试。
+     * 线程安全：getCryptoPrice 被同步扇出 6 并发调用，写入点并发，故用并发集合。
      */
     private val nonTradableCodes = ConcurrentHashMap.newKeySet<String>()
+    private val nonTradablePairs = ConcurrentHashMap.newKeySet<String>()
+
+    private const val NON_TRADABLE_PREFS = "binance_non_tradable"
+    private const val NON_TRADABLE_CODES_KEY = "codes"
+    private const val NON_TRADABLE_PAIRS_KEY = "pairs"
+    private const val NON_TRADABLE_TTL_MS = 7L * 24 * 60 * 60 * 1000
+    private val nonTradablePersistLock = Any()
+
+    /** 登记已知不可交易 code / 交易对，并持久化（未 init / 单测环境无 Context 时只写内存） */
+    private fun markNonTradable(priceCode: String, pair: String? = null) {
+        val code = priceCode.uppercase().trim()
+        val normalizedPair = pair?.uppercase()?.trim()?.takeIf { it.isNotEmpty() }
+        if (code.isNotEmpty()) nonTradableCodes.add(code)
+        if (normalizedPair != null) nonTradablePairs.add(normalizedPair)
+        persistNonTradable(code.takeIf { it.isNotEmpty() }, normalizedPair)
+    }
+
+    private fun persistNonTradable(code: String?, pair: String?) {
+        val context = appContext ?: return
+        synchronized(nonTradablePersistLock) {
+            runCatching {
+                val prefs = context.getSharedPreferences(NON_TRADABLE_PREFS, Context.MODE_PRIVATE)
+                val now = System.currentTimeMillis()
+                val codes = parseFreshInvalidKeys(prefs.getString(NON_TRADABLE_CODES_KEY, null), now)
+                    .toMutableSet()
+                val pairs = parseFreshInvalidKeys(prefs.getString(NON_TRADABLE_PAIRS_KEY, null), now)
+                    .toMutableSet()
+                if (code != null) codes.add(code)
+                if (pair != null) pairs.add(pair)
+                prefs.edit()
+                    .putString(NON_TRADABLE_CODES_KEY, encodeInvalidKeys(codes, now))
+                    .putString(NON_TRADABLE_PAIRS_KEY, encodeInvalidKeys(pairs, now))
+                    .apply()
+            }.onFailure {
+                AppLogger.w("持久化无效交易对黑名单失败: ${it.message}", TAG)
+            }
+        }
+    }
+
+    private fun loadPersistedNonTradable(context: Context) {
+        runCatching {
+            val prefs = context.getSharedPreferences(NON_TRADABLE_PREFS, Context.MODE_PRIVATE)
+            val now = System.currentTimeMillis()
+            nonTradableCodes.addAll(
+                parseFreshInvalidKeys(prefs.getString(NON_TRADABLE_CODES_KEY, null), now)
+            )
+            nonTradablePairs.addAll(
+                parseFreshInvalidKeys(prefs.getString(NON_TRADABLE_PAIRS_KEY, null), now)
+            )
+        }.onFailure {
+            AppLogger.w("读取持久化无效交易对黑名单失败: ${it.message}", TAG)
+        }
+    }
+
+    private fun clearPersistedNonTradable() {
+        val context = appContext ?: return
+        synchronized(nonTradablePersistLock) {
+            runCatching {
+                context.getSharedPreferences(NON_TRADABLE_PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .remove(NON_TRADABLE_CODES_KEY)
+                    .remove(NON_TRADABLE_PAIRS_KEY)
+                    .apply()
+            }
+        }
+    }
 
     /** 源统计里的稳定名字，与股票/基金链路共用同一个 [SourceStats] 模型 */
     private const val SOURCE_CRYPTO = "币安-镜像"
@@ -554,6 +628,13 @@ object UnifiedPriceService {
                 ?.takeIf { it.isNotEmpty() }
             if (pricedPair == null) continue
 
+            // 已知无效交易对（上次确认过 / 持久化跨进程保留）：批量前先剔除，
+            // 避免一个坏交易对拖累整片 400 → 切小重试 → 逐只回落的连锁无效请求。
+            if (pricedPair.uppercase() in nonTradablePairs) {
+                AppLogger.d("跳过已知无效交易对 $pricedPair（$code），不进批量行情请求", TAG)
+                continue
+            }
+
             // 非强制刷新时跳过门面 60s 缓存里仍新鲜的标的：它们本就会命中缓存，
             // 预取纯属浪费请求（这批不进 map，逐标的 getPrice 走缓存返回同一个价）。
             if (!forceRefresh) {
@@ -672,9 +753,12 @@ object UnifiedPriceService {
                 // 干脆别切（拿 20s 去赌会把整轮推过时间预算线），直接回落逐标的——那里有
                 // 逐标的的预算闸门兜着。400 那种是确定性拆雷（坏码必然被隔离），不受此闸。
                 val timeoutSplitAffordable = System.currentTimeMillis() + Timeouts.CALL_MS <= deadlineMs
+                // 片本身已不大于子片大小（≤10）时再「切小」等于原样重发同一请求，白烧一次 400；
+                // 直接走下方失败回落，由逐只路径确认无效符号并登记黑名单。
+                val canSplit = shard.size > CRYPTO_BATCH_RETRY_SYMBOLS
                 val splitReason = when {
-                    fetched.httpCode == 400 -> "整片 400（无效交易对），已切小重试"
-                    fetched.timedOut && timeoutSplitAffordable -> "整片超时，已切小重试"
+                    fetched.httpCode == 400 && canSplit -> "整片 400（无效交易对），已切小重试"
+                    fetched.timedOut && timeoutSplitAffordable && canSplit -> "整片超时，已切小重试"
                     else -> null
                 }
                 if (splitReason != null) {
@@ -722,7 +806,12 @@ object UnifiedPriceService {
 
                 // 非切小类的整片失败：对应 code 不进 map，回落逐标的，不重试
                 failedShards++
-                cryptoStats.recordSourceFailure(roundId, shardFailureReason(fetched), shard.size)
+                if (fetched.httpCode == 400) {
+                    // 小片 400 是无效交易对（符号级），不是源故障
+                    cryptoStats.recordSymbolFailure(roundId = roundId, count = shard.size)
+                } else {
+                    cryptoStats.recordSourceFailure(roundId, shardFailureReason(fetched), shard.size)
+                }
                 noteFailure(fetched.failureType)
             }
         } finally {
@@ -1218,7 +1307,7 @@ object UnifiedPriceService {
                     )
                 }
                 AppLogger.d("理财/锁仓产品 $code 无底层交易对，跳过查价", TAG)
-                nonTradableCodes.add(priceCode)
+                markNonTradable(priceCode)
                 return@withContext Result.failure(
                     NonTradableAssetException("$code 是币安理财/锁仓产品，没有现货行情")
                 )
@@ -1231,8 +1320,25 @@ object UnifiedPriceService {
 
         if (candidates.isEmpty()) {
             AppLogger.d("无可用交易对（无法归一化的符号）：$code，跳过查价", TAG)
-            nonTradableCodes.add(priceCode)
+            markNonTradable(priceCode)
             return@withContext Result.failure(NonTradableAssetException("$code 没有可用的现货行情"))
+        }
+
+        // 所有候选交易对都已知无效（之前确认过 / 持久化跨进程保留）：直接判不可交易，
+        // 不再为每个标的重复发一次必然 400 的单只请求（SPY / SHIB2 类日志刷屏的根因）。
+        val candidatePairs = candidates.mapNotNull { raw ->
+            BinanceAPI.toUsdtPair(raw).takeIf { it.isNotEmpty() }
+        }
+        if (candidatePairs.isNotEmpty() && candidatePairs.all { it.uppercase() in nonTradablePairs }) {
+            AppLogger.d("$code 的候选交易对均已知无效（黑名单），跳过网络请求", TAG)
+            markNonTradable(priceCode)
+            return@withContext Result.failure(
+                NonTradableAssetException(
+                    if (isLdProduct) "$code 的底层资产在币安现货无交易对"
+                    else "$code 在币安现货无交易对（已知无效交易对）",
+                    invalidSymbol = true
+                )
+            )
         }
 
         // 主机级熔断闸门：币安连续网络级失败达阈值后，冷却期内直接短路、不发请求。
@@ -1258,6 +1364,12 @@ object UnifiedPriceService {
                 return@withContext Result.success(
                     CryptoData(code = codeNorm, name = codeNorm, price = 1.0, change = null, changePercent = null)
                 )
+            }
+
+            // 该候选对已知无效：跳过，继续尝试下一个候选（或落到循环后的统一判定）
+            if (pricedPair.uppercase() in nonTradablePairs) {
+                AppLogger.d("跳过已知无效交易对 $pricedPair（$code），不发单只请求", TAG)
+                continue
             }
 
             // 公开行情走 data-api.binance.vision（不做地区封锁）；api.binance.com 在部分地区回 451，换 IP 无效。
@@ -1312,7 +1424,7 @@ object UnifiedPriceService {
                                 "$code 在币安现货无交易对（无效符号），按不可交易处理",
                                 TAG
                             )
-                            nonTradableCodes.add(priceCode)
+                            markNonTradable(priceCode, pricedPair)
                             return@withContext Result.failure(
                                 NonTradableAssetException(
                                     if (isLdProduct) "$code 的底层资产在币安现货无交易对"
@@ -1384,9 +1496,9 @@ object UnifiedPriceService {
         val finalError = lastFailure ?: Exception("所有候选交易对均查询失败: $code")
         // 全部候选都是「非法符号」(-1121)：币安现货确定没有这个代码的市场。
         // 统一归为不可交易（不计同步失败），登记后后续轮次不再重试，与上面的单候选分支同口径。
-        if (lastFailure != null && isInvalidSymbolError(finalError)) {
+        if (lastFailure != null && (isInvalidSymbolError(finalError) || finalError is NonTradableAssetException)) {
             AppLogger.i("$code 的候选交易对均无效（无现货盘），按不可交易处理", TAG)
-            nonTradableCodes.add(priceCode)
+            markNonTradable(priceCode, candidatePairs.lastOrNull())
             Result.failure(
                 NonTradableAssetException(
                     if (isLdProduct) "$code 的底层资产在币安现货无交易对"
@@ -1440,9 +1552,11 @@ object UnifiedPriceService {
         pendingRequests.clear()
     }
 
-    /** 测试隔离用：清空 [nonTradableCodes]（object 单例跨用例共享，必须复位） */
+    /** 测试隔离用：清空 [nonTradableCodes] / [nonTradablePairs]（object 单例跨用例共享，必须复位） */
     internal fun clearNonTradableForTesting() {
         nonTradableCodes.clear()
+        nonTradablePairs.clear()
+        clearPersistedNonTradable()
     }
 
     /**
@@ -1463,6 +1577,11 @@ object UnifiedPriceService {
         // 基金净值走的是 FundAPI 自己的 5 分钟缓存（本类的 getFundPrice 委托给它）。
         // 只清这里的 60 秒缓存而不清 FundAPI 那份，「清完缓存还是拿到旧净值」。
         FundAPI.clearCache()
+        // 清缓存同时清掉无效交易对黑名单（内存 + 持久化）：币安上新交易对后可恢复重试，
+        // 不让 7 天 TTL 内的旧结论继续挡住新盘。
+        nonTradableCodes.clear()
+        nonTradablePairs.clear()
+        clearPersistedNonTradable()
         // G4：清掉行情缓存的同时清血缘。清缓存后展示旧血缘是预期（非 bug）：
         // 进程内血缘本就「重启即空」，缓存被清意味着旧价不可信，旧血缘没有继续展示的意义。
         PriceLineageRecorder.clear()
@@ -1520,3 +1639,35 @@ internal fun isInvalidSymbolError(e: Throwable): Boolean {
     val msg = e.message ?: return false
     return msg.contains("-1121") || msg.contains("Invalid symbol", ignoreCase = true)
 }
+
+/**
+ * 解析持久化的无效交易对/代码黑名单（`{"SHIB2USDT": 1700000000000}`）。
+ *
+ * 只保留 7 天内写入的条目：币安上新或恢复交易对后，过期条目自动失效，避免永久误杀。
+ * 损坏的 JSON 按空集合处理（黑名单是优化，不能影响取价主流程）。
+ */
+internal fun parseFreshInvalidKeys(
+    json: String?,
+    now: Long,
+    ttlMs: Long = 7L * 24 * 60 * 60 * 1000
+): Set<String> = runCatching {
+    if (json.isNullOrBlank()) return emptySet()
+    val obj = JSONObject(json)
+    val result = HashSet<String>()
+    val keys = obj.keys()
+    while (keys.hasNext()) {
+        val key = keys.next()
+        val ts = obj.optLong(key, 0L)
+        if (key.isNotBlank() && ts > 0L && now - ts <= ttlMs) {
+            result.add(key.uppercase())
+        }
+    }
+    result
+}.getOrDefault(emptySet())
+
+/** 把无效交易对/代码集合编码成 `key -> 时间戳` JSON，供下次启动/下一轮批量前剔除。 */
+internal fun encodeInvalidKeys(keys: Set<String>, now: Long): String = runCatching {
+    val obj = JSONObject()
+    keys.forEach { key -> if (key.isNotBlank()) obj.put(key.uppercase(), now) }
+    obj.toString()
+}.getOrDefault("{}")

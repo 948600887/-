@@ -223,32 +223,9 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
                             }
                         }
                         Spacer(Modifier.height(8.dp))
+                        // 默认主出口走 zip：流式写盘、包含 app.log* 与 app.verbose.log* 全部全文，
+                        // 没有文本导出的 24MB 截断与 VERBOSE 缺失问题（完整日志的可达路径）。
                         Button(
-                            onClick = {
-                                scope.launch {
-                                    val current = report ?: return@launch
-                                    val uri = withContext(Dispatchers.IO) {
-                                        LogDiagnostics.export(context, current)
-                                    }
-                                    if (uri != null) {
-                                        LogDiagnostics.share(context, uri)
-                                    } else {
-                                        AppLogger.e("诊断报告导出失败", null, "LogViewer")
-                                        message = "没能生成可分享的文件，请重试。"
-                                    }
-                                }
-                            },
-                            enabled = !loading && report != null,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Icon(Icons.Default.Share, null, modifier = Modifier.height(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("分享给我排查（完整日志，≤10MB）")
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        // zip 诊断包（2026-12-21）：文本导出受 10MB 承诺约束装不下 VERBOSE
-                        // 高频流水，逐请求/逐标的的事实全在那一份里，所以单开一个出口。
-                        OutlinedButton(
                             onClick = {
                                 scope.launch {
                                     val current = report ?: return@launch
@@ -268,7 +245,31 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
                         ) {
                             Icon(Icons.Default.Share, null, modifier = Modifier.height(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("分享诊断包（含完整流水，zip）")
+                            Text("分享诊断包（完整日志+流水，zip）")
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        // 文本报告作为备选出口：上限 24MB，不含 VERBOSE 正文，超限时在报告头写明省略量。
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    val current = report ?: return@launch
+                                    val uri = withContext(Dispatchers.IO) {
+                                        LogDiagnostics.export(context, current)
+                                    }
+                                    if (uri != null) {
+                                        LogDiagnostics.share(context, uri)
+                                    } else {
+                                        AppLogger.e("诊断报告导出失败", null, "LogViewer")
+                                        message = "没能生成可分享的文件，请重试。"
+                                    }
+                                }
+                            },
+                            enabled = !loading && report != null,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.Share, null, modifier = Modifier.height(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("分享文本报告（≤24MB，不含流水）")
                         }
                     }
                 }
@@ -495,7 +496,7 @@ private fun isLogLineVisible(line: String, filter: LogLevelFilter): Boolean {
  *
  * 纯函数（不碰 Compose、不碰文件），所以能直接在 JVM 单测里钉住过滤语义；
  * 调用方 [LogViewerDialog] 负责把它放进 `Dispatchers.IO`（整段是 O(行数) 的扫描，
- * 上限 9.5MB（整个导出文件 ≤10MB），**绝不能**回组合期跑）。
+ * 上限 23.5MB（文本导出 ≤24MB；完整日志走 zip 诊断包），**绝不能**回组合期跑）。
  *
  * 三级过滤的**顺序与短路条件**必须与改造前逐字一致：
  * 1. 级别：[isLogLineVisible]（无 `[LEVEL/TAG]` 前缀的行始终可见）；

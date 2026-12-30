@@ -9,6 +9,7 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
+| 小伍 | 12-30 21:10 | LogDiagnostics/LogViewerDialog、WorkDiagnostics、SyncMemoryDiagnostics、DividendPrefetch*/DividendFetchStateStore/SinaFundDividendApiService、UnifiedPriceService | 修复用户列出的 5 条技术遗留（日志导出/下次计划溢出/onTrimMemory 判定/分红预取续跑与档案接口/币安批量无效交易对） |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 

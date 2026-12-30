@@ -33,7 +33,8 @@ class LogDiagnosticsTest {
         // 新增字段给「导出上限」那组用例用；默认值保持既有用例不变
         omittedLogBytes: Long = 0L,
         deviceState: String = "",
-        verboseLogFileCount: Int = 0
+        verboseLogFileCount: Int = 0,
+        verboseLogBytes: Long = 0L
     ) = LogDiagnostics.Report(
         crashes = crashes,
         appLog = appLog,
@@ -42,7 +43,8 @@ class LogDiagnosticsTest {
         logFiles = logFiles,
         omittedLogBytes = omittedLogBytes,
         deviceState = deviceState,
-        verboseLogFileCount = verboseLogFileCount
+        verboseLogFileCount = verboseLogFileCount,
+        verboseLogBytes = verboseLogBytes
     )
 
     /** 造一份足够长的日志，能触发截断 */
@@ -325,7 +327,7 @@ class LogDiagnosticsTest {
         assertTrue(lines.last().contains("轮次#10"))
     }
 
-    // ---- 导出上限 10MB：用户看到的那个文件，不是「日志部分的预算」 ----
+    // ---- 导出上限 24MB：用户看到的那个文件，不是「日志部分的预算」 ----
 
     /** 1MB 的字节数。测试里所有上限断言都用它换算，免得各写一遍 1024 */
     private val mb = 1024L * 1024L
@@ -351,23 +353,23 @@ class LogDiagnosticsTest {
     }
 
     /**
-     * **核心断言**：把 12MB 的真日志喂进生产路径，最终拼出来的导出文本必须 ≤ 10MB。
+     * **核心断言**：把 28MB 的真日志喂进生产路径，最终拼出来的导出文本必须 ≤ 24MB。
      *
-     * 为什么不能只断言常量：要求是「用户拿到的那个文件 ≤ 10MB」，而那个文件 =
-     * 报告头（设备状态/排障摘要/崩溃报告）+ 日志。只把日志预算设成 10MB 会在头部
+     * 为什么不能只断言常量：要求是「用户拿到的那个文件 ≤ 24MB」，而那个文件 =
+     * 报告头（设备状态/排障摘要/崩溃报告）+ 日志。只把日志预算设成 24MB 会在头部
      * 几百 KB 的余量上越界——这条用例连头部一起算。
      */
     @Test
-    fun 导出文件总字节不超过10MB硬上限() {
+    fun 导出文件总字节不超过24MB硬上限() {
         val dir = tempRoot()
         try {
-            // 4 份 × 3MB = 12MB，超过 9.5MB 日志预算，必然触发边界文件截尾
+            // 4 份 × 7MB = 28MB，超过 23.5MB 日志预算，必然触发边界文件截尾
             val files = (0 until 4).map { i ->
-                sizedLogFile(dir, "app.log.$i", 3 * mb.toInt(), tailMark = "TAIL-$i")
+                sizedLogFile(dir, "app.log.$i", 7 * mb.toInt(), tailMark = "TAIL-$i")
             }
 
             val (logFiles, omitted) = LogDiagnostics.collectLogFiles(files)
-            assertTrue("12MB 日志必须被截断，否则这条用例没测到预算", omitted > 0)
+            assertTrue("28MB 日志必须被截断，否则这条用例没测到预算", omitted > 0)
             assertTrue("至少要留下最新的那份", logFiles.isNotEmpty())
 
             val composed = LogDiagnostics.composeReport(
@@ -387,11 +389,12 @@ class LogDiagnosticsTest {
             )
             val totalBytes = composed.toByteArray(Charsets.UTF_8).size
             assertTrue(
-                "导出文件 $totalBytes 字节超过了 10MB 硬上限（日志预算 + 报告头）",
-                totalBytes <= 10 * mb
+                "导出文件 $totalBytes 字节超过了 24MB 硬上限（日志预算 + 报告头）",
+                totalBytes <= 24 * mb
             )
             // 截断必须说出来，不能静默少内容
             assertTrue("头部要标注省略量", composed.contains("已省略更旧内容"))
+            assertTrue("头部要指明 zip 诊断包含全文", composed.contains("zip 诊断包含全部"))
         } finally {
             dir.deleteRecursively()
         }
@@ -401,9 +404,9 @@ class LogDiagnosticsTest {
     fun 超预算时边界文件只留尾部_省略量可解释() {
         val dir = tempRoot()
         try {
-            // 6MB + 5MB：第一份放得下，第二份只剩 3.5MB 预算
-            val newer = sizedLogFile(dir, "app.log", 6 * mb.toInt(), tailMark = "TAIL-NEW")
-            val older = sizedLogFile(dir, "app.log.1", 5 * mb.toInt(), tailMark = "TAIL-OLD")
+            // 14MB + 12MB：第一份放得下，第二份只剩 9.5MB 预算
+            val newer = sizedLogFile(dir, "app.log", 14 * mb.toInt(), tailMark = "TAIL-NEW")
+            val older = sizedLogFile(dir, "app.log.1", 12 * mb.toInt(), tailMark = "TAIL-OLD")
 
             val (logFiles, omitted) = LogDiagnostics.collectLogFiles(listOf(newer, older))
 
@@ -414,7 +417,7 @@ class LogDiagnosticsTest {
             assertTrue("边界文件要保留尾部", logFiles[1].content.contains("TAIL-OLD"))
             assertTrue("第一份完整保留", logFiles[0].content.contains("TAIL-NEW"))
             // 省略量 = 被丢掉的那部分，能在报告里对得上
-            assertEquals(5 * mb - (LogDiagnostics.EXPORT_MAX_BYTES - 6 * mb), logFiles[1].omittedBytes)
+            assertEquals(12 * mb - (LogDiagnostics.EXPORT_MAX_BYTES - 14 * mb), logFiles[1].omittedBytes)
             assertEquals(logFiles[1].omittedBytes, omitted)
         } finally {
             dir.deleteRecursively()
@@ -422,8 +425,8 @@ class LogDiagnosticsTest {
     }
 
     @Test
-    fun 上限提示写的是10MB而不是9MB() {
-        // 日志预算 9.5MB，整数除法会显示成「9MB」，与用户要求的 10MB 不符。
+    fun 上限提示写的是24MB而不是23MB() {
+        // 日志预算 23.5MB，整数除法会显示成「23MB」，与用户认知的 24MB 不符。
         // 文案必须引用硬上限，否则用户以为又少给了 1MB。
         val text = LogDiagnostics.composeReport(
             LogDiagnostics.Report(
@@ -437,22 +440,38 @@ class LogDiagnosticsTest {
                 omittedLogBytes = 999L
             )
         )
-        assertTrue("必须说 10MB: $text", text.contains("超过 10MB 导出上限"))
-        assertFalse("不能出现 9MB（那是日志预算的整数除法结果）: $text", text.contains("9MB"))
+        assertTrue("必须说 24MB: $text", text.contains("超过 24MB 文本导出上限"))
+        assertFalse("不能出现 23MB（那是日志预算的整数除法结果）: $text", text.contains("23MB"))
+    }
+
+    @Test
+    fun 报告头写清两种出口的完整性与各自省略量() {
+        val text = LogDiagnostics.composeReport(
+            report(
+                appLog = "tail",
+                omittedLogBytes = 123L,
+                verboseLogFileCount = 2,
+                verboseLogBytes = 4567L
+            )
+        )
+        assertTrue("要写清文本导出省略总量: $text", text.contains("文本导出（≤24MB）省略 4690 字节"))
+        assertTrue("要写清 app.log 与 verbose 各自省略: $text", text.contains("app.log 123 字节 + app.verbose.log 4567 字节"))
+        assertTrue("要写清 zip 含全文且零省略: $text", text.contains("zip 诊断包含全部 app.log* 与 app.verbose.log* 全文，省略 0 字节"))
+        assertTrue("详细流水要带字节数: $text", text.contains("2 份 app.verbose.log（共 4567 字节）"))
     }
 
     @Test
     fun 日志预算给报告头留出了余量() {
-        // 硬上限 10MB；日志预算必须比它小，差额就是留给报告头（设备状态/排障摘要/崩溃报告）的余量。
+        // 硬上限 24MB；日志预算必须比它小，差额就是留给报告头（设备状态/排障摘要/崩溃报告）的余量。
         // 断言「至少 512KB」而不是精确值：允许日后调余量，但不允许把余量调没。
         assertTrue(
-            "日志预算 ${LogDiagnostics.EXPORT_MAX_BYTES} 必须明显小于 10MB 硬上限",
-            10 * mb - LogDiagnostics.EXPORT_MAX_BYTES >= 512 * 1024
+            "日志预算 ${LogDiagnostics.EXPORT_MAX_BYTES} 必须明显小于 24MB 硬上限",
+            24 * mb - LogDiagnostics.EXPORT_MAX_BYTES >= 512 * 1024
         )
         // 也不能小得离谱（否则白白少导日志）
         assertTrue(
-            "日志预算 ${LogDiagnostics.EXPORT_MAX_BYTES} 不该低于 9MB",
-            LogDiagnostics.EXPORT_MAX_BYTES >= 9 * mb
+            "日志预算 ${LogDiagnostics.EXPORT_MAX_BYTES} 不该低于 23MB",
+            LogDiagnostics.EXPORT_MAX_BYTES >= 23 * mb
         )
     }
 

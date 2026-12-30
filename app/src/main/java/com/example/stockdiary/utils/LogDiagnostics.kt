@@ -60,13 +60,15 @@ object LogDiagnostics {
     const val DISPLAY_TAIL_LINES = 5000
 
     /**
-     * **整个导出文件的硬上限 10MB**——这是用户提的要求，也是对接收方的承诺。
+     * **文本导出文件的硬上限 24MB**（zip 诊断包不受此限，始终是完整日志出口）。
      *
-     * 一次读进内存再拼成字符串会在低端机上触发 OOM（读 + 拼接是两份），
-     * 所以内容必须截断；但截断的口径要按「用户拿到的那个文件」算，
-     * 不能只按日志算——报告头里还有设备状态、排障摘要、崩溃报告。
+     * 旧上限 10MB 在实际使用中把 14.5MB 旧日志直接截掉了，用户拿到报告时看不到历史轮次；
+     * 提到 24MB 后 4×8MB 轮转日志的绝大多数场景都能完整带走，仍留出内存安全余量：
+     * 一次读进内存再拼成字符串会在低端机上触发 OOM（读 + 拼接是两份），所以文本出口
+     * 仍需截断；完整无省略的日志（含 app.verbose.log*）走流式写盘的 zip 诊断包。
+     * 截断口径按「用户拿到的那个文本文件」算，报告头里还有设备状态、排障摘要、崩溃报告。
      */
-    private const val EXPORT_HARD_LIMIT_BYTES = 10L * 1024 * 1024
+    private const val EXPORT_HARD_LIMIT_BYTES = 24L * 1024 * 1024
 
     /**
      * 留给报告头部（环境信息 / 排障摘要 / 设备状态快照 / 崩溃报告）的余量 512KB。
@@ -75,18 +77,18 @@ object LogDiagnostics {
      * 排障摘要是对日志的二次解析（几十行）。512KB 是按「5 份 × 上百 KB」留的宽松余量。
      *
      * **已知局限**：如果 5 份崩溃报告的合计真的超过 512KB（异常堆栈记录了大量局部变量/
-     * 超长 cause 链），导出文件仍可能略超 10MB。不为这个极端情形去截断堆栈——
+     * 超长 cause 链），导出文件仍可能略超 24MB。不为这个极端情形去截断堆栈——
      * 给排查者少一行都可能是少一条线索（见 [composeReport] 的硬性要求 1）。
      */
     private const val REPORT_HEADER_RESERVE_BYTES = 512L * 1024
 
     /**
-     * 日志部分（轮转后的多份 app.log）的字节预算 = 硬上限 − 头部预留，即 **9.5MB**。
+     * 日志部分（轮转后的多份 app.log）的字节预算 = 硬上限 − 头部预留，即 **23.5MB**。
      *
      * 超预算时只导**最新的部分**，并在报告里明确写出省略了多少，绝不静默丢历史：
      * 静默截断会让「崩溃前那几行」看起来像真的没有。
      *
-     * 注意提示文案不要拿本值做整数除法（9.5MB → 显示成「9MB」，与用户认知的 10MB 不符），
+     * 注意提示文案不要拿本值做整数除法（23.5MB → 显示成「23MB」，与用户认知的 24MB 不符），
      * 用户看到的应是 [EXPORT_HARD_LIMIT_BYTES]。
      */
     const val EXPORT_MAX_BYTES = EXPORT_HARD_LIMIT_BYTES - REPORT_HEADER_RESERVE_BYTES
@@ -139,11 +141,18 @@ object LogDiagnostics {
         /**
          * 磁盘上 VERBOSE 通道（`app.verbose.log*`）的文件份数。
          *
-         * **文本导出刻意不含它的正文**：文本导出的承诺是「整份 ≤10MB」，
+         * **文本导出刻意不含它的正文**：文本导出承诺「整份 ≤24MB」，
          * 再塞一份 8MB 高频流水就必然超限；完整流水走 zip 诊断包
          * （[exportZip]），报告头部写明这一点，避免用户以为「VERBOSE 没在记」。
          */
-        val verboseLogFileCount: Int = 0
+        val verboseLogFileCount: Int = 0,
+        /**
+         * 磁盘上 `app.verbose.log*` 的合计字节数。
+         *
+         * 文本导出不含这些正文，报告头需要如实写出「省略了多少字节」；
+         * 只做文件长度求和，不读正文（低端机内存峰值与文本导出无关）。
+         */
+        val verboseLogBytes: Long = 0L
     )
 
     /**
@@ -189,6 +198,8 @@ object LogDiagnostics {
         }
 
         val (logFiles, omittedBytes) = collectLogFiles()
+        // 只取份数与文件长度，不读正文：文本导出不背高频流水（见 Report.verboseLogFileCount）
+        val verboseFiles = AppLogger.getVerboseLogFiles().orEmpty()
 
         return Report(
             crashes = crashes,
@@ -198,8 +209,8 @@ object LogDiagnostics {
             deviceState = collectDeviceState(context),
             logFiles = logFiles,
             omittedLogBytes = omittedBytes,
-            // 只取份数，不读正文：文本导出不背 8MB 高频流水（见 Report.verboseLogFileCount）
-            verboseLogFileCount = AppLogger.getVerboseLogFiles()?.size ?: 0
+            verboseLogFileCount = verboseFiles.size,
+            verboseLogBytes = verboseFiles.sumOf { runCatching { it.length() }.getOrDefault(0L) }
         )
     }
 
@@ -371,24 +382,29 @@ object LogDiagnostics {
             "运行日志: " + if (files.isEmpty()) "无"
             else "${files.size} 份（新的在前），共 ${files.sumOf { it.content.lineCount }} 行"
         )
+        val hardLimitMb = EXPORT_HARD_LIMIT_BYTES / 1024 / 1024
         if (report.omittedLogBytes > 0) {
-            // 必须引用**硬上限**（10MB）而不是日志预算（9.5MB）：后者做整数除法会显示成
-            // 「9MB」，与用户要求的 10MB 不符，看起来像又少给了 1MB
+            // 必须引用**硬上限**（24MB）而不是日志预算（23.5MB）：后者做整数除法会显示成
+            // 「23MB」，与用户认知的 24MB 不符，看起来像又少给了 1MB
             appendLine(
-                "注意: 超过 ${EXPORT_HARD_LIMIT_BYTES / 1024 / 1024}MB 导出上限，" +
+                "注意: 超过 ${hardLimitMb}MB 文本导出上限，" +
                     "已省略更旧内容 ${report.omittedLogBytes} 字节"
             )
         }
         report.appLogPath?.let { appendLine("日志路径: $it") }
-        // VERBOSE 通道只报份数 + 指明出口：文本导出不含它（10MB 承诺），完整流水在 zip 里。
-        // 不写这一行的话，用户会以为「VERBOSE 根本没记」——那恰好是这次要解决的问题。
+        // 两种出口的完整性必须写在头里：文本导出有 24MB 上限且不含 VERBOSE 正文；
+        // zip 诊断包流式打包全部 app.log* 与 app.verbose.log* 全文、省略 0 字节。
+        // 不写清楚的话，用户以为「旧日志/VERBOSE 根本没记」——那正是这次要解决的问题。
+        val textOmitted = report.omittedLogBytes + report.verboseLogBytes
         appendLine(
             "详细流水: ${report.verboseLogFileCount} 份 app.verbose.log" +
-                if (report.verboseLogFileCount > 0) {
-                    "（文本导出不含正文，请用「分享诊断包(zip)」取完整流水）"
-                } else {
-                    "（未记录；设置页可打开「记录完整日志」）"
-                }
+                if (report.verboseLogFileCount > 0) "（共 ${report.verboseLogBytes} 字节）"
+                else "（未记录；设置页可打开「记录完整日志」）"
+        )
+        appendLine(
+            "日志出口: 文本导出（≤${hardLimitMb}MB）省略 ${textOmitted} 字节" +
+                "（app.log ${report.omittedLogBytes} 字节 + app.verbose.log ${report.verboseLogBytes} 字节）；" +
+                "zip 诊断包含全部 app.log* 与 app.verbose.log* 全文，省略 0 字节"
         )
         // 排障摘要放在设备状态快照之前：第一屏就给出「最近一轮发生了什么」，不必再从
         // 几 MB 日志里 grep + 手工算分类计数。界面展示与分享出口都走 composeReport，自动生效。
@@ -471,7 +487,8 @@ object LogDiagnostics {
             if (dropped > 0) {
                 appendLine(
                     "（全文 $total 行，这里只显示最后 $tailLines 行，前面 $dropped 行已省略；" +
-                        "分享出去的是未按行截断的内容，但仍受 ${EXPORT_HARD_LIMIT_BYTES / 1024 / 1024}MB 上限）"
+                        "分享出去的是未按行截断的内容，但仍受 ${EXPORT_HARD_LIMIT_BYTES / 1024 / 1024}MB 文本上限；" +
+                        "完整无省略日志请用「分享诊断包(zip)」）"
                 )
             }
             append(shown.trimEnd())
@@ -876,10 +893,10 @@ object LogDiagnostics {
      * **zip 诊断包**（2026-12-21）：`app.log*` + `app.verbose.log*` + 整个 `crash_reports` 目录
      * + 设备状态头部，一次打包。
      *
-     * 为什么要在文本导出之外再加一条：文本导出受 10MB 承诺约束，装不下 8MB 的
+     * 为什么要在文本导出之外再加一条：文本导出受 24MB 文本上限约束，装不下 8MB 的
      * VERBOSE 高频流水，而「逐请求 / 逐标的」那半边事实恰好只在那里。zip 直接
-     * **流式拷贝磁盘文件**（不读进内存再拼字符串），既没有 10MB 上限，也不会在
-     * 低端机上因为「读 16MB + 拼 16MB」触发 OOM。
+     * **流式拷贝磁盘文件**（不读进内存再拼字符串），既没有文本上限，也不会在
+     * 低端机上因为「读 16MB + 拼 16MB」触发 OOM。UI 默认主按钮走 zip，文本导出保留为备选。
      *
      * 落在 `cache/exports/`：与文本导出同一个 FileProvider 目录，不新开共享路径。
      */
@@ -991,7 +1008,12 @@ object LogDiagnostics {
         appendLine("环境: $envInfo")
         appendLine("崩溃报告: ${report.crashFileCount} 份")
         appendLine("运行日志: ${report.logFiles.size} 份（logs/app.log*）")
-        appendLine("详细流水: ${report.verboseLogFileCount} 份（logs/app.verbose.log*）")
+        appendLine("详细流水: ${report.verboseLogFileCount} 份（logs/app.verbose.log*，共 ${report.verboseLogBytes} 字节）")
+        appendLine(
+            "日志出口: 本 zip 包含全部 app.log* 与 app.verbose.log* 全文（省略 0 字节）；" +
+                "文本导出（≤${EXPORT_HARD_LIMIT_BYTES / 1024 / 1024}MB）省略 " +
+                "${report.omittedLogBytes + report.verboseLogBytes} 字节"
+        )
         appendLine("说明: 本包含个人资产数据与完整请求流水，请只发给可信任的人")
         if (report.deviceState.isNotBlank()) {
             appendLine()

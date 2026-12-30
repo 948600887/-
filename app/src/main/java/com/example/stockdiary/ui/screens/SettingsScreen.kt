@@ -465,7 +465,7 @@ fun SettingsScreen(
                 SettingsItemData(
                     icon = Icons.Default.BugReport,
                     title = "运行日志与崩溃报告",
-                    subtitle = "闪退排查用，可一键分享出来（文本 ≤10MB 或 zip 完整包）",
+                    subtitle = "闪退排查用，默认分享完整 zip 包；也可导出文本 ≤24MB",
                     onClick = { showLogViewerDialog = true }
                 ),
                 SettingsItemData(

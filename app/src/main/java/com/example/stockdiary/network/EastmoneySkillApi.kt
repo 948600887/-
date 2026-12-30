@@ -91,6 +91,7 @@ object EastmoneySkillApi {
      */
     internal fun resetForTesting() {
         skillHostBlockedUntil = 0L
+        HostTrafficGate.resetHostForTesting(HostTrafficGate.HOST_EM_SKILL)
     }
 
     /**
@@ -114,7 +115,11 @@ object EastmoneySkillApi {
         if (key.isEmpty()) {
             return@withContext AppResult.Error(Exception("未配置东方财富 Skill API Key"))
         }
+        if (isSkillHostBlocked() || HostTrafficGate.isBlocked(HostTrafficGate.HOST_EM_SKILL)) {
+            return@withContext AppResult.Error(Exception("妙想Skill主机退避中"))
+        }
         try {
+            HostTrafficGate.acquire(HostTrafficGate.HOST_EM_SKILL, TrafficPriority.BACKGROUND)
             val json = JSONObject().put("toolQuery", query).toString()
             val request = Request.Builder()
                 .url("${BASE_URL}$endpoint")
@@ -130,6 +135,11 @@ object EastmoneySkillApi {
                     if (response.code == 403 || response.code == 429) {
                         AppLogger.w("妙想Skill限流（${response.code}），本周期进程级退避", TAG)
                         markSkillHostBlocked()
+                        HostTrafficGate.markThrottled(
+                            HostTrafficGate.HOST_EM_SKILL,
+                            "skill:$endpoint",
+                            response.code
+                        )
                     }
                     AppResult.Error(Exception("请求失败: ${response.code}"))
                 }

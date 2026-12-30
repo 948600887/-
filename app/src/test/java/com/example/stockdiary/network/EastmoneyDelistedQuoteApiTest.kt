@@ -7,12 +7,24 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 
 class EastmoneyDelistedQuoteApiTest {
+
+    @Before
+    fun resetGate() {
+        HostTrafficGate.resetForTesting()
+    }
+
+    @After
+    fun clearGate() {
+        HostTrafficGate.resetForTesting()
+    }
 
     @Test
     fun `解析最后一根K线_取交易日与收盘价`() {

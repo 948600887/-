@@ -105,6 +105,7 @@ object SinaStockAPI : StockAPI {
     /** 测试专用复位：还原真实 OkHttpClient */
     internal fun resetHttpClientForTesting() {
         httpClientForTesting = null
+        HostTrafficGate.resetHostForTesting(HostTrafficGate.HOST_SINA_HQ)
     }
 
     /**
@@ -322,6 +323,12 @@ object SinaStockAPI : StockAPI {
                     .url(url)
                     .build()
 
+                if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_SINA_HQ)) {
+                    throw IOException("新浪行情同域流量闸熔断中")
+                }
+                // 批量价是后台高频只读：走后台优先级（给交互请求让行），
+                // 速率 4/s 与批量并发度 MAX_BATCH_CONCURRENCY 一致。
+                HostTrafficGate.acquire(HostTrafficGate.HOST_SINA_HQ, TrafficPriority.BACKGROUND)
                 val response = activeClient.newCall(httpRequest).execute()
                 reqUrl = httpRequest.url.toString()
                 response.use {
@@ -339,6 +346,11 @@ object SinaStockAPI : StockAPI {
                             tag = TAG
                         )
                         if (it.code == 403) {
+                            HostTrafficGate.markThrottled(
+                                HostTrafficGate.HOST_SINA_HQ,
+                                "sina-batch:${batch.firstOrNull() ?: "-"}",
+                                it.code
+                            )
                             throw IOException("API请求频率过高，请稍后再试")
                         }
                         throw IOException("API响应错误: ${it.code}")

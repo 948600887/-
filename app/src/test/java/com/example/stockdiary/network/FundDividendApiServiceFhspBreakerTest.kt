@@ -52,6 +52,7 @@ class FundDividendApiServiceFhspBreakerTest {
         FundDividendApiService.fhspResetForTesting()
         FundDividendApiService.rateLimitedUntil = 0L
         FundDividendApiService.hostUnreachableUntil = 0L
+        FundDividendApiService.resetPoliteGateForTesting()
     }
 
     @After
@@ -59,6 +60,8 @@ class FundDividendApiServiceFhspBreakerTest {
         FundDividendApiService.fhspResetForTesting()
         FundDividendApiService.rateLimitedUntil = 0L
         FundDividendApiService.hostUnreachableUntil = 0L
+        // 514 会把同域流量闸（fundf10）置成 45 分钟熔断，用例之间必须复位
+        FundDividendApiService.resetPoliteGateForTesting()
     }
 
     // ---------- 状态机（直接驱动内部函数，不走网络） ----------

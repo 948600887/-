@@ -167,6 +167,8 @@ class EastmoneyFundDividendAnnualApiService {
     }
 
     private suspend fun fetchPage(page: Int): AnnualDividendPage? {
+        if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_LEGACY)) return null
+        HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_LEGACY, TrafficPriority.BACKGROUND)
         val url = "$BASE_URL?dt=8&page=$page&rank=BZDM&sort=asc&gs=&ftype=&year="
         AppLogger.apiUrl("GET", url, TAG)
         val request = Request.Builder()
@@ -177,6 +179,15 @@ class EastmoneyFundDividendAnnualApiService {
         val response = client.newCall(request).execute()
         val text = response.use { resp ->
             if (!resp.isSuccessful) {
+                if (resp.code == HostTrafficGate.THROTTLE_HTTP_CODE ||
+                    resp.code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE
+                ) {
+                    HostTrafficGate.markThrottled(
+                        HostTrafficGate.HOST_FUND_LEGACY,
+                        "annual-dividend:$page",
+                        resp.code
+                    )
+                }
                 AppLogger.w("东财年度分红库 HTTP ${resp.code}，按未应答处理", TAG)
                 return null
             }

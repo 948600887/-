@@ -61,8 +61,19 @@ object EastmoneyDelistedQuoteApi {
                 .url(url)
                 .addHeader("User-Agent", "Mozilla/5.0")
                 .build()
+            if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_PUSH2HIS)) return null
+            HostTrafficGate.acquire(HostTrafficGate.HOST_PUSH2HIS, TrafficPriority.BACKGROUND)
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
+                    if (response.code == HostTrafficGate.THROTTLE_HTTP_CODE ||
+                        response.code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE
+                    ) {
+                        HostTrafficGate.markThrottled(
+                            HostTrafficGate.HOST_PUSH2HIS,
+                            "delisted:$market.$code",
+                            response.code
+                        )
+                    }
                     AppLogger.d("退市兜底 K 线返回 ${response.code}: $market.$code", TAG)
                     return@use null
                 }

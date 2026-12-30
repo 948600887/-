@@ -5,6 +5,7 @@ import com.example.stockdiary.common.Result as AppResult
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import com.example.stockdiary.network.HostTrafficGate
 import kotlinx.coroutines.runBlocking
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -26,6 +27,16 @@ import java.io.IOException
  * 用本地 HTML fixture 与可控响应，离线跑通「解析」与「网络失败/空响应/异常 降级而非崩」。
  */
 class DividendServiceTest {
+
+    @org.junit.Before
+    fun resetGate() {
+        HostTrafficGate.resetForTesting()
+    }
+
+    @org.junit.After
+    fun clearGate() {
+        HostTrafficGate.resetForTesting()
+    }
 
     private val service = DividendService()
 

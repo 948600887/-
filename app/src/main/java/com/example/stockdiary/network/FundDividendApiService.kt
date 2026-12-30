@@ -323,12 +323,18 @@ class FundDividendApiService {
             return (intervalMs - elapsed).coerceAtLeast(0L)
         }
 
-        /** 测试复位：避免用例之间互相污染节流窗口。 */
+        /** 测试复位：避免用例之间互相污染节流窗口与同域流量闸。 */
         internal fun resetPoliteGateForTesting() {
             lastOtcRequestAt = 0L
+            HostTrafficGate.resetHostForTesting(HostTrafficGate.HOST_FUND_F10)
         }
 
-        /** 全局匀速闸门：串行化真实 fhsp 请求，消除毫秒级突发。 */
+        /**
+         * 全局匀速闸门：串行化真实 fhsp 请求，消除毫秒级突发。
+         *
+         * 2026-12-30 起与档案/移动端等 `fundf10.eastmoney.com` 调用方**共用**同域令牌桶
+         * （[HostTrafficGate]）；原有 1 秒间隔保留为兼容口径，实际节奏由共享桶统一裁决。
+         */
         internal suspend fun awaitPoliteInterval() {
             politeGate.withLock {
                 val waitMs = computePoliteDelay(
@@ -337,6 +343,7 @@ class FundDividendApiService {
                     intervalMs = OTC_POLITE_INTERVAL_MS
                 )
                 if (waitMs > 0L) delay(waitMs)
+                HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_F10, TrafficPriority.INTERACTIVE)
                 lastOtcRequestAt = System.currentTimeMillis()
             }
         }
@@ -448,6 +455,15 @@ class FundDividendApiService {
             AppLogger.w("天天基金(fhsp)整源熔断冷却中，跳过 $fundCode 本次抓取", TAG)
             return Result.failure(Exception("天天基金整源熔断冷却中，跳过"))
         }
+        // 同域流量闸（fundf10）：档案 / jbgk / fhsp 共用一套 514/429 熔断；任一方撞上，
+        // 同域所有调用方一起停手，不再各算各的预算。
+        if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_F10)) {
+            AppLogger.w(
+                "天天基金同域流量闸熔断中（剩 ${HostTrafficGate.remainingCooldownSeconds(HostTrafficGate.HOST_FUND_F10)}s），跳过 $fundCode 本次抓取",
+                TAG
+            )
+            return Result.failure(Exception("天天基金同域流量闸熔断中，跳过"))
+        }
 
         // 两档并发闸门：降级（刚从熔断恢复/退避中）串行（Mutex），健康档 2 并发（Semaphore）。
         // 取快照决定用哪档——中途即便标记翻转也不影响本次已选定的闸门，避免半途切换死锁。
@@ -471,6 +487,10 @@ class FundDividendApiService {
             if (fhspIsBlocked(nowInner)) {
                 AppLogger.w("天天基金(fhsp)整源熔断冷却中(内层复查)，跳过 $fundCode 本次抓取", TAG)
                 return Result.failure(Exception("天天基金整源熔断冷却中，跳过"))
+            }
+            if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_F10)) {
+                AppLogger.w("天天基金同域流量闸熔断中(内层复查)，跳过 $fundCode 本次抓取", TAG)
+                return Result.failure(Exception("天天基金同域流量闸熔断中，跳过"))
             }
             // 匀速闸门放在三道退避复查之后：退避命中的请求直接短路，不会白等一个间隔；
             // 只有真正要发 HTTP 的请求才在这里按全局间隔排队（见 OTC_POLITE_INTERVAL_MS）。
@@ -590,6 +610,11 @@ class FundDividendApiService {
                     if (response.code == 514 || response.code == 429) {
                         storeRateLimitedUntil(System.currentTimeMillis() + RATE_LIMIT_BACKOFF_MS)
                         markOtcRateLimitHit()
+                        HostTrafficGate.markThrottled(
+                            HostTrafficGate.HOST_FUND_F10,
+                            "fhsp:$fundCode",
+                            response.code
+                        )
                         AppLogger.w("天天基金限流（${response.code}），本周期退避，不再用 Jsoup 兜底猛打", TAG)
                         return Result.failure(Exception("天天基金限流（${response.code}），本周期退避"))
                     }
@@ -663,6 +688,11 @@ class FundDividendApiService {
             if (e.statusCode == 514 || e.statusCode == 429) {
                 storeRateLimitedUntil(System.currentTimeMillis() + RATE_LIMIT_BACKOFF_MS)
                 markOtcRateLimitHit()
+                HostTrafficGate.markThrottled(
+                    HostTrafficGate.HOST_FUND_F10,
+                    "fhsp:$fundCode",
+                    e.statusCode
+                )
                 AppLogger.w("天天基金限流（${e.statusCode}），本周期退避，不再用 Jsoup 兜底猛打", TAG)
                 return Result.failure(Exception("天天基金限流（${e.statusCode}），本周期退避"))
             }

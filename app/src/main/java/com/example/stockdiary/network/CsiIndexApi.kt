@@ -272,8 +272,18 @@ internal object CsiIndexApi {
         java.net.URLEncoder.encode(value, "UTF-8")
 
     private suspend fun httpText(url: String): String? {
+        val host = HostTrafficGate.hostOf(url) ?: return null
+        if (HostTrafficGate.isBlocked(host)) return null
+        // 对账是旁路：后台批量让行，不与穿透主链抢令牌。
+        HostTrafficGate.acquire(host, TrafficPriority.BACKGROUND)
         val response = client.newCall(request(url)).execute()
         response.use {
+            if (it.code == HostTrafficGate.THROTTLE_HTTP_CODE ||
+                it.code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE
+            ) {
+                HostTrafficGate.markThrottled(host, url, it.code)
+                return null
+            }
             if (!it.isSuccessful) return null
             return ResponseBodyLimits.readTextLimited(it.body)
         }
@@ -311,8 +321,17 @@ internal object CsiIndexApi {
     }
 
     private suspend fun httpBytes(url: String): ByteArray? {
+        val host = HostTrafficGate.hostOf(url) ?: return null
+        if (HostTrafficGate.isBlocked(host)) return null
+        HostTrafficGate.acquire(host, TrafficPriority.BACKGROUND)
         val response = client.newCall(request(url)).execute()
         response.use {
+            if (it.code == HostTrafficGate.THROTTLE_HTTP_CODE ||
+                it.code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE
+            ) {
+                HostTrafficGate.markThrottled(host, url, it.code)
+                return null
+            }
             if (!it.isSuccessful) return null
             val body = it.body ?: return null
             if (body.contentLength() > MAX_WEIGHT_BYTES) return null
@@ -335,5 +354,7 @@ internal object CsiIndexApi {
         nowProvider = { System.currentTimeMillis() }
         refCache.clear()
         weightCache.clear()
+        // 同域流量闸是进程级状态，用例之间必须复位（令牌/熔断/负缓存）。
+        HostTrafficGate.resetForTesting()
     }
 }

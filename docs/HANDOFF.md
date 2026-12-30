@@ -53,6 +53,40 @@
 
 - **2026-12-10 20:12** 依据：**用户授权**（原话「全部修复」，回应审计清单 P1-3 + 两条 P2 测试欠账）。授权改 `AmbiguousSymbol*.kt` 的**读侧与提示**：`AmbiguousSymbolProbe.kt` 只新增只读函数 `ambiguousProbeHint` / `ambiguousProbeHintFor`（把已持久化的 `decided:` 结论翻成详情页一行中文），并把 `stockHitPrefix` 的「sh 在前」写进注释；`AmbiguousSymbolProbeDecisionTest.kt` / `AmbiguousSymbolProbeRunTest.kt` 补两条缺失用例（沪深双命中、3s 真超时）。**判定逻辑 `decideAmbiguousProbe` 的规则与落库改写一字未动**，改完请 AI-B 复验。
 
+## 已定口径（长期约束，勿推翻）
+
+- **verbose 日志不自动清理**：`app.verbose.log*` 只在用户点「清空日志」时删除，不随启动/轮转/导出自动清理。
+- **未知币种继续拒绝落点**：快照落点遇未知币种保持抛异常拒绝，不做 1:1 兜底。
+- **穿透列表保持全铺开、不设最小金额门槛**：不隐藏小额持仓。
+- **保底点不加列表角标**：保底点身份只在详情页说明，不在列表加角标。
+
+## 本次交接（2026-12-30 · 按 host 共享限流：同域共享令牌桶 / 514·429 熔断 / 负缓存 + 交互优先，未出包）
+
+- **依据**：用户拍板「同一数据源要共享限速」。穿透（档案 jjcc/zqcc、移动端持仓、基金画像、中证 jbgk/权重）、净值、分红、价格同步此前各有一条自己的限速或干脆没有，打同一域名时互相叠加，是 514 的燃料。约束：不动 Room v18（禁 MIGRATION_18_19）、磁盘 VERSION、快照落点与收盘语义、穿透展示与四项对账口径；穿透 15 只/900ms、令牌桶 1 次/秒、45 分钟熔断口径不推翻，把其他链路纳入同一份预算。
+- **现状盘点（同一 host 上互不相识的预算）**：
+  1. `fundf10.eastmoney.com`：`FundArchiveTrafficGate`（1/s + 45 分钟熔断 + 单只负缓存）与 `FundDividendApiService` 自己的 1 秒匀速闸 + 60 秒退避 + fhsp 整源熔断并存，叠加后同域仍可达 2 次/秒；且档案闸还把 `fundmobapi` 移动端持仓混在同一只桶里（跨域串预算）。
+  2. `fundmobapi.eastmoney.com`：`FundAPI` 轻量净值只有 60 秒主机退避、无令牌桶；移动端持仓/画像借用档案闸；`SinaFundDividendApiService.fundExists` 无节流。
+  3. `fund.eastmoney.com`：`FundAPI` legacy 净值只有 60 秒退避；`EastmoneyFundDividendAnnualApiService` 无节流。
+  4. `datacenter-web.eastmoney.com`：`EastmoneyDividendApiService` 只有 DNS 60 秒退避、无节流。
+  5. 中证：jbgk 借用档案闸（f10），权重/搜索无节流。
+  6. 价格同步：新浪批量价只有并发信号量 4、腾讯逐只价无节流、东财退市 K 线无节流、币安已有 `BinanceHostGate`（host 级熔断但无令牌桶）；OkHttp 层**没有**全局拦截器。
+- **改了什么**：
+  1. 新增 `network/HostTrafficGate.kt`：按 host 建 `HostBudget`（独立 Mutex/令牌桶/熔断截止/负缓存/本轮与进程累计计数）；同一 host 所有调用方共用一份预算，不同 host 完全隔离。等待只用可注入 `sleeper`（生产 `delay`），锁内不挂起，取消在 `finally` 注销等待者；接口层挂起而非 OkHttp 同步拦截器（阻塞拦截器无法取消、会占住线程）。
+  2. `FundArchiveTrafficGate` 改为 `fundf10.eastmoney.com` 的门面，方法签名/常量/语义全部保留，底层委托 `HostTrafficGate`。
+  3. 接入共享闸：`FundHoldingAPI` 移动端持仓/资产配置/画像（`fundmobapi`，514/429 标熔断）；`CsiIndexApi` 权重/搜索（`csindex` 两域名）；`FundDividendApiService` fhsp（`fundf10`，撞 514 同时熔断同域档案）；`FundAPI` 轻量/legacy；`EastmoneyDividendApiService`；`EastmoneyFundDividendAnnualApiService`；`SinaFundDividendApiService`；`FuyaoDividendApiService`；`EastmoneySkillApi`；`SinaStockAPI`/`TencentStockAPI`/`EastmoneyDelistedQuoteApi`/`DividendService`。原各源的本地退避/熔断仍保留（如 FundAPI 60s、fhsp 60s、扶摇 10 分钟），但现在同时写共享闸，同域熔断以共享闸为准。
+  4. 优先级：`TrafficPriority.INTERACTIVE`（穿透档案/移动端、用户交互查询）优先取令牌；`BACKGROUND`（后台净值同步、批量价、中证权重旁路、分红预取）在有交互等待者时让行（令牌就绪时 20ms 复查避免抢令牌）。
+- **参数取舍（哪些被调整 / 哪些没动）**：
+  - **没动**：`fundf10.eastmoney.com` 仍 1 次/秒、桶容量 1、514 熔断 45 分钟、负缓存 45 分钟；穿透 15 只/900ms 在 ViewModel 未动。
+  - 新纳入的 host 速率按既有并发度给配额，避免拖死高频只读：`fundmobapi` 4/s（轻量净值既有并发 4）、`fund.eastmoney.com` 2/s（legacy 既有并发 2）、`datacenter-web` 2/s、`push2his` 2/s；这些东财基金 host 熔断统一 45 分钟（轻量/legacy 原先只有 60s 退避，现在 514/429 会触发同域 45 分钟熔断，属有意收紧）。
+  - 价格源：新浪 `hq.sinajs.cn` 4/s（与批量并发 4 一致）、腾讯 `qt.gtimg.cn` 6/s（与同步并发 6 一致）、新浪基金分红 2/s、新浪分红页 1/s；非东财熔断 60 秒~10 分钟（中证 5 分钟、扶摇 10 分钟、Skill 60 秒），保持各源既有量级。
+  - 优先级让行只在同 host 有交互等待者时生效；后台批量不会因为交互请求偶发而长期饿死，交互等待结束即恢复。
+- **验证**：定向单测全绿（`HostTrafficGateContractTest` 钉住同域共享/跨域隔离/熔断对同域所有调用方生效/负缓存同到期/手动刷新保留累计/交互优先/取消不泄漏等待者/档案常量口径；另跑 `FundArchiveTrafficGateTest`、`FundHoldingAPITest`、`CsiIndexApiTest`、`FundAPIHostBackoffTest`、`FundAPISourceStatsTest`、`FundDividendApiServiceFhspBreakerTest`、`FundDividendApiServiceTest`、`DividendOtcRateLimitTest`、`EastmoneyDividendApiServiceTest`、`EastmoneyFundDividendAnnualContractTest`、`EastmoneySkillApiBackoffTest`、`FuyaoDividendContractTest`、`SinaFundDividendContractTest`、`EastmoneyDelistedQuoteApiTest`、`SinaStockApiParallelTest`、`DividendServiceTest`）；`compileDebugKotlin` 通过；`bash tools/check_gate.sh` → **GATE PASSED**（compileDebugKotlin / compileDebugAndroidTestKotlin / 静态不变量 / 迁移校验全过；单测 **2896 例 / 0 失败 / 0 错误 / 0 跳过 / 263 XML**）。**未出包**。
+- **只能真机确认的点**：
+  1. 净值与穿透同时打东财（`fundmobapi` 4/s 与 `fundf10` 1/s 各自隔离、同域内共享）时，109 只净值同步耗时是否可接受；穿透进页/手动刷新是否明显被后台净值排队（交互优先是否生效）。
+  2. 真机撞到一次 514/429 后，同域其它链路（如 fhsp 分红、jbgk）是否同步静默停手 45 分钟、日志是否只出现一条共享闸熔断记录；手动刷新是否能立刻解除遮挡。
+  3. 价格同步（新浪批量 + 腾讯逐只）267 只整体耗时是否可接受、后台同步期间点开穿透是否不卡。
+  4. 弱网/切网时取消等待是否立即返回、无 ANR/线程卡死（尤其净值与价格并发等待同一 host 时）。
+
 ## 本次交接（2026-12-30 · 五条技术遗留修复：日志导出 / 下次计划溢出 / onTrimMemory 判定 / 分红预取续跑 / 币安无效交易对，未出包）
 
 - **依据**：用户列出的 5 条此前排查记录、尚未修复的技术问题，要求全部修掉、分笔提交并推 `origin/main`。约束：Room 版本 v18（禁 MIGRATION_18_19）、磁盘 VERSION、穿透 15 只/900ms 与令牌桶、快照落点与收盘语义均未动；只修缺陷不改口径。

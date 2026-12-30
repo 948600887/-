@@ -61,13 +61,16 @@ class FuyaoDividendApiService(
     ): FuyaoFetchOutcome = withContext(Dispatchers.IO) {
         val apiKey = apiKeyProvider()?.trim().orEmpty()
         if (apiKey.isEmpty()) return@withContext FuyaoFetchOutcome.Unconfigured
-        if (System.currentTimeMillis() < backoffUntilMs) {
+        if (System.currentTimeMillis() < backoffUntilMs ||
+            HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUYAO)
+        ) {
             return@withContext FuyaoFetchOutcome.Backoff
         }
         val thsCode = fuyaoThsCode(fundCode, onExchange)
             ?: return@withContext FuyaoFetchOutcome.Failed("无法构造 thscode[$fundCode]")
 
         try {
+            HostTrafficGate.acquire(HostTrafficGate.HOST_FUYAO, TrafficPriority.BACKGROUND)
             val url = "$BASE_URL?thscode=$thsCode"
             AppLogger.apiUrl("GET", url, TAG)
             val request = Request.Builder()
@@ -79,6 +82,11 @@ class FuyaoDividendApiService(
             response.use { resp ->
                 if (resp.code == 429) {
                     enterBackoff()
+                    HostTrafficGate.markThrottled(
+                        HostTrafficGate.HOST_FUYAO,
+                        "fuyao:$fundCode",
+                        resp.code
+                    )
                     return@withContext FuyaoFetchOutcome.RateLimited
                 }
                 if (!resp.isSuccessful) {
@@ -90,6 +98,10 @@ class FuyaoDividendApiService(
                     is FuyaoParseResult.Success -> FuyaoFetchOutcome.Success(parsed.records)
                     FuyaoParseResult.RateLimited -> {
                         enterBackoff()
+                        HostTrafficGate.markThrottled(
+                            HostTrafficGate.HOST_FUYAO,
+                            "fuyao:$fundCode"
+                        )
                         FuyaoFetchOutcome.RateLimited
                     }
                     is FuyaoParseResult.Failure -> FuyaoFetchOutcome.Failed(parsed.reason)

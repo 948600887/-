@@ -15,6 +15,7 @@ import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
+import org.junit.Before
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -34,9 +35,16 @@ class DividendOtcRateLimitTest {
     private val context = mockk<Context>(relaxed = true)
     private val repository = spyk(DividendRepository.getInstance(context))
 
+    @Before
+    fun setUp() {
+        FundDividendApiService.rateLimitedUntil = 0L
+        FundDividendApiService.resetPoliteGateForTesting()
+    }
+
     @After
     fun tearDown() {
         FundDividendApiService.rateLimitedUntil = 0L
+        FundDividendApiService.resetPoliteGateForTesting()
         unmockkAll()
     }
 

@@ -49,6 +49,13 @@ class SinaFundDividendApiService {
         onExchange: Boolean
     ): Result<SinaFundDividendResult> = withContext(Dispatchers.IO) {
         try {
+            if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_SINA_FUND_DIVIDEND)) {
+                return@withContext Result.failure(IOException("新浪基金分红同域流量闸熔断中"))
+            }
+            HostTrafficGate.acquire(
+                HostTrafficGate.HOST_SINA_FUND_DIVIDEND,
+                TrafficPriority.BACKGROUND
+            )
             val url = "$BASE_URL?symbol=$fundCode"
             AppLogger.apiUrl("GET", url, TAG)
             val request = Request.Builder()
@@ -58,6 +65,15 @@ class SinaFundDividendApiService {
             val response = client.newCall(request).execute()
             val text = response.use { resp ->
                 if (!resp.isSuccessful) {
+                    if (resp.code == HostTrafficGate.THROTTLE_HTTP_CODE ||
+                        resp.code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE
+                    ) {
+                        HostTrafficGate.markThrottled(
+                            HostTrafficGate.HOST_SINA_FUND_DIVIDEND,
+                            "sina-dividend:$fundCode",
+                            resp.code
+                        )
+                    }
                     return@withContext Result.failure(IOException("新浪基金分红 HTTP ${resp.code}"))
                 }
                 ResponseBodyLimits.readTextLimited(resp.body)
@@ -85,12 +101,23 @@ class SinaFundDividendApiService {
             // 与 FundAPI 轻量净值接口同一套 fundmobapi 请求口径（Wap/EFund/2.0.0 + Mozilla UA）：
             // 旧的 deviceid=1&plat=Android&version=1 会被服务端回 Success=false，解析成 null，
             // 日志里满屏「档案接口=null」，可信空结论永远确认不了、只能反复回落 fhsp。
+            if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_MOBILE)) return@withContext null
+            HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_MOBILE, TrafficPriority.BACKGROUND)
             val request = Request.Builder()
                 .url("$PROFILE_URL?FCODE=$fundCode&deviceid=Wap&plat=Wap&product=EFund&version=2.0.0")
                 .header("User-Agent", USER_AGENT)
                 .build()
             val response = client.newCall(request).execute()
             val text = response.use { resp ->
+                if (resp.code == HostTrafficGate.THROTTLE_HTTP_CODE ||
+                    resp.code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE
+                ) {
+                    HostTrafficGate.markThrottled(
+                        HostTrafficGate.HOST_FUND_MOBILE,
+                        "fund-exists:$fundCode",
+                        resp.code
+                    )
+                }
                 if (!resp.isSuccessful) return@withContext null
                 ResponseBodyLimits.readTextLimited(resp.body) ?: return@withContext null
             }

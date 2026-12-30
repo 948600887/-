@@ -65,9 +65,23 @@ object TencentStockAPI : StockAPI {
                     .url(url)
                     .build()
                 
+                if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_TENCENT)) {
+                    return@withContext Result.failure(IOException("腾讯行情同域流量闸熔断中"))
+                }
+                // 逐只价是后台高频只读：后台优先级、速率 6/s 与同步并发度一致。
+                HostTrafficGate.acquire(HostTrafficGate.HOST_TENCENT, TrafficPriority.BACKGROUND)
                 val response = client.newCall(request).execute()
                 response.use {
                     if (!it.isSuccessful) {
+                        if (it.code == HostTrafficGate.THROTTLE_HTTP_CODE ||
+                            it.code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE
+                        ) {
+                            HostTrafficGate.markThrottled(
+                                HostTrafficGate.HOST_TENCENT,
+                                "tencent:$formattedCode",
+                                it.code
+                            )
+                        }
                         val errorMsg = "API响应错误: ${it.code} ${it.message}"
                         AppLogger.e(
                             FailureLogFormat.failureLine(

@@ -243,6 +243,9 @@ object FundAPI {
         // 主机退避窗口也是进程级单例，测试之间必须清零
         lightweightHostCooldown.reset()
         legacyHostCooldown.reset()
+        // 同域流量闸（fundmobapi / fund）同样是进程级状态
+        HostTrafficGate.resetHostForTesting(HostTrafficGate.HOST_FUND_MOBILE)
+        HostTrafficGate.resetHostForTesting(HostTrafficGate.HOST_FUND_LEGACY)
         // 统计计数器同样是进程级单例，测试之间必须清零
         resetSourceStats()
         // 内存缓存也是进程级单例：测试之间必须清掉，否则上一个用例写入的
@@ -573,17 +576,21 @@ object FundAPI {
                 // 没有真实请求，只记录「本轮为什么没走轻量源」；失败计数保持 0
                 lightweightStats.markDegraded(roundId, "连续失败已熔断，本轮直接走 legacy")
             }
-            lightweightHostCooldown.isCooling(now) -> {
-                // 60s 主机退避：冷却期内直接跳过，不发请求，也不算一次失败
-                lightweightStats.markDegraded(roundId, lightweightHostCooldown.degradedReason())
-                lightweightStats.recordSkip(
-                    roundId,
-                    "主机退避中（${lightweightHostCooldown.degradedReason()}），跳过本次请求"
-                )
+            lightweightHostCooldown.isCooling(now) ||
+                HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_MOBILE) -> {
+                // 60s 主机退避或同域流量闸熔断：冷却期内直接跳过，不发请求，也不算一次失败
+                val reason = if (lightweightHostCooldown.isCooling(now)) {
+                    lightweightHostCooldown.degradedReason()
+                } else {
+                    "同域流量闸熔断中（剩 " +
+                        "${HostTrafficGate.remainingCooldownSeconds(HostTrafficGate.HOST_FUND_MOBILE)}s），本轮跳过"
+                }
+                lightweightStats.markDegraded(roundId, reason)
+                lightweightStats.recordSkip(roundId, "主机退避中（$reason），跳过本次请求")
                 AppLogger.i(
                     FailureLogFormat.skipLine(
                         roundId, fundCode, SOURCE_LIGHTWEIGHT,
-                        "主机退避中（${lightweightHostCooldown.degradedReason()}），跳过本次请求"
+                        "主机退避中（$reason），跳过本次请求"
                     ),
                     TAG
                 )
@@ -634,17 +641,22 @@ object FundAPI {
         }
 
         val legacyNow = System.currentTimeMillis()
-        if (legacyHostCooldown.isCooling(legacyNow)) {
+        if (legacyHostCooldown.isCooling(legacyNow) ||
+            HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_LEGACY)
+        ) {
             // legacy 主机与轻量源主机互不影响；这里跳过后由上层按「取价失败」处理
-            legacyStats.markDegraded(roundId, legacyHostCooldown.degradedReason())
-            legacyStats.recordSkip(
-                roundId,
-                "主机退避中（${legacyHostCooldown.degradedReason()}），跳过本次请求"
-            )
+            val reason = if (legacyHostCooldown.isCooling(legacyNow)) {
+                legacyHostCooldown.degradedReason()
+            } else {
+                "同域流量闸熔断中（剩 " +
+                    "${HostTrafficGate.remainingCooldownSeconds(HostTrafficGate.HOST_FUND_LEGACY)}s），本轮跳过"
+            }
+            legacyStats.markDegraded(roundId, reason)
+            legacyStats.recordSkip(roundId, "主机退避中（$reason），跳过本次请求")
             AppLogger.i(
                 FailureLogFormat.skipLine(
                     roundId, fundCode, SOURCE_LEGACY,
-                    "主机退避中（${legacyHostCooldown.degradedReason()}），跳过本次请求"
+                    "主机退避中（$reason），跳过本次请求"
                 ),
                 TAG
             )
@@ -734,6 +746,10 @@ object FundAPI {
             val startedAt = System.currentTimeMillis()
             val roundId = RoundSourceFailureScope.currentRoundId()
             try {
+                if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_MOBILE)) return@withContext null
+                // 净值是高频只读批量：走后台优先级，给同域交互型请求让行；
+                // 速率 4/s 与既有轻量并发度一致，不会被档案的 1/s 口径拖死。
+                HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_MOBILE, TrafficPriority.BACKGROUND)
                 val url = "$LIGHTWEIGHT_NAV_URL?FCODE=$fundCode" +
                     "&deviceid=Wap&plat=Wap&product=EFund&version=2.0.0"
                 // 降为 v()（release 不落盘）：这一行经 apiUrl 的 sanitizeUrl **会整段去掉
@@ -754,6 +770,12 @@ object FundAPI {
                     val trace = currentCoroutineContext()[NavFetchTrace]
                     if (response.code == 514 || response.code == 429) {
                         trace?.failureKind = NavFailureKind.RATE_LIMITED
+                        // 同域共享熔断：任一调用方撞 514/429，fundmobapi 上所有调用方一起停手
+                        HostTrafficGate.markThrottled(
+                            HostTrafficGate.HOST_FUND_MOBILE,
+                            "nav:$fundCode",
+                            response.code
+                        )
                         // 并发撞限流时只有「真正开启冷却」的那一路计入熔断，
                         // 其余请求在冷却期内失败不重复计数（否则 4 路并发 = 直接熔断）
                         trace?.countsTowardBreaker = noteRateLimit(lightweightHostCooldown, response.code)
@@ -824,6 +846,8 @@ object FundAPI {
             val startedAt = System.currentTimeMillis()
             val roundId = RoundSourceFailureScope.currentRoundId()
             try {
+                if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_LEGACY)) return@withContext null
+                HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_LEGACY, TrafficPriority.BACKGROUND)
                 val url = "$LEGACY_BASE_URL/${fundCode}.js?v=${System.currentTimeMillis()}"
                 // 同轻量源：纯请求流水（query 已被脱敏掉，行行相同），降为 v() 不落盘。
                 AppLogger.v(AppLogger.sanitizeForLog("GET $url"), TAG)
@@ -837,6 +861,13 @@ object FundAPI {
                 val response = client.newCall(request).awaitTextResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
                 if (!response.isSuccessful) {
                     legacyStats.recordSourceFailure(roundId, httpFailureReason(response.code))
+                    if (response.code == 514 || response.code == 429) {
+                        HostTrafficGate.markThrottled(
+                            HostTrafficGate.HOST_FUND_LEGACY,
+                            "nav-legacy:$fundCode",
+                            response.code
+                        )
+                    }
                     // legacy 主机独立退避：不影响轻量源主机
                     noteRateLimit(legacyHostCooldown, response.code)
                     // legacy 与轻量源同级：单只基金取不到是「本轮降级、下次可自愈」，

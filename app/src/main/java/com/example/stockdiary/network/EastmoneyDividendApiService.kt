@@ -65,6 +65,7 @@ class EastmoneyDividendApiService(private val context: Context) {
      */
     internal fun resetForTesting() {
         hostUnreachableUntil = 0L
+        HostTrafficGate.resetHostForTesting(HostTrafficGate.HOST_DATACENTER)
     }
 
     private val hostUnreachableBackoffMs = 60_000L
@@ -107,12 +108,23 @@ class EastmoneyDividendApiService(private val context: Context) {
                 AppLogger.w("东财主机不可达退避中，跳过 $securityCode 本次抓取", "EastmoneyDividend")
                 return@withContext Result.failure(Exception("东财主机不可达退避中，跳过"))
             }
+            if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_DATACENTER)) {
+                AppLogger.w("东财数据中心同域流量闸熔断中，跳过 $securityCode", "EastmoneyDividend")
+                return@withContext Result.failure(Exception("东财数据中心同域流量闸熔断中，跳过"))
+            }
             try {
                 val allDividendList = mutableListOf<DividendData>()
                 var currentPage = 1
                 var totalPages = 1
                 
                 while (currentPage <= totalPages) {
+                    if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_DATACENTER)) {
+                        return@withContext Result.failure(Exception("东财数据中心同域流量闸熔断中，跳过"))
+                    }
+                    HostTrafficGate.acquire(
+                        HostTrafficGate.HOST_DATACENTER,
+                        TrafficPriority.BACKGROUND
+                    )
                     val baseUrl = "https://datacenter-web.eastmoney.com/api/data/v1/get"
                     val filter = "(SECURITY_CODE=\"${securityCode}\")"
                     val url = "$baseUrl?reportName=RPT_SHAREBONUS_DET&columns=ALL&filter=${URLEncoder.encode(filter, "UTF-8")}&pageNumber=$currentPage&pageSize=50&sortColumns=EX_DIVIDEND_DATE&sortTypes=-1&source=WEB&client=WEB"
@@ -134,6 +146,15 @@ class EastmoneyDividendApiService(private val context: Context) {
                     val responseText = response.use { resp ->
                         if (!resp.isSuccessful) {
                             val httpCode = resp.code
+                            if (httpCode == HostTrafficGate.THROTTLE_HTTP_CODE ||
+                                httpCode == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE
+                            ) {
+                                HostTrafficGate.markThrottled(
+                                    HostTrafficGate.HOST_DATACENTER,
+                                    "dividend:$securityCode",
+                                    httpCode
+                                )
+                            }
                             // 非 2xx 一律当「源未应答」。绝不能落成「成功且无分红」：
                             // 上层据此写 markFetched + 7 天负缓存，一次接口抽风就让这只票停更一周。
                             AppLogger.w("HTTP $httpCode，按源未应答处理", "EastmoneyDividend")
@@ -265,12 +286,23 @@ class EastmoneyDividendApiService(private val context: Context) {
                 AppLogger.w("东财主机不可达退避中，跳过批量抓取", "EastmoneyDividendBatch")
                 return@withContext Result.failure(Exception("东财主机不可达退避中，跳过"))
             }
+            if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_DATACENTER)) {
+                AppLogger.w("东财数据中心同域流量闸熔断中，跳过批量抓取", "EastmoneyDividendBatch")
+                return@withContext Result.failure(Exception("东财数据中心同域流量闸熔断中，跳过"))
+            }
             try {
                 val allDividendList = mutableListOf<DividendData>()
                 var currentPage = 1
                 var totalPages = 1
 
                 while (currentPage <= totalPages) {
+                    if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_DATACENTER)) {
+                        return@withContext Result.failure(Exception("东财数据中心同域流量闸熔断中，跳过"))
+                    }
+                    HostTrafficGate.acquire(
+                        HostTrafficGate.HOST_DATACENTER,
+                        TrafficPriority.BACKGROUND
+                    )
                     val quoted = securityCodes.joinToString(",") { "\"$it\"" }
                     val filter = "(SECURITY_CODE in ($quoted))"
                     val url = "https://datacenter-web.eastmoney.com/api/data/v1/get" +
@@ -293,6 +325,15 @@ class EastmoneyDividendApiService(private val context: Context) {
                     val responseText = response.use { resp ->
                         if (!resp.isSuccessful) {
                             val httpCode = resp.code
+                            if (httpCode == HostTrafficGate.THROTTLE_HTTP_CODE ||
+                                httpCode == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE
+                            ) {
+                                HostTrafficGate.markThrottled(
+                                    HostTrafficGate.HOST_DATACENTER,
+                                    "dividend-batch",
+                                    httpCode
+                                )
+                            }
                             // 非 2xx 一律当「源未应答」。绝不能落成「成功且无分红」：
                             // 上层据此写 markFetched + 7 天负缓存，一次接口抽风就让这只票停更一周。
                             AppLogger.w("HTTP $httpCode，按源未应答处理", "EastmoneyDividend")

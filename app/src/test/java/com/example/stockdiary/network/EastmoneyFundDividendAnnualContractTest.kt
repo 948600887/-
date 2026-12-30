@@ -1,9 +1,11 @@
 package com.example.stockdiary.network
 
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -18,6 +20,16 @@ import kotlinx.coroutines.runBlocking
  * 二分查找用内存页验证「定位到代码 / 确认不存在 / 相邻页补全」三个分支，不联网。
  */
 class EastmoneyFundDividendAnnualContractTest {
+
+    @Before
+    fun resetGate() {
+        HostTrafficGate.resetForTesting()
+    }
+
+    @After
+    fun clearGate() {
+        HostTrafficGate.resetForTesting()
+    }
 
     private fun fixture(name: String): String =
         javaClass.classLoader.getResourceAsStream("dividend/$name")

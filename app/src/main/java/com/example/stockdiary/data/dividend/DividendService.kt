@@ -70,6 +70,16 @@ class DividendService {
     suspend fun fetchDividendData(stockCode: String, market: String): AppResult<List<DividendRecord>> {
         return withContext(Dispatchers.IO) {
             try {
+                if (com.example.stockdiary.network.HostTrafficGate.isBlocked(
+                        com.example.stockdiary.network.HostTrafficGate.HOST_SINA_DIVIDEND
+                    )
+                ) {
+                    return@withContext AppResult.Error(IOException("新浪分红同域流量闸熔断中"))
+                }
+                com.example.stockdiary.network.HostTrafficGate.acquire(
+                    com.example.stockdiary.network.HostTrafficGate.HOST_SINA_DIVIDEND,
+                    com.example.stockdiary.network.TrafficPriority.BACKGROUND
+                )
                 // 1. 构建请求URL
                 val url = "$BASE_URL$stockCode.phtml"
                 AppLogger.apiUrl("GET", url, "DividendService")
@@ -89,6 +99,15 @@ class DividendService {
                 val response = client.newCall(request).execute()
                 response.use {
                     if (!it.isSuccessful) {
+                        if (it.code == com.example.stockdiary.network.HostTrafficGate.THROTTLE_HTTP_CODE ||
+                            it.code == com.example.stockdiary.network.HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE
+                        ) {
+                            com.example.stockdiary.network.HostTrafficGate.markThrottled(
+                                com.example.stockdiary.network.HostTrafficGate.HOST_SINA_DIVIDEND,
+                                "sina-stock-dividend:$stockCode",
+                                it.code
+                            )
+                        }
                         return@withContext AppResult.Error(
                             IOException("HTTP ${it.code}: ${it.message}")
                         )

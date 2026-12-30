@@ -352,6 +352,8 @@ object FundHoldingAPI : FundHoldingLoader {
      */
     override fun onManualRefresh() {
         FundArchiveTrafficGate.resetForManualRefresh()
+        // 移动端接口与档案不同域名（fundmobapi），手动刷新一并解除它的同域熔断遮挡。
+        HostTrafficGate.resetForManualRefresh(HostTrafficGate.HOST_FUND_MOBILE)
     }
 
     /** 真正回源 + 写缓存 + 落盘；熔断闸在这一段内处理。 */
@@ -1096,7 +1098,13 @@ object FundHoldingAPI : FundHoldingLoader {
      * 的瞬时脉冲（2026-12-19 真机事故的直接诱因之一）。
      */
     private suspend fun fetchFromMobile(code: String): FundHoldingParser.Snapshot {
-        FundArchiveTrafficGate.acquire()
+        if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_MOBILE)) {
+            throw FundHoldingParser.FundHoldingParseException(
+                "移动端持仓接口同域限流熔断中: fundCode=$code",
+                FundHoldingParser.FailureKind.SOURCE
+            )
+        }
+        HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_MOBILE, TrafficPriority.INTERACTIVE)
         val fcode = requestFcode(code)
         val url = APIEndpoints.Eastmoney.MOBILE_BASE_URL +
             APIEndpoints.Eastmoney.FUND_HOLDINGS_PATH +
@@ -1123,6 +1131,15 @@ object FundHoldingAPI : FundHoldingLoader {
                     "costMs=${System.currentTimeMillis() - mobileStartedAt}",
                 TAG
             )
+            if (it.code == HostTrafficGate.THROTTLE_HTTP_CODE ||
+                it.code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE
+            ) {
+                HostTrafficGate.markThrottled(
+                    HostTrafficGate.HOST_FUND_MOBILE,
+                    "mobile:$code",
+                    it.code
+                )
+            }
             if (!it.isSuccessful) {
                 throw FundHoldingParser.FundHoldingParseException(
                     "持仓源 HTTP ${it.code}: fundCode=$code",
@@ -1145,8 +1162,9 @@ object FundHoldingAPI : FundHoldingLoader {
      * 处理并标注，不影响持仓快照本身。响应约 1KB，只对疑似联接的基金请求。
      */
     private suspend fun fetchFundInvestmentRatio(code: String): Double? {
-        // 资产配置接口同样是东财移动端：过同一只令牌桶，不额外开一条不受限的旁路。
-        FundArchiveTrafficGate.acquire()
+        // 资产配置接口同样是东财移动端：与移动端持仓共用 fundmobapi 的同域预算。
+        if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_MOBILE)) return null
+        HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_MOBILE, TrafficPriority.INTERACTIVE)
         val fcode = requestFcode(code)
         val url = APIEndpoints.Eastmoney.MOBILE_BASE_URL +
             APIEndpoints.Eastmoney.FUND_ASSET_ALLOCATION_PATH +
@@ -1159,6 +1177,15 @@ object FundHoldingAPI : FundHoldingLoader {
         return try {
             val response = client.newCall(request).execute()
             response.use {
+                if (it.code == HostTrafficGate.THROTTLE_HTTP_CODE ||
+                    it.code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE
+                ) {
+                    HostTrafficGate.markThrottled(
+                        HostTrafficGate.HOST_FUND_MOBILE,
+                        "allocation:$code",
+                        it.code
+                    )
+                }
                 if (!it.isSuccessful) return null
                 val body = ResponseBodyLimits.readTextLimited(it.body) ?: return null
                 FundHoldingParser.parseFundInvestmentRatio(body)
@@ -1179,7 +1206,8 @@ object FundHoldingAPI : FundHoldingLoader {
      * 「没有可用股票行」的基金上按持仓 TTL 抓一次。
      */
     private suspend fun fetchFundProfile(code: String): FundNavParser.FundMeta? {
-        FundArchiveTrafficGate.acquire()
+        if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_MOBILE)) return null
+        HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_MOBILE, TrafficPriority.INTERACTIVE)
         val fcode = requestFcode(code)
         val url = APIEndpoints.Eastmoney.MOBILE_BASE_URL +
             APIEndpoints.Eastmoney.FUND_BASIC_INFO_PATH +
@@ -1193,6 +1221,15 @@ object FundHoldingAPI : FundHoldingLoader {
         return try {
             val response = client.newCall(request).execute()
             response.use {
+                if (it.code == HostTrafficGate.THROTTLE_HTTP_CODE ||
+                    it.code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE
+                ) {
+                    HostTrafficGate.markThrottled(
+                        HostTrafficGate.HOST_FUND_MOBILE,
+                        "profile:$code",
+                        it.code
+                    )
+                }
                 if (!it.isSuccessful) return null
                 val body = ResponseBodyLimits.readTextLimited(it.body) ?: return null
                 FundNavParser.parseMeta(body)

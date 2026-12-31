@@ -824,7 +824,9 @@ internal object CsvContent {
             sb.appendLine(
                 csvRow(
                     d.symbol,
-                    d.name,
+                    // 自动抓取写入的分红记录 name 为空串（DividendWriter 只知 symbol）：
+                    // 回落当前持仓资产名，避免导出名称列一片空白（P3-06）
+                    d.name.ifBlank { holding?.asset?.name ?: "" },
                     // 这是每 10 份的派息率，不是实际到账金额，列名必须说清楚
                     csvNumber(d.amount, DIVIDEND_RATE_DIGITS),
                     holding?.let { h ->
@@ -1037,7 +1039,7 @@ internal object CsvContent {
                 csvRow(
                     "分红",
                     d.date,
-                    d.name,
+                    d.name.ifBlank { holding?.asset?.name ?: "" },
                     d.symbol,
                     if (d.isManual) "手动" else "自动",
                     holding?.accounts?.joinToString("/") ?: "",

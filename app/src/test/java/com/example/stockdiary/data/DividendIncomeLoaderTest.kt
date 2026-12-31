@@ -221,6 +221,21 @@ class DividendIncomeLoaderTest {
         assertEquals(3050.0, result.totalAnnualIncome, 1e-6)
     }
 
+    @Test
+    fun `cacheOnly 零请求重算也保留抓取失败标的`() = runBlocking {
+        // P3-07 回归：零请求路径 buildResult 此前不带 failedSymbols，首页/日历
+        // 的「N 个标的未取到分红」提示会消失。应从抓取状态簿记重算回来。
+        val today = LocalDate.now().toString()
+        val assets = listOf(stock("sh600519"), stock("sh000001"))
+        coEvery { repository.getCachedAllowingStale("sh600519") } returns listOf(record(today, "5.0"))
+        coEvery { repository.getCachedAllowingStale("sh000001") } returns emptyList()
+        every { repository.wasLastFetchFailed("sh000001") } returns true
+
+        val result = loader.loadIncome(assets, cacheOnly = true)
+
+        assertEquals(setOf("sh000001"), result.failedSymbols)
+    }
+
     // ============ 以下为「方案 1：持久化预计收入」的新增回归 ============
 
     private fun income(date: String, total: Double, perSymbol: Map<String, Double>) =
@@ -280,6 +295,41 @@ class DividendIncomeLoaderTest {
         coVerify(exactly = 1) { repository.getDividendsBySymbol("sh000001", false, any()) }
         // 落盘只在第一次发生（复用那次走缓存分支、不save）
         coVerify(exactly = 1) { cache.save(any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `同日冷启动复用缓存时保留抓取失败标的`() = runBlocking {
+        // P3-07 回归：同日短路回放缓存时此前丢了 failedSymbols → 提示凭空消失
+        val assets = listOf(stock("sh600519"))
+        coEvery { repository.getCachedAllowingStale("sh600519") } returns emptyList()
+        coEvery { repository.prefetchDividendsBatch(any(), any()) } returns emptyMap()
+        coEvery { repository.getDividendsBySymbol("sh600519", false, any()) } returns emptyList()
+        every { repository.wasLastFetchFailed("sh600519") } returns true
+
+        val saved = mutableListOf<DividendIncomeLoader.IncomeResult>()
+        val hashes = mutableListOf<String>()
+        val dates = mutableListOf<String>()
+        every { cache.save(any(), any(), any(), any()) } answers {
+            saved.add(arg(0) as DividendIncomeLoader.IncomeResult)
+            hashes.add(arg(1) as String)
+            dates.add(arg(2) as String)
+        }
+        every { cache.loadCached(any()) } answers {
+            DividendIncomeCache.CachedIncome(
+                date = dates[0],
+                dataHash = hashes[0],
+                dividendsBySymbol = saved[0].dividendsBySymbol,
+                totalAnnualIncome = saved[0].totalAnnualIncome,
+                hasDividendData = saved[0].hasDividendData,
+                failedSymbols = saved[0].failedSymbols
+            )
+        }
+
+        val first = cachedLoader.loadIncome(assets)
+        assertEquals(setOf("sh600519"), first.failedSymbols)
+        val second = cachedLoader.loadIncome(assets, cacheOnly = true)
+        assertEquals("复用的缓存结果必须带回失败标的", setOf("sh600519"), second.failedSymbols)
+        coVerify(exactly = 1) { repository.getDividendsBySymbol("sh600519", false, any()) }
     }
 
     /**

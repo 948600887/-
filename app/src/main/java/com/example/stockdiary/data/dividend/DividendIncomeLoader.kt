@@ -119,7 +119,9 @@ class DividendIncomeLoader(
                         // 用刚读到的缓存 records 回填，保证收息进度/日历拿到的仍是当前记录
                         recordsBySymbol = cachedRecords,
                         totalAnnualIncome = cached.totalAnnualIncome,
-                        hasDividendData = cached.hasDividendData
+                        hasDividendData = cached.hasDividendData,
+                        // 失败标的随缓存一起回放：丢失会让「N 个标的未取到分红」提示凭空消失（P3-07）
+                        failedSymbols = cached.failedSymbols
                     )
                 }
                 // 全命中但未复用（缓存为空 / 跨日 / 底层数据变了）：
@@ -262,11 +264,17 @@ class DividendIncomeLoader(
         val dividendsBySymbol = recordsBySymbol.mapValues { (_, records) ->
             DividendYieldCalculator.getTTMDividend(records)
         }
+        // 零请求路径同样要还原「哪些标的抓取失败」：从抓取状态簿记重算（成功抓取会清失败标记，
+        // 所以只反映最近一次真实抓取结果），否则首页/日历的「未取到分红」提示会消失（P3-07）
+        val failedSymbols = assets.mapNotNull { it.symbol }
+            .filter { dividendRepository.wasLastFetchFailed(it) }
+            .toSet()
         return IncomeResult(
             dividendsBySymbol = dividendsBySymbol,
             recordsBySymbol = recordsBySymbol,
             totalAnnualIncome = DividendProgressCalculator.naturalYearAnnualIncome(assets, recordsBySymbol, MarketClock.today()),
-            hasDividendData = dividendsBySymbol.values.any { it > 0 }
+            hasDividendData = dividendsBySymbol.values.any { it > 0 },
+            failedSymbols = failedSymbols
         )
     }
 

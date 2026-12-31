@@ -73,13 +73,18 @@ class DividendIncomeCache(context: Context) {
      * @param dividendsBySymbol 即 [IncomeResult.dividendsBySymbol]
      * @param totalAnnualIncome 即 [IncomeResult.totalAnnualIncome]
      * @param hasDividendData 即 [IncomeResult.hasDividendData]
+     * @param failedSymbols 当次抓取失败（按「未知」处理）的标的，即
+     *        [DividendIncomeLoader.IncomeResult.failedSymbols]。同日短路回放缓存时必须带上，
+     *        否则首页/日历的「N 个标的未取到分红」提示会凭空消失（P3-07）；
+     *        旧版本缓存没有该字段时读为空集合。
      */
     data class CachedIncome(
         val date: String,
         val dataHash: String,
         val dividendsBySymbol: Map<String, Double>,
         val totalAnnualIncome: Double,
-        val hasDividendData: Boolean
+        val hasDividendData: Boolean,
+        val failedSymbols: Set<String> = emptySet()
     )
 
     private val prefs = context.getSharedPreferences(DIVIDEND_INCOME_PREFS, Context.MODE_PRIVATE)
@@ -103,12 +108,22 @@ class DividendIncomeCache(context: Context) {
             dividendsJson.keys().forEach { key ->
                 dividendsBySymbol[key] = dividendsJson.optDouble(key, 0.0)
             }
+            // 旧版本缓存没有 failedSymbols 字段：读为空集合（与旧行为一致，不误报未取到）
+            val failedJson = json.optJSONArray("failedSymbols")
+            val failedSymbols = LinkedHashSet<String>()
+            if (failedJson != null) {
+                for (i in 0 until failedJson.length()) {
+                    val symbol = failedJson.optString(i)
+                    if (symbol.isNotBlank()) failedSymbols.add(symbol)
+                }
+            }
             CachedIncome(
                 date = date,
                 dataHash = dataHash,
                 dividendsBySymbol = dividendsBySymbol,
                 totalAnnualIncome = totalAnnualIncome,
-                hasDividendData = hasDividendData
+                hasDividendData = hasDividendData,
+                failedSymbols = failedSymbols
             )
         }.onFailure { e ->
             AppLogger.w("读取预计收入缓存失败（下次重算）: ${e.message}", "DividendIncomeCache")
@@ -143,6 +158,10 @@ class DividendIncomeCache(context: Context) {
                 dividendsJson.put(symbol, amount)
             }
             json.put("dividendsBySymbol", dividendsJson)
+            // 失败标的也落盘：否则同日短路回放时「未取到分红」提示会消失（P3-07）
+            val failedJson = org.json.JSONArray()
+            result.failedSymbols.sorted().forEach { failedJson.put(it) }
+            json.put("failedSymbols", failedJson)
             prefs.edit().putString(cacheKey(scopeKey), json.toString()).apply()
             touchScope(scopeKey)
         }.onFailure { e ->

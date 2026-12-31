@@ -278,6 +278,9 @@ class DividendIncomeCacheVerifyTest {
      */
     @org.junit.Before
     fun adaptBatchCacheStub() {
+        // P3-07：零请求路径会读「上次抓取失败」簿记来还原 failedSymbols；本文件用例只关心
+        // 缓存短路口径，统一按「未失败」兜底（需要失败态的用例见 DividendIncomeLoaderTest）
+        every { repository.wasLastFetchFailed(any()) } returns false
         coEvery { repository.getCachedAllowingStaleBatch(any()) } coAnswers {
             @Suppress("UNCHECKED_CAST")
             val symbols = invocation.args[0] as List<String>

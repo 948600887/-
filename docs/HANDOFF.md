@@ -9,8 +9,9 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
-
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
+
+- **2026-12-31 18:25** 依据 `docs/reviews/2026-12-31-数据源只读审查.md` 第 DS-01～DS-08 条与用户原话「全部优化」，用户已授权（2026-12-31）：本机实施修复全部 8 条（DS-01 东财批量分红异常响应返 failure、DS-02 `HostTrafficGate.acquire` 排队期间复查熔断并让各调用方短路、DS-03 股票缓存保留报价日且不伪造涨跌额、DS-04 币安价格有限正数护栏、DS-05 QDII 过期缓存兜底与限流闸接入、DS-06 CsiIndex 指数名精确归一匹配与权重读取封顶、DS-07 基金净值日期校验与日期比较、DS-08 年度分红库缺页/邻页失败按源未应答处理）。范围仅上述数据源与对应测试；**不碰**：Room 版本（v18）与 schema、OkHttp 请求头（不加 Accept / Accept-Encoding）、并发常量（`MAX_CONCURRENT_SYNC`/熔断阈值等）、快照落点与收盘语义、AI-B 单主清单、出包脚本。
 
 - **2026-12-31 17:10** 依据用户「换个数据源呢」后的 B 方案（已对本机如实说明「仅一层基金穿透、季报口径有滞后」）与用户原话「就按 B 来，开工做一层基金穿透」，用户已授权（2026-12-31）：本机实施 QDII 基金中基金（501225 / 501312 形态）的一层基金穿透。范围：新增证监会基金电子披露平台 XBRL 季报抓取与解析（`advanced_search_xbrl.do` → `instance_html_view.do` → 季报 HTML「前十名基金投资明细」）、本地文件缓存（不碰 Room、不升 DB 版本）、`PortfolioLookthroughCalculator` 增加底层基金列表与境内 ETF 二次穿透（结果仍按市值×占比，不额外乘汇率）、`PortfolioLookthroughViewModel` 接入、`PortfolioLookthroughScreen` 增加 QDII 底层基金卡、`QdiiUnderlyingFundResolver` 首批人工核验的境内 ETF 名称→代码映射。**不碰**：Room 版本（v18）、快照落点与收盘语义、并发常量与熔断阈值、OkHttp 请求头（不加 Accept / Accept-Encoding）、AI-B 单主清单、出包脚本。
 
@@ -74,6 +75,22 @@
 - **未知币种继续拒绝落点**：快照落点遇未知币种保持抛异常拒绝，不做 1:1 兜底。
 - **穿透列表保持全铺开、不设最小金额门槛**：不隐藏小额持仓。
 - **保底点不加列表角标**：保底点身份只在详情页说明，不在列表加角标。
+
+## 本次交接（2026-12-31 · 数据源审查 DS-01~DS-08 修复，3 笔提交，未出包）
+
+- **依据**：`docs/reviews/2026-12-31-数据源只读审查.md` 的 DS-01~DS-08 与用户原话「全部优化」；授权记录见上方 2026-12-31 18:25 条。未动 Room 版本（v18）与 schema、OkHttp 请求头（未加 Accept / Accept-Encoding）、并发常量（`MAX_CONCURRENT_SYNC` 等）、熔断时长/阈值（45 分钟与 5 分钟为新 host 策略值，未改既有 host 口径）、快照落点与收盘语义、AI-B 单主清单、出包脚本。
+- **改了什么（3 笔）**：
+  1. `c1ba753b`（DS-01/DS-02）：`EastmoneyDividendApiService.getDividendHistoryBySecurityCodes` 遇到 200 空体/超限、业务错误码 !=0、缺 `result` 均返回 `Result.failure`（原来是 `break` 后返回成功空/部分列表，翻页中途出错也会把前几页当完整历史）；`HostTrafficGate.acquire` 在入口与每次等令牌醒来后复查熔断并抛 `ThrottledException`（改为 `IOException` 子类），`markThrottled` 只在未熔断时设置截止时间（窗口内重复 514 不再续期）；新增 `HOST_CSRC_EID` 策略（1 次/秒、熔断 5 分钟）。调用方收口：`FundAPI` 轻量/legacy 捕获后跳过且不记源失败/不喂熔断、`FundDividendApiService.fetchFundDividendWithGates` 捕获后返回失败、`FundArchiveTrafficGate.acquire` 转译异常沿用 `FundHoldingAPI` 既有捕获、`CsiIndexApi.trackingTarget` 捕获后跳过对账、`FundHoldingAPI.fetchFromMobile` 转译 `FundHoldingParseException` 并把资产配置/画像的 `acquire` 移入 `try`。
+  2. `679cbfad`（DS-03/DS-04/DS-07）：`StockDataManager` 抽出 `toCachedSinaStockData`，写盘缓存透传 `quoteDate` 为 `SinaStockData.date`（磁盘命中不再 `quoteDate=null`），无有效昨收时沿用源 `change/changePercent`（不再 `price-0` 伪造涨跌额，有昨收仍按旧口径重算）；`SkillDataSource` 的 `previousClose/prevClose` 缺失留 `null`。`UnifiedPriceService` 币安单只/批量解析统一加 `price.isFinite() && price > 0` 护栏并过滤非有限涨跌字段。`FundNavParser.parseBasicInfo` 的 `FSRQ` 改用 `DividendDateValidator.normalizeOrNull`（拒收 `2026/12/31`/`2026-1-5`/`2026-13-01` 等脏日期），`FundAPI.persistNav` 改用新纯函数 `isNewerNavDate`（按 `LocalDate` 比较，旧脏行不得挡住新净值写入）。
+  3. `37c0f640`（DS-05/DS-06/DS-08）：`QdiiFundHoldingsApi` 拆 `stale`（任意缓存）作回源失败兜底（含过期季报，日志标明报告期），`cached` 仍只放行 TTL 内；XBRL 榜单/视图与 HTML 请求接入 `HostTrafficGate.HOST_CSRC_EID`（`isBlocked/acquire/markThrottled`，`resetForTesting` 复位该 host）。`CsiIndexApi.lookupIndex` 取消 `contains` 包含匹配，只接受归一后相等（仅允许差尾部「指数」）；`httpBytes` 改用新增 `ResponseBodyLimits.readBytesLimited`（边读边封顶，不再 `body.bytes()` 全量读入）。`EastmoneyFundDividendAnnualApiService`：缺 `jjfh_data` 的页返回 `null`（按页未应答），命中页的相邻页抓取失败整体返回 `null` 而非静默跳过。
+- **取舍**：`EastmoneyDividendApiServiceTest` 原先把「批量超限→成功空列表」钉为既有降级，本次按 DS-01 改为断言失败；正常 `code=0` 且 `data` 为空仍算「确实无分红」。流量闸 `ThrottledException` 为新增受检语义（实为 `IOException`），未改既有 host 速率/熔断常量；`CsiIndexApi` 宁可跳过对账也不接受相近指数；QDII 过期兜底展示的是上次已知季报（时间可能旧，页面仍标报告期）；年度库对异常页从「空页」改为失败，会让单次查询多一次重试（由既有 7 天/1 小时缓存兜住）。审查报告第 9 节列的非缺陷观察（健康检查未知源会打挂整轮 / 汇率与体检未过闸 / QDII 文案中文序数 / 分红 20 页上限）本轮未改。
+- **验证**：新增测试 20 例（`EastmoneyDividendApiServiceTest` +3 且更新超限断言、`HostTrafficGateContractTest` +3、`CsiIndexApiTest` +1、`StockDataManagerTest` +3、`UnifiedPriceServiceTest` +1、`UnifiedPriceServiceCryptoPrewarmTest` +1、`QdiiFundHoldingsApiTest` +1、`FundNavParserTest` +1、`FundNavCachePolicyTest` +1、`EastmoneyFundDividendAnnualContractTest` +2、新增 `ResponseBodyLimitsReadBytesTest` 3）；定向 11 类 176 例 + 受影响调用方 16 类全绿；变异验证 1 点（临时禁用 `acquire` 的熔断判定 → `HostTrafficGateContractTest` 2 例变红，已恢复）；`bash tools/check_gate.sh` 完整档 **GATE PASSED**（compileDebugKotlin / compileDebugAndroidTestKotlin / 静态不变量 / 迁移校验全过；单测 **2981 例 / 0 失败 / 0 错误 / 0 跳过 / 275 XML**）。**未出包**。
+- **只能真机确认的点**：
+  1. 遇到东财 514/429 时（日志可见 `HostTrafficGate` 熔断），同域排队请求不再继续发、45 分钟窗口不被重复 514 续期；批量分红失败后能回落逐条东财并拿到数据。
+  2. 断网/停网超过 30 天后进穿透页，QDII 底层基金卡仍显示上次成功抓取的季报（报告期可能较旧），不崩。
+  3. 从腾讯/妙想来源拿到的股票价格重启后命中磁盘缓存时，「昨收」正常、涨跌额不再是整段股价；周末/收后快照准入能识别报价日。
+  4. 持有多只指数基金时，若跟踪标的名称在搜索中没有精确同名指数，对账偏差提示不再出现（不再错误匹配相近指数）。
+  5. 若上游某次返回脏净值日期或币安 `lastPrice=0`，日志可见拒收/失败，不出现 0 市值或永久重复下载整份历史净值。
 
 ## 本次交接（2026-12-31 · QDII 基金中基金一层基金穿透（501225 / 501312），1 笔提交，未出包）
 

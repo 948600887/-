@@ -9,7 +9,10 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
+
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
+
+- **2026-12-31 20:05** 依据用户截图与原话「把截至那一行删掉，另外加一个自定义，可以搜索一个区间内的资产增值等数据」，用户已授权（2026-12-31）：本机实施历史页 UI 与 ViewModel 改动（删除「截至 …」行、周期选择器新增「自定义」、自定义起止日期选择与按区间查询/统计、相关纯函数与测试）。范围仅 `HistoryViewModel.kt` / `HistoryScreen.kt` / `HistoryCards.kt` 及对应测试；**不碰** Room 版本（v18）与 schema、快照存储格式、并发常量、OkHttp 头、AI-B 单主清单、出包脚本。
 
 - **2026-12-31 18:25** 依据 `docs/reviews/2026-12-31-数据源只读审查.md` 第 DS-01～DS-08 条与用户原话「全部优化」，用户已授权（2026-12-31）：本机实施修复全部 8 条（DS-01 东财批量分红异常响应返 failure、DS-02 `HostTrafficGate.acquire` 排队期间复查熔断并让各调用方短路、DS-03 股票缓存保留报价日且不伪造涨跌额、DS-04 币安价格有限正数护栏、DS-05 QDII 过期缓存兜底与限流闸接入、DS-06 CsiIndex 指数名精确归一匹配与权重读取封顶、DS-07 基金净值日期校验与日期比较、DS-08 年度分红库缺页/邻页失败按源未应答处理）。范围仅上述数据源与对应测试；**不碰**：Room 版本（v18）与 schema、OkHttp 请求头（不加 Accept / Accept-Encoding）、并发常量（`MAX_CONCURRENT_SYNC`/熔断阈值等）、快照落点与收盘语义、AI-B 单主清单、出包脚本。
 
@@ -75,6 +78,20 @@
 - **未知币种继续拒绝落点**：快照落点遇未知币种保持抛异常拒绝，不做 1:1 兜底。
 - **穿透列表保持全铺开、不设最小金额门槛**：不隐藏小额持仓。
 - **保底点不加列表角标**：保底点身份只在详情页说明，不在列表加角标。
+
+## 本次交接（2026-12-31 · 历史页删除「截至」行 + 自定义日期区间，1 笔提交，未出包）
+
+- **依据**：用户截图（历史页）与原话「把截至那一行删掉，另外加一个自定义，可以搜索一个区间内的资产增值等数据」；授权记录见上方 2026-12-31 20:05 条。未动 Room 版本（v18）与 schema、快照存储/口径、并发常量、OkHttp 头、AI-B 单主清单、出包脚本。
+- **改了什么（`1bb6a7f6`）**：
+  1. `HistoryCards.kt`：删除「资产总览」与「期间增值」两张卡里的两处 `截至 yyyy-MM-dd` 行；周期选择器新增 `CUSTOM`（「自定义」）chip，并改为横向可滑动、收紧 chip 内边距与间距（360dp 屏一屏可见 7 个周期）；新增 `HistoryCustomRangeBar`（开始日期 至 结束日期 确定，Material3 `DatePickerDialog`，草稿态点确定才应用）。
+  2. `HistoryViewModel.kt`：`UiState` 新增 `customStartDate/customEndDate`；新增 `_customRange` 并把选择合并为 `WindowSelection(period, customRange)` 流；`selectPeriod("CUSTOM")` 首次默认本月 1 号~今天，`applyCustomRange(start, end)` 校验开始不晚于结束、结束不晚于今天（失败走 `errorMessage` Snackbar 且不改已应用区间）；`customRangeFlow` 走 Room `date BETWEEN`（起止均含）+ `getInvalidDateSnapshots()` 按 timestamp 兜底 + `getSnapshotBeforeDate(start)` 做月度基期；抽纯函数 `defaultCustomRange` / `isSnapshotInDateRange` / `filterSnapshotsInRange`。自定义区间不含今天时 `hasTodaySnapshot` 改用 `getSnapshotByDate(today)` 单独判断，避免顶栏误报「未保存」。
+  3. `HistoryScreen.kt`：`selectedPeriod == "CUSTOM"` 时在周期条下渲染自定义区间条；自定义空态文案改为提示可调整日期范围。
+- **取舍**：草稿日期点「确定」才发查询（不随日期选择即时刷新）；自定义区间与上次选择在本次会话内保留（切走再切回不重置）；`defaultPeriod` 设置仍只支持 6 个固定周期，不持久化自定义区间；「截至」两处一并删除（区间卡仍显示起止日期 `11-01 ~ 11-15`）；自定义结束日不含今天时顶栏今日快照状态通过单日查询保持准确。
+- **验证**：`HistoryPeriodFilterTest` 新增 4 例（区间含两端与区间外/未来排除、幽灵快照按 date 过滤、脏日期按 timestamp 兜底、默认本月）；`HistoryViewModelTest` 新增 3 例（首次选自定义默认本月并按区间查询、应用新起止后重算且今日标记不受区间不含今天影响、起止倒置/未来日期校验不生效并提示）；定向 HistoryViewModelTest(12) + HistoryPeriodFilterTest(15) 全绿；变异 1 点（`isSnapshotInDateRange` 右端点改开区间 → 1 例变红，已恢复）；`bash tools/check_gate.sh` 完整档 **GATE PASSED**（单测 **2988 例 / 0 失败 / 0 错误 / 0 跳过 / 275 XML**）。**未出包**。
+- **只能真机确认的点**：
+  1. 历史页周期条一屏能看到「自定义」；点它出现「2026-12-01 至 2026-12-31 确定」条（默认本月 1 号到今天）。
+  2. 选一个历史区间点确定后：趋势图、期间增值、风险指标、月度增值、资产分布均按该区间重算；起止当天都包含；选未来结束日或开始晚于结束会弹 Snackbar 且不生效。
+  3. 自定义区间不含今天时，顶栏「今日快照已保存/未保存」仍正确；资产总览与期间增值卡不再出现「截至 …」行。
 
 ## 本次交接（2026-12-31 · 数据源审查 DS-01~DS-08 修复，3 笔提交，未出包）
 

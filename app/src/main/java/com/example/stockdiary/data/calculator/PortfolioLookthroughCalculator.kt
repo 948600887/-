@@ -551,6 +551,9 @@ object PortfolioLookthroughCalculator {
             val snapshot = snapshots[fundKey]
             val path = penetrationPaths[fundKey]
             val validRows = snapshot?.validStocks.orEmpty()
+            // QDII 季报「前十名基金投资明细」占比之和与单行都要校验（P2-10）：
+            // 以前只在分支里逐行取数，没有合计守卫，异常报文会让股票敞口超过基金市值。
+            val qdiiFunds = qdiiHoldings[fundKey]?.funds.orEmpty()
 
             if (snapshot != null) {
                 val (status, _) = describe(
@@ -586,6 +589,24 @@ object PortfolioLookthroughCalculator {
                         LookthroughStatus.UNKNOWN
                     )
                 }
+                // QDII 底层基金单行占比 >100%：异常报文整只归未穿透（与普通持仓同口径）
+                validRows.isEmpty() && snapshot != null && isQdiiFundOfFunds(snapshot) &&
+                    qdiiFunds.any { it.ratioPercent > FundHoldingParser.MAX_RATIO_PERCENT } -> {
+                    markUnpenetrated(
+                        fundKey, fund.name, marketValue, "持仓占比异常（>100%）",
+                        LookthroughStatus.UNKNOWN
+                    )
+                }
+                // QDII 底层基金占比合计 >100%：整只归未穿透，保证间接敞口 ≤ 基金市值、
+                // 覆盖率 ≤ 100%（P2-10；普通前十大分支下方有同一守卫，QDII 分支此前缺）
+                validRows.isEmpty() && snapshot != null && isQdiiFundOfFunds(snapshot) &&
+                    qdiiFunds.isNotEmpty() &&
+                    qdiiFunds.sumOf { it.ratioPercent } > MAX_TOTAL_RATIO_PERCENT + 1e-6 -> {
+                    markUnpenetrated(
+                        fundKey, fund.name, marketValue, "持仓占比合计异常（>100%）",
+                        LookthroughStatus.UNKNOWN
+                    )
+                }
                 // QDII 基金中基金：季报披露了底层基金（前十名基金投资明细）。
                 // 海外基金/ETF 只列到基金层；境内 ETF 若已核验映射到基金代码且持仓可用，
                 // 再乘权重穿透到股票（敞口 = 基金市值 × 底层基金占比 × 个股权重）。
@@ -600,9 +621,12 @@ object PortfolioLookthroughCalculator {
                         val domesticCode = QdiiUnderlyingFundResolver.domesticFundCode(underlying.name)
                         val target = domesticCode?.let { qdiiUnderlyingSnapshots[it] }
                         val targetStocks = target?.validStocks.orEmpty()
+                        // 嵌套境内 ETF 同样校验单行与合计占比：合计 >100% 的混合
+                        // 异常快照不可再穿透（否则乘出来的个股敞口超过底层基金市值，P2-10）
                         val targetAnomalous = target?.stocks?.any {
                             it.ratioPercent > FundHoldingParser.MAX_RATIO_PERCENT
-                        } == true
+                        } == true ||
+                            targetStocks.sumOf { it.ratioPercent } > MAX_TOTAL_RATIO_PERCENT + 1e-6
                         val penetrated = domesticCode != null && !targetAnomalous &&
                             targetStocks.isNotEmpty()
                         var rowStockExposure = 0.0

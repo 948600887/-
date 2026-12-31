@@ -724,7 +724,11 @@ class PortfolioLookthroughViewModel(
                     // 「档案无数据」不进 filled（它没有明细），单列在 noData 里。
                     // 强刷时缓存快照本来就在 filled 里，必须靠 forceDone/forceTotal 显示本轮推进。
                     if (force) forceRoundDone += 1
-                    val noDataSoFar = snapshots.values.count { it.isEmptyArchive }
+                    // 与 progressOf 同口径：QDII 基金中基金拿到季报底层基金后属「已补到（基金层）」，
+                    // 不算档案无数据（此前这里漏扣 qdiiHoldings，抓取中进度会低报 filled / 高报 noData）
+                    val noDataSoFar = snapshots.count { (key, snapshot) ->
+                        snapshot.isEmptyArchive && !qdiiHoldings.containsKey(key)
+                    }
                     _uiState.update {
                         it.copy(
                             progress = FetchProgress(

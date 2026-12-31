@@ -52,7 +52,10 @@ fun SnapshotManagerDialog(
     onDelete: (String) -> Unit,
     onResave: (String) -> Unit,
     onUpdate: (String, SnapshotAmountInput) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    isOperating: Boolean = false,
+    operationError: String? = null,
+    operationNotice: String? = null
 ) {
     var pendingAction by remember { mutableStateOf<PendingAction?>(null) }
     var editingSnapshot by remember { mutableStateOf<AssetSnapshot?>(null) }
@@ -77,6 +80,32 @@ fun SnapshotManagerDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = AppTheme.colors.onSurfaceVariant
                 )
+                // 管理动作的错误/成功回执必须画在弹窗内：页面级 Snackbar 会被前台
+                // 模态弹窗的遮罩盖住，用户只看到「点了没反应」。
+                if (operationError != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = operationError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                if (operationNotice != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = operationNotice,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AppTheme.colors.primary
+                    )
+                }
+                if (isOperating) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "处理中…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AppTheme.colors.onSurfaceVariant
+                    )
+                }
                 Spacer(modifier = Modifier.height(12.dp))
 
                 if (snapshots.isEmpty()) {
@@ -115,6 +144,7 @@ fun SnapshotManagerDialog(
                             SnapshotManagerRow(
                                 snapshot = snapshot,
                                 previous = previous,
+                                enabled = !isOperating,
                                 onEdit = { editingSnapshot = snapshot },
                                 onDelete = {
                                     pendingAction = PendingAction.Delete(snapshot.date)
@@ -154,7 +184,9 @@ fun SnapshotManagerDialog(
             },
             confirmButton = {
                 TextButton(
+                    enabled = !isOperating,
                     onClick = {
+                        if (isOperating) return@TextButton
                         when (action) {
                             is PendingAction.Delete -> onDelete(action.date)
                             is PendingAction.Resave -> onResave(action.date)
@@ -166,7 +198,10 @@ fun SnapshotManagerDialog(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { pendingAction = null }) { Text("取消") }
+                TextButton(
+                    enabled = !isOperating,
+                    onClick = { pendingAction = null }
+                ) { Text("取消") }
             }
         )
     }
@@ -194,6 +229,7 @@ private sealed interface PendingAction {
 private fun SnapshotManagerRow(
     snapshot: AssetSnapshot,
     previous: AssetSnapshot?,
+    enabled: Boolean,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onResave: () -> Unit
@@ -247,9 +283,9 @@ private fun SnapshotManagerRow(
                 color = if (dailyChange != null) dailyChange.profitColor() else AppTheme.colors.onSurfaceVariant
             )
         }
-        TextButton(onClick = onEdit) { Text("编辑", fontSize = 12.sp) }
-        TextButton(onClick = onResave) { Text("重存", fontSize = 12.sp) }
-        TextButton(onClick = onDelete) {
+        TextButton(onClick = onEdit, enabled = enabled) { Text("编辑", fontSize = 12.sp) }
+        TextButton(onClick = onResave, enabled = enabled) { Text("重存", fontSize = 12.sp) }
+        TextButton(onClick = onDelete, enabled = enabled) {
             Text("删除", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
         }
     }

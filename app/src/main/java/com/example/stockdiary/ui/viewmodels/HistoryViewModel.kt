@@ -100,7 +100,20 @@ class HistoryViewModel(
          * [snapshots] 现在只装当前周期的行，用它判断会把「1周内没有」误报成「没有任何历史」，
          * 所以计数单独来自 DAO（见 [SnapshotWindow.totalCount]）。
          */
-        val hasAnySnapshot: Boolean = false
+        val hasAnySnapshot: Boolean = false,
+        /**
+         * 「全部」周期分页是否已读完；其余周期始终为 true。
+         *
+         * 分页中间态（前 500 条旧快照）不能当成完整窗口：总览、期间增值、风险指标与
+         * 「今日快照已保存」都会先按旧数据算一遍再跳变，页面在 false 时显示加载态。
+         */
+        val isSnapshotsPagedComplete: Boolean = true,
+        /** 快照管理动作（删除/重存/编辑）正在执行，防重入与确认按钮禁用 */
+        val isManagerOperating: Boolean = false,
+        /** 快照管理弹窗内展示的错误（独立于页面级 Snackbar，避免被模态弹窗遮住） */
+        val managerError: String? = null,
+        /** 快照管理动作成功回执（弹窗内展示） */
+        val managerNotice: String? = null
     )
 
     /** 当前周期查询结果 + 全库快照计数（计数只用于空态文案，不参与任何统计） */
@@ -112,7 +125,9 @@ class HistoryViewModel(
          * 不进图表/列表/期间增值——否则「1周」会重新放出窗口外那一天的数据。
          */
         val base: AssetSnapshot?,
-        val totalCount: Int
+        val totalCount: Int,
+        /** 分页是否已读到末尾；非分页周期直接为 true */
+        val isComplete: Boolean = true
     )
 
     private val defaultPeriod = dashboardPreferencesManager.preferences.value.defaultPeriod
@@ -191,6 +206,9 @@ class HistoryViewModel(
                                 it.copy(
                                     isLoading = false,
                                     snapshotsFrameReady = true,
+                                    // 读不出数据时上一次的「今日快照已保存」结论不再可信：
+                                    // 顶栏同时靠 loadError 隐藏，这里清掉避免残留旧结论
+                                    hasTodaySnapshot = false,
                                     loadError = "读取历史数据失败，请重试"
                                 )
                             }
@@ -361,23 +379,37 @@ class HistoryViewModel(
                 flow {
                     val accumulated = mutableListOf<AssetSnapshot>()
                     var offset = 0
+                    var emittedComplete = false
                     while (true) {
                         val page = snapshotRepository.getSnapshotsPage(ALL_PAGE_SIZE, offset)
                         if (page.isEmpty()) break
                         accumulated += page
+                        val complete = page.size < ALL_PAGE_SIZE
                         val visible = accumulated.filter { isSnapshotInWindow(it, "ALL") }
                         emit(
                             SnapshotWindow(
                                 rows = SnapshotAnalyzer.normalizeForDisplay(visible),
                                 base = null,
-                                totalCount = count
+                                totalCount = count,
+                                isComplete = complete
                             )
                         )
-                        if (page.size < ALL_PAGE_SIZE) break
+                        emittedComplete = complete
+                        if (complete) break
                         offset += ALL_PAGE_SIZE
                     }
-                    if (accumulated.isEmpty()) {
-                        emit(SnapshotWindow(emptyList(), base = null, totalCount = count))
+                    // 行数正好是页大小整数倍时，最后一页之后的空页 break 不会再发一帧，
+                    // 这里补一帧「已读完」，否则 UI 永远停在未完成态；空表也由这里补空完成帧。
+                    if (!emittedComplete) {
+                        val visible = accumulated.filter { isSnapshotInWindow(it, "ALL") }
+                        emit(
+                            SnapshotWindow(
+                                rows = SnapshotAnalyzer.normalizeForDisplay(visible),
+                                base = null,
+                                totalCount = count,
+                                isComplete = true
+                            )
+                        )
                     }
                 }
             }
@@ -387,6 +419,22 @@ class HistoryViewModel(
         window: SnapshotWindow,
         period: String
     ) {
+        if (!window.isComplete) {
+            // 分页中间态（只读到前几批，按 timestamp 升序先出旧点）不能当完整窗口展示：
+            // 不计算总览/统计/今日保存标记，仅标记未完成，页面据此继续显示加载态。
+            _uiState.update { current ->
+                current.copy(
+                    assets = assets,
+                    selectedPeriod = period,
+                    hasAnySnapshot = window.totalCount > 0,
+                    snapshotsFrameReady = true,
+                    isLoading = false,
+                    loadError = null,
+                    isSnapshotsPagedComplete = false
+                )
+            }
+            return
+        }
         // 过滤 + 统计是 O(n) 计算（排序、波动率、最大回撤），挪到 Default 线程，
         // 不在主线程跑——历史页快照多时主线程会卡顿掉帧（#15）
         val (filtered, monthlyReturns, stats) = withContext(Dispatchers.Default) {
@@ -422,7 +470,8 @@ class HistoryViewModel(
                 hasAnySnapshot = window.totalCount > 0,
                 snapshotsFrameReady = true,
                 isLoading = false,
-                loadError = null
+                loadError = null,
+                isSnapshotsPagedComplete = true
             )
         }
     }
@@ -438,19 +487,42 @@ class HistoryViewModel(
     /** 打开/关闭快照管理列表（弹窗自身不做数据加载，交给 [managerSnapshots] 按需订阅） */
     fun setSnapshotManagerVisible(visible: Boolean) {
         _snapshotManagerVisible.value = visible
+        // 关闭弹窗时清掉上一次的弹窗内错误/回执，下次打开是干净状态
+        if (!visible) clearManagerMessage()
+    }
+
+    /** 清掉快照管理弹窗内的错误/成功回执（用户关弹窗或开始下一个动作时） */
+    fun clearManagerMessage() {
+        _uiState.update { it.copy(managerError = null, managerNotice = null) }
+    }
+
+    /**
+     * 快照管理三动作的统一入口守卫：同一时间只允许一个动作在途。
+     * 结果写到弹窗内的 [UiState.managerError] / [UiState.managerNotice]——
+     * 页面级 Snackbar 会被前台模态弹窗的遮罩盖住，管理操作必须在弹窗内给回执。
+     */
+    private fun startManagerOperation(): Boolean {
+        if (_uiState.value.isManagerOperating) return false
+        _uiState.update {
+            it.copy(isManagerOperating = true, managerError = null, managerNotice = null)
+        }
+        return true
     }
 
     /** 快照管理：删除某一天（同日多行一并清掉），由 UI 二次确认后调用 */
     fun deleteManagedSnapshot(date: String) {
+        if (!startManagerOperation()) return
         viewModelScope.launch {
             val result = runCatching { snapshotRepository.deleteSnapshotsByDate(date) }
             result.onFailure { e ->
                 if (e is CancellationException) throw e
                 AppLogger.e("删除快照失败: ${e.message}", e, "HistoryVM")
             }
-            _uiState.update {
-                it.copy(
-                    errorMessage = result.exceptionOrNull()?.let { e -> "删除快照失败：${e.message}" }
+            _uiState.update { current ->
+                current.copy(
+                    isManagerOperating = false,
+                    managerError = result.exceptionOrNull()?.let { e -> "删除快照失败：${e.message}" },
+                    managerNotice = if (result.isSuccess) "已删除 $date 的快照" else null
                 )
             }
         }
@@ -463,6 +535,7 @@ class HistoryViewModel(
      * 未知币种拒存、无持仓返回 null 不落库，保证历史点的口径与当日保存一致。
      */
     fun resaveManagedSnapshot(date: String) {
+        if (!startManagerOperation()) return
         viewModelScope.launch {
             val result = runCatching {
                 assetRepository.createSnapshot(date) ?: error("当天没有持仓，未保存快照")
@@ -471,9 +544,11 @@ class HistoryViewModel(
                 if (e is CancellationException) throw e
                 AppLogger.e("重存快照失败: ${e.message}", e, "HistoryVM")
             }
-            _uiState.update {
-                it.copy(
-                    errorMessage = result.exceptionOrNull()?.let { e -> "重存快照失败：${e.message}" }
+            _uiState.update { current ->
+                current.copy(
+                    isManagerOperating = false,
+                    managerError = result.exceptionOrNull()?.let { e -> "重存快照失败：${e.message}" },
+                    managerNotice = if (result.isSuccess) "已用当前持仓重存 $date 的快照" else null
                 )
             }
         }
@@ -483,24 +558,31 @@ class HistoryViewModel(
      * 快照管理：手动修正某一天的五个分类金额（UI 已做二次确认，这里不再重复确认）。
      *
      * 五项资产全为 0 时拒绝保存：全 0 快照会被「丢弃前导空快照」规则从图表里隐藏，
-     * 用户会以为保存丢了。与旧值一致时 repository 直接返回 false，不写库、不打标记。
+     * 用户会以为保存丢了。与旧值一致时 repository 直接返回 false，不写库、不打标记；
+     * 维护期/目标日期不存在同样返回 false——必须当失败回执，不能静默关闭像保存成功。
      */
     fun updateManagedSnapshot(date: String, input: SnapshotAmountInput) {
+        if (!startManagerOperation()) return
         viewModelScope.launch {
             val result = runCatching {
                 // 与 UI 同一句提示：UI 侧内联校验是第一道，这里是写入边界兜底
                 require(SnapshotAmountEditor.isValid(input)) {
                     SnapshotAmountEditor.AT_LEAST_ONE_ASSET_MESSAGE
                 }
-                assetRepository.updateSnapshotAmounts(date, input)
+                val written = assetRepository.updateSnapshotAmounts(date, input)
+                if (!written) {
+                    error("写入被拒绝（该日快照不存在、金额没有变化或当前处于数据维护期）")
+                }
             }
             result.onFailure { e ->
                 if (e is CancellationException) throw e
                 AppLogger.e("编辑快照失败: ${e.message}", e, "HistoryVM")
             }
-            _uiState.update {
-                it.copy(
-                    errorMessage = result.exceptionOrNull()?.let { e -> "编辑快照失败：${e.message}" }
+            _uiState.update { current ->
+                current.copy(
+                    isManagerOperating = false,
+                    managerError = result.exceptionOrNull()?.let { e -> "编辑快照失败：${e.message}" },
+                    managerNotice = if (result.isSuccess) "已保存 $date 的金额修改" else null
                 )
             }
         }

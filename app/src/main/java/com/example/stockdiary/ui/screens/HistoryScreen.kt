@@ -127,8 +127,12 @@ fun HistoryScreen(
                 title = { Text("历史", fontWeight = FontWeight.Bold) },
                 actions = {
                     // 只客观陈述状态：已保存 / 未保存。首帧未到（snapshotsFrameReady=false）
-                    // 不表态——UiState 初始 hasTodaySnapshot=false，否则会先闪一下「未保存」
-                    if (uiState.snapshotsFrameReady) {
+                    // 不表态——UiState 初始 hasTodaySnapshot=false，否则会先闪一下「未保存」；
+                    // 读取失败（loadError != null）或「全部」分页未读完时数据不完整，也不表态。
+                    if (uiState.snapshotsFrameReady &&
+                        uiState.loadError == null &&
+                        uiState.isSnapshotsPagedComplete
+                    ) {
                         Text(
                             text = if (uiState.hasTodaySnapshot) "今日快照已保存" else "今日快照未保存",
                             style = MaterialTheme.typography.labelSmall,
@@ -179,6 +183,11 @@ fun HistoryScreen(
                 loadError != null -> HistoryLoadErrorContent(
                     message = loadError,
                     onRetry = viewModel::refresh,
+                    modifier = Modifier.fillMaxSize()
+                )
+                // 「全部」周期分页未读完：先读出的几批是旧快照，不能当完整窗口渲染
+                // 总览/期间增值/风险指标，否则数字会先按旧数据跳变再稳定。
+                !uiState.isSnapshotsPagedComplete -> HistoryLoadingContent(
                     modifier = Modifier.fillMaxSize()
                 )
                 uiState.filteredSnapshots.isEmpty() -> EmptyHistoryContent(
@@ -244,7 +253,10 @@ fun HistoryScreen(
             onDelete = viewModel::deleteManagedSnapshot,
             onResave = viewModel::resaveManagedSnapshot,
             onUpdate = viewModel::updateManagedSnapshot,
-            onDismiss = { showSnapshotManager = false }
+            onDismiss = { showSnapshotManager = false },
+            isOperating = uiState.isManagerOperating,
+            operationError = uiState.managerError,
+            operationNotice = uiState.managerNotice
         )
     }
 }

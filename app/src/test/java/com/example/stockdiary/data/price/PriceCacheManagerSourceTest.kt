@@ -2,11 +2,14 @@ package com.example.stockdiary.data.price
 
 import com.example.stockdiary.common.BoundedTtlCache
 import com.example.stockdiary.common.SourceIds
+import com.example.stockdiary.network.SinaStockData
 import java.io.File
 import java.nio.file.Files
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -83,6 +86,63 @@ class PriceCacheManagerSourceTest {
             assertEquals(SourceIds.SINA, SourceIds.normalizeLegacySource(rawSource))
         } finally {
             // 还原单例状态，避免污染同 JVM 内的其它用例
+            cacheFileField.set(PriceCacheManager, originalCacheFile)
+            memoryCache.remove("sh600519")
+            jsonFile.delete()
+            dir.delete()
+        }
+    }
+
+    @Test
+    fun `invalidateAll后旧代际的排队落盘被丢弃_不把刚清掉的旧价写回磁盘`() {
+        val mgrClass = PriceCacheManager::class.java
+        val cacheFileField = mgrClass.getDeclaredField("cacheFile").apply { isAccessible = true }
+        val memoryCacheField = mgrClass.getDeclaredField("memoryCache").apply { isAccessible = true }
+        val diskEpochField = mgrClass.getDeclaredField("diskEpoch").apply { isAccessible = true }
+        val memoryCache =
+            memoryCacheField.get(PriceCacheManager) as BoundedTtlCache<String, PriceCacheManager.CachedPriceData>
+        val originalCacheFile = cacheFileField.get(PriceCacheManager) as? File
+
+        val dir = Files.createTempDirectory("pcm_cache_epoch").toFile()
+        val jsonFile = File(dir, "price_cache.json")
+        try {
+            memoryCache.remove("sh600519")
+            memoryCache.put(
+                "sh600519",
+                PriceCacheManager.CachedPriceData(
+                    data = SinaStockData(name = "贵州茅台", code = "sh600519", price = 1680.0),
+                    timestamp = System.currentTimeMillis(),
+                    source = SourceIds.SINA
+                ),
+                System.currentTimeMillis()
+            )
+            // 模拟 maybeSaveToDisk 已排队的那一份：拿到旧代际号 + 快照
+            val snapshot = memoryCache.snapshot()
+            val epochAtQueueTime = diskEpochField.getLong(PriceCacheManager)
+
+            cacheFileField.set(PriceCacheManager, jsonFile)
+            // 排队期间清空数据：内存清空、文件删掉、代际自增
+            PriceCacheManager.invalidateAll()
+            assertFalse("invalidateAll 应删掉磁盘缓存文件", jsonFile.exists())
+
+            // 私有落盘方法带着旧代际执行：应自行放弃，不把旧价写回磁盘
+            val writeMethod = mgrClass.getDeclaredMethod(
+                "writeSnapshotToDisk",
+                Map::class.java,
+                java.lang.Long.TYPE
+            ).apply { isAccessible = true }
+            writeMethod.invoke(PriceCacheManager, snapshot, epochAtQueueTime)
+            assertFalse("旧代际的排队快照不得写回磁盘", jsonFile.exists())
+
+            // 对照：同一份快照带当前代际写入应正常落盘（证明上面的不写盘是代际校验而非方法失效）
+            writeMethod.invoke(
+                PriceCacheManager,
+                snapshot,
+                diskEpochField.getLong(PriceCacheManager)
+            )
+            assertTrue("当前代际的快照应正常落盘", jsonFile.exists())
+            assertTrue(jsonFile.readText().contains("sh600519"))
+        } finally {
             cacheFileField.set(PriceCacheManager, originalCacheFile)
             memoryCache.remove("sh600519")
             jsonFile.delete()

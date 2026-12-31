@@ -51,6 +51,17 @@ object PriceCacheManager {
         Thread(r, "PriceCacheWriter").apply { isDaemon = true }
     }
 
+    /**
+     * 缓存代际：每次 [invalidateAll] 自增。
+     *
+     * [maybeSaveToDisk] 的快照序列化与 [diskWriter] 执行之间隔着队列，若期间发生
+     * [invalidateAll]（清空内存 + 删文件），已排队的旧快照仍会在删文件之后写回磁盘，
+     * 下次启动把刚清掉的旧价又读回来。落盘任务持登记时的代际，写入前在 [diskLock] 内
+     * 复核；代际变了就放弃这次写盘。
+     */
+    @Volatile
+    private var diskEpoch = 0L
+
     data class CachedPriceData(
         val data: SinaStockData,
         val timestamp: Long,
@@ -189,10 +200,13 @@ object PriceCacheManager {
             lastSaveTime = now
             // 快照是纯内存拷贝，微秒级，留在调用线程拿；
             // 真正慢的 JSON 序列化 + writeText 丢给 diskWriter，调用方零阻塞
+            // 先取代际再取快照：若 invalidateAll 夹在中间，diskEpoch 已变 → 落盘时放弃；
+            // 反过来（先快照后取代际）会把清空前抓到的旧数据当成新代际写回磁盘。
+            val epoch = diskEpoch
             val snapshot = memoryCache.snapshot()
             if (snapshot.isEmpty()) return
             try {
-                diskWriter.execute { writeSnapshotToDisk(snapshot) }
+                diskWriter.execute { writeSnapshotToDisk(snapshot, epoch) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -215,6 +229,9 @@ object PriceCacheManager {
     }
 
     fun invalidateAll() {
+        // 先推进代际：已排队尚未落盘的旧快照看到代际不一致会自行放弃，不再写回刚删掉的文件。
+        // 在拿 diskLock 之前自增，也能覆盖「写盘任务正等在锁外、随后拿到锁」的窗口。
+        diskEpoch++
         memoryCache.clear()
         synchronized(diskLock) {
             try {
@@ -227,10 +244,15 @@ object PriceCacheManager {
         }
     }
 
-    private fun writeSnapshotToDisk(snapshot: Map<String, BoundedTtlCache.Entry<CachedPriceData>>) {
+    private fun writeSnapshotToDisk(
+        snapshot: Map<String, BoundedTtlCache.Entry<CachedPriceData>>,
+        epoch: Long
+    ) {
         val file = cacheFile ?: return
 
         synchronized(diskLock) {
+            // 排队期间发生过 invalidateAll：这份快照属于被清掉的旧代际，放弃写盘
+            if (epoch != diskEpoch) return
             try {
                 val jsonArray = JSONArray()
 

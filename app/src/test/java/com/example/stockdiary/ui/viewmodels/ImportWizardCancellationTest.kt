@@ -7,8 +7,16 @@ import com.example.stockdiary.data.importer.BinanceImportService
 import com.example.stockdiary.data.importer.HoldingSnapshotService
 import com.example.stockdiary.data.importer.ImageTextRecognizer
 import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.data.sync.PriceSyncCoordinator
+import com.example.stockdiary.data.sync.SyncResult
+import com.example.stockdiary.database.Asset
+import com.example.stockdiary.database.AssetType
 import io.mockk.coEvery
+import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkObject
+import io.mockk.unmockkObject
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
@@ -17,6 +25,7 @@ import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.AfterClass
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.BeforeClass
@@ -81,6 +90,18 @@ class ImportWizardCancellationTest {
     ) : HoldingSnapshotViewModel(context, repository, service, recognizer, source) {
         fun cancelJobForTest() {
             activeJob?.cancel()
+        }
+
+        /** 直接种一个预览态，便于单测 syncPrices（不经过 OCR/解析） */
+        fun seedPreviewForTest(items: List<HoldingSnapshotService.SnapshotItem>) {
+            _uiState.value = _uiState.value.copy(
+                step = HoldingSnapshotViewModel.Step.PREVIEW,
+                preview = HoldingSnapshotService.Preview(
+                    items = items,
+                    dataDate = null,
+                    incomplete = emptyList()
+                )
+            )
         }
     }
 
@@ -168,5 +189,59 @@ class ImportWizardCancellationTest {
             !vm.uiState.value.recognizing && vm.uiState.value.step == HoldingSnapshotViewModel.Step.SELECT_IMAGE
         }
         assertTrue("识别中取消后 recognizing/step 未复位，弹窗会卡在选图页转圈", recovered)
+    }
+
+    @Test
+    fun `R04 关闭导入弹窗 reset 会取消在途行情同步_旧结果不回写新会话`() = runBlocking {
+        val repository = mockk<AssetRepository>(relaxed = true)
+        val asset = Asset(
+            id = 1L,
+            name = "贵州茅台",
+            type = AssetType.STOCK,
+            symbol = "sh600519",
+            account = "a",
+            balance = 1.0,
+            currentPrice = 100.0
+        )
+        coEvery { repository.getAssetsBySymbols(any()) } returns listOf(asset)
+        val gate = CompletableDeferred<Unit>()
+        var syncCalls = 0
+        mockkObject(PriceSyncCoordinator)
+        try {
+            coEvery { PriceSyncCoordinator.sync(any(), any(), any()) } coAnswers {
+                syncCalls++
+                gate.await()
+                SyncResult(0, 0)
+            }
+            val vm = CancelableHoldingVm(
+                context = mockk(relaxed = true),
+                repository = repository,
+                service = mockk(relaxed = true),
+                recognizer = mockk(relaxed = true),
+                source = HoldingSnapshotViewModel.Source.FUND_EXPORT
+            )
+            val item = mockk<HoldingSnapshotService.SnapshotItem>(relaxed = true)
+            every { item.symbol } returns "sh600519"
+            vm.seedPreviewForTest(listOf(item))
+
+            vm.syncPrices()
+            assertTrue(
+                "syncPrices 应进入同步并置 syncing",
+                waitUntil { vm.uiState.value.syncing && syncCalls == 1 }
+            )
+
+            // 模拟用户中途关掉导入弹窗
+            vm.reset()
+            assertFalse("reset 后同步态应复位", vm.uiState.value.syncing)
+            assertNull("reset 后不应残留上一轮同步文案", vm.uiState.value.syncMessage)
+
+            // 放行被取消的挂起：若未被取消，会继续把「同步完成…」写到新会话的状态里
+            gate.complete(Unit)
+            Thread.sleep(150)
+            assertNull("已复位的新会话不得收到上一轮同步的结果文案", vm.uiState.value.syncMessage)
+            assertFalse(vm.uiState.value.syncing)
+        } finally {
+            unmockkObject(PriceSyncCoordinator)
+        }
     }
 }

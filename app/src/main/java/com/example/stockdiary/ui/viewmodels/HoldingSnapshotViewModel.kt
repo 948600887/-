@@ -170,6 +170,9 @@ open class HoldingSnapshotViewModel(
     /** 账户变更后的截断比对重算任务；连续输入时只保留最后一次，避免每敲一个字就查库。 */
     private var accountRecomputeJob: Job? = null
 
+    /** 行情同步协程句柄（R-04）：reset() 要把它一起取消，旧同步不得回写新会话状态。 */
+    private var syncJob: Job? = null
+
     fun onAccountChange(value: String) {
         val changed = _uiState.value.account != value
         updateState { state -> state.copy(account = value) }
@@ -340,12 +343,18 @@ open class HoldingSnapshotViewModel(
      * 再切 IO 查库，与三个 VM 共用的 IO 模板形态不同，保留私有实现。
      */
     fun syncPrices() {
-        if (_uiState.value.syncing) return
+        if (_uiState.value.syncing || syncJob?.isActive == true) return
         val symbols = _uiState.value.preview?.items?.map { it.symbol }.orEmpty()
         if (symbols.isEmpty()) return
 
-        viewModelScope.launch {
-            updateState { state -> state.copy(syncing = true, syncMessage = "正在同步行情…") }
+        // R-04：记下启动时的代际号，reset() 递增 resetEpoch 后所有旧回调一律不再写状态，
+        // 避免上一轮同步的进度/结果文案落到新会话的结果页上。
+        val myEpoch = resetEpoch.get()
+        syncJob = viewModelScope.launch {
+            fun updateIfCurrent(transform: (UiState) -> UiState) {
+                if (resetEpoch.get() == myEpoch) updateState(transform)
+            }
+            updateIfCurrent { state -> state.copy(syncing = true, syncMessage = "正在同步行情…") }
             try {
                 // 存款/负债没有行情可查，过滤掉，别白发请求
                 val assets = withContext(Dispatchers.IO) {
@@ -354,7 +363,7 @@ open class HoldingSnapshotViewModel(
                     }
                 }
                 if (assets.isEmpty()) {
-                    updateState { state ->
+                    updateIfCurrent { state ->
                         state.copy(syncing = false, syncMessage = "这次导入的持仓没有可查的行情")
                     }
                     return@launch
@@ -368,7 +377,7 @@ open class HoldingSnapshotViewModel(
                         scenario = SyncScenario.HOLDING_SNAPSHOT_IMPORT,
                         assets = assets,
                         onProgress = { progress ->
-                            updateState { state -> state.copy(syncMessage = progress.message) }
+                            updateIfCurrent { state -> state.copy(syncMessage = progress.message) }
                         },
                         // 这次同步的是刚导入的持仓：名字大概率是 OCR 认的，形近字易错
                         // （华电REIT→怯电REIT、科创50→料创50）。让同步按代码对应的行情标准名
@@ -382,17 +391,17 @@ open class HoldingSnapshotViewModel(
                     if (result.failedCount > 0) append("，失败 ${result.failedCount}")
                     if (result.truncatedByTimeLimit) append("（已到时间上限，剩下的下次再同步）")
                 }
-                updateState { state -> state.copy(syncing = false, syncMessage = message) }
+                updateIfCurrent { state -> state.copy(syncing = false, syncMessage = message) }
                 // 导入改了资产集合：历史页只读快照，这里补一次当日快照，避免「今天」停在导入前
                 refreshTodaySnapshotAfterImport(repository, result, "HoldingSnapshotVM")
             } catch (e: CancellationException) {
-                // 取消（退后台 onStop / VM 销毁）时 rethrow 会跳出本 try，而本方法没有 finally，
-                // syncing 会卡在 true、导入页同步态永久转圈——补一次复位（铁律：取消照旧重抛，不做吞）
-                updateState { it.copy(syncing = false) }
+                // 取消（reset / 退后台 / VM 销毁）时复位本次会话的同步态（已被 reset 作废则不写），
+                // 再原样重抛（铁律：取消照旧重抛，不做吞）
+                updateIfCurrent { it.copy(syncing = false) }
                 throw e
             } catch (e: Exception) {
                 AppLogger.e("持仓导入后同步行情失败: ${e.message}", e, "HoldingSnapshotVM")
-                updateState { state ->
+                updateIfCurrent { state ->
                     state.copy(syncing = false, syncMessage = "同步失败：${e.message ?: "未知错误"}")
                 }
             }
@@ -411,6 +420,9 @@ open class HoldingSnapshotViewModel(
      */
     fun reset() {
         cancelActiveJob()
+        // R-04：在途行情同步一并取消（cancelActiveJob 已递增 resetEpoch，旧回调不会再写状态）
+        syncJob?.cancel()
+        syncJob = null
         accountRecomputeJob?.cancel()
         accountRecomputeJob = null
         updateState { state -> UiState(

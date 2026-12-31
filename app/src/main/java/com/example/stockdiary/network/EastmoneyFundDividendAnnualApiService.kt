@@ -275,11 +275,14 @@ internal suspend fun lookupAnnualDividendByCode(
             fundCode > lastCode -> low = mid + 1
             else -> {
                 // 同一代码可能跨页（重复行/多期分红），把相邻页也扫一遍。
+                // 相邻页抓取失败不能当「没有跨页行」静默跳过：残缺结果会作为
+                // codeFound=true 的完整结论交给上层（2026-12-31 DS-08），
+                // 这里返回 null 让整次查找按「源未应答」失败、下次重试。
                 val matched = mutableListOf<AnnualDividendRow>()
                 matched += current.rows.filter { it.code == fundCode }
                 for (neighbor in listOf(mid - 1, mid + 1)) {
                     if (neighbor < 1 || neighbor > current.totalPages) continue
-                    val adjacent = page(neighbor) ?: continue
+                    val adjacent = page(neighbor) ?: return null
                     matched += adjacent.rows.filter { it.code == fundCode }
                 }
                 return AnnualDividendLookup(
@@ -296,7 +299,10 @@ internal suspend fun lookupAnnualDividendByCode(
 internal fun parseAnnualDividendPage(js: String): AnnualDividendPage? = runCatching {
     val info = PAGE_INFO.find(js) ?: return null
     val totalPages = info.groupValues[1].toIntOrNull() ?: return null
-    val dataText = sliceJsArray(js, "jjfh_data") ?: return AnnualDividendPage(totalPages, emptyList())
+    // 有 pageinfo 却缺 jjfh_data 是异常页（反爬/错误页），不能当成「这一页确实为空」——
+    // 否则二分会把该页当空区间回退，异常时可能得出 codeFound=false 的假「无分红」结论
+    //（2026-12-31 DS-08）。
+    val dataText = sliceJsArray(js, "jjfh_data") ?: return null
     val array = JSONArray(dataText)
     val rows = mutableListOf<AnnualDividendRow>()
     for (index in 0 until array.length()) {

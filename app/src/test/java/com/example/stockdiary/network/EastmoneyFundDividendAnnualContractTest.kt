@@ -85,6 +85,27 @@ class EastmoneyFundDividendAnnualContractTest {
     }
 
     @Test
+    fun `缺jjfh_data的异常页按解析失败处理`() {
+        // 只有 pageinfo 没有数据数组：不能当成「这一页确实为空」正常页
+        assertNull(parseAnnualDividendPage("var pageinfo = [4, 100, 1];"))
+    }
+
+    @Test
+    fun `命中页的相邻页抓取失败_整体返回null`() = runBlocking {
+        val pages = mapOf(
+            1 to page(4, "000001", "2024-01-02", "0.01", "000050", "2024-02-02", "0.02"),
+            2 to page(4, "000051", "2024-03-02", "0.03", "000100", "2024-04-02", "0.04"),
+            3 to page(4, "000101", "2024-05-02", "0.05", "000150", "2024-06-02", "0.06"),
+            4 to page(4, "000151", "2024-07-02", "0.07", "000200", "2024-08-02", "0.08")
+        )
+        // 000100 在第 2 页末行；相邻第 3 页请求失败不能静默跳过
+        val lookup = lookupAnnualDividendByCode("000100") { n ->
+            if (n == 3) null else pages[n]
+        }
+        assertNull(lookup)
+    }
+
+    @Test
     fun `中途某页请求失败_整体返回null而不是空结论`() = runBlocking {
         val lookup = lookupAnnualDividendByCode("000150") { pageNumber ->
             if (pageNumber == 2) null else page(4, "000001", "2024-01-02", "0.01", "000050", "2024-02-02", "0.02")

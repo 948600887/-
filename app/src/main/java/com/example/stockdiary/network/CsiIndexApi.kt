@@ -49,7 +49,7 @@ internal object CsiIndexApi {
     private const val NEGATIVE_TTL_MS = 60L * 60 * 1000
 
     /** 单个权重文件上限：实测 231KB（中证1000），留 8MB 余量防脏响应。 */
-    private const val MAX_WEIGHT_BYTES = 8 * 1024 * 1024
+    private const val MAX_WEIGHT_BYTES = 8L * 1024 * 1024
 
     /** 指数映射结果。 */
     data class IndexRef(val indexCode: String, val indexName: String)
@@ -152,7 +152,13 @@ internal object CsiIndexApi {
             return null
         }
         // 与档案 / 移动端共用同一只 1 次/秒的令牌桶：对账是旁路，不能抢占穿透主链的额度。
-        FundArchiveTrafficGate.acquire()
+        // 排队期间同域被熔断会抛 ThrottledException（2026-12-31 DS-02）：对账跳过即可。
+        try {
+            FundArchiveTrafficGate.acquire()
+        } catch (e: FundArchiveTrafficGate.ThrottledException) {
+            AppLogger.i("档案请求 code=$fundCode type=jbgk 同域流量闸熔断中（等令牌后复查），跳过对账", TAG)
+            return null
+        }
         if (!FundArchiveTrafficGate.canUseArchive(fundCode)) {
             AppLogger.i(
                 "档案请求 code=$fundCode type=jbgk gate=short(排队期间熔断) " +
@@ -176,11 +182,11 @@ internal object CsiIndexApi {
     }
 
     /**
-     * 名字换代码：只接受**精确匹配**或「指数名包含候选名」。
+     * 名字换代码：只接受**归一后完全相等**（仅允许相差尾部「指数」二字）。
      *
-     * 匹配不到就返回 null（这轮对账跳过），**不再退化成搜索首条**：中证模糊搜索对
-     * 「中证A500」「沪深300」这类名字会返回一串相近指数，取首条可能把持仓拿去和
-     * 另一个指数的权重比偏差——错误提示比没有提示更糟（2026-12-19 产品裁决）。
+     * 匹配不到就返回 null（这轮对账跳过），**不退化成分词包含匹配**：中证模糊搜索对
+     * 「中证500」会返回「中证500成长 / 中证500等权重」等相近指数，旧实现精确未命中时
+     * 取「包含候选名」首条，仍可能张冠李戴（2026-12-31 DS-06）；错误提示比没有提示更糟。
      */
     private suspend fun lookupIndex(name: String): IndexRef? {
         val candidates = listOf(
@@ -195,12 +201,9 @@ internal object CsiIndexApi {
             val body = fetchText(url) ?: continue
             val list = parseIndexList(body)
             if (list.isEmpty()) continue
-            val exact = list.firstOrNull { it.indexName == candidate }
+            val key = indexNameKey(candidate)
+            val exact = list.firstOrNull { indexNameKey(it.indexName) == key }
             if (exact != null) return exact
-            val contains = list.firstOrNull {
-                it.indexName.contains(candidate.removeSuffix("指数"))
-            }
-            if (contains != null) return contains
             AppLogger.v(
                 "指数名匹配不到（不给结论，跳过对账）: $candidate → " +
                     list.joinToString { "${it.indexCode}:${it.indexName}" },
@@ -209,6 +212,10 @@ internal object CsiIndexApi {
         }
         return null
     }
+
+    /** 指数名归一：去掉首尾空白与尾部「指数」二字；只用于等值比较，不做包含匹配。 */
+    private fun indexNameKey(name: String): String =
+        name.trim().removeSuffix("指数").trim()
 
     private fun parseIndexList(body: String): List<IndexRef> {
         val data = try {
@@ -333,10 +340,8 @@ internal object CsiIndexApi {
                 return null
             }
             if (!it.isSuccessful) return null
-            val body = it.body ?: return null
-            if (body.contentLength() > MAX_WEIGHT_BYTES) return null
-            val bytes = body.bytes()
-            return if (bytes.size > MAX_WEIGHT_BYTES) null else bytes
+            // 边读边计数封顶：不能先 bytes() 整份读入再判大小（chunked 大响应会先占内存）
+            return ResponseBodyLimits.readBytesLimited(it.body, MAX_WEIGHT_BYTES)
         }
     }
 

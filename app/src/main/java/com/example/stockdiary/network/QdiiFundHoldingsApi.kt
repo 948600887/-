@@ -117,7 +117,11 @@ object QdiiFundHoldingsApi : QdiiFundHoldingsLoader {
         }
         ensureDiskLoaded()
         val now = nowProvider()
-        val cached = cache[code]?.takeIf { isFresh(it, now) }
+        // stale = 任意已有缓存（含过期）；cached = 仅 TTL 内的新鲜缓存。
+        // 过期缓存不能直接当日缓存返回，但回源失败时仍应兜底展示上次已知季报
+        //（2026-12-31 DS-05：此前过期条目被 takeIf 过滤，注释说「沿用缓存」实际不生效）。
+        val stale = cache[code]
+        val cached = stale?.takeIf { isFresh(it, now) }
         if (cacheOnly) {
             return@withContext if (cached != null) {
                 Result.success(cached.copy(isFromCache = true))
@@ -139,10 +143,13 @@ object QdiiFundHoldingsApi : QdiiFundHoldingsLoader {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (cached != null) {
-                // 刷新失败但缓存仍可用：沿用旧数据（与持仓链路「刷新失败沿用缓存」同口径）
-                AppLogger.w("QDII 底层基金刷新失败，沿用缓存: $code ${e.message}", TAG)
-                Result.success(cached.copy(isFromCache = true))
+            val fallback = stale ?: cached
+            if (fallback != null) {
+                // 刷新失败但已有旧数据：沿用（与持仓链路「刷新失败沿用缓存」同口径）；
+                // 过期缓存也兜底，避免断网超 30 天后整块 QDII 季报卡消失。
+                val note = if (isFresh(fallback, now)) "缓存" else "过期缓存（${fallback.reportDate}）"
+                AppLogger.w("QDII 底层基金刷新失败，沿用${note}: $code ${e.message}", TAG)
+                Result.success(fallback.copy(isFromCache = true))
             } else {
                 AppLogger.w("QDII 底层基金抓取失败: $code ${e.message}", TAG)
                 Result.failure(e)
@@ -170,6 +177,7 @@ object QdiiFundHoldingsApi : QdiiFundHoldingsLoader {
         nowProvider = { System.currentTimeMillis() }
         diskFile = null
         diskLoaded = false
+        HostTrafficGate.resetHostForTesting(HostTrafficGate.HOST_CSRC_EID)
     }
 
     private fun isFresh(entry: QdiiFundHoldings, now: Long): Boolean {
@@ -233,6 +241,11 @@ object QdiiFundHoldingsApi : QdiiFundHoldingsLoader {
     }
 
     private suspend fun fetchXbrlHtml(uploadInfoId: Long): String {
+        val host = HostTrafficGate.HOST_CSRC_EID
+        if (HostTrafficGate.isBlocked(host)) {
+            throw IOException("证监会披露平台限流熔断中，跳过本次请求")
+        }
+        HostTrafficGate.acquire(host, TrafficPriority.BACKGROUND)
         val viewUrl = "$XBRL_HTML_VIEW_URL?instanceid=$uploadInfoId"
         val request = Request.Builder()
             .url(viewUrl)
@@ -243,6 +256,12 @@ object QdiiFundHoldingsApi : QdiiFundHoldingsLoader {
         val directBody: String?
         redirectlessClient.newCall(request).execute().use { response ->
             val code = response.code
+            if (code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE ||
+                code == HostTrafficGate.THROTTLE_HTTP_CODE
+            ) {
+                HostTrafficGate.markThrottled(host, "qdii:view:$uploadInfoId", code)
+                throw IOException("XBRL 报告视图被限流 HTTP $code: instanceid=$uploadInfoId")
+            }
             when {
                 code in 300..399 -> {
                     val location = response.header("Location").orEmpty().trim()
@@ -270,12 +289,23 @@ object QdiiFundHoldingsApi : QdiiFundHoldingsLoader {
     }
 
     private suspend fun fetchText(url: String): String {
+        val host = HostTrafficGate.HOST_CSRC_EID
+        if (HostTrafficGate.isBlocked(host)) {
+            throw IOException("证监会披露平台限流熔断中，跳过本次请求")
+        }
+        // 与其它源共用 host 级令牌桶/熔断；acquire 排队醒来后会复查熔断并抛 ThrottledException
+        HostTrafficGate.acquire(host, TrafficPriority.BACKGROUND)
         val request = Request.Builder()
             .url(url)
             .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT)
             .addHeader("Referer", REFERER)
             .build()
         NetworkClient.fundClient.newCall(request).execute().use { response ->
+            if (response.code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE ||
+                response.code == HostTrafficGate.THROTTLE_HTTP_CODE
+            ) {
+                HostTrafficGate.markThrottled(host, "qdii:$url", response.code)
+            }
             if (!response.isSuccessful) {
                 throw IOException("HTTP ${response.code}: $url")
             }

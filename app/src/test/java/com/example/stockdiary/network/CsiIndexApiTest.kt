@@ -221,6 +221,27 @@ class CsiIndexApiTest {
         assertTrue(FundArchiveTrafficGate.negativeRemainingSeconds("510300") > 0)
     }
 
+    @Test
+    fun `搜索只返回包含候选名的相近指数时不接受_返回null`() = runBlocking {
+        var byteCalls = 0
+        CsiIndexApi.profileFetcher = { _, _ ->
+            "<table><tr><th>跟踪标的</th><td>中证500指数</td></tr></table>"
+        }
+        CsiIndexApi.textFetcher = { url ->
+            when {
+                url.contains("index-fuzzy-search") ->
+                    """{"data":[{"indexCode":"000905","indexName":"中证500成长"},""" +
+                        """{"indexCode":"000906","indexName":"中证500等权重"}],"code":"200","success":true}"""
+                else -> null
+            }
+        }
+        CsiIndexApi.bytesFetcher = { byteCalls++; weightBytes() }
+
+        // 精确同名（仅允许差尾部「指数」）不存在时宁可跳过对账，不能拿中证500成长顶替
+        assertNull(CsiIndexApi.resolve("510500"))
+        assertEquals(0, byteCalls)
+    }
+
     /** 真实权重文件（72,192 字节，300 只成分券，权重日期 20261130）。 */
     private fun weightBytes(): ByteArray =
         javaClass.classLoader!!.getResourceAsStream("csi/000300closeweight.xls")!!

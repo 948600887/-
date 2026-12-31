@@ -104,6 +104,32 @@ class QdiiFundHoldingsApiTest {
     }
 
     @Test
+    fun `TTL过期后回源失败沿用旧季报_不整块丢卡`() = runBlocking {
+        QdiiFundHoldingsApi.resetForTesting()
+        var now = 10_000L
+        QdiiFundHoldingsApi.nowProvider = { now }
+        var fail = false
+        var calls = 0
+        QdiiFundHoldingsApi.fetcher = { code ->
+            calls++
+            if (fail) throw java.io.IOException("offline") else sample(code, now)
+        }
+
+        val first = QdiiFundHoldingsApi.getHoldings("501312")
+        assertTrue(first.isSuccess)
+
+        now += QdiiFundHoldingsApi.CACHE_TTL_MS + 1
+        fail = true
+        val stale = QdiiFundHoldingsApi.getHoldings("501312")
+
+        assertTrue("过期缓存应作为刷新失败的兜底返回；实际=$stale", stale.isSuccess)
+        assertTrue(stale.getOrNull()!!.isFromCache)
+        assertEquals("2026-09-30", stale.getOrNull()!!.reportDate)
+        assertEquals(1, stale.getOrNull()!!.funds.size)
+        assertEquals(2, calls)
+    }
+
+    @Test
     fun `非法基金代码直接返回失败`() = runBlocking {
         QdiiFundHoldingsApi.resetForTesting()
         QdiiFundHoldingsApi.fetcher = { code -> sample(code) }

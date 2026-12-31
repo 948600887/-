@@ -48,4 +48,25 @@ internal object ResponseBodyLimits {
         // 没有显式声明时按 UTF-8 —— 与本项目其它 JSON 路径一致
         return buffer.readString(body.contentType()?.charset() ?: Charsets.UTF_8)
     }
+
+    /**
+     * 限量读二进制；超过 [maxBytes] 返回 **null**（调用方按「本次失败」处理）。
+     *
+     * 与 [readTextLimited] 同一套边读边计数口径：不信任 `Content-Length`、也不先
+     * `bytes()` 整份读进内存再判大小（chunked 大响应会先占满内存，OOM 属 Error 接不住）。
+     */
+    fun readBytesLimited(body: ResponseBody?, maxBytes: Long = MAX_BYTES): ByteArray? {
+        body ?: return null
+        if (body.contentLength() > maxBytes) return null
+        val source = body.source()
+        val buffer = Buffer()
+        var total = 0L
+        while (true) {
+            val read = source.read(buffer, 8192L)
+            if (read == -1L) break
+            total += read
+            if (total > maxBytes) return null
+        }
+        return buffer.readByteArray()
+    }
 }

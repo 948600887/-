@@ -45,11 +45,6 @@ internal class TwoPhaseRefreshRunner(
     private val exceptionHandler: CoroutineExceptionHandler
 ) {
 
-    /** 单飞保护：同一页面同时只允许一轮刷新，重复点击合并到在途轮次，不再叠加 phase-2。 */
-    private val refreshLock = Any()
-    @Volatile
-    private var activeRefreshJob: Job? = null
-
     /**
      * 执行一次「同步 → 快照 → 重算收入」。
      *
@@ -71,7 +66,17 @@ internal class TwoPhaseRefreshRunner(
             if (current != null && current.isActive) {
                 // 连点刷新 / 同步进行中再次触发：合并到在途轮次。
                 // 不能再起一条协程——否则两条 phase-2 会并发重算并互相把 isRefreshing 置 false。
-                AppLogger.i("已有刷新在进行，本次刷新合并到在途轮次（不重复发起）", tag)
+                // F-06：单飞是进程级的（首页与持仓页各自 new 一个 Runner，却共享同一套
+                // PriceSyncCoordinator / 快照 / 偏好写入）；被别的页面占用时同样合并等待。
+                val holder = activeRefreshTag?.takeIf { it != tag }
+                AppLogger.i(
+                    if (holder != null) {
+                        "已有刷新($holder)在进行，本次($tag)刷新合并到在途轮次（不重复发起）"
+                    } else {
+                        "已有刷新在进行，本次刷新合并到在途轮次（不重复发起）"
+                    },
+                    tag
+                )
                 return
             }
             val job = scope.launch(exceptionHandler) {
@@ -80,11 +85,15 @@ internal class TwoPhaseRefreshRunner(
                     runRefresh(tag, scenario, currentAssets, assetsFrameReady, ui, incomePolicy)
                 } finally {
                     synchronized(refreshLock) {
-                        if (activeRefreshJob === self) activeRefreshJob = null
+                        if (activeRefreshJob === self) {
+                            activeRefreshJob = null
+                            activeRefreshTag = null
+                        }
                     }
                 }
             }
             activeRefreshJob = job
+            activeRefreshTag = tag
         }
     }
 
@@ -211,7 +220,34 @@ internal class TwoPhaseRefreshRunner(
                 syncResult?.let { ui.setPendingSyncResult(it) }
             }
         }
+
+    companion object {
+        /**
+         * F-06：刷新单飞提升为**进程级**。
+         *
+         * 首页（DashboardViewModel）与持仓页（PortfolioViewModel）各自持有自己的 Runner 实例，
+         * 原先锁与在途 job 是实例字段——两个页面同时刷新时两道 phase-2 会并发跑：
+         * 同时写当日快照（同日先删后插互相顶掉）、同时重算并回写收入缓存与偏好。
+         * 锁与在途句柄上收到进程级后，任一页面在刷时另一页直接合并等待。
+         */
+        private val refreshLock = Any()
+
+        @Volatile
+        private var activeRefreshJob: Job? = null
+
+        /** 在途刷新所属日志标签（只用于合并日志，区分是哪一页占着单飞） */
+        @Volatile
+        private var activeRefreshTag: String? = null
+
+        /** 测试专用复位：object 状态跨用例残留，@Before/@After 清掉在途句柄 */
+        internal fun resetSingleFlightForTesting() {
+            synchronized(refreshLock) {
+                activeRefreshJob = null
+                activeRefreshTag = null
+            }
+        }
     }
+}
 
 /**
  * 页面状态映射：执行器只负责「什么时候做什么」，具体写到哪个字段由各 ViewModel 决定。

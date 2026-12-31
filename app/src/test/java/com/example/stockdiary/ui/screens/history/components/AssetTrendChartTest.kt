@@ -2,6 +2,7 @@ package com.example.stockdiary.ui.screens.history.components
 
 import com.example.stockdiary.database.AssetSnapshot
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
@@ -69,6 +70,49 @@ class AssetTrendChartTest {
     @Test
     fun `nearestPointIndex空positions返回负一`() {
         assertEquals(-1, nearestPointIndex(5f, emptyList()))
+    }
+
+    @Test
+    fun `HIS01 拖动选点按累计位移吸附_慢拖也能跨格`() {
+        val positions = listOf(0f, 100f, 200f, 300f)
+        // 起点 0，20 帧每帧 3px：累计 60px → 距 100 更近（40 < 60）吸附到下标 1。
+        // 旧实现每帧只把 3px 加在当前吸附点 0 上取最近点，下标永远是 0。
+        var total = 0f
+        var index = 0
+        repeat(20) {
+            total += 3f
+            index = dragSelectionIndex(startX = 0f, accumulatedDragX = total, positions = positions)
+        }
+        assertEquals(1, index)
+        // 累计到 260px → 距 300 更近（40 < 60），吸附到下标 3
+        assertEquals(3, dragSelectionIndex(startX = 0f, accumulatedDragX = 260f, positions = positions))
+        // 空位置表返回 -1
+        assertEquals(-1, dragSelectionIndex(0f, 10f, emptyList()))
+    }
+
+    @Test
+    fun `HIS04 全平序列纵轴不伪造跨度_只标真实值`() {
+        val axis = buildTrendYAxis(100.0, 100.0)
+        assertTrue("全平序列应识别为平面范围", axis.isFlat)
+        assertEquals(1, axis.gridLines.size)
+        assertEquals(0.5f, axis.gridLines.first().relativeY, 1e-6f)
+        // 旧实现底刻度会把 100 标成 99，这里必须等于真实值
+        assertEquals("100.00", axis.gridLines.first().label)
+
+        val big = buildTrendYAxis(189630.50, 189630.50)
+        assertEquals(listOf("189630.50"), big.gridLines.map { it.label })
+        assertFalse("不能出现伪造的 max-1 底刻度", big.gridLines.any { it.label == "189629" })
+    }
+
+    @Test
+    fun `HIS04 非全平序列保持原有网格标签口径`() {
+        val axis = buildTrendYAxis(90.0, 100.0)
+        assertFalse(axis.isFlat)
+        assertEquals(5, axis.gridLines.size)
+        assertEquals("100", axis.gridLines.first().label)
+        assertEquals("90", axis.gridLines.last().label)
+        assertEquals(0f, axis.gridLines.first().relativeY, 1e-6f)
+        assertEquals(1f, axis.gridLines.last().relativeY, 1e-6f)
     }
 
     @Test

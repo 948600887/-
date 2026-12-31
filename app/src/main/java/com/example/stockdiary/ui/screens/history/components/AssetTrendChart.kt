@@ -115,6 +115,19 @@ internal fun nearestPointIndex(x: Float, positions: List<Float>): Int {
 }
 
 /**
+ * 拖动选点：把拖动起点 x 与从起点累计的位移换算成最近数据点下标。
+ *
+ * `detectHorizontalDragGestures` 的 `dragAmount` 是**相对上一事件**的增量，必须累计后再吸附；
+ * 旧实现每帧把单帧增量直接加在当前吸附点坐标上重新取最近点，慢拖时单帧位移不足相邻点间距
+ * 一半，下标纹丝不动（只有单帧快滑跨过半格才跳一格）。改用「起点 + 累计位移」即手指绝对位置。
+ */
+internal fun dragSelectionIndex(
+    startX: Float,
+    accumulatedDragX: Float,
+    positions: List<Float>
+): Int = nearestPointIndex(startX + accumulatedDragX, positions)
+
+/**
  * 为 X 轴日期标签挑选该画哪些快照的下标。**同花顺规则：先按跨度选自然日历步长，
  * 再把刻度控制在 3～5 个**——不是「能塞下多少就塞多少」。
  *
@@ -375,6 +388,57 @@ private data class TrendGridLine(
     val label: String
 )
 
+/** 纵轴网格线的相对规格：relativeY 0 = 绘图区顶部，1 = 底部。 */
+internal data class TrendGridSpec(
+    val relativeY: Float,
+    val label: String
+)
+
+/** 折线图纵轴标尺：绘图范围（用于把净值映射到 y）与网格刻度标签。 */
+internal data class TrendYAxisSpec(
+    val plotMin: Double,
+    val plotMax: Double,
+    val gridLines: List<TrendGridSpec>
+) {
+    val range: Double get() = plotMax - plotMin
+    val isFlat: Boolean get() = range <= 0.0
+}
+
+/**
+ * 构造折线图纵轴标尺。
+ *
+ * 全平序列（窗口内所有快照净资产相同，常见于周末复用上一交易日价或只调了金额没变的日子）
+ * 不能像旧实现那样把跨度兜底成 1 元：折线贴底，且网格标签按 `maxValue - index*0.25` 取整
+ * 后底刻度比真实值少 1（100 标成 99、189630.50 标成 189629），与资产总览差 1 元，对账时
+ * 像图表算错。这里全平时不伪造跨度：绘图范围收成平面值、折线画在中线，只标一条
+ * `maxValue.format(2)` 的真实刻度；非全平沿用原有网格口径不动。
+ */
+internal fun buildTrendYAxis(
+    minValue: Double,
+    maxValue: Double,
+    gridCount: Int = 4
+): TrendYAxisSpec {
+    val rawRange = maxValue - minValue
+    if (!(rawRange > 0.0)) {
+        return TrendYAxisSpec(
+            plotMin = maxValue,
+            plotMax = maxValue,
+            gridLines = listOf(TrendGridSpec(relativeY = 0.5f, label = maxValue.format(2)))
+        )
+    }
+    val step = rawRange / gridCount
+    return TrendYAxisSpec(
+        plotMin = minValue,
+        plotMax = maxValue,
+        gridLines = (0..gridCount).map { index ->
+            TrendGridSpec(
+                relativeY = index.toFloat() / gridCount,
+                label = (maxValue - index * rawRange / gridCount).formatYAxisLabel(step = step)
+            )
+        }
+    )
+}
+
 private data class TrendSegment(
     val path: Path,
     val crossesMissingDays: Boolean
@@ -413,7 +477,7 @@ private fun buildTrendChartGeometry(
 
     val minValue = snapshots.minOf { it.netAssets }
     val maxValue = snapshots.maxOf { it.netAssets }
-    val valueRange = (maxValue - minValue).takeIf { it > 0.0 } ?: 1.0
+    val yAxis = buildTrendYAxis(minValue, maxValue)
     val dates = snapshots.map { it.date.toLocalDate() }
     val dayTimestamps = snapshots.mapIndexed { index, snapshot ->
         dates[index]?.toEpochDay()?.times(86_400_000L) ?: snapshot.timestamp
@@ -424,18 +488,20 @@ private fun buildTrendChartGeometry(
         width = chartWidth
     )
     val points = snapshots.mapIndexed { index, snapshot ->
-        val y = TREND_PADDING_TOP + chartHeight -
-            ((snapshot.netAssets - minValue) / valueRange * chartHeight).toFloat()
+        val ratio = if (yAxis.range > 0.0) {
+            ((snapshot.netAssets - yAxis.plotMin) / yAxis.range).toFloat()
+        } else {
+            // 全平序列：折线居中（不贴底），与唯一的真实值刻度重合
+            0.5f
+        }
+        val y = TREND_PADDING_TOP + chartHeight - (ratio * chartHeight)
         Offset(positions[index], y)
     }
 
-    val gridCount = 4
-    val stepY = chartHeight / gridCount
-    val yStep = valueRange / gridCount
-    val gridLines = (0..gridCount).map { index ->
+    val gridLines = yAxis.gridLines.map { grid ->
         TrendGridLine(
-            y = TREND_PADDING_TOP + index * stepY,
-            label = (maxValue - index * valueRange / gridCount).formatYAxisLabel(step = yStep)
+            y = TREND_PADDING_TOP + grid.relativeY * chartHeight,
+            label = grid.label
         )
     }
     val labelIndices = trendXLabelIndices(
@@ -492,7 +558,9 @@ fun AssetTrendChart(
     snapshots: List<AssetSnapshot>,
     modifier: Modifier = Modifier
 ) {
-    val selectedPointIndex = remember { mutableStateOf<Int?>(null) }
+    // 数据列表变化（保存/删除/重存快照、跨天窗口滑动）后选中下标作废：
+    // 列表增删会让同一下标漂到另一天，越界则只剩空高亮。按 snapshots 作 key 重置。
+    val selectedPointIndex = remember(snapshots) { mutableStateOf<Int?>(null) }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
 
     // 设计规范 4.4：颜色在 @Composable 组体内读出并捕获为局部 val 后再进 draw lambda
@@ -598,16 +666,22 @@ fun AssetTrendChart(
                     }
                 }
                 .pointerInput(geometry?.positions) {
+                    val positions = geometry?.positions.orEmpty()
+                    var dragStartX = 0f
+                    var accumulatedDragX = 0f
                     detectHorizontalDragGestures(
-                        onDragEnd = {},
-                        onDragCancel = {},
+                        onDragStart = { offset ->
+                            dragStartX = offset.x
+                            accumulatedDragX = 0f
+                        },
+                        onDragEnd = { accumulatedDragX = 0f },
+                        onDragCancel = { accumulatedDragX = 0f },
                         onHorizontalDrag = { _, dragAmount ->
-                            val positions = geometry?.positions.orEmpty()
                             if (positions.size < 2) return@detectHorizontalDragGestures
-                            // 拖动仍按原交互从当前吸附点平移，但位置表不再每个手势事件重算。
-                            val currentIndex = selectedPointIndex.value ?: 0
-                            val anchorX = positions.getOrNull(currentIndex) ?: positions.first()
-                            val newIndex = nearestPointIndex(anchorX + dragAmount, positions)
+                            // dragAmount 是每帧增量，先累计到手势起点上再吸附最近点，
+                            // 慢拖也能跟手（旧实现把单帧增量加在当前吸附点，基本拖不动）。
+                            accumulatedDragX += dragAmount
+                            val newIndex = dragSelectionIndex(dragStartX, accumulatedDragX, positions)
                             if (newIndex >= 0) selectedPointIndex.value = newIndex
                         }
                     )

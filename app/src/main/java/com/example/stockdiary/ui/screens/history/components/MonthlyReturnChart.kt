@@ -138,7 +138,8 @@ fun MonthlyReturnChart(
 ) {
     if (monthlyReturns.isEmpty()) return
 
-    val selectedIndex = remember { mutableStateOf<Int?>(null) }
+    // 月度列表变化（周期切换/快照增删改后重算）时复位选中：旧下标会指向另一月或越界只剩空高亮。
+    val selectedIndex = remember(monthlyReturns) { mutableStateOf<Int?>(null) }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     // 数据聚合只随月度列表变化，选中柱子引发的重组不应再全表 max/distinct。
     val maxAbs = remember(monthlyReturns) {

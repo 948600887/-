@@ -82,6 +82,9 @@ class HistoryViewModel(
         val monthlyReturns: List<MonthlyReturn> = emptyList(),
         val statistics: SnapshotStats? = null,
         val selectedPeriod: String = "1M",
+        /** 自定义区间的起止日期（仅 [selectedPeriod] == "CUSTOM" 时用于查询；切走再切回保留上次选择） */
+        val customStartDate: LocalDate? = null,
+        val customEndDate: LocalDate? = null,
         val hasTodaySnapshot: Boolean = false,
         val isSaving: Boolean = false,
         val saveResult: Result<Unit>? = null,
@@ -114,6 +117,12 @@ class HistoryViewModel(
         val managerError: String? = null,
         /** 快照管理动作成功回执（弹窗内展示） */
         val managerNotice: String? = null
+    )
+
+    /** 周期选择：固定周期（1W/1M/…/ALL）或自定义起止日期 */
+    private data class WindowSelection(
+        val period: String,
+        val customRange: CustomDateRange? = null
     )
 
     /** 当前周期查询结果 + 全库快照计数（计数只用于空态文案，不参与任何统计） */
@@ -161,6 +170,12 @@ class HistoryViewModel(
 
     private val _selectedPeriod = MutableStateFlow(defaultPeriod)
 
+    /**
+     * 自定义区间（已应用值）。独立于 [_selectedPeriod]：切到固定周期时保留上次自定义区间，
+     * 再切回「自定义」不必重新选日期。
+     */
+    private val _customRange = MutableStateFlow<CustomDateRange?>(null)
+
     /** 用户是否在本次会话内手动选过周期；选过就不再被「默认周期」覆盖（见 [reloadDefaultPeriod]） */
     private var periodChosenByUser = false
 
@@ -182,45 +197,49 @@ class HistoryViewModel(
         // 且周期切换路径无法感知读取异常。合并后只有这一处写业务字段。
         viewModelScope.launch {
             retryTrigger.collectLatest {
-                // 周期变化会取消旧周期查询、换一条新的 Room 查询，而不是继续把整表拉回来内存过滤
-                _selectedPeriod.collectLatest { period ->
-                    // 快照流已按 date 排序、同日去重并丢掉前导空快照（见 snapshotsFlowFor），
-                    // 口径与历史页展示完全一致
-                    combine(
-                        assetRepository.getAllAssets(),
-                        snapshotsFlowFor(period)
-                    ) { assets, window -> assets to window }
-                        // 默认的 distinctUntilChanged 用全字段 equals，而 Asset 含
-                        // lastSyncTime/lastUpdateTime——落价时它们必变，于是每次都判定"变了"并走一遍
-                        // rebuildState（含月度/波动率/最大回撤等 O(n) 统计）。
-                        // 改成按"界面真正依赖的字段"比较，只有内容真变了才重建。
-                        .distinctUntilChanged { a, b ->
-                            a.first.isDisplayEquivalentTo(b.first) && a.second == b.second
-                        }
-                        // 读取流异常不能把整页永远停在加载态：写页面级错误后结束本次订阅，
-                        // 用户点「重试」由 retryTrigger 重新订阅
-                        .catch { e ->
-                            if (e is CancellationException) throw e
-                            AppLogger.e("读取历史数据失败: ${e.message}", e, "HistoryVM")
-                            _uiState.update {
-                                it.copy(
-                                    isLoading = false,
-                                    snapshotsFrameReady = true,
-                                    // 读不出数据时上一次的「今日快照已保存」结论不再可信：
-                                    // 顶栏同时靠 loadError 隐藏，这里清掉避免残留旧结论
-                                    hasTodaySnapshot = false,
-                                    loadError = "读取历史数据失败，请重试"
+                // 周期/自定义区间变化会取消旧查询、换一条新的 Room 查询，而不是继续把整表拉回来内存过滤
+                combine(_selectedPeriod, _customRange) { period, range ->
+                    WindowSelection(period, if (period == "CUSTOM") range else null)
+                }
+                    .distinctUntilChanged()
+                    .collectLatest { selection ->
+                        // 快照流已按 date 排序、同日去重并丢掉前导空快照（见 snapshotsFlowFor），
+                        // 口径与历史页展示完全一致
+                        combine(
+                            assetRepository.getAllAssets(),
+                            snapshotsFlowFor(selection)
+                        ) { assets, window -> assets to window }
+                            // 默认的 distinctUntilChanged 用全字段 equals，而 Asset 含
+                            // lastSyncTime/lastUpdateTime——落价时它们必变，于是每次都判定"变了"并走一遍
+                            // rebuildState（含月度/波动率/最大回撤等 O(n) 统计）。
+                            // 改成按"界面真正依赖的字段"比较，只有内容真变了才重建。
+                            .distinctUntilChanged { a, b ->
+                                a.first.isDisplayEquivalentTo(b.first) && a.second == b.second
+                            }
+                            // 读取流异常不能把整页永远停在加载态：写页面级错误后结束本次订阅，
+                            // 用户点「重试」由 retryTrigger 重新订阅
+                            .catch { e ->
+                                if (e is CancellationException) throw e
+                                AppLogger.e("读取历史数据失败: ${e.message}", e, "HistoryVM")
+                                _uiState.update {
+                                    it.copy(
+                                        isLoading = false,
+                                        snapshotsFrameReady = true,
+                                        // 读不出数据时上一次的「今日快照已保存」结论不再可信：
+                                        // 顶栏同时靠 loadError 隐藏，这里清掉避免残留旧结论
+                                        hasTodaySnapshot = false,
+                                        loadError = "读取历史数据失败，请重试"
+                                    )
+                                }
+                            }
+                            .collect { (assets, window) ->
+                                rebuildState(
+                                    assets = assets,
+                                    window = window,
+                                    selection = selection
                                 )
                             }
-                        }
-                        .collect { (assets, window) ->
-                            rebuildState(
-                                assets = assets,
-                                window = window,
-                                period = period
-                            )
-                        }
-                }
+                    }
             }
         }
 
@@ -239,7 +258,40 @@ class HistoryViewModel(
     fun selectPeriod(period: String) {
         // 用户在本页手动选过周期后，本次会话内不再被「默认周期」覆盖
         periodChosenByUser = true
+        if (period == "CUSTOM" && _customRange.value == null) {
+            // 首次进入自定义：默认「本月 1 号 ~ 今天」，与常见账单 App 的默认区间一致
+            val range = defaultCustomRange(MarketClock.today())
+            _customRange.value = range
+            _uiState.update {
+                it.copy(customStartDate = range.start, customEndDate = range.end)
+            }
+        }
         _selectedPeriod.value = period
+    }
+
+    /**
+     * 应用自定义日期区间（起止均含当天，上界不得晚于今天）。
+     *
+     * 校验不通过时只写页面 Snackbar 提示、不改已应用区间；通过后写入并切到「自定义」。
+     */
+    fun applyCustomRange(start: LocalDate, end: LocalDate) {
+        val today = MarketClock.today()
+        val error = when {
+            start > end -> "开始日期不能晚于结束日期"
+            end > today -> "结束日期不能晚于今天"
+            else -> null
+        }
+        if (error != null) {
+            _uiState.update { it.copy(errorMessage = error) }
+            return
+        }
+        periodChosenByUser = true
+        val range = CustomDateRange(start, end)
+        _customRange.value = range
+        _uiState.update {
+            it.copy(customStartDate = range.start, customEndDate = range.end)
+        }
+        if (_selectedPeriod.value != "CUSTOM") _selectedPeriod.value = "CUSTOM"
     }
 
     /**
@@ -337,7 +389,13 @@ class HistoryViewModel(
      *
      * date 非法的历史脏数据仍按 timestamp 兜底纳入窗口，不静默丢弃。
      */
-    private fun snapshotsFlowFor(period: String): Flow<SnapshotWindow> {
+    private fun snapshotsFlowFor(selection: WindowSelection): Flow<SnapshotWindow> {
+        val period = selection.period
+        if (period == "CUSTOM") {
+            // 自定义区间：起止都含当天；未设置时兜底默认本月（正常由 selectPeriod 初始化）
+            val range = selection.customRange ?: defaultCustomRange(MarketClock.today())
+            return customRangeFlow(range)
+        }
         // 「今天」按北京时间取一次，窗口起点与上界同源，避免两次采样跨日
         val today = MarketClock.today()
         val startDate = periodWindowStart(period, today)
@@ -354,6 +412,27 @@ class HistoryViewModel(
             val dirtyInWindow = invalidDate.filter { isSnapshotInWindow(it, period, today) }
             SnapshotWindow(
                 // 只展示窗口内的行；基准点单独放 base，避免「1周」放出窗口外那一天
+                rows = SnapshotAnalyzer.normalizeForDisplay(inRange + dirtyInWindow),
+                base = baseline,
+                totalCount = totalCount
+            )
+        }
+    }
+
+    /** 自定义区间：按起止日期（含两端）查询，脏日期行按创建时刻兜底纳入 */
+    private fun customRangeFlow(range: CustomDateRange): Flow<SnapshotWindow> {
+        val startText = range.start.toString()
+        val endText = range.end.toString()
+        return combine(
+            snapshotRepository.getSnapshotsInDateRange(startText, endText),
+            snapshotRepository.getInvalidDateSnapshots(),
+            snapshotRepository.getSnapshotBeforeDate(startText),
+            snapshotRepository.getSnapshotCountFlow()
+        ) { inRange, invalidDate, baseline, totalCount ->
+            val dirtyInWindow = invalidDate.filter {
+                isSnapshotInDateRange(it, range.start, range.end)
+            }
+            SnapshotWindow(
                 rows = SnapshotAnalyzer.normalizeForDisplay(inRange + dirtyInWindow),
                 base = baseline,
                 totalCount = totalCount
@@ -417,8 +496,9 @@ class HistoryViewModel(
     private suspend fun rebuildState(
         assets: List<Asset>,
         window: SnapshotWindow,
-        period: String
+        selection: WindowSelection
     ) {
+        val period = selection.period
         if (!window.isComplete) {
             // 分页中间态（只读到前几批，按 timestamp 升序先出旧点）不能当完整窗口展示：
             // 不计算总览/统计/今日保存标记，仅标记未完成，页面据此继续显示加载态。
@@ -426,6 +506,8 @@ class HistoryViewModel(
                 current.copy(
                     assets = assets,
                     selectedPeriod = period,
+                    customStartDate = selection.customRange?.start ?: current.customStartDate,
+                    customEndDate = selection.customRange?.end ?: current.customEndDate,
                     hasAnySnapshot = window.totalCount > 0,
                     snapshotsFrameReady = true,
                     isLoading = false,
@@ -457,7 +539,10 @@ class HistoryViewModel(
         val todayDate = MarketClock.today()
         lastBuiltDay = todayDate
         val today = todayDate.format(dateFormatter)
-        val hasToday = filtered.any { it.date == today }
+        // 今日快照是否已保存与所选窗口无关：自定义区间可能不含今天，此时不能看窗口内列表，
+        // 要单独查一次今天的快照（固定周期窗口上界都是今天，沿用窗口内判断）。
+        val hasToday = filtered.any { it.date == today } ||
+            (period == "CUSTOM" && snapshotRepository.getSnapshotByDate(today) != null)
         _uiState.update { current ->
             current.copy(
                 assets = assets,
@@ -466,6 +551,8 @@ class HistoryViewModel(
                 monthlyReturns = monthlyReturns,
                 statistics = stats,
                 selectedPeriod = period,
+                customStartDate = selection.customRange?.start ?: current.customStartDate,
+                customEndDate = selection.customRange?.end ?: current.customEndDate,
                 hasTodaySnapshot = hasToday,
                 hasAnySnapshot = window.totalCount > 0,
                 snapshotsFrameReady = true,
@@ -644,3 +731,41 @@ internal fun isSnapshotInWindow(
         snapshot.timestamp in startTime until endTime
     }
 }
+
+/** 自定义区间（起止日期均含当天） */
+internal data class CustomDateRange(val start: LocalDate, val end: LocalDate)
+
+/** 首次进入自定义区间的默认范围：本月 1 号 ~ 今天（北京时间） */
+internal fun defaultCustomRange(today: LocalDate = MarketClock.today()): CustomDateRange =
+    CustomDateRange(start = today.withDayOfMonth(1), end = today)
+
+/**
+ * 快照是否落在自定义区间 [start]..[end]（含两端）。
+ *
+ * 与固定周期同一口径：按 date 字段比较；date 脏数据退回创建时刻（北京时间）判断，不静默丢弃。
+ */
+internal fun isSnapshotInDateRange(
+    snapshot: AssetSnapshot,
+    start: LocalDate,
+    end: LocalDate
+): Boolean {
+    val zone = MarketClock.zone
+    val startTime = start.atStartOfDay(zone).toInstant().toEpochMilli()
+    val endTime = end.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+    val snapshotDate = snapshot.date.toLocalDate()
+    return if (snapshotDate != null) {
+        !snapshotDate.isBefore(start) && !snapshotDate.isAfter(end)
+    } else {
+        snapshot.timestamp in startTime until endTime
+    }
+}
+
+/** 按自定义区间过滤快照（测试/复用入口，口径同 [customRangeFlow]） */
+internal fun filterSnapshotsInRange(
+    snapshots: List<AssetSnapshot>,
+    start: LocalDate,
+    end: LocalDate
+): List<AssetSnapshot> =
+    SnapshotAnalyzer.normalizeForDisplay(
+        snapshots.filter { isSnapshotInDateRange(it, start, end) }
+    )

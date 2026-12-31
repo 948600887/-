@@ -184,4 +184,69 @@ class HistoryPeriodFilterTest {
     fun `空输入返回空`() {
         assertEquals(emptyList<AssetSnapshot>(), filterSnapshots(emptyList(), "1W", today))
     }
+
+    // ---------- 自定义区间 ----------
+
+    @Test
+    fun `自定义区间包含两端_区间外与未来日期不纳入`() {
+        val snapshots = listOf(
+            aligned("2026-10-09"),
+            aligned("2026-10-10"),
+            aligned("2026-10-15"),
+            aligned("2026-10-20"),
+            aligned("2026-10-21"),
+            aligned("2026-10-25")
+        )
+        val filtered = filterSnapshotsInRange(
+            snapshots,
+            LocalDate.of(2026, 10, 10),
+            LocalDate.of(2026, 10, 20)
+        )
+        assertEquals(listOf("2026-10-10", "2026-10-15", "2026-10-20"), dates(filtered))
+    }
+
+    @Test
+    fun `自定义区间按date过滤_幽灵快照不因timestamp越界被带入`() {
+        // 10-05 的 date 不在区间内，但 timestamp 是 10-12 写的：必须按 date 排除
+        val ghostOutside = phantom("2026-10-05", "2026-10-12")
+        // 10-12 的 date 在区间内，timestamp 晚于区间：必须按 date 纳入
+        val ghostInside = phantom("2026-10-12", "2026-10-25")
+        val filtered = filterSnapshotsInRange(
+            listOf(ghostOutside, ghostInside, aligned("2026-10-18")),
+            LocalDate.of(2026, 10, 10),
+            LocalDate.of(2026, 10, 20)
+        )
+        assertEquals(listOf("2026-10-12", "2026-10-18"), dates(filtered))
+    }
+
+    @Test
+    fun `自定义区间脏日期退回创建时刻判断_不静默丢弃`() {
+        val inside = AssetSnapshot(
+            date = "坏数据",
+            timestamp = "2026-10-15".toTimestamp(),
+            totalAssets = 100.0, totalLiabilities = 0.0, netAssets = 100.0
+        )
+        val outside = AssetSnapshot(
+            date = "",
+            timestamp = "2026-10-25".toTimestamp(),
+            totalAssets = 100.0, totalLiabilities = 0.0, netAssets = 100.0
+        )
+        val filtered = filterSnapshotsInRange(
+            listOf(inside, outside),
+            LocalDate.of(2026, 10, 10),
+            LocalDate.of(2026, 10, 20)
+        )
+        assertEquals(1, filtered.size)
+        assertEquals("坏数据", filtered.single().date)
+    }
+
+    @Test
+    fun `默认自定义区间为本月1号到今天`() {
+        val range = defaultCustomRange(LocalDate.of(2026, 12, 31))
+        assertEquals(LocalDate.of(2026, 12, 1), range.start)
+        assertEquals(LocalDate.of(2026, 12, 31), range.end)
+        val singleDay = defaultCustomRange(LocalDate.of(2026, 12, 1))
+        assertEquals(LocalDate.of(2026, 12, 1), singleDay.start)
+        assertEquals(LocalDate.of(2026, 12, 1), singleDay.end)
+    }
 }

@@ -13,6 +13,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -34,6 +35,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.BeforeClass
 import org.junit.Test
+import java.time.LocalDate
 
 /**
  * 历史页读取链路的两条回归：
@@ -316,5 +318,139 @@ class HistoryViewModelTest {
         vm.refresh()
         val failed = withTimeout(5_000) { vm.uiState.first { it.loadError != null } }
         assertFalse("读取失败后不能保留上一次的今日已保存结论", failed.hasTodaySnapshot)
+    }
+
+    // ---------- 自定义区间（2026-12-31） ----------
+
+    private fun snap(date: LocalDate, net: Double) = AssetSnapshot(
+        date = date.toString(),
+        timestamp = date.toTimestampForHistoryTest(),
+        totalAssets = net,
+        totalLiabilities = 0.0,
+        netAssets = net
+    )
+
+    private fun LocalDate.toTimestampForHistoryTest(): Long =
+        atStartOfDay(com.example.stockdiary.common.MarketClock.zone).toInstant().toEpochMilli()
+
+    /** 按请求区间返回快照的子集（模拟 Room 的 date 范围查询） */
+    private fun stubRangeQueries(all: List<AssetSnapshot>) {
+        every { snapshotRepository.getSnapshotsInDateRange(any(), any()) } answers {
+            val start = LocalDate.parse(firstArg<String>())
+            val end = LocalDate.parse(secondArg<String>())
+            flowOf(
+                all.filter { snap ->
+                    snap.date.toLocalDateForHistoryTest()?.let { it in start..end } == true
+                }
+            )
+        }
+    }
+
+    private fun String.toLocalDateForHistoryTest(): LocalDate? =
+        runCatching { LocalDate.parse(this) }.getOrNull()
+
+    @Test
+    fun `自定义区间_首次选中默认本月并按区间查询与展示`() = runBlocking {
+        stubPreferences()
+        val today = MarketClock.today()
+        val monthStart = today.withDayOfMonth(1)
+        val all = listOf(
+            snap(monthStart.minusDays(1), 100.0),
+            snap(monthStart, 110.0),
+            snap(today, 140.0)
+        ).distinctBy { it.date }
+        every { assetRepository.getAllAssets() } returns flowOf(listOf(asset))
+        stubRangeQueries(all)
+        every { snapshotRepository.getInvalidDateSnapshots() } returns flowOf(emptyList())
+        every { snapshotRepository.getSnapshotBeforeDate(any()) } returns flowOf(null)
+        every { snapshotRepository.getSnapshotCountFlow() } returns flowOf(all.size)
+
+        val vm = HistoryViewModel(assetRepository, snapshotRepository, preferencesManager)
+        vm.selectPeriod("CUSTOM")
+
+        val state = withTimeout(5_000) {
+            vm.uiState.first {
+                it.selectedPeriod == "CUSTOM" &&
+                    it.customStartDate == monthStart &&
+                    it.customEndDate == today &&
+                    it.snapshotsFrameReady
+            }
+        }
+        assertEquals("自定义默认本月 1 号到今天", monthStart, state.customStartDate)
+        assertEquals(today, state.customEndDate)
+        val expectedDates = all.filter { LocalDate.parse(it.date) in monthStart..today }
+            .map { it.date }
+        assertEquals("只展示区间内的快照（含两端）", expectedDates, state.filteredSnapshots.map { it.date })
+        if (expectedDates.size >= 2) {
+            assertTrue("区间内至少 2 份快照应有统计", state.statistics != null)
+        }
+        verify { snapshotRepository.getSnapshotsInDateRange(monthStart.toString(), today.toString()) }
+    }
+
+    @Test
+    fun `自定义区间_应用新起止后按新范围重算且今日标记不受区间不含今天影响`() = runBlocking {
+        stubPreferences()
+        val today = MarketClock.today()
+        val start = today.minusDays(10)
+        val end = today.minusDays(1)
+        val all = listOf(
+            snap(start.minusDays(1), 100.0),
+            snap(start, 110.0),
+            snap(end, 130.0),
+            snap(today, 150.0)
+        )
+        every { assetRepository.getAllAssets() } returns flowOf(listOf(asset))
+        stubRangeQueries(all)
+        every { snapshotRepository.getInvalidDateSnapshots() } returns flowOf(emptyList())
+        every { snapshotRepository.getSnapshotBeforeDate(any()) } returns flowOf(null)
+        every { snapshotRepository.getSnapshotCountFlow() } returns flowOf(all.size)
+        coEvery { snapshotRepository.getSnapshotByDate(today.toString()) } returns snap(today, 150.0)
+
+        val vm = HistoryViewModel(assetRepository, snapshotRepository, preferencesManager)
+        vm.applyCustomRange(start, end)
+
+        val state = withTimeout(5_000) {
+            vm.uiState.first {
+                it.selectedPeriod == "CUSTOM" &&
+                    it.customStartDate == start &&
+                    it.customEndDate == end &&
+                    it.snapshotsFrameReady
+            }
+        }
+        assertEquals(listOf(start.toString(), end.toString()), state.filteredSnapshots.map { it.date })
+        assertTrue("自定义区间不含今天时，顶栏今日已保存仍应准确", state.hasTodaySnapshot)
+        verify { snapshotRepository.getSnapshotsInDateRange(start.toString(), end.toString()) }
+        coVerify { snapshotRepository.getSnapshotByDate(today.toString()) }
+    }
+
+    @Test
+    fun `自定义区间校验_起止倒置或未来日期不生效并提示`() = runBlocking {
+        stubPreferences()
+        val today = MarketClock.today()
+        every { assetRepository.getAllAssets() } returns flowOf(listOf(asset))
+        stubRangeQueries(emptyList())
+        every { snapshotRepository.getInvalidDateSnapshots() } returns flowOf(emptyList())
+        every { snapshotRepository.getSnapshotBeforeDate(any()) } returns flowOf(null)
+        every { snapshotRepository.getSnapshotCountFlow() } returns flowOf(0)
+
+        val vm = HistoryViewModel(assetRepository, snapshotRepository, preferencesManager)
+        vm.applyCustomRange(today.minusDays(1), today.minusDays(3))
+        assertEquals("开始日期不能晚于结束日期", vm.uiState.value.errorMessage)
+        assertNull("校验失败不得应用区间", vm.uiState.value.customStartDate)
+
+        vm.clearError()
+        vm.applyCustomRange(today.minusDays(2), today.plusDays(1))
+        assertEquals("结束日期不能晚于今天", vm.uiState.value.errorMessage)
+        assertNull("未来日期不得应用", vm.uiState.value.customEndDate)
+
+        vm.clearError()
+        vm.applyCustomRange(today.minusDays(2), today)
+        val ok = withTimeout(5_000) {
+            vm.uiState.first {
+                it.selectedPeriod == "CUSTOM" && it.customEndDate == today && it.snapshotsFrameReady
+            }
+        }
+        assertNull(ok.errorMessage)
+        assertEquals(today.minusDays(2), ok.customStartDate)
     }
 }

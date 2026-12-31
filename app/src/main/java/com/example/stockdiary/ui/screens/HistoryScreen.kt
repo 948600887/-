@@ -45,6 +45,7 @@ import com.example.stockdiary.data.sync.nowShanghai
 import com.example.stockdiary.data.sync.shouldWarnIntradaySnapshot
 import com.example.stockdiary.di.LocalAppContainer
 import com.example.stockdiary.ui.components.LocalAppSnackbar
+import com.example.stockdiary.ui.screens.history.components.HistoryCustomRangeBar
 import com.example.stockdiary.ui.screens.history.components.HistorySaveSnapshotDialog
 import com.example.stockdiary.ui.screens.history.components.HistoryPeriodSelector
 import com.example.stockdiary.ui.screens.history.components.SnapshotManagerDialog
@@ -173,6 +174,13 @@ fun HistoryScreen(
                 selectedPeriod = uiState.selectedPeriod,
                 onPeriodSelected = { viewModel.selectPeriod(it) }
             )
+            if (uiState.selectedPeriod == "CUSTOM") {
+                HistoryCustomRangeBar(
+                    appliedStart = uiState.customStartDate,
+                    appliedEnd = uiState.customEndDate,
+                    onApply = viewModel::applyCustomRange
+                )
+            }
             val loadError = uiState.loadError
             when {
                 // 冷启动 Room 首帧未到：显示加载态，别先闪一屏「暂无历史数据」
@@ -194,6 +202,7 @@ fun HistoryScreen(
                     // 按全库计数判断，不能用当前周期的 filteredSnapshots：
                     // 「1周内没有」不等于「一条快照都没有」，否则会误报「暂无历史数据」
                     hasAnySnapshot = uiState.hasAnySnapshot,
+                    isCustomRange = uiState.selectedPeriod == "CUSTOM",
                     modifier = Modifier.fillMaxSize()
                 )
                 else -> {
@@ -294,6 +303,7 @@ private fun HistoryLoadErrorContent(
 @Composable
 private fun EmptyHistoryContent(
     hasAnySnapshot: Boolean,
+    isCustomRange: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     Box(
@@ -311,7 +321,8 @@ private fun EmptyHistoryContent(
                 Text("当前周期内暂无快照", style = MaterialTheme.typography.titleMedium)
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    "试试切换到更长的周期，或点右上角补一份快照",
+                    if (isCustomRange) "试试调整自定义日期范围，或切换到更长的周期，或点右上角补一份快照"
+                    else "试试切换到更长的周期，或点右上角补一份快照",
                     style = MaterialTheme.typography.bodyMedium,
                     color = AppTheme.colors.onSurfaceVariant
                 )

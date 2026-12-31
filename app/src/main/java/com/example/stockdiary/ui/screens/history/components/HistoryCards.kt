@@ -1,9 +1,11 @@
 package com.example.stockdiary.ui.screens.history.components
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -12,21 +14,33 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.data.calculator.MonthlyReturn
 import com.example.stockdiary.data.calculator.SnapshotStats
 import com.example.stockdiary.database.AssetSnapshot
@@ -35,10 +49,13 @@ import com.example.stockdiary.utils.format
 import com.example.stockdiary.utils.formatDateLabel
 import com.example.stockdiary.ui.theme.profitColor
 import com.example.stockdiary.utils.toProfitDisplay
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneOffset
 
 private val periodOptions = listOf(
     "1W" to "1周", "1M" to "1月", "3M" to "3月",
-    "6M" to "6月", "1Y" to "1年", "ALL" to "全部"
+    "6M" to "6月", "1Y" to "1年", "ALL" to "全部", "CUSTOM" to "自定义"
 )
 
 /**
@@ -56,8 +73,11 @@ fun HistoryPeriodSelector(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.SpaceEvenly
+            .horizontalScroll(rememberScrollState())
+            // 7 个周期 chip：收紧左右内边距与间距，让 360dp 屏也能一屏看到「自定义」；
+            // 更窄的屏仍可横向滑动
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
         periodOptions.forEach { (key, label) ->
             val isSelected = selectedPeriod == key
@@ -71,10 +91,136 @@ fun HistoryPeriodSelector(
                     text = label, fontSize = 13.sp,
                     fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
                     maxLines = 1,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
                 )
             }
         }
+    }
+}
+
+/**
+ * 自定义日期区间条：「开始日期 至 结束日期 确定」。
+ *
+ * 日期先在本地草稿里改，点「确定」才回调 [onApply]（与常见行情 App 的区间查询一致，
+ * 避免每拨一次日期就发一轮 Room 查询）；校验（开始不晚于结束、结束不晚于今天）由
+ * ViewModel 统一做，失败走页面 Snackbar。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HistoryCustomRangeBar(
+    appliedStart: LocalDate?,
+    appliedEnd: LocalDate?,
+    onApply: (LocalDate, LocalDate) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val today = remember { MarketClock.today() }
+    var draftStart by remember { mutableStateOf(appliedStart ?: today.withDayOfMonth(1)) }
+    var draftEnd by remember { mutableStateOf(appliedEnd ?: today) }
+    var showStartPicker by remember { mutableStateOf(false) }
+    var showEndPicker by remember { mutableStateOf(false) }
+
+    // 应用值变化（首次进自定义默认本月 / 上一次成功应用）时同步草稿
+    LaunchedEffect(appliedStart) { appliedStart?.let { draftStart = it } }
+    LaunchedEffect(appliedEnd) { appliedEnd?.let { draftEnd = it } }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        RangeDateField(
+            date = draftStart,
+            onClick = { showStartPicker = true },
+            modifier = Modifier.weight(1f)
+        )
+        Text("至", fontSize = 13.sp, color = AppTheme.colors.onSurfaceVariant)
+        RangeDateField(
+            date = draftEnd,
+            onClick = { showEndPicker = true },
+            modifier = Modifier.weight(1f)
+        )
+        Button(
+            onClick = { onApply(draftStart, draftEnd) },
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+            modifier = Modifier.height(36.dp)
+        ) {
+            Text("确定", fontSize = 13.sp)
+        }
+    }
+
+    if (showStartPicker) {
+        HistoryDatePickerDialog(
+            initialDate = draftStart,
+            onConfirm = {
+                draftStart = it
+                showStartPicker = false
+            },
+            onDismiss = { showStartPicker = false }
+        )
+    }
+    if (showEndPicker) {
+        HistoryDatePickerDialog(
+            initialDate = draftEnd,
+            onConfirm = {
+                draftEnd = it
+                showEndPicker = false
+            },
+            onDismiss = { showEndPicker = false }
+        )
+    }
+}
+
+@Composable
+private fun RangeDateField(
+    date: LocalDate,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.clickable(onClick = onClick),
+        shape = RoundedCornerShape(8.dp),
+        color = AppTheme.colors.surfaceContainerLow,
+        contentColor = AppTheme.colors.onSurface
+    ) {
+        Text(
+            text = date.toString(),
+            fontSize = 13.sp,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HistoryDatePickerDialog(
+    initialDate: LocalDate,
+    onConfirm: (LocalDate) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val pickerState = rememberDatePickerState(
+        initialSelectedDateMillis = initialDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+    )
+    DatePickerDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    // DatePicker 的 selectedDateMillis 是 UTC 零点毫秒；按 UTC 还原日期，
+                    // 避免 UTC+8 下被时区挪动一天
+                    pickerState.selectedDateMillis
+                        ?.let { Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate() }
+                        ?.let(onConfirm)
+                }
+            ) { Text("确定") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    ) {
+        DatePicker(state = pickerState)
     }
 }
 
@@ -123,12 +269,6 @@ fun LazyListScope.historyOverviewCard(
             Text(
                 text = "¥${latest.netAssets.format(2)}",
                 fontSize = 28.sp, fontWeight = FontWeight.Bold, color = AppTheme.colors.onSurface
-            )
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = "截至 ${latest.date}",
-                fontSize = 11.sp,
-                color = AppTheme.colors.onSurfaceVariant
             )
         }
     }
@@ -203,15 +343,8 @@ fun LazyListScope.historyPeriodReturnCard(
                 }
             }
             Spacer(modifier = Modifier.height(4.dp))
+            // 起止区间已由 periodLabel 给出（11-01 ~ 11-15）；不再单列「截至」行
             Text(periodLabel, fontSize = 11.sp, color = AppTheme.colors.onSurfaceVariant)
-            Spacer(modifier = Modifier.height(2.dp))
-            // 终点取的是窗口内最后一条**已有**快照；缺今天时会停在昨天。
-            // 光看「11-01 ~ 11-15」不够直观，明确写出截至日期，避免误以为含今天。
-            Text(
-                "截至 ${latest.date}",
-                fontSize = 11.sp,
-                color = AppTheme.colors.onSurfaceVariant
-            )
         }
     }
 }

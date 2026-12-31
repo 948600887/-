@@ -506,6 +506,11 @@ class CalendarViewModel(
                 // 否则日历分红网格刷新了、FIRE 的年度收入却停在旧缓存值。
                 // 走独立 Job：刷新即使随后被切页取消，收入重算也不会凭空消失。
                 launchDividendIncome(_uiState.value.assets, forceRefresh = true)
+                // P3-17（2026-12-31）：等年度收入重算落地再收转圈。原先发起后立刻进 finally
+                // 把 isRefreshing 置 false，用户看到的「刷新完成」与 FIRE 年度收入更新不是同一刻：
+                // 收入重算还在跑时 FIRE 仍显示旧值。收入 job 本身仍独立（切月/切 Tab 取消刷新时
+                // 它不会被连带取消，见 launchDividendIncome 的说明）。
+                incomeJob?.join()
                 // 手动刷新撞过天天基金限流（514/429）→ 提示「部分场外基金分红没抓全」（非阻塞）
                 if (dividendRepository.consumeOtcRateLimitWarning()) {
                     _dividendWarning.value = "今日部分场外基金分红因天天基金限流未能抓取完整，可稍后手动重试"

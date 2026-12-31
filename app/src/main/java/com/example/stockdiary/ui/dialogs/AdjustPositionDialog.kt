@@ -375,6 +375,9 @@ private fun submitAdjustPosition(
     isSaving: MutableState<Boolean>,
     onConfirm: (Asset) -> Unit
 ) {
+    // P3-15（2026-12-31）：重入守卫统一收在入口。键盘 Done 路径原先不检查 isSaving，
+    // 保存尚未落库时再按一次回车会重复提交同一笔加仓/减仓（持仓翻倍或重复扣减）。
+    if (isSaving.value) return
     val quantity = amount.toDoubleOrNull() ?: return
     val delta = if (action == PositionAction.ADD) quantity else -quantity
     val newBalance = asset.balance + delta

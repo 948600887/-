@@ -48,6 +48,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -132,21 +133,25 @@ fun SettingsScreen(
         )
     }
 
-    var showThemeDialog by remember { mutableStateOf(false) }
-    var showClearDataDialog by remember { mutableStateOf(false) }
-    var showAboutDialog by remember { mutableStateOf(false) }
-    var showDashboardConfigSheet by remember { mutableStateOf(false) }
-    var showDataSourceDialog by remember { mutableStateOf(false) }
+    // P3-12（2026-12-31）：弹窗开关一律 rememberSaveable。这些弹窗（主题、清数据、导出/导入、
+    // 币安/截图/快照导入、Key 编辑…）在配置变更（旋屏/深色切换等）会重建 Activity，
+    // 用 remember 会直接被丢掉——用户正看着弹出的「确认恢复」框，一旋屏框没了、状态也没了。
+    // 开关本身只是 Boolean / 可空枚举（Serializable），原地保存即可复原。
+    var showThemeDialog by rememberSaveable { mutableStateOf(false) }
+    var showClearDataDialog by rememberSaveable { mutableStateOf(false) }
+    var showAboutDialog by rememberSaveable { mutableStateOf(false) }
+    var showDashboardConfigSheet by rememberSaveable { mutableStateOf(false) }
+    var showDataSourceDialog by rememberSaveable { mutableStateOf(false) }
     /** 正在编辑 Key 的数据源；null 表示没有弹窗 */
-    var keyDialogFor by remember { mutableStateOf<DataSourceKeyKind?>(null) }
-    var showExportDialog by remember { mutableStateOf(false) }
-    var showImportDialog by remember { mutableStateOf(false) }
+    var keyDialogFor by rememberSaveable { mutableStateOf<DataSourceKeyKind?>(null) }
+    var showExportDialog by rememberSaveable { mutableStateOf(false) }
+    var showImportDialog by rememberSaveable { mutableStateOf(false) }
     /** 「导入持仓与资产」合并入口：4 种导入方式收敛到一个列表对话框 */
-    var showImportSourceDialog by remember { mutableStateOf(false) }
-    var showHoldingSnapshotDialog by remember { mutableStateOf(false) }
-    var showFundSnapshotDialog by remember { mutableStateOf(false) }
-    var showBinanceImportDialog by remember { mutableStateOf(false) }
-    var showLogViewerDialog by remember { mutableStateOf(false) }
+    var showImportSourceDialog by rememberSaveable { mutableStateOf(false) }
+    var showHoldingSnapshotDialog by rememberSaveable { mutableStateOf(false) }
+    var showFundSnapshotDialog by rememberSaveable { mutableStateOf(false) }
+    var showBinanceImportDialog by rememberSaveable { mutableStateOf(false) }
+    var showLogViewerDialog by rememberSaveable { mutableStateOf(false) }
     // VERBOSE 落盘开关（2026-12-21，默认开）：值由 AppLogger 持久化在 SharedPreferences，
     // 页面只做展示与写回。release 也落盘，但写独立文件 app.verbose.log（8MB×2），
     // 关掉它不影响 app.log 的主线（d/i/w/e 一个字节都不少）。

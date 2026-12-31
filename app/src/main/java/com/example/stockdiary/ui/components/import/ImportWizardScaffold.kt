@@ -1,5 +1,8 @@
 package com.example.stockdiary.ui.components.import
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -15,6 +18,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -51,8 +55,14 @@ fun ImportWizardScaffold(
     stepContent: @Composable () -> Unit
 ) {
     // ViewModel 挂在宿主 Activity 作用域上，关掉对话框后实例还活着——不复位会残留上次的预览
+    // P3-12（2026-12-31）：旋屏/主题切换等配置变更也会走 onDispose，但此时 ViewModel 存活、
+    // 用户正在看的解析结果/预览应该保留（Activity 重建后对话框还在）。所以只在「非配置变更」
+    // 的离场——真正关对话框或退出页面——才复位；Activity.isChangingConfigurations 为 true 时跳过。
+    val context = LocalContext.current
     DisposableEffect(Unit) {
-        onDispose { onReset() }
+        onDispose {
+            if (context.findActivity()?.isChangingConfigurations != true) onReset()
+        }
     }
 
     Dialog(
@@ -81,4 +91,11 @@ fun ImportWizardScaffold(
             }
         }
     }
+}
+
+/** 从组合的 Context 向上找宿主 Activity（Dialog 里拿到的常是 ContextWrapper）；找不到返回 null。 */
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

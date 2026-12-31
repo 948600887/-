@@ -12,6 +12,8 @@
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
+- **2026-12-31 17:10** 依据用户「换个数据源呢」后的 B 方案（已对本机如实说明「仅一层基金穿透、季报口径有滞后」）与用户原话「就按 B 来，开工做一层基金穿透」，用户已授权（2026-12-31）：本机实施 QDII 基金中基金（501225 / 501312 形态）的一层基金穿透。范围：新增证监会基金电子披露平台 XBRL 季报抓取与解析（`advanced_search_xbrl.do` → `instance_html_view.do` → 季报 HTML「前十名基金投资明细」）、本地文件缓存（不碰 Room、不升 DB 版本）、`PortfolioLookthroughCalculator` 增加底层基金列表与境内 ETF 二次穿透（结果仍按市值×占比，不额外乘汇率）、`PortfolioLookthroughViewModel` 接入、`PortfolioLookthroughScreen` 增加 QDII 底层基金卡、`QdiiUnderlyingFundResolver` 首批人工核验的境内 ETF 名称→代码映射。**不碰**：Room 版本（v18）、快照落点与收盘语义、并发常量与熔断阈值、OkHttp 请求头（不加 Accept / Accept-Encoding）、AI-B 单主清单、出包脚本。
+
 - **2026-12-31 16:40** 依据 `docs/reviews/2026-12-31-历史页只读审查.md` 第 HIS-01～HIS-06 条与用户原话「全部修复」，用户已授权（2026-12-31）：本机实施修复全部 6 条（HIS-01 趋势图拖动按累计位移选点、HIS-02 快照管理弹窗内错误/成功回执与操作互斥、HIS-03 「全部」分页未完成态不渲染总览/统计/顶栏状态、HIS-04 全平序列 Y 轴不伪造 1 元跨度、HIS-05 读取失败重置今日快照标记且顶栏不显示状态、HIS-06 图表选中下标随数据变化复位）。范围仅 `HistoryViewModel.kt` / `HistoryScreen.kt` / `AssetTrendChart.kt` / `MonthlyReturnChart.kt` / `SnapshotManagerDialog.kt` 及对应测试；**不碰** Room 版本（v18）、快照落点与收盘语义、并发常量、OkHttp 头、AI-B 单主清单。
 
 - **2026-12-31 16:05** 依据 `docs/reviews/2026-12-31-资产日历与收支日历审查.md` 第 CAL-01～CAL-06 条与用户原话「全部处理」，用户已授权（2026-12-31）：本机实施修复全部 6 条（CAL-01 切换 Tab/月份清旧 calendarData、CAL-02 刷新重读全量资产、CAL-03 订阅汇率版本流、CAL-04 无数据日 hasData 口径、CAL-05 收支格子小额格式、CAL-06 改名进资产签名）。范围仅 `CalendarViewModel.kt` / `CalendarScreen.kt` / `CalendarCard.kt` 及对应测试；**不碰** Room 版本（v18）、快照落点与收盘语义、并发常量、OkHttp 头、AI-B 单主清单。
@@ -72,6 +74,23 @@
 - **未知币种继续拒绝落点**：快照落点遇未知币种保持抛异常拒绝，不做 1:1 兜底。
 - **穿透列表保持全铺开、不设最小金额门槛**：不隐藏小额持仓。
 - **保底点不加列表角标**：保底点身份只在详情页说明，不在列表加角标。
+
+## 本次交接（2026-12-31 · QDII 基金中基金一层基金穿透（501225 / 501312），1 笔提交，未出包）
+
+- **依据**：用户「换个数据源呢」→ 本机说明 B 方案（仅一层基金穿透、季报口径有滞后）→ 用户原话「就按 B 来，开工做一层基金穿透」；授权记录见上方 2026-12-31 17:10 条。未动 Room 版本（v18）、快照落点与收盘语义、并发常量与熔断阈值、OkHttp 请求头（只加 UA/Referer，未加 Accept/Accept-Encoding）、AI-B 单主清单、出包脚本。
+- **改了什么（`1e2334f6`）**：
+  1. 新增 `network/QdiiFundHoldings.kt`（`QdiiUnderlyingFund` / `QdiiFundHoldings` / `QdiiFundHoldingsLoader`）；`QdiiFundHoldingsParser.kt`（解析证监会 XBRL 季报榜 JSON 取最新一期「第 X 季度报告」→ 报告期末；解析 XBRL HTML 按**表头文字**定位「前十名基金投资明细」表，不依赖列下标）；`QdiiFundHoldingsApi.kt`（链路：`advanced_search_xbrl.do` 季报榜 → `instance_html_view.do` 302 的 `http://` Location **手动升级为 https**（App 禁明文 HTTP）→ XBRL HTML；30 天内存 + 单文件磁盘缓存 `filesDir/lookthrough/qdii_funds.json`，不建 Room / 不升 DB，注册 `PriceCacheClearRegistry` 随设置页清缓存清理；失败记日志、保留缓存或返回失败）。
+  2. 新增 `data/calculator/QdiiUnderlyingFundResolver.kt`：首批**人工核验**的 3 只境内 ETF 名称→代码（华夏国证半导体芯片ETF→159995、景顺长城中证芯片产业ETF→159560、国泰CES半导体芯片行业ETF→512760），不做模糊匹配。
+  3. `PortfolioLookthroughCalculator`：新增 `LookthroughStatus.QDII_FOF_FUNDS`、`QdiiUnderlyingFundRow`、`QdiiFundLookthrough`、`Result.qdiiLookthroughs`；`calculate` 新增 `qdiiHoldings` / `qdiiUnderlyingSnapshots` 两个可选参数；QDII-FOF 分支：海外基金/ETF 只列基金层，境内 ETF 按 `基金市值 × 底层基金占比 × ETF 个股占比` 计入股票敞口与 `sources`（占比折成相对 QDII 净值的有效占比），有股票敞口即计「有股票敞口」（海外部分留在「未披露明细」，`reconciliationGapCny` 仍为 0），无股票敞口留在未穿透并标 `QDII_FOF_FUNDS`；`isQdiiFundOfFunds` 从 private 改 internal 供 VM 复用判定。
+  4. `PortfolioLookthroughViewModel`：构造新增可选 `qdiiFundLoader`（默认 null，工厂注入 `container.qdiiFundHoldingsLoader`）；首屏 `preloadQdiiCache` 只读缓存，主批抓取与二次穿透后 `loadQdiiFundHoldings` 回源并抓境内 ETF 持仓（force 跟随本轮 forceRefresh，复用 `knownByRequestCode`）；所有 `calculate` 调用带上 qdii 两表；`progress` 的 `noData` 不再把已拿到底层基金的 QDII 算「档案无数据」。
+  5. `AppContainer` / `StockDiaryApplication`：注入 `qdiiFundHoldingsLoader` 与 `QdiiFundHoldingsApi.init(filesDir)`；`PortfolioLookthroughScreen`：新增「QDII 底层基金（季报）」卡（基金名/报告期/底层只数/继续穿透只数、每行名称+占比+折算金额+「已穿透到股票 / 仅到基金层」），覆盖率卡补一行 QDII 口径说明。
+- **取舍**：东财基金搜索与全量基金库里场内 ETF 简称与季报全称不同（如「芯片ETF华夏」vs「华夏国证半导体芯片ETF」），不做自动匹配/模糊匹配（配错会把敞口算到别的股票），只收录人工核验过的 3 只，其余境内 ETF 与全部海外基金只到基金层；数据源选证监会 XBRL HTML 而非东财公告正文（PDF 抽取文本列错位、名称跨行断裂）；季报口径滞后约一季度；30 天复查一次新季报；QDII 底层基金失败不阻塞页面也不改其他基金状态。
+- **验证**：新增 `QdiiFundHoldingsParserTest(4)`、`QdiiFundHoldingsApiTest(4)`、`QdiiUnderlyingFundResolverTest(3)`、`PortfolioLookthroughQdiiTest(3)`、`PortfolioLookthroughQdiiViewModelTest(1)`；定向相关 6 类 63 例全绿；变异验证 1 点（QDII 分支 `allocatedCny` 去掉 `underlying.ratioPercent` → `PortfolioLookthroughQdiiTest` 2 例变红，已恢复）；`bash tools/check_gate.sh` 完整档 **GATE PASSED**（compileDebugKotlin / compileDebugAndroidTestKotlin / 静态不变量 / 迁移校验全过；单测 **2962 例 / 0 失败 / 0 错误 / 0 跳过 / 274 XML**）。实网 curl 已验证 501312 / 501225 的 XBRL 季报榜与 XBRL HTML 均 200，分别解析出 10 条 / 8 条底层基金（2026Q3）。**未出包**。
+- **只能真机确认的点**：
+  1. 501225 / 501312 进穿透页不再显示「不支持穿透」：出现「QDII 底层基金（季报）」卡，底层基金 8 / 10 只及占比正确；501225 的 3 只境内 ETF（159560 / 159995 / 512760）标「已穿透到股票」，对应股票敞口出现在主列表；501312 仍在未穿透列表但状态为「已列底层基金」。
+  2. 首次联网后重启 App 不再重抓（命中 `lookthrough/qdii_funds.json`）；设置页「清空缓存」后再进会重抓。
+  3. 无网 / 证监会接口失败时页面不崩，沿用缓存或退回原 QDII 文案，不影响普通基金穿透。
+  4. 501312 海外 ETF 只到基金层、折算金额与占净值比一致；覆盖率卡 QDII 说明与「未披露明细」对账能解释通。
 
 ## 本次交接（2026-12-31 · 历史页审查 6 条修复，2 笔提交，未出包）
 

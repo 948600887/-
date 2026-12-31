@@ -9,7 +9,6 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
-| 小伍 | 12-31 23:55 | 全量检查修复批次：`network/`、`data/sync/`、`data/importer/`、`data/dividend/`、`data/export/`、`data/backup/`、`data/calculator/`、`data/repository/`（非修复段）、`ui/` | 依据 `docs/reviews/2026-12-31-全面只读检查.md` 全部 29 条 |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
@@ -87,6 +86,43 @@
 - **未知币种继续拒绝落点**：快照落点遇未知币种保持抛异常拒绝，不做 1:1 兜底。
 - **穿透列表保持全铺开、不设最小金额门槛**：不隐藏小额持仓。
 - **保底点不加列表角标**：保底点身份只在详情页说明，不在列表加角标。
+
+## 本次交接（2026-12-31 · 全量只读检查 29 条修复 + 存疑 5 条收口，14 笔提交，未出包）
+
+- **依据**：`docs/reviews/2026-12-31-全面只读检查.md`（P2-01～P2-11、P3-01～P3-18 共 29 条）与用户原话「全部优化」；授权记录见上方 23:55 条。**未动**：Room 版本（v18）/schema、OkHttp 请求头、并发常量与熔断阈值（总闸 6 / 轻量 4 / legacy 2 / FAIL_THRESHOLD=8）、AI-B 单主清单、出包脚本；未 push、未出包。
+- **改了什么（14 笔 = 主线 12 + 子代理 Wave A 2）**：
+  1. `82bb20de`（P2-01/P3-11）：`SinaStockAPI` 不再把 5 分钟内存旧价塞进 `cachedResults`（删 `getCachedData`，本轮只认 `PriceCacheManager` 动态 TTL + 收盘锚，失败走失败语义）；批请求登记改 `putIfAbsent` 原子抢占，他域取消按身份摘登记后自己接手。
+  2. `a886ff84`（P2-02~P2-05、P3-02、存疑 1，子代理）：`SyncSnapshotPolicy` 并发合并闸只拦 AUTO（手动刷新/导入照常落点）；`CloseRefreshPolicy` 新增 `shouldScheduleCloseRefreshRetry` / `planPeriodicSyncSchedule` / `toEpochMillis`，`PriceSyncScheduler` 识别 21:30 补偿重试窗口（15 分钟档不被冷启动 `UPDATE` 顶成 4 小时）；`PriceSyncPreferencesManager` 存完成时间戳、`getLastFullSyncResult` 只认当日；`PriceSyncWorker` 补偿完成时间取轮次开始时刻；`DelistedPriceFallback` 带 `asOfDate=quote.tradeDate`；维护期 Worker 取消按 `Result.success()` 收尾（新增 `WorkerCancellationPolicy`）。
+  3. `ed0c9a94`（P2-06）：币安批量整片 429/5xx 与逐只 429/5xx 记 `BinanceHostGate` TRANSIENT（阈值 8 不变）；`shardFailureReason` 保留「HTTP 429 限流 / HTTP x 服务端异常」专用文案。
+  4. `18989b0a`（P3-09）：`CsiIndexApi` 改三态（Found / 确定性否 / 临时失败），闸短路、限流、超时、5xx、IO 等临时失败不写 1 小时负缓存；缓存时间戳改取数完成时刻。
+  5. `9fe26e4b`（P3-10）：移除 `BinanceAccountAPI` 常驻 Staking 诊断探针（每次导入少打一次签名请求）与理财接口响应体前 600 字日志。
+  6. `06f2c29c`（P2-07/P3-08）：币安导入 `multiAccountConflict=true`，多账户同币种合计对不上判 `CONFLICT`（一条不动），预览页冲突说明卡与「待你处理」；`XlsxTableReader` 列号上限 16384、行数上限 10 万，超限抛中文异常（`columnIndex` 改 internal 并封顶）。
+  7. `92a06191`（P3-06/P3-07）：`DividendIncomeCache` 持久化 `failedSymbols`，缓存短路回放与零请求路径都还原失败标的；`DataExporter` 导出名称空时回落持仓资产名。
+  8. `5ea6a46d`（存疑 3~7）：`BackupManager.restore` 事务前过 `AssetWriteSanitizer.sanitize`；`FundSnapshotParser` 数据日期归一 ISO；`predictNextDividendDate` 闰日平年取 2/28、脏月日返回 null；`calculateTTMDividendYield` 加 `!isAfter(today)` 上界；`FundEStatementParser` 众数平局取较晚日期。
+  9. `d2ee2f49`（P2-10/P3-01）：QDII 外层与嵌套境内 ETF 补「占比合计 >100%」守卫（异常整只归未穿透）；穿透抓取进度 `noDataSoFar` 扣除已取 QDII 基金。
+  10. `787f4982`（P2-08/P2-09/P3-13/P3-16）：详情页重试在 `asset==null` 时先置 loading 并清错误、删除 VM `init` 重复加载（页面 LaunchedEffect 为唯一入口）、分红加载加代际守卫；交割单切编码置 `reparsing` 并禁用「下一步」、`applyMapping` 拒绝、`launchIo` 启动前取消旧任务并作废旧回调、显示重解析进度；持仓截图/E 账户识别在主线程先置 recognizing 并清旧结果。
+  11. `65249c0c`（P3-04/P3-05/P3-14）：`TwoPhaseRefreshRunner` 每轮新建 `CompletableDeferred<RefreshOutcome>`（正常/早退/失败/取消都 complete），合并页只 await 捕获的那一个对象；`waitingTags` 去重同页重复等待并兜底清理；`PortfolioViewModel.batchSync` 接入 `isRefreshInProgress()`/`awaitActiveRefreshOutcome()` 合并回放；批量移动账户失败写 `moveResult` 保留选择并给 Snackbar「重试」（按原目标重发）。
+  12. `541ca2c8`（P3-12/P3-15/P3-17）：设置页 13 个弹窗开关改 `rememberSaveable`；`ImportWizardScaffold` 的 `onDispose` 仅在宿主 Activity 非配置变更时 `onReset`；`AdjustPositionDialog.submitAdjustPosition` 入口统一 `isSaving` 守卫；日历手动刷新在发起收入重算后 `incomeJob?.join()` 再收转圈。
+  13. `76898c81`（P3-18）：`PriceCacheManager` 新增 `diskEpoch`（`invalidateAll` 先自增；`maybeSaveToDisk` 先取代际再取快照；`writeSnapshotToDisk` 落盘前复核），清空数据后旧快照不再写回磁盘。
+  14. `1e0a085a`（P2-11/P3-03 + LMK 扫尾，子代理）：`AssetSyncManager` 新增纯函数 `buildSyncHeartbeatStatus`（doing 非空/为空两分支都带堆摘要）、整段取价+汇总包进 `try/finally` 把三处 `discardSourceStats` 移入 `finally`；`FundAPI.fetchFundInfoLegacy` 堆水位 3/4 护栏移到 `withPermit` 内复查、下载+解析同许可；`FundDataParser` `extractJsVar` 线性扫描、数组只取边界不 substring、兜底走零拷贝 `BoundedText`。
+- **取舍**：
+  - 手动刷新/导入不再受并发全量闸保护（可能落一张部分新价+部分旧价的点），按 12-19 用户口径优先于「今日点凭空消失」；自动链路（AUTO）一行未放宽。
+  - 未做项：存疑 2（`AssetRepository` 事务内 as-of 提交前可见性）属 AI-B 单主清单未动；存疑 8（`isCancellationArtifact` 识别 `InterruptedIOException: timeout`）未改——现有测试 `isCancellationArtifact_真实超时不算我们自己放弃` 明确断言该超时返回 false，与建议冲突，保留现状。其余 6 条存疑已收口（1/3/4/5/6/7）。
+  - `CONFLICT` 冲突行一条都不写、不猜测分摊 API 总量；`XlsxTableReader` 超限整份拒绝而非截断；`PriceCacheManager` 落盘只复核代际、不清空阻塞等队列排空。
+  - 详情页 VM 不再 `init` 自动加载，非界面调用方需自行调 `loadAssetData()`；`batchSync` 在本 VM 已刷新时忽略、跨页在途时合并等待并回放。
+  - legacy 解析留在并发许可内会拉长单槽占用（分批回退时基金彼此等更久），换取「同时驻留大文件最多 2 份」对解析期同样成立。
+- **验证**：
+  - 主线定向：`./gradlew.bat :app:testDebugUnitTest` 一次跑 41 个类 **641 例**，首轮 638 绿 / 3 红（均在主线：`UnifiedPriceService` 5xx 文案被 TRANSIENT 分支吃掉；`DividendIncomeCacheVerifyTest` 严格 MockK 缺 `wasLastFetchFailed` 桩 ×2），修复后重跑这两类 **26 + 16 例全绿**（`UnifiedPriceServiceCryptoPrewarmTest` 26、`DividendIncomeCacheVerifyTest` 16）。
+  - 子代理：第 1 轮 `data.sync.*` + 快照/仓储相关 **372 例全绿**；第 2 轮 `data.sync.*` + `AssetSyncManager*` + `FundDataParserTest`/`FundNavParserTest`/`FundAPISourceStatsTest` **421 例全绿**（35 类，结果 XML 全为本轮）；`compileDebugKotlin` 通过。
+  - 变异验证：子代理 P2-11——`buildSyncHeartbeatStatus` 改回旧 `if…else` 拼接 → `SyncHeartbeatStatusTest` 3 例中恰好 1 例红（doing 非空堆摘要丢失），已还原；主线 P3-18——注释掉 `if (epoch != diskEpoch) return` → `PriceCacheManagerSourceTest` 2 例中 1 例红（「旧代际的排队快照不得写回磁盘」）、`PriceCacheCloseAnchorTest` 10 例仍绿，还原后该类重跑 **2 例全绿**。
+  - **未跑** `bash tools/check_gate.sh` 全量门禁（按 11-29 约定，完整门禁只在出包前跑一次）；未出包、未 push。
+- **只能真机确认的点**：
+  1. 设置页弹窗打开时旋屏/切深色弹窗仍在；导入向导旋屏后解析结果/预览不丢（主动关对话框仍复位）。
+  2. 后台全量在途时手动刷新/导入，历史页今日快照仍落点更新；21:30 补偿失败后 21:33 冷启动不再被 4 小时周期顶掉（15 分钟重试窗口保留）。
+  3. 交割单切编码后立刻点「下一步」被禁用且显示「正在重新解析…」，完成后按新编码进预览；详情页错误页点重试有转圈。
+  4. 币安导入遇库内同币种多账户显示「待处理」冲突卡且不覆盖；畸形 XLSX 报中文列/行上限提示。
+  5. 持仓页整页刷新在途时批量同步不重复发起、回放结果；批量移动失败保留勾选并可点 Snackbar「重试」；日历刷新在 FIRE 年度收入更新后才停转。
+  6. 同步心跳日志在途标的存在时也带「堆已用/上限」。
 
 ## 本次交接（2026-12-31 23:30 · 刷新 LMK（内存不足被杀）修复 + 代理权重测试抖动 + 历史页周期行铺满，3 笔提交，未出包）
 

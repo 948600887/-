@@ -242,6 +242,38 @@ class CsiIndexApiTest {
         assertEquals(0, byteCalls)
     }
 
+    @Test
+    fun `权重下载临时失败不写负缓存_下一次仍会重试`() = runBlocking {
+        // P3-09 回归：超时 / IO 等临时失败若写 1 小时负缓存，抖动一次对账提示就整小时消失
+        var byteCalls = 0
+        CsiIndexApi.profileFetcher = { _, _ ->
+            "<table><tr><th>跟踪标的</th><td>中证500指数</td></tr></table>"
+        }
+        CsiIndexApi.textFetcher = { url ->
+            when {
+                url.contains("index-fuzzy-search") ->
+                    """{"data":[{"indexCode":"000905","indexName":"中证500"}],"code":"200","success":true}"""
+                else -> null
+            }
+        }
+        CsiIndexApi.bytesFetcher = { byteCalls++; throw java.io.IOException("timeout") }
+
+        assertNull(CsiIndexApi.resolve("510500"))
+        assertNull(CsiIndexApi.resolve("510500"))
+        assertEquals("临时失败不得写负缓存，第二次仍应重试", 2, byteCalls)
+    }
+
+    @Test
+    fun `档案页临时失败不写负缓存_下一次仍会重试`() = runBlocking {
+        var profileCalls = 0
+        CsiIndexApi.profileFetcher = { _, _ -> profileCalls++; throw java.io.IOException("timeout") }
+        CsiIndexApi.bytesFetcher = { weightBytes() }
+
+        assertNull(CsiIndexApi.resolve("510300"))
+        assertNull(CsiIndexApi.resolve("510300"))
+        assertEquals("档案页临时失败不得写负缓存，第二次仍应回源", 2, profileCalls)
+    }
+
     /** 真实权重文件（72,192 字节，300 只成分券，权重日期 20261130）。 */
     private fun weightBytes(): ByteArray =
         javaClass.classLoader!!.getResourceAsStream("csi/000300closeweight.xls")!!

@@ -10,7 +10,11 @@ import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetSnapshot
+import com.example.stockdiary.network.RateSource
+import com.example.stockdiary.utils.ExchangeRateManager
 import com.example.stockdiary.database.AssetType
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.cancel
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -57,6 +61,9 @@ class CalendarViewModelTest {
     companion object {
         private val mainDispatcher = UnconfinedTestDispatcher()
 
+        /** 本类创建过的 VM：@AfterClass 统一取消作用域，避免残留的汇率流收集器在 Main 撤销后复活 */
+        private val createdVms = mutableListOf<CalendarViewModel>()
+
         @BeforeClass
         @JvmStatic
         fun setupMain() {
@@ -66,6 +73,11 @@ class CalendarViewModelTest {
         @AfterClass
         @JvmStatic
         fun resetMainDispatcher() {
+            // 必须先取消所有 VM 作用域再 resetMain：CalendarViewModel 订阅了进程级的
+            // ExchangeRateManager.rateRevisionFlow，后续测试类若推进该流，已结束用例的 VM
+            // 会重新启动生成协程并在 Main 已撤销时抛「Main dispatcher 未初始化」。
+            createdVms.forEach { it.viewModelScope.cancel() }
+            createdVms.clear()
             Dispatchers.resetMain()
         }
     }
@@ -152,6 +164,7 @@ class CalendarViewModelTest {
         // 只依赖 relaxed 会让它落到未初始化字段的真实实现上抛异常，日历生成整体失败
         coEvery { divRepo.prefetchDividends(any(), any(), any()) } returns Unit
         return CalendarViewModel(assetRepo, snapshotRepo, divRepo, prefsMgr, incomeUseCase)
+            .also { createdVms += it }
     }
 
     @Test
@@ -805,5 +818,144 @@ class CalendarViewModelTest {
             }
         )
         assertEquals(12000.0, vm.uiState.value.calendarData[today] ?: 0.0, 0.001)
+    }
+
+    // ---------- CAL-01：切 Tab / 切月先清旧视图数据 ----------
+
+    @Test
+    fun `切Tab立即清掉上一Tab的日历数据_不把净资产按收入渲染`() = runBlocking {
+        val priced = stockAsset.copy(currentPrice = 10.0)
+        coEvery { divRepo.getDividendRecordsBatch(any()) } returns emptyMap()
+        val vm = buildVm(assets = listOf(priced))
+        waitUntil(timeoutMs = 6000) { !vm.uiState.value.isLoading && vm.uiState.value.calendarData.isNotEmpty() }
+        // 让收支日历的生成慢下来，确保断言落在加载窗口内（而不是生成完成之后）
+        coEvery { divRepo.primeDividendCache(any(), any()) } coAnswers {
+            delay(200)
+            emptyList()
+        }
+
+        vm.selectTab("收支日历")
+
+        assertTrue(
+            "切 Tab 后不能把资产日历的每日净资产留在收支日历里",
+            vm.uiState.value.calendarData.isEmpty()
+        )
+        // 等这一轮生成落地，避免测试结束后后台协程继续访问已失效的桩
+        val month = vm.uiState.value.currentMonth
+        assertTrue(
+            waitUntil(timeoutMs = 6000) {
+                !vm.uiState.value.isLoading && vm.uiState.value.calendarData.size == month.lengthOfMonth()
+            }
+        )
+    }
+
+    @Test
+    fun `切月生成失败时清掉上月结果_不把旧月汇总挂到新月份下`() = runBlocking {
+        val vm = buildVm()
+        waitUntil(timeoutMs = 6000) { !vm.uiState.value.isLoading && vm.uiState.value.calendarData.isNotEmpty() }
+        val target = YearMonth.now().minusMonths(1)
+        coEvery { snapshotRepo.getSnapshotsSinceSync(any()) } throws RuntimeException("db fail")
+
+        vm.selectMonth(target)
+
+        assertTrue(
+            "先清空再生成：加载/失败期不能保留上月 calendarData",
+            vm.uiState.value.calendarData.isEmpty()
+        )
+        assertTrue(
+            waitUntil(timeoutMs = 6000) {
+                !vm.uiState.value.isLoading && vm.uiState.value.errorMessage != null
+            }
+        )
+        assertTrue("生成失败也不能把上月数据留到新月视图", vm.uiState.value.calendarData.isEmpty())
+    }
+
+    // ---------- CAL-02：手动刷新重读全量资产 ----------
+
+    @Test
+    fun `手动刷新重读全量资产_不用进页时的fireAssets旧值`() = runBlocking {
+        val today = LocalDate.now()
+        val oldPriced = stockAsset.copy(currentPrice = 10.0) // 1000 × 10 = 10000
+        val newPriced = oldPriced.copy(currentPrice = 12.0)  // 12000
+        var allAssets = listOf(oldPriced)
+        coEvery { divRepo.getDividendRecordsBatch(any()) } returns emptyMap()
+        val vm = buildVm(assets = listOf(oldPriced), allAssetsFlow = { flowOf(allAssets) })
+        waitUntil(timeoutMs = 6000) {
+            !vm.uiState.value.isLoading && vm.uiState.value.calendarData[today] == 10000.0
+        }
+        // 进页补一次实时资产，fireAssets 缓存住旧价
+        vm.refreshLiveAssets()
+        waitUntil(timeoutMs = 6000) { vm.uiState.value.fireAssets.isNotEmpty() }
+
+        // 页面停留期间价格变化：刷新必须重读全量资产，不能复用缓存 fireAssets
+        allAssets = listOf(newPriced)
+        vm.refresh()
+
+        assertTrue(
+            "手动刷新后今天格必须按最新全量资产重算（旧实现复用 fireAssets 停在 10000）",
+            waitUntil(timeoutMs = 6000) {
+                !vm.uiState.value.isLoading && !vm.uiState.value.isRefreshing &&
+                    vm.uiState.value.calendarData[today] == 12000.0
+            }
+        )
+    }
+
+    // ---------- CAL-03：汇率版本变化触发重算 ----------
+
+    @Test
+    fun `汇率刷新后收支日历金额随之重算`() = runBlocking {
+        ExchangeRateManager.resetForTesting()
+        val vm = buildVm(assets = listOf(stockAsset.copy(currency = "USD")))
+        try {
+            val recDate = YearMonth.now().atDay(1)
+            coEvery { divRepo.getDividendRecordsBatch(any()) } returns mapOf(
+                "sh600900" to listOf(
+                    DividendRecord(
+                        exDividendDate = recDate.toString(),
+                        dividendPerShare = "10.0",
+                        announceDate = "",
+                        fiscalYear = recDate.year.toString(),
+                        paymentDate = null
+                    )
+                )
+            )
+            waitUntil { vm.uiState.value.assets.isNotEmpty() }
+            vm.selectTab("收支日历")
+            // 每十份 10 美元 × 1000 份 ÷ 10 = 1000 USD × 默认 7.25 = 7250
+            assertTrue(waitUntil(timeoutMs = 6000) { vm.uiState.value.calendarData[recDate] == 7250.0 })
+
+            ExchangeRateManager.rateSource = object : RateSource {
+                override suspend fun fetch(): Map<String, Double> = mapOf("USD" to 7.0)
+            }
+            assertTrue(ExchangeRateManager.refresh(force = true))
+
+            assertTrue(
+                "汇率刷新后格子金额应按新汇率重算（1000 USD × 7.0 = 7000）",
+                waitUntil(timeoutMs = 6000) { vm.uiState.value.calendarData[recDate] == 7000.0 }
+            )
+        } finally {
+            // 先取消本 VM 作用域再复位汇率（reset 会再推一次 rateRevisionFlow）
+            vm.viewModelScope.cancel()
+            ExchangeRateManager.resetForTesting()
+        }
+    }
+
+    // ---------- CAL-06：仅改名也要更新日历页资产表 ----------
+
+    @Test
+    fun `仅改资产名称也更新日历页资产表`() = runBlocking {
+        val assetsFlow = MutableStateFlow(listOf(stockAsset))
+        coEvery { divRepo.getDividendRecordsBatch(any()) } returns emptyMap()
+        val vm = buildVm(assetsFlow = assetsFlow)
+        waitUntil(timeoutMs = 6000) { vm.uiState.value.assets.isNotEmpty() }
+
+        assetsFlow.value = listOf(stockAsset.copy(name = "长江电力（改名）"))
+
+        assertTrue(
+            "签名须包含 name，否则改名被去重后详情卡一直显示旧名",
+            waitUntil(timeoutMs = 6000) {
+                vm.uiState.value.assets.firstOrNull()?.name == "长江电力（改名）"
+            }
+        )
     }
 }

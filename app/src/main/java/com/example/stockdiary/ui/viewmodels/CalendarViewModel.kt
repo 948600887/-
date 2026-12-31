@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
@@ -210,6 +211,21 @@ class CalendarViewModel(
                 }
         }
 
+        // 汇率版本变化（App 启动刷新 / 币安导入前刷新 / 设置页手动刷新 / 清库复位）后，
+        // 重算当前 Tab 与月：收支日历的每日分红、资产日历「今天」格的净资产都按实时汇率折算，
+        // 不重算的话格子/月汇总停在旧汇率，而 DividendDayDetail 已按 rateRevisionFlow 用新汇率
+        // 重算明细 —— 同一笔分红在两处会显示不同金额。drop(1) 跳过订阅时的当前值，避免与
+        // init 首轮生成重复；invalidateCache=true 强制重算（分红命中缓存，不额外回源）。
+        viewModelScope.launch {
+            ExchangeRateManager.rateRevisionFlow
+                .drop(1)
+                .distinctUntilChanged()
+                .collect {
+                    launchGeneration(forceRefresh = false, invalidateCache = true)
+                    launchDividendIncome(_uiState.value.assets, forceRefresh = false)
+                }
+        }
+
         // 跨午夜自动重算。日历的「今天」格与本月总览都以生成那一刻为准，而资产签名去重
         // （上方 distinctUntilChanged）保证纯价格变动不触发重算——于是 App 进程跨天存活时
         // （用户晚上挂着 App 到零点后）没有任何东西会重画日历：新的一天那格永远是 0
@@ -283,9 +299,26 @@ class CalendarViewModel(
         val nowMonth = YearMonth.from(today)
         val state = _uiState.value
         if (state.currentMonth == YearMonth.from(generated) && state.currentMonth != nowMonth) {
-            _uiState.update { it.copy(currentMonth = nowMonth, selectedDate = null) }
+            _uiState.update { it.clearedForViewSwitch().copy(currentMonth = nowMonth) }
         }
     }
+
+    /**
+     * 切 Tab / 换月份 / 午夜翻月时先清掉上一视图的日历结果。
+     *
+     * 不清的后果：加载期间页面仍按新 Tab/新月份渲染旧 `calendarData` —— 切到收支日历时会把
+     * 上一 Tab 的每日净资产按「收入」格式显示成「+273651」，翻月时「本月总览」仍汇总上个月的
+     * 数据；生成失败（[generateCalendarData] 只写 errorMessage）时错数据还会长期残留。
+     * 清空后加载期显示空网格/整屏进度（与首次加载一致），失败时也不再挂着别的视图的数字。
+     */
+    private fun UiState.clearedForViewSwitch(): UiState = copy(
+        selectedDate = null,
+        calendarData = emptyMap(),
+        dividendDates = emptySet(),
+        dividends = emptyList(),
+        dividendCoverageHint = null,
+        errorMessage = null
+    )
 
     /**
      * 拉一次**全量资产**（含加密货币与负债），供 FIRE 与「今天」格使用。
@@ -344,17 +377,21 @@ class CalendarViewModel(
             assets.filter { it.type.isLiability }.sumOf { it.totalValueCny }
 
     /**
-     * 日历输出真正依赖的资产字段签名：symbol（取哪些分红）、type、balance（收支日历折算金额）、
-     * currency（外币换算）、interestRate / millionCopiesIncome（FIRE 的年化收入来自这里）。
+     * 日历输出真正依赖的资产字段签名：symbol（取哪些分红）、**name**（详情卡/当日分红展示的
+     * 资产名）、type、balance（收支日历折算金额）、currency（外币换算）、
+     * interestRate / millionCopiesIncome（FIRE 的年化收入来自这里）。
      *
      * **不含 currentPrice/lastSyncTime 等实时字段**——它们变了不触发整轮重算
      * （见 init 里的 distinctUntilChanged）：一次全量刷新会让 Room 流重发 20+ 次，每轮重算都要
      * 预热分红缓存，纯属浪费。今天那格的实时价改由 [refreshLiveAssets] 单独补，开销只有一次
      * Room 查询。
+     *
+     * name 必须在签名里：`collect` 里的 `UiState.assets = assets` 也被同一条去重挡住，
+     * 若签名不含 name，仅改名时详情卡会一直显示旧名称（直到其它字段变化或重建页面）。
      */
     private fun calendarSignature(assets: List<Asset>): String =
         assets.sortedBy { it.id }.joinToString(";") { asset ->
-            "${asset.symbol}|${asset.type}|${asset.balance}|${asset.currency}|" +
+            "${asset.symbol}|${asset.name}|${asset.type}|${asset.balance}|${asset.currency}|" +
                 "${asset.interestRate}|${asset.millionCopiesIncome}"
         }
 
@@ -429,17 +466,18 @@ class CalendarViewModel(
 
     fun selectTab(tab: String) {
         if (_uiState.value.selectedTab == tab) return
-        // 与 selectMonth 一致：清掉选中日期。它是「上一个 Tab 里的某一天」，切 Tab 后详情卡
-        // 会落到另一套口径的 calendarData（资产日历 vs 收支日历），取到意外的值或无关明细。
-        _uiState.update { state -> state.copy(selectedTab = tab, selectedDate = null) }
+        // 与 selectMonth 一致：清掉选中日期与上一 Tab 的日历结果（旧 calendarData 是另一套
+        // 口径——资产日历是每日净资产、收支日历是每日分红，混用会把净资产当收入显示；
+        // 清空后加载期不再渲染旧数字，生成失败也不会残留到新 Tab）。
+        _uiState.update { it.clearedForViewSwitch().copy(selectedTab = tab) }
         launchGeneration()
     }
 
     fun selectMonth(month: YearMonth) {
         if (_uiState.value.currentMonth == month) return
-        // 顺手清掉选中日期：它是「上一张月历里的某一天」，翻月后详情卡会显示一个
-        // 当前月根本不存在的日期（金额取不到 → 「暂无数据」，收支明细也是无关的）。
-        _uiState.update { state -> state.copy(currentMonth = month, selectedDate = null) }
+        // 清掉选中日期与上一月份的日历结果：详情卡否则会显示一个当前月不存在的日期，
+        // 月汇总也会在加载期/生成失败时继续汇总上个月的数字。
+        _uiState.update { it.clearedForViewSwitch().copy(currentMonth = month) }
         launchGeneration()
     }
 
@@ -540,11 +578,19 @@ class CalendarViewModel(
         // 顶层兜底：内部虽返回 Result，但 withContext 链路上的意外异常不能让 viewModelScope 崩溃
         val result = try {
             withContext(Dispatchers.IO) {
-                // 复用全量资产（含负债/加密）：资产日历「今天」格的实时净资产需要它，而 fireAssets
-                // 已被 refreshLiveAssets 加载过（进页即触发），切月/切 Tab 时直接复用，省一次 Room
-                // 全表查询。仅在尚未加载时降级查一次。
-                val allAssets = _uiState.value.fireAssets.ifEmpty {
-                    assetRepository.getAllAssets().first()
+                // 资产日历「今天」格的实时净资产需要全量资产（含负债/加密）。
+                // 普通切月/切 Tab 复用 fireAssets（进页已由 refreshLiveAssets 加载，省一次 Room）；
+                // 手动刷新（forceRefresh）必须重新读库：fireAssets 不随价格/汇率/后台同步更新，
+                // 页面停留期间变化后若复用它，「今天」格会停在进页时的旧价（与刷新按钮 KDoc
+                // 「按最新实时价重算今天那格」矛盾）。新读数同时登记 liveSnapshot 与 fireAssets，
+                // 供缓存命中路径与 FIRE 复用。
+                val allAssets = if (forceRefresh) {
+                    assetRepository.getAllAssets().first().also { fresh ->
+                        liveSnapshot = LiveSnapshot(today, computeLiveNetAssets(fresh), liveSnapshotSeq.incrementAndGet())
+                        _uiState.update { state -> state.copy(fireAssets = fresh) }
+                    }
+                } else {
+                    _uiState.value.fireAssets.ifEmpty { assetRepository.getAllAssets().first() }
                 }
                 if (requestState.selectedTab == "资产日历") {
                     generateAssetCalendarData(requestState.currentMonth, assets, forceRefresh, allAssets, today)

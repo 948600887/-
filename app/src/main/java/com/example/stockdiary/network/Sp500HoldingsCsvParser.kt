@@ -1,6 +1,7 @@
 package com.example.stockdiary.network
 
 import com.example.stockdiary.utils.AppLogger
+import com.example.stockdiary.utils.StockCodeManager
 import java.text.SimpleDateFormat
 import java.util.Locale
 
@@ -22,7 +23,9 @@ import java.util.Locale
  * - 权重只认 `Market Weight`，**不用 `Notional Weight`**（后者把期货名义本金算进去）；
  * - 权重不是数值的行丢弃（SYY / HOLX 各有一行权重为 `-` 的重复行）；
  * - 按 ticker 去重（同一 ticker 只保留第一条数值行）；
- * - `BRK B` / `BF B` 这类带空格的 ticker 无法归一成 `usXXX` 键口径，按丢弃处理并记数量；
+ * - `BRK B` / `BF B` 这类带空格的类别股 ticker 归一成 `BRK.B` / `BF.B`
+ *   （与自持 `usBRK.B` 同归一键，规则见 [StockCodeManager.canonicalUsTicker]）；
+ *   只有识别不成美股 ticker 形态的行才丢弃并记数量；
  * - asOf 取文件里的 `Fund Holdings as of`，转成 `yyyy-MM-dd`（展示日期用它，不用抓取时刻）。
  *
  * 任何不认识的形态（表头缺失 / 无 EQUITY 行 / 权重合计异常）一律返回 null，由
@@ -43,9 +46,9 @@ object Sp500HoldingsCsvParser {
     data class WeightTable(
         val asOfDate: String,
         val holdings: List<Holding>,
-        /** 按 ticker 去重、丢弃带空格 ticker 之后的权重合计（实测 99.87，不是 100）。 */
+        /** 按 ticker 去重、类别股归一后的权重合计（实测 99.87，不是 100）。 */
         val totalWeightPercent: Double,
-        /** 因带空格无法归一而被丢弃的 ticker 数量（BRK B / BF B 等）。 */
+        /** 无法识别为美股 ticker 形态（1~5 字母或类别股 `X.B`）而丢弃的行数（正常 IVV 文件为 0）。 */
         val droppedTickerCount: Int
     )
 
@@ -90,20 +93,20 @@ object Sp500HoldingsCsvParser {
             if (cells.size <= requiredColumns) continue
             if (!cells[typeColumn].trim().equals("EQUITY", ignoreCase = true)) continue
 
-            val ticker = cells[tickerColumn].trim()
-            if (ticker.isEmpty()) continue
+            val rawTicker = cells[tickerColumn].trim()
+            if (rawTicker.isEmpty()) continue
             val weight = cells[weightColumn].trim().toDoubleOrNull() ?: continue
             if (!weight.isFinite() || weight <= 0.0 || weight > MAX_TOTAL_WEIGHT_PERCENT) continue
 
-            val key = ticker.uppercase(Locale.US)
-            if (byTicker.containsKey(key)) continue
-            // 带空格的 ticker（BRK B / BF B）归不到 usXXX 键，按既定口径丢弃并计数，
-            // 不硬造一个会和别的市场撞键的伪键。
-            if (ticker.any { it.isWhitespace() }) {
+            // 类别股（BRK B / BF B）统一归一成点分大写 `BRK.B`：与穿透归一键 `usBRK.B` 同源，
+            // 不硬造会和别的市场撞键的伪键；真正无法识别形态的 ticker 才丢弃并计数。
+            val ticker = StockCodeManager.canonicalUsTicker(rawTicker)
+            if (ticker == null) {
                 droppedTickerCount += 1
                 continue
             }
-            byTicker[key] = Holding(
+            if (byTicker.containsKey(ticker)) continue
+            byTicker[ticker] = Holding(
                 ticker = ticker,
                 name = (cells.getOrNull(nameColumn)?.trim().orEmpty()).ifEmpty { ticker },
                 weightPercent = weight
@@ -121,7 +124,7 @@ object Sp500HoldingsCsvParser {
 
         AppLogger.i(
             "标普500代理权重解析: asOf=$asOfDate 保留 ${byTicker.size} 只 合计 " +
-                "%.2f%% 丢弃带空格 ticker $droppedTickerCount 只".format(Locale.US, total),
+                "%.2f%% 丢弃无法识别 ticker $droppedTickerCount 只".format(Locale.US, total),
             TAG
         )
         return WeightTable(

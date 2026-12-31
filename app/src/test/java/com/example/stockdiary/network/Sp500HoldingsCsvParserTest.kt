@@ -9,7 +9,7 @@ import org.junit.Test
  * 标普500 代理权重 csv 解析回归。
  *
  * 样本按 2026-12-20 实测的 IVV `latest-holdings.csv` 裁剪：9 行元数据、`Type`/`Market Weight`
- * 列、双类股、`-` 权重重复行、带空格 ticker、现金 / STIF / E-mini 行与尾部免责声明都在里面。
+ * 列、双类股、`-` 权重重复行、带空格类别股、现金 / STIF / E-mini 行与尾部免责声明都在里面。
  */
 class Sp500HoldingsCsvParserTest {
 
@@ -52,17 +52,23 @@ class Sp500HoldingsCsvParserTest {
         // 现金 / STIF / E-mini / 权证与权重为 `-` 的 HOLX / SYY 重复行都不得出现
         val tickers = table.holdings.map { it.ticker }.toSet()
         assertTrue(
-            tickers.containsAll(setOf("AAPL", "GOOGL", "GOOG", "FOXA", "FOX", "NWSA", "NWS", "SYY"))
+            tickers.containsAll(
+                setOf(
+                    "AAPL", "GOOGL", "GOOG", "BRK.B", "BF.B",
+                    "FOXA", "FOX", "NWSA", "NWS", "SYY"
+                )
+            )
         )
         assertTrue(tickers.none { it == "CASH" || it == "MMF" || it == "EMINI" || it == "HOLX" })
         // SYY 只保留数值那条（0.06），不能把 `-` 行算进去也不能重复
         assertEquals(1, table.holdings.count { it.ticker == "SYY" })
         assertEquals(0.06, table.holdings.first { it.ticker == "SYY" }.weightPercent, 1e-9)
-        // 带空格 ticker 按既定口径丢弃并计数（BRK B / BF B）
-        assertEquals(2, table.droppedTickerCount)
-        assertTrue(tickers.none { it.contains(" ") })
-        // 权重合计是真实值，不假设 100
-        assertEquals(12.75, table.totalWeightPercent, 1e-9)
+        // 带空格的类别股归一成点分 ticker（BRK B→BRK.B、BF B→BF.B），不再丢弃
+        assertEquals(1.69, table.holdings.first { it.ticker == "BRK.B" }.weightPercent, 1e-9)
+        assertEquals(0.01, table.holdings.first { it.ticker == "BF.B" }.weightPercent, 1e-9)
+        assertEquals(0, table.droppedTickerCount)
+        // 权重合计是真实值（含类别股），不假设 100
+        assertEquals(14.45, table.totalWeightPercent, 1e-9)
         // 降序输出，页面直接 take(20)
         val weights = table.holdings.map { it.weightPercent }
         assertEquals(weights.sortedDescending(), weights)
@@ -108,12 +114,37 @@ class Sp500HoldingsCsvParserTest {
     }
 
     @Test
-    fun `只有带空格ticker时返回null`() {
+    fun `只有带空格类别股时也能解析成点分ticker`() {
         val onlySpaced = """
             Fund Holdings as of,"Dec 18, 2026"
             Ticker,Name,Type,Market Weight
             "BRK B","BERKSHIRE","EQUITY","1.69"
         """.trimIndent()
-        assertNull(Sp500HoldingsCsvParser.parse(onlySpaced))
+        val table = Sp500HoldingsCsvParser.parse(onlySpaced)!!
+        assertEquals(listOf("BRK.B"), table.holdings.map { it.ticker })
+        assertEquals(1.69, table.totalWeightPercent, 1e-9)
+        assertEquals(0, table.droppedTickerCount)
+    }
+
+    @Test
+    fun `无法识别形态的ticker丢弃并计数_只剩非法行时返回null`() {
+        val mixed = """
+            Fund Holdings as of,"Dec 18, 2026"
+            Ticker,Name,Type,Market Weight
+            "AAPL","APPLE","EQUITY","7.79"
+            "AB CD","BAD CLASS","EQUITY","1.00"
+            "TOOLONGTICKER","TOO LONG BASE","EQUITY","1.00"
+        """.trimIndent()
+        val table = Sp500HoldingsCsvParser.parse(mixed)!!
+        assertEquals(listOf("AAPL"), table.holdings.map { it.ticker })
+        assertEquals(2, table.droppedTickerCount)
+        assertEquals(7.79, table.totalWeightPercent, 1e-9)
+
+        val onlyInvalid = """
+            Fund Holdings as of,"Dec 18, 2026"
+            Ticker,Name,Type,Market Weight
+            "AB CD","BAD CLASS","EQUITY","1.00"
+        """.trimIndent()
+        assertNull(Sp500HoldingsCsvParser.parse(onlyInvalid))
     }
 }

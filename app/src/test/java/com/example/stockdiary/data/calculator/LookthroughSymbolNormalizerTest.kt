@@ -63,6 +63,20 @@ class LookthroughSymbolNormalizerTest {
     }
 
     @Test
+    fun `美股类别股 ticker 归一到 us 点分大写`() {
+        // 自持与基金披露 / 代理权重表的类别股写法都归到同一个键 usBRK.B
+        assertEquals("usBRK.B", LookthroughSymbolNormalizer.normalizeUnderlying("BRK.B"))
+        assertEquals("usBRK.B", LookthroughSymbolNormalizer.normalizeUnderlying("BRK B"))
+        assertEquals("usBRK.B", LookthroughSymbolNormalizer.normalizeUnderlying("BRK-B"))
+        assertEquals("usBRK.B", LookthroughSymbolNormalizer.normalizeUnderlying("usBRK.B"))
+        assertEquals("usBF.B", LookthroughSymbolNormalizer.normalizeUnderlying("BF B"))
+        // 东财 marketid 形态（类别股用下划线）同样归到 us 点分
+        assertEquals("usBRK.B", LookthroughSymbolNormalizer.normalizeUnderlying("105.BRK.B"))
+        assertEquals("usBRK.B", LookthroughSymbolNormalizer.normalizeUnderlying("106.BRK_B"))
+        assertEquals("美股", LookthroughSymbolNormalizer.marketOf("usBRK.B"))
+    }
+
+    @Test
     fun `LOF场内外同码在穿透层合并成同一个键`() {
         val keys = LookthroughSymbolNormalizer.canonicalFundKeys(
             listOf("fund_501312", "sh501312", "fund_110022", "159915")

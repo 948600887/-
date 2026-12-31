@@ -124,8 +124,11 @@ internal class Sp500ProxyDiskStore(filesDir: File) {
         const val DIR_NAME = "lookthrough"
         const val FILE_NAME = "sp500_proxy_weights.json"
 
-        /** 格式版本：字段增删改时 +1，旧文件整体丢弃并回源。 */
-        const val VERSION = 1
+        /**
+         * 格式版本：字段增删改时 +1，旧文件整体丢弃并回源。
+         * v2：类别股（BRK.B / BF.B）已进代理表；v1 文件少这两只，让旧缓存失效重抓。
+         */
+        const val VERSION = 2
 
         /** 单文件上限：503 行约 30~40KB，4MB 只用来挡脏文件。 */
         const val MAX_FILE_BYTES = 4L * 1024 * 1024

@@ -1079,6 +1079,26 @@ class PortfolioLookthroughCalculatorTest {
     )
 
     @Test
+    fun `代理表类别股 BRK B 与自持 usBRK_B 合并为同一行`() {
+        val spy = crypto(50, "SPY", balance = 0.01, price = 7000.0) // 市值 70
+        val brk = stock(51, "usBRK.B", "伯克希尔B", balance = 1.0, price = 500.0)
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(brk, spy),
+            snapshots = emptyMap(),
+            proxySnapshot = proxySnapshot("BRK B" to 1.69, "AAPL" to 7.79)
+        )
+
+        // 代理表里的 "BRK B" 归一成 usBRK.B，与自持 usBRK.B 合并（不是两行）
+        val row = result.exposures.first { it.key == "usBRK.B" }
+        assertEquals(500.0, row.directHoldingCny, 1e-6)
+        assertEquals(70.0 * 0.0169, row.proxyExposureCny, 1e-6)
+        assertEquals(500.0 + 70.0 * 0.0169, row.totalExposureCny, 1e-6)
+        assertEquals(1.69, row.proxyWeightPercent, 1e-9)
+        assertEquals(2, row.origins.size)
+        assertEquals("美股", row.market)
+    }
+
+    @Test
     fun `代理成分并入主列表_分母含代理市值且恒等式成立`() {
         val spy = crypto(50, "SPY", balance = 0.0145, price = 7000.0) // 市值 101.5
         val result = PortfolioLookthroughCalculator.calculate(

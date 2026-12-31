@@ -272,7 +272,7 @@ object PortfolioLookthroughCalculator {
         val proxyAsOf: String = "",
         /** 权重来源标签（当前固定 `IVV`）。 */
         val proxySource: String = "",
-        /** 代理权重表覆盖的权重合计（百分数值，实测 98.17；不是 100）。 */
+        /** 代理权重表覆盖的权重合计（百分数值，实测 99.87；不是 100）。 */
         val proxyCoveragePercent: Double = 0.0
     ) {
         /**
@@ -310,7 +310,7 @@ object PortfolioLookthroughCalculator {
          * 这份快照未覆盖的部分（半年报/年报全量约 1%~5%，季报明细约 70%~80%）。剩下的钱
          * 不是算丢了，只是这份报告期没披露到具体标的。
          *
-         * 代理侧残差**不并进来**（2026-12-21 修正）：代理权重合计只有 98.17%，代币化 SPY
+         * 代理侧残差**不并进来**（2026-12-21 修正）：代理权重合计只有 99.87%，代币化 SPY
          * 的代理市值和基金市值是两笔钱，混在同一行会让「基金未披露明细」凭空多出代理残差；
          * 代理权重整个取不到时更会凭空多出整笔代理市值。代理残差单列在 [proxyResidualCny]。
          *
@@ -324,7 +324,7 @@ object PortfolioLookthroughCalculator {
         /**
          * 代理权重未覆盖的部分（CNY）：`代理市值 − 代理敞口`。
          *
-         * IVV 权重合计 98.17%（现金 / 期货 / 权证 / 带空格 ticker 不进代理表）；权重整表
+         * IVV 权重合计 99.87%（现金 / 期货 / 权证不进代理表；类别股 BRK.B / BF.B 已计入）；权重整表
          * 取不到时等于整笔代理市值——必须能看见，不能并进基金口径的未披露明细。
          */
         val proxyResidualCny: Double
@@ -605,8 +605,8 @@ object PortfolioLookthroughCalculator {
 
         // 代理成分并入同一个归一键：与自持 / 基金实盘持有的同一只美股合成一行，
         // 金额按来源分别记账（`origins`），不做「三者相加只写一个来源」。
-        // 产品口径（2026-12-21）：501 只全部铺开、各自成行，不聚合、不设金额门槛。
-        // 代理市值 ≤ 0（没有持仓 / 已清仓）时整表跳过：否则会凭空多出 501 行 ¥0.00。
+        // 产品口径（2026-12-21）：503 只全部铺开、各自成行，不聚合、不设金额门槛。
+        // 代理市值 ≤ 0（没有持仓 / 已清仓）时整表跳过：否则会凭空多出 503 行 ¥0.00。
         if (proxyMarketValue > 0.0) {
             proxyHoldings.forEach { holding ->
                 val key = LookthroughSymbolNormalizer.normalizeUnderlying(holding.ticker)

@@ -1,7 +1,6 @@
 package com.example.stockdiary.ui.screens.history.components
 
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -14,7 +13,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -37,6 +35,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -70,19 +69,21 @@ fun HistoryPeriodSelector(
     onPeriodSelected: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    // 7 个 chip 按权重等宽铺满整行（3 字的「自定义」略宽），不再用横向滚动：
+    // 之前 horizontalScroll 下 Row 拿不到视口宽度约束，chips 只按内容宽度靠左排，
+    // 屏宽足够（如 412dp）时整行最右侧会空出一截，看起来像少了一个按钮。
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
-            // 7 个周期 chip：收紧左右内边距与间距，让 360dp 屏也能一屏看到「自定义」；
-            // 更窄的屏仍可横向滑动
             .padding(horizontal = 12.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
         periodOptions.forEach { (key, label) ->
             val isSelected = selectedPeriod == key
             Surface(
-                modifier = Modifier.clickable { onPeriodSelected(key) },
+                modifier = Modifier
+                    .weight(if (label.length >= 3) 1.35f else 1f)
+                    .clickable { onPeriodSelected(key) },
                 shape = RoundedCornerShape(8.dp),
                 color = if (isSelected) AppTheme.colors.primary else AppTheme.colors.surfaceContainerLow,
                 contentColor = if (isSelected) AppTheme.colors.onPrimary else AppTheme.colors.onSurfaceVariant
@@ -91,7 +92,10 @@ fun HistoryPeriodSelector(
                     text = label, fontSize = 13.sp,
                     fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
                     maxLines = 1,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 2.dp, vertical = 6.dp)
                 )
             }
         }

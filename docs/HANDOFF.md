@@ -12,6 +12,8 @@
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
+- **2026-12-31 16:40** 依据 `docs/reviews/2026-12-31-历史页只读审查.md` 第 HIS-01～HIS-06 条与用户原话「全部修复」，用户已授权（2026-12-31）：本机实施修复全部 6 条（HIS-01 趋势图拖动按累计位移选点、HIS-02 快照管理弹窗内错误/成功回执与操作互斥、HIS-03 「全部」分页未完成态不渲染总览/统计/顶栏状态、HIS-04 全平序列 Y 轴不伪造 1 元跨度、HIS-05 读取失败重置今日快照标记且顶栏不显示状态、HIS-06 图表选中下标随数据变化复位）。范围仅 `HistoryViewModel.kt` / `HistoryScreen.kt` / `AssetTrendChart.kt` / `MonthlyReturnChart.kt` / `SnapshotManagerDialog.kt` 及对应测试；**不碰** Room 版本（v18）、快照落点与收盘语义、并发常量、OkHttp 头、AI-B 单主清单。
+
 - **2026-12-31 16:05** 依据 `docs/reviews/2026-12-31-资产日历与收支日历审查.md` 第 CAL-01～CAL-06 条与用户原话「全部处理」，用户已授权（2026-12-31）：本机实施修复全部 6 条（CAL-01 切换 Tab/月份清旧 calendarData、CAL-02 刷新重读全量资产、CAL-03 订阅汇率版本流、CAL-04 无数据日 hasData 口径、CAL-05 收支格子小额格式、CAL-06 改名进资产签名）。范围仅 `CalendarViewModel.kt` / `CalendarScreen.kt` / `CalendarCard.kt` 及对应测试；**不碰** Room 版本（v18）、快照落点与收盘语义、并发常量、OkHttp 头、AI-B 单主清单。
 
 
@@ -70,6 +72,22 @@
 - **未知币种继续拒绝落点**：快照落点遇未知币种保持抛异常拒绝，不做 1:1 兜底。
 - **穿透列表保持全铺开、不设最小金额门槛**：不隐藏小额持仓。
 - **保底点不加列表角标**：保底点身份只在详情页说明，不在列表加角标。
+
+## 本次交接（2026-12-31 · 历史页审查 6 条修复，2 笔提交，未出包）
+
+- **依据**：`docs/reviews/2026-12-31-历史页只读审查.md` 的 HIS-01~HIS-06 与用户原话「全部修复」；授权记录见上方 2026-12-31 16:40 条。仅改 `HistoryViewModel.kt` / `HistoryScreen.kt` / `AssetTrendChart.kt` / `MonthlyReturnChart.kt` / `SnapshotManagerDialog.kt` 及对应测试；未动 Room 版本（v18）、快照落点与收盘语义、并发常量、OkHttp 头、AI-B 单主清单。
+- **改了什么（2 笔）**：
+  1. `f80e9878`（HIS-01/04/06）：`AssetTrendChart` 新增 `dragSelectionIndex(startX, accumulatedDragX, positions)` 按「手势起点 + 累计位移」吸附最近点，`detectHorizontalDragGestures` 的 `onDragStart` 记起点、`onDragEnd/onDragCancel` 清零累计（旧实现把每帧增量直接加在当前吸附点，慢拖不动）；新增 `buildTrendYAxis` 纯函数，全平序列（`max == min`）不再把跨度兜底成 1 元：折线映射到中线、只生成一条 `maxValue.format(2)` 的真实刻度（不画 `max..max-1` 假网格），非全平沿用原网格与 `formatYAxisLabel` 口径；趋势图与月度图的选中态改为 `remember(snapshots)` / `remember(monthlyReturns)`，数据变化即复位，不再指错日期/月份或越界。
+  2. `73a07ff3`（HIS-02/03/05）：`UiState` 新增 `managerError` / `managerNotice` / `isManagerOperating`，快照管理删除/重存/编辑走统一 `startManagerOperation()` 防重入，错误与成功回执改为显示在 `SnapshotManagerDialog` 弹窗内（错误红字 + 成功提示 + 处理中），行内按钮与确认/取消按钮在操作中禁用，页面级 Snackbar 不再接管理错误；`updateManagedSnapshot` 不再忽略 `updateSnapshotAmounts` 返回的 `false`，明确回执「写入被拒绝（该日快照不存在、金额没有变化或当前处于数据维护期）」；`SnapshotWindow`/`UiState` 新增 `isSnapshotsPagedComplete`，执行「全部」分页时中间帧 `isComplete=false` 只更新少量状态（不算统计/总览），页面显示加载态，顶栏仅在 `snapshotsFrameReady && loadError == null && isSnapshotsPagedComplete` 时显示「今日快照已保存/未保存」，整页数整数倍时补发完成帧；读取失败 `catch` 重置 `hasTodaySnapshot=false`。
+- **取舍**：管理动作的错误从页面 `errorMessage` 改到 `managerError`（原「五项全 0 拒绝保存」测试同步改断言 `managerError`）；图表选中态在数据变化时直接复位（保存/删除后需重新点选，换取绝不指到另一天）；全平纵轴只标一条真实值刻度、不再保留 5 条网格；分页中间态不渲染旧批次数字（本地 DB 分页通常瞬时完成，代价可忽略）。
+- **验证**：`HistoryViewModelTest` 扩到 9 例（+6：删除失败只写 `managerError`、更新返回 false 给回执、在途拒绝重入并给成功回执、分页中间态与完成态、500 条整页数补完成帧、读取失败重置今日标记）；`AssetTrendChartTest` 26 例（+3：20 帧 ×3px 累计跨格、100/189630.50 全平只标真实值且无 189629、非全平网格口径不变）；定向 4 类 51 例全绿；变异 1 点（`dragSelectionIndex` 去掉 `+ accumulatedDragX` → 新用例 1 failed，已恢复）；`bash tools/check_gate.sh` 完整档 **GATE PASSED**（compileDebugKotlin / compileDebugAndroidTestKotlin / 静态不变量 / 迁移校验全过；单测 **2947 例 / 0 失败 / 0 错误 / 0 跳过 / 269 XML**）。**未出包**。
+- **只能真机确认的点**：
+  1. 趋势图慢速左右拖动时详情卡/十字线跟手逐点切换，不再纹丝不动或只跳一格。
+  2. 快照管理弹窗内：删除/重存/编辑失败显示弹窗内红色错误；成功显示回执；操作期间按钮禁用不能重复点；编辑遇维护期/写入被拒会显示「写入被拒绝」而不是静默关闭。
+  3. 快照超过 500 条的账号切「全部」先显示加载态，读完后一次性显示总览/期间增值/风险与顶栏状态，不看到中间跳变；正好 500/1000 条也不卡在加载态。
+  4. 历史页读取失败时顶栏不显示旧「已保存/未保存」结论，重试成功后恢复。
+  5. 净资产全平的周期：折线居中，纵轴只显示一条与资产总览一致的真实值（如 `100.00` / `189630.50`）。
+  6. 趋势图/月度图选中某点后保存或删除快照、切换周期，选中高亮与详情复位，不再指向别的日期/月份。
 
 ## 本次交接（2026-12-31 · 资产日历/收支日历审查 6 条修复，2 笔提交，未出包）
 

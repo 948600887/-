@@ -77,8 +77,23 @@ internal class TwoPhaseRefreshRunner(
                     },
                     tag
                 )
+                // R-03：被合并的页面也要有可感知反馈——先置本页刷新态，等在途轮次结束后
+                // 回放本轮结果/错误，再收起刷新态；本页 scope 已取消则安静退出。
+                ui.setRefreshing(true)
+                scope.launch {
+                    try {
+                        current.join()
+                        lastCompletedResult?.let { ui.setPendingSyncResult(it) }
+                        lastCompletedError?.let { ui.setErrorIfAbsent(it) }
+                    } finally {
+                        ui.setRefreshing(false)
+                    }
+                }
                 return
             }
+            // 新一轮开始前清掉上一轮暂存的结果/错误，避免被合并页回放到旧结果
+            lastCompletedResult = null
+            lastCompletedError = null
             val job = scope.launch(exceptionHandler) {
                 val self = currentCoroutineContext()[Job]
                 try {
@@ -177,6 +192,9 @@ internal class TwoPhaseRefreshRunner(
                 ui.setSyncProgress(null)
             }
 
+            // R-03：本页 phase-2 的失败文案与取消标记（供合并页回放；取消轮次不写完成态）
+            var incomeErrorMessage: String? = null
+            var cancelled = false
             try {
                 // 这条是「同步完成后再算一次收入」，**不能** cacheOnly：
                 // 用户刚刷新过行情，需要的是最新分红，不是缓存里的旧值。
@@ -192,10 +210,12 @@ internal class TwoPhaseRefreshRunner(
                     result.totalAnnualIncome
                 )
             } catch (e: CancellationException) {
+                cancelled = true
                 throw e
             } catch (e: Exception) {
+                incomeErrorMessage = e.localizedMessage ?: e.message ?: "未知错误"
                 AppLogger.e("加载分红收入失败: ${e.message}", e, tag)
-                ui.onIncomeFailed(e.localizedMessage ?: e.message ?: "未知错误")
+                ui.onIncomeFailed(incomeErrorMessage)
             } finally {
                 // 结果反馈统一放到最后：转圈停下与提示出现应当同时发生。
                 // 原先同步一结束就置完成结果，Snackbar 弹「刷新完成」时转圈还在为收入计算而转，
@@ -218,6 +238,16 @@ internal class TwoPhaseRefreshRunner(
                 // 刷新成功才发完成事件（syncResult 为 null 表示同步阶段已抛异常，
                 // 已走 error 反馈，不再弹「完成」以免与失败提示打架）
                 syncResult?.let { ui.setPendingSyncResult(it) }
+                // R-03：记录本轮结果/错误，供被合并页面的等待协程回放（取消轮次不写）
+                if (!cancelled) {
+                    lastCompletedResult = syncResult
+                    lastCompletedError = when {
+                        incomeErrorMessage != null -> "加载分红收入失败：$incomeErrorMessage"
+                        syncError != null -> "刷新失败：$syncError"
+                        syncResult?.truncatedByTimeLimit == true -> "同步超时，已保留上次数据"
+                        else -> null
+                    }
+                }
             }
         }
 
@@ -239,11 +269,20 @@ internal class TwoPhaseRefreshRunner(
         @Volatile
         private var activeRefreshTag: String? = null
 
+        /** R-03：最近一轮完成的同步结果/错误，供被合并页面的等待协程回放 */
+        @Volatile
+        private var lastCompletedResult: SyncResult? = null
+
+        @Volatile
+        private var lastCompletedError: String? = null
+
         /** 测试专用复位：object 状态跨用例残留，@Before/@After 清掉在途句柄 */
         internal fun resetSingleFlightForTesting() {
             synchronized(refreshLock) {
                 activeRefreshJob = null
                 activeRefreshTag = null
+                lastCompletedResult = null
+                lastCompletedError = null
             }
         }
     }

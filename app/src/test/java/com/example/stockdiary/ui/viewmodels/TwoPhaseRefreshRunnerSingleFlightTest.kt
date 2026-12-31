@@ -110,10 +110,13 @@ class TwoPhaseRefreshRunnerSingleFlightTest {
         )
 
         assertEquals("在途轮次未结束时不得再起一轮同步", 1, syncCalls)
-        verify(exactly = 0) { portfolioUi.setRefreshing(any()) }
+        // R-03：被合并的页面也要立刻进入刷新态（否则用户点了刷新没有任何反馈）
+        verify(exactly = 1) { portfolioUi.setRefreshing(true) }
+        verify(exactly = 0) { portfolioUi.setRefreshing(false) }
 
         // 结束在途轮次（取消路径），释放进程级单飞
         gate.completeExceptionally(CancellationException("结束在途轮次"))
+        verify(timeout = 1_000, atLeast = 1) { portfolioUi.setRefreshing(false) }
         verify(exactly = 1) { dashboardUi.setRefreshing(true) }
 
         // 释放后另一页面可以正常发起新一轮
@@ -129,6 +132,41 @@ class TwoPhaseRefreshRunnerSingleFlightTest {
             ui = portfolioUi
         )
         assertEquals("单飞释放后应能正常开跑", 2, syncCalls)
+        verify(exactly = 2) { portfolioUi.setRefreshing(true) }
+    }
+
+    @Test
+    fun `R03 被合并的页面在在途轮次结束后收到本轮结果并收起刷新态`() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val expected = SyncResult(successCount = 2, failedCount = 1)
+        coEvery { PriceSyncCoordinator.sync(any(), any(), any()) } coAnswers {
+            gate.await()
+            expected
+        }
+        val dashboardUi = mockk<IncomeRefreshUi>(relaxed = true)
+        val portfolioUi = mockk<IncomeRefreshUi>(relaxed = true)
+
+        runner().refresh(
+            tag = "DashboardVM",
+            scenario = SyncScenario.DASHBOARD_FULL_REFRESH,
+            currentAssets = listOf(asset),
+            assetsFrameReady = true,
+            ui = dashboardUi
+        )
+        runner().refresh(
+            tag = "PortfolioVM",
+            scenario = SyncScenario.PORTFOLIO_FULL_REFRESH,
+            currentAssets = listOf(asset),
+            assetsFrameReady = true,
+            ui = portfolioUi
+        )
+
         verify(exactly = 1) { portfolioUi.setRefreshing(true) }
+        verify(exactly = 0) { portfolioUi.setRefreshing(false) }
+
+        gate.complete(Unit)
+
+        verify(timeout = 2_000) { portfolioUi.setPendingSyncResult(expected) }
+        verify(timeout = 2_000) { portfolioUi.setRefreshing(false) }
     }
 }

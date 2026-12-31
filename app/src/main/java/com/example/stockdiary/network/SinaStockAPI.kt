@@ -464,7 +464,9 @@ object SinaStockAPI : StockAPI {
             val lines = text.split("\n").filter { it.isNotBlank() }
             
             for (line in lines) {
-                val dataMatch = Regex("""var hq_str_(\w+)="([^"]+)"""").find(line)
+                // 变量名允许 `$`：美股类别股的新浪请求码与响应变量名都写成 `gb_brk$b`
+                // （BRK.B），旧 `\w+` 匹配不到 `$` 会让整行被丢掉、判成取价失败。
+                val dataMatch = Regex("""var hq_str_([A-Za-z0-9_$.]+)="([^"]+)"""").find(line)
                 if (dataMatch != null) {
                     val wireCode = dataMatch.groupValues[1]
                     // codes 为空表示“解析全部响应”（测试/兼容路径）；调用方传了 codes 时

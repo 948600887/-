@@ -2,6 +2,7 @@ package com.example.stockdiary.utils
 
 import androidx.compose.ui.graphics.Color
 import com.example.stockdiary.database.AssetType
+import java.util.Locale
 
 /**
  * 股票代码管理器
@@ -98,25 +99,55 @@ object StockCodeManager {
      */
     const val US_PREFIX = "us"
 
-    /** 美股 ticker：1~5 个字母（SPY / QQQ / AAPL / GOOGL）。带点/连字符的类别股暂不支持。 */
-    private val US_TICKER_REGEX = Regex("^[A-Za-z]{1,5}$")
+    /**
+     * 美股 ticker 形态：1~5 个字母（SPY / QQQ / AAPL / GOOGL），可带**类别股**后缀
+     * （如伯克希尔 `BRK.B` / Brown-Forman `BF.B` 的 `B` 类股）。
+     *
+     * 输入侧的类别分隔符接受点 / 连字符 / 下划线 / 空格（用户手输 `BRK.B`、iShares CSV
+     * 写 `BRK B`、Yahoo 写 `BRK-B`、东财写 `BRK_B`），输出统一归成点分 `BRK.B`
+     * （腾讯请求码原样可用；新浪请求码在 [formatToSinaCode] 里把点换成 `$`，即 `gb_brk$b`）。
+     *
+     * 后缀只放行**单个字母**：避免把 `BTC-USD`、`SOME.WORD` 之类写成别的市场代码。
+     */
+    private val US_TICKER_REGEX = Regex("^([A-Za-z]{1,5})(?:[.\\-_\\s]([A-Za-z]))?$")
 
     /**
-     * 是否美股代码：`usSPY` / `usspy` / 裸 `SPY` 都算。
+     * 是否美股代码：`usSPY` / `usspy` / 裸 `SPY` / 类别股 `BRK.B` / `usBRK.B` 都算。
      *
-     * 只认纯字母，避免与 A 股（数字）、场外基金（`fund_`）、加密货币交易对
-     * （`BTCUSDT` 这类超过 5 位）撞车。加密资产有独立的归一分支
+     * 只认「1~5 个字母（可选单个字母类别后缀）」，避免与 A 股（数字）、场外基金（`fund_`）、
+     * 加密货币交易对（`BTCUSDT` 这类超过 5 位）撞车。加密资产有独立的归一分支
      * （[normalizeSymbolForType]），不会被这里改写。
      */
     fun isUsSymbol(input: String?): Boolean {
         if (input.isNullOrBlank()) return false
         val trimmed = input.trim()
         if (trimmed.equals(US_PREFIX, ignoreCase = true)) return false
-        return US_TICKER_REGEX.matches(usTickerBody(trimmed))
+        return canonicalUsTicker(trimmed) != null
     }
 
-    /** 转成内部规范形态 `us` + 大写 ticker；调用前应先用 [isUsSymbol] 判定。 */
-    fun toUsSymbol(input: String): String = US_PREFIX + usTickerBody(input.trim()).uppercase()
+    /**
+     * 美股 ticker 的规范形态（**不带** `us` 前缀）：大写、类别股统一用点分隔，
+     * 如 `BRK B` / `BRK-B` / `BRK_B` / `usbrk.b` → `BRK.B`；非美股形态返回 null。
+     *
+     * 与 [toUsSymbol] 同源，供不需要 `us` 前缀的调用方（如标普500 代理权重表）复用同一口径，
+     * 不在调用方另写一套类别股规则。
+     */
+    fun canonicalUsTicker(input: String): String? {
+        val trimmed = input.trim()
+        if (trimmed.isEmpty()) return null
+        val body = if (hasInternalUsPrefix(trimmed)) trimmed.substring(US_PREFIX.length) else trimmed
+        val match = US_TICKER_REGEX.matchEntire(body) ?: return null
+        val base = match.groupValues[1].uppercase(Locale.US)
+        val classSuffix = match.groupValues[2]
+        return if (classSuffix.isEmpty()) base else "$base.${classSuffix.uppercase(Locale.US)}"
+    }
+
+    /** 转成内部规范形态 `us` + 大写 ticker（类别股形如 `usBRK.B`）；调用前应先用 [isUsSymbol] 判定。 */
+    fun toUsSymbol(input: String): String {
+        val trimmed = input.trim()
+        val ticker = canonicalUsTicker(trimmed) ?: usTickerBody(trimmed).uppercase(Locale.US)
+        return US_PREFIX + ticker
+    }
 
     /**
      * 是否带**内部** `us` 前缀，可从其左侧剥掉取出 ticker 本体。
@@ -136,8 +167,13 @@ object StockCodeManager {
         if (!trimmed.startsWith(US_PREFIX, ignoreCase = true)) return false
         if (trimmed.startsWith("US")) return false
         val body = trimmed.substring(US_PREFIX.length)
-        if (body.isEmpty() || !body.all { it.isLetter() }) return false
-        return body.any { it.isUpperCase() } || body.length >= MIN_LOWER_PREFIX_BODY_LENGTH
+        val match = US_TICKER_REGEX.matchEntire(body) ?: return false
+        val base = match.groupValues[1]
+        val classSuffix = match.groupValues[2]
+        // 长度按字母算（不含类别分隔符）：`usb` 仍是裸 ticker，`usbrk.b` 才剥前缀。
+        val letters = base.length + classSuffix.length
+        return base.any { it.isUpperCase() } || classSuffix.any { it.isUpperCase() } ||
+            letters >= MIN_LOWER_PREFIX_BODY_LENGTH
     }
 
     /** 去掉可能存在的**内部** `us` 前缀，取出 ticker 本体；裸 `US` 开头 ticker 原样返回。 */
@@ -481,9 +517,13 @@ object StockCodeManager {
      * - "159919" -> "sz159919" (深市ETF)
      */
     fun formatToSinaCode(input: String): String {
-        // 美股：内部规范形态 `usSPY` → 新浪 `gb_spy`。必须放在最前面，
+        // 美股：内部规范形态 `usSPY` → 新浪 `gb_spy`；类别股 `usBRK.B` → `gb_brk$b`
+        // （新浪用 `$` 分隔类别股，用点会返回空串）。必须放在最前面，
         // 否则会落到「原样返回」，`usSPY` 被当成 A 股代码请求，永远无报价。
-        if (isUsSymbol(input)) return "gb_" + usTickerBody(input.trim()).lowercase()
+        if (isUsSymbol(input)) {
+            val ticker = canonicalUsTicker(input.trim()).orEmpty()
+            return "gb_" + ticker.lowercase(Locale.US).replace('.', '$')
+        }
 
         var code = input.trim().lowercase()
 

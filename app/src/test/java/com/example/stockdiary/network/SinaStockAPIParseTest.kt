@@ -104,6 +104,32 @@ class SinaStockAPIParseTest {
     }
 
     @Test
+    fun `美股类别股 gb_ 变量名带美元符_映射回 usBRK 形态`() {
+        val fields = MutableList(38) { "0" }
+        fields[0] = "伯克希尔B"
+        fields[1] = "591.36"
+        fields[2] = "0.08"
+        fields[3] = "2026-12-31 12:40:41"
+        fields[4] = "0.48"
+        fields[5] = "590.30"
+        fields[6] = "592.95"
+        fields[7] = "589.27"
+        fields[10] = "3013333"
+        fields[26] = "590.88"
+        fields[30] = "1266"
+        val text = line("gb_brk\$b", fields)
+
+        val result = SinaStockAPI.parseRealtimeData(text, listOf("usBRK.B"))
+
+        assertEquals(1, result.size)
+        val d = result["usBRK.B"]!!
+        assertEquals("伯克希尔B", d.name)
+        assertEquals(591.36, d.price, 1e-9)
+        assertEquals(590.88, d.prevClose, 1e-9)
+        assertEquals("2026-12-31", d.date)
+    }
+
+    @Test
     fun `多只股票一次解析`() {
         val a = line("sh600519", List(32) { i -> if (i == 0) "茅台" else if (i == 2) "100" else if (i == 3) "110" else "0" })
         val b = line("sz000858", List(32) { i -> if (i == 0) "五粮液" else if (i == 2) "200" else if (i == 3) "210" else "0" })

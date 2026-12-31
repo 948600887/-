@@ -178,7 +178,8 @@ object TencentStockAPI : StockAPI {
     ): SinaStockData? {
         try {
             // 腾讯API返回格式: v_sh600000="1~浦发银行~600000~9.99~10.00~9.98~..."
-            val pattern = Regex("v_([a-zA-Z0-9]+)=\"([^\"]*)\"")
+            // 变量名允许 `.`：美股类别股（腾讯 `usBRK.B`）的响应头就是 `v_usBRK.B="..."`。
+            val pattern = Regex("v_([a-zA-Z0-9.$]+)=\"([^\"]*)\"")
             val matchResult = pattern.find(responseText)
             
             if (matchResult != null) {

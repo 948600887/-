@@ -36,6 +36,35 @@ class TencentStockAPIParseTest {
     ): List<String> = (0 until size).map { overrides[it] ?: "" }
 
     @Test
+    fun `美股类别股变量名带点_解析 usBRK 点 B`() {
+        val fields = fieldsOf(
+            overrides = mapOf(
+                1 to "伯克希尔B",
+                2 to "BRK.B.N",
+                3 to "591.36",
+                4 to "590.88",
+                5 to "590.30",
+                6 to "3013447",
+                30 to "2026-12-30 16:04:19",
+                33 to "592.95",
+                34 to "589.27",
+                37 to "3013447"
+            )
+        )
+        val text = quote("usBRK.B", fields)
+
+        val data = TencentStockAPI.parseTencentData(text, "usBRK.B")
+
+        assertNotNull(data)
+        assertEquals("usBRK.B", data!!.code)
+        assertEquals("伯克希尔B", data.name)
+        assertEquals(591.36, data.price, 1e-9)
+        assertEquals(590.88, data.prevClose, 1e-9)
+        assertEquals("2026-12-30", data.date)
+        assertEquals("16:04:19", data.time)
+    }
+
+    @Test
     fun `正常响应解析_全字段按腾讯口径映射`() {
         val fields = listOf(
             "1",               // 0  未知（市场标识）

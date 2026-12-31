@@ -93,6 +93,41 @@ class StockCodeManagerTest {
     }
 
     @Test
+    fun `美股类别股 ticker 归一为点分大写并给新浪美元分隔请求码`() {
+        // 输入侧四种写法（手输点/连字符、CSV 空格、东财下划线）与内部形态都落成 usBRK.B
+        assertTrue(StockCodeManager.isUsSymbol("BRK.B"))
+        assertTrue(StockCodeManager.isUsSymbol("BRK B"))
+        assertTrue(StockCodeManager.isUsSymbol("BRK-B"))
+        assertTrue(StockCodeManager.isUsSymbol("BRK_B"))
+        assertTrue(StockCodeManager.isUsSymbol("usBRK.B"))
+        assertTrue(StockCodeManager.isUsSymbol("usbrk.b"))
+        assertTrue(StockCodeManager.isUsSymbol("BF.B"))
+        assertEquals("usBRK.B", StockCodeManager.normalizeSymbol("BRK.B"))
+        assertEquals("usBRK.B", StockCodeManager.normalizeSymbol("BRK B"))
+        assertEquals("usBRK.B", StockCodeManager.normalizeSymbol("BRK-B"))
+        assertEquals("usBRK.B", StockCodeManager.normalizeSymbol("BRK_B"))
+        assertEquals("usBRK.B", StockCodeManager.normalizeSymbol("usBRK.B"))
+        assertEquals("usBRK.B", StockCodeManager.normalizeSymbol("brk.b"))
+        assertEquals("usBRK.B", StockCodeManager.normalizeSymbol("usbrk.b"))
+        assertEquals("usBRK.B", StockCodeManager.toUsSymbol("BRK B"))
+        assertEquals("BRK.B", StockCodeManager.canonicalUsTicker("BRK B"))
+        assertEquals(CodeCategory.US_STOCK, StockCodeManager.classifyCode("BRK.B"))
+        assertTrue(StockCodeManager.isStock("usBRK.B"))
+        assertEquals("美股", StockCodeManager.marketLabel("usBRK.B"))
+        // 非类别股形态不认（后缀只能一个字母、本体 1~5 字母）
+        assertFalse(StockCodeManager.isUsSymbol("BRK.BB"))
+        assertFalse(StockCodeManager.isUsSymbol("BRK."))
+        assertFalse(StockCodeManager.isUsSymbol(".B"))
+        assertFalse(StockCodeManager.isUsSymbol("TOOLONG.B"))
+        assertFalse(StockCodeManager.isUsSymbol("BRK1.B"))
+        // 新浪按实测用 `$` 分隔类别股（`gb_brk.b` 返回空串），A 股点分后缀不受影响
+        assertEquals("gb_brk\$b", StockCodeManager.formatToSinaCode("usBRK.B"))
+        assertEquals("gb_brk\$b", StockCodeManager.formatToSinaCode("BRK B"))
+        assertEquals("gb_bf\$b", StockCodeManager.formatToSinaCode("BF.B"))
+        assertEquals("sz000001", StockCodeManager.formatToSinaCode("000001.SZ"))
+    }
+
+    @Test
     fun `以US开头的裸 ticker 不得被当成内部 us 前缀剥掉`() {
         // 这些是真实美股 ticker：旧实现 USB→usB、USO→usO、USA→usA，会撞 B/O/A 且取错价
         assertEquals("usUSB", StockCodeManager.normalizeSymbol("USB"))

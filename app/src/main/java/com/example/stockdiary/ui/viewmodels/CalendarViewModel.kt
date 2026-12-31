@@ -58,7 +58,9 @@ class CalendarViewModel(
 
     data class UiState(
         val selectedTab: String = "资产日历",
-        val currentMonth: YearMonth = YearMonth.now(),
+        // 初值与全页「今天」同源：北京时间（MarketClock），不是设备时区。
+        // 原先用 YearMonth.now()，非东八区设备跨月窗口内首屏会停在设备时区的上个月。
+        val currentMonth: YearMonth = YearMonth.from(MarketClock.today()),
         val selectedDate: LocalDate? = null,
         val calendarData: Map<LocalDate, Double> = emptyMap(),
         val dividendDates: Set<LocalDate> = emptySet(),

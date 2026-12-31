@@ -40,8 +40,12 @@ object SinaStockAPI : StockAPI {
 
     /**
      * 新浪内存价缓存。统一实现见 [com.example.stockdiary.common.BoundedTtlCache]；
-     * 这里保留自己的 **5 分钟扁平 TTL**（与 [PriceCacheManager] 的交易时段动态口径不同：
-     * 本层是「本轮批量/逐只结果的短期复用」，不能因为合并实现改成动态 TTL）。
+     * 这里保留自己的 **5 分钟扁平 TTL**（与 [PriceCacheManager] 的交易时段动态口径不同）。
+     *
+     * ⚠️ 本层只做「最近成功报价」的内存镜像（供缓存统计 / 清理登记），**不再作为取价命中**：
+     * 从前 `getRealtimeData` 会把这里 5 分钟内的旧价塞进 `cachedResults`，批请求失败时
+     * 它仍让 `allResults` 非空、绕过 `lastBatchException` 被当成功返回，上层重写缓存时间
+     * 并把盘前价洗成收盘价（详见 `needRequest` 分支注释）。
      */
     private val stockDataCache =
         BoundedTtlCache<String, SinaStockData>(MAX_CACHE_SIZE)
@@ -177,13 +181,13 @@ object SinaStockAPI : StockAPI {
                             cachedResults[code] = cached
                             stockDataCache.put(code, cached)
                         } else {
-                            // 内存缓存**不依赖 context**：从前整段被 `context != null` 包住，
-                            // 而 StockDataManager 逐只取价时并不传 context —— 单只路径于是连
-                            // 内存里的旧值都读不到，请求失败时少了最后一道兜底。
-                            val oldCached = getCachedData(code)
-                            if (oldCached != null) {
-                                cachedResults[code] = oldCached
-                            }
+                            // 5 分钟内存缓存（`getCachedData`）**不得**当缓存命中塞进 cachedResults：
+                            // 它在收盘锚作废后（14:55 抓、15:00 后的下一轮）仍会命中，批请求失败
+                            // 或该代码没被响应命中时，这些旧价会混在 allResults 里被当成功返回
+                            // （绕过下方 lastBatchException 分支），上层据此重写缓存时间、记成功、
+                            // 写库并固化进当日快照，把盘前价洗成收盘价。
+                            // 短期复用只认 PriceCacheManager（动态 TTL + 收盘锚）的命中；
+                            // 其余代码本轮必须真发请求，失败就走失败语义。
                             needRequest.add(code)
                         }
                     }
@@ -282,38 +286,59 @@ object SinaStockAPI : StockAPI {
         return try {
             val batchKey = batch.sorted().joinToString(",")
 
-            val existingRequest = batchPendingRequests[batchKey]
-            if (existingRequest != null) {
-                // 复用别人的在飞请求：失败必须**照原样透出**并记进 lastBatchException。
-                // 若像以前那样直接 getOrElse { emptyMap() } 把失败吞成空结果，这个批次的
-                // 原始异常就丢了：下面 allResults.isEmpty() 分支因为拿不到批级异常，
-                // 会退化成符号级文案「未获取到股票数据」→ 上层源级熔断器把真·源级故障
-                // （超时 / 连接失败 / 403 限流）误判成「代码不支持」而**永不熔禁**——
-                // 恰恰是本函数上方注释要修掉的「饿死」问题，而且在并发去重路径上
-                // （手动刷新撞上后台 Worker）必然命中。
-                //
-                // 但他域取消不能当成自己取消：持有者被取消时 finally 会 request.cancel()，
-                // 等待方的 await() 随之抛 CancellationException。原样重抛会把这**另一个**
-                // 作用域（手动刷新 / 后台 Worker）的整轮同步截断。只有本协程确实不活跃
-                // （真的被取消）才重抛；否则放掉这条复用，自己重新发一次请求。
-                val shared = try {
-                    existingRequest.await()
-                } catch (e: CancellationException) {
-                    if (!currentCoroutineContext().isActive) throw e
-                    null
-                }
-                if (shared != null) {
-                    shared.exceptionOrNull()?.let { err ->
-                        if (lastBatchException.get() == null) {
-                            lastBatchException.compareAndSet(null, err as? Exception ?: Exception(err))
-                        }
+            // 并发去重 + 登记。先查有没有在飞的同批请求，没有再用 putIfAbsent 抢占登记：
+            // 旧代码「先读后写」两步，两个协程同时走到这里会各自发一批，后写者还把先登记者
+            // 的 deferred 直接顶掉（等待方所在的另一条同步轮被丢下）。putIfAbsent 保证只有
+            // 一个赢家；输家回到循环 await 赢家的结果（含他域取消后摘掉失效登记自己接手）。
+            var ownedRequest: CompletableDeferred<Result<Map<String, SinaStockData>>>? = null
+            var sharedResult: Result<Map<String, SinaStockData>>? = null
+            while (ownedRequest == null && sharedResult == null) {
+                val existingRequest = batchPendingRequests[batchKey]
+                if (existingRequest != null) {
+                    // 复用别人的在飞请求：失败必须**照原样透出**并记进 lastBatchException。
+                    // 若像以前那样直接 getOrElse { emptyMap() } 把失败吞成空结果，这个批次的
+                    // 原始异常就丢了：下面 allResults.isEmpty() 分支因为拿不到批级异常，
+                    // 会退化成符号级文案「未获取到股票数据」→ 上层源级熔断器把真·源级故障
+                    // （超时 / 连接失败 / 403 限流）误判成「代码不支持」而**永不熔禁**——
+                    // 恰恰是本函数上方注释要修掉的「饿死」问题，而且在并发去重路径上
+                    // （手动刷新撞上后台 Worker）必然命中。
+                    //
+                    // 但他域取消不能当成自己取消：持有者被取消时 finally 会 request.cancel()，
+                    // 等待方的 await() 随之抛 CancellationException。原样重抛会把这**另一个**
+                    // 作用域（手动刷新 / 后台 Worker）的整轮同步截断。只有本协程确实不活跃
+                    // （真的被取消）才重抛；否则按身份摘掉这条已失效的登记，回到循环自己接手。
+                    val shared = try {
+                        existingRequest.await()
+                    } catch (e: CancellationException) {
+                        if (!currentCoroutineContext().isActive) throw e
+                        batchPendingRequests.remove(batchKey, existingRequest)
+                        null
                     }
-                    return shared.getOrElse { emptyMap() }
+                    if (shared != null) {
+                        sharedResult = shared
+                        break
+                    }
+                    continue
+                }
+                val candidate = CompletableDeferred<Result<Map<String, SinaStockData>>>()
+                // putIfAbsent 返回 null = 抢到了登记权；非 null = 同时有人先登记，回循环 await 它
+                if (batchPendingRequests.putIfAbsent(batchKey, candidate) == null) {
+                    ownedRequest = candidate
                 }
             }
 
-            val request = CompletableDeferred<Result<Map<String, SinaStockData>>>()
-            batchPendingRequests[batchKey] = request
+            sharedResult?.let { shared ->
+                shared.exceptionOrNull()?.let { err ->
+                    if (lastBatchException.get() == null) {
+                        lastBatchException.compareAndSet(null, err as? Exception ?: Exception(err))
+                    }
+                }
+                return shared.getOrElse { emptyMap() }
+            }
+
+            // 循环退出且没有共享结果时 ownedRequest 必然非空；用空 map 兜底而非 !!，
+            // 避免任何不可达路径上抛 NPE。
+            val request = ownedRequest ?: return emptyMap()
 
             try {
                 val codeString = batch.joinToString(",") { StockCodeManager.formatToSinaCode(it) }
@@ -599,16 +624,8 @@ object SinaStockAPI : StockAPI {
         }
     }
     
-    private fun getCachedData(code: String): SinaStockData? {
-        val cached = stockDataCache.get(code)
-        return if (cached != null && System.currentTimeMillis() - cached.timestamp < CACHE_DURATION) {
-            cached.value
-        } else {
-            stockDataCache.remove(code)
-            null
-        }
-    }
-    
+    // 内存缓存的读路径已移除：短期命中只认 PriceCacheManager 的动态 TTL + 收盘锚，
+    // 避免 5 分钟旧价被当成功新价（详见 getRealtimeData 的 needRequest 分支注释）。
     fun invalidateCache(code: String? = null) {
         synchronized(requestLock) {
             if (code != null) {

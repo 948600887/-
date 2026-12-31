@@ -28,7 +28,8 @@ private val MARKET_ZONE: ZoneId = MarketClock.zone
  *
  * 只统一「多久算新鲜」，**不合并缓存层**——四层各自的角色与淘汰方式保持原样：
  * - [PriceCacheManager]：磁盘/内存持久价，动态交易时段 TTL + 收盘锚点；
- * - [com.example.stockdiary.network.SinaStockAPI]：本轮批量/逐只结果短期复用，扁平 5 分钟；
+ * - [com.example.stockdiary.network.SinaStockAPI]：最近成功报价的内存镜像，扁平 5 分钟
+ *   （仅供缓存统计 / 清理登记，**不作取价命中**，避免 5 分钟旧价被当成功新价写库）；
  * - [com.example.stockdiary.network.UnifiedPriceService]：行情门面 60 秒；
  * - [com.example.stockdiary.network.FundAPI]：基金净值 5 分钟（另含「已是今日净值」复用）。
  *

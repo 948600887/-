@@ -68,10 +68,10 @@
 - **穿透列表保持全铺开、不设最小金额门槛**：不隐藏小额持仓。
 - **保底点不加列表角标**：保底点身份只在详情页说明，不在列表加角标。
 
-## 本次交接（2026-12-31 · 全功能检查 F-01~F-07 全部修复 + 持仓穿透复查 5 项 + 美股类别股 ticker（AI-B 遗留），7 笔提交，未出包）
+## 本次交接（2026-12-31 · 全功能检查 F-01~F-07 全部修复 + 持仓穿透复查 5 项 + 美股类别股 ticker（AI-B 遗留）+ 收息文案误报，8 笔提交，未出包）
 
 - **依据**：用户原话「全部优化。另外重点检查一下持仓穿透功能」＋随后「另一个ai的问题也要解决」；对应 `docs/reviews/2026-12-31-App全功能检查.md` 的 F-01~F-07、持仓穿透只读复查、以及上条交接留下的 `Sp500HoldingsCsvParser` 空格类别股遗留。范围与不碰清单见上方 2026-12-31 12:10 与 12:50 两条授权记录（12:50 条授权按跨链路改 AI-B 单主清单 `StockCodeManager.kt`，请 AI-B 复审，保留回滚权）。约束：未动 Room 版本（v18 / 无 schema 改动）、未动并发常量与熔断阈值、未动快照落点与收盘语义、未动 OkHttp 请求头。
-- **改了什么（7 笔）**：
+- **改了什么（8 笔）**：
   1. `3f93ed7a` 数据维护期闸门 + 设置页互斥 + 快照明细清理 + 主题复位（F-01/F-02/F-03/F-05）：新增 `common/DataMaintenanceGate.kt`（进程级深度计数，`begin()/end()/isActive()/resetForTesting()`，多项 `end()` 不降为负）。`restoreBackup`/`deleteAllData` 在闸门内先 `cancelActiveManualSync` + `awaitManualSyncIdle` 再写库，`finally` 关闸；写入口逐点挡：`SyncPriceWriter`（`canWrite` 注入）、`SnapshotRepository`（4 个写方法，`createSnapshot` 锁内+事务内双检）、`SyncSnapshotPolicy` 三入口、4 个 Worker、`AssetSyncManager`（`syncAllAssets`/`runSync` 维护期抛 `CancellationException`、看门狗取消在途、`finally` 跳过 `applyOutcomes`、分红预取与改名守卫）、`DividendWriter`、`DividendFetchStateStore`（各 mark 方法早退、`endBatch`/`flushLocked` 丢弃 pending）、`DividendPrefetchScheduler`（入口/循环/`prefetchLocked`/async 片四层）。设置页：`SettingsUiState.isBusy`（`isDeleting || isExporting || isBackingUp`），5 个入口守卫改 `isBusy`，`deleteAllData` 同步先置 `isDeleting`，`ClearDataDialog`/`ExportDataDialog`/恢复确认按钮互斥 disabled；`deleteAllData` 清空后 `runCatching { ThemeManager.setThemeMode(SYSTEM) }` 并把 `Theme.kt` 监听条件放宽。快照明细：`SnapshotDao` 加 `deleteSnapshotDetailsBySnapshotId`/`deleteSnapshotDetailsByDate`，`SnapshotRepository` 同日覆盖（先清明细再删表头再插入）、`updateSnapshotAmounts` 同事务清明细、按 id/按日删除先清明细。
   2. `b4b6d995` 刷新单飞提升到进程级（F-06）：`TwoPhaseRefreshRunner` 的 `refreshLock/activeRefreshJob/activeRefreshTag` 移入 `companion object`，合并日志带占坑方 tag，`resetSingleFlightForTesting()` 仅测试用。
   3. `f108853b` 日历初始月份用北京时间（F-04）：`CalendarViewModel.UiState.currentMonth = YearMonth.from(MarketClock.today())`。
@@ -79,8 +79,9 @@
   5. `28d89b18` 持仓穿透复查（5 项，另含 Sp500 代理缓存）：计算器计数限定 `key in totalFundKeys`（`etfPenetratedFundCount`/`etfFallbackFundCount`）；合法行与 >100% 行混合快照整只归「持仓占比异常（>100%）」UNKNOWN，`describe()` 的 >100% 检查提到合法行分支之前，`LookthroughEtfResolver.isFeeder` 遇 >100% 直接 false；VM 批量成功时若该 key 曾在 failures 且无同名基金仍失败，则清 `failedNames`/`staleRefreshNames`；覆盖卡回落文案改「已回落自身前十大（目标 ETF 未取到或暂无可用持仓）」；`Sp500ProxyApi` 加 `cacheEpoch`，`load` 期间 `clearCache()` 则结果与失败均不写回内存/磁盘/负缓存。
   6. `0c91c9ce` 美股类别股 ticker 归一（AI-B 单主清单 `StockCodeManager.kt`）：`US_TICKER_REGEX` 支持 1~5 字母可带单字母类别后缀，输入侧接受 `.` / `-` / `_` / 空格、统一规范成点分大写 `BRK.B`；新增 `canonicalUsTicker`（不带 `us` 前缀，供代理表复用）；`formatToSinaCode` 类别股把点换成 `$`（实测新浪只认 `gb_brk$b`，`gb_brk.b` 返回空串）；`hasInternalUsPrefix` 允许类别股 body（`usBRK.B` 正确剥前缀）；`SinaStockAPI` 响应变量名正则加 `$`、`TencentStockAPI` 响应变量名正则加 `.`。原有 USB/USO 防误剥、A 股点分后缀、基金/转债号段规则未动。
   7. `2deba929` 标普500 代理表接上类别股：`Sp500HoldingsCsvParser` 用 `canonicalUsTicker` 把 `BRK B`/`BF B` 归成 `BRK.B`/`BF.B` 不再丢弃，`droppedTickerCount` 语义改为「无法识别为美股 ticker 形态」的行数（正常 IVV 为 0）；`Sp500ProxyDiskStore.VERSION` 1→2 让旧 v1 缓存（少 2 只）整体丢弃回源；注释口径同步为 99.87% / 503 只。
+  8. `b0d2a5d1` 收息进度卡片文案误报（真机截图）：已收与预计都显示 3882.58 却出现「超额 ¥-0.00（请检查分红数据）」。抽出纯函数 `dividendProgressFooterText`，按 0.005 元阈值分三态：还差 >0.005 显示百分比+剩余；已收−预计 >0.005 才显示「超额 …（请检查分红数据）」；其余（含差不到半分或完全相等）显示「今年预计已全部到账」。
 - **取舍与遗留**：`DividendWriter.saveManualDividend/deleteManualDividend` 与 `DividendFetchStateStore.clear()` 刻意不挡维护期（用户主动操作/清空所需）；`SnapshotRepository.createSnapshot` 维护期放弃创建时不删已有行；类别股输入侧后缀只放行单个字母（避免把 `BTC-USD`、`SOME.WORD` 误认美股），东财 `106.BRK_B` 下划线形态经 `normalizeMarketScoped` 已能并入 `usBRK.B`；旧 v1 代理权重磁盘缓存在更新后首次读取即删并回源一次（预期行为，非故障）。
-- **验证**：新增测试 `DataMaintenanceGateTest(4)`、`SyncPriceWriterMaintenanceTest(3)`、`AssetSyncManagerMaintenanceGuardTest(3)`、`SnapshotRepositoryDetailCleanupTest(6)`、`TwoPhaseRefreshRunnerSingleFlightTest(1)`，扩展 `SettingsViewModelTest(+4)`、`PortfolioLookthroughCalculatorTest(+3)`、`LookthroughEtfResolverTest(+1)`、`Sp500ProxyApiTest(+1)`、`StockCodeManagerTest(+1)`、`SinaStockAPIParseTest(+1)`、`TencentStockAPIParseTest(+1)`、`Sp500HoldingsCsvParserTest(+1，并更新原断言)`、`LookthroughSymbolNormalizerTest(+1)`；变异验证 2 点（去掉 `totalFundKeys` 过滤后新用例变红 1 条；去掉新浪 `.replace('.', '$')` 后变红 2 条，均已恢复）；`bash tools/check_gate.sh` 完整档 **GATE PASSED**（compileDebugKotlin / compileDebugAndroidTestKotlin / 静态不变量 / 迁移校验全过；单测 **2926 例 / 0 失败 / 0 错误 / 0 跳过 / 268 XML**）。**未出包**。
+- **验证**：新增测试 `DataMaintenanceGateTest(4)`、`SyncPriceWriterMaintenanceTest(3)`、`AssetSyncManagerMaintenanceGuardTest(3)`、`SnapshotRepositoryDetailCleanupTest(6)`、`TwoPhaseRefreshRunnerSingleFlightTest(1)`，扩展 `SettingsViewModelTest(+4)`、`PortfolioLookthroughCalculatorTest(+3)`、`LookthroughEtfResolverTest(+1)`、`Sp500ProxyApiTest(+1)`、`StockCodeManagerTest(+1)`、`SinaStockAPIParseTest(+1)`、`TencentStockAPIParseTest(+1)`、`Sp500HoldingsCsvParserTest(+1，并更新原断言)`、`LookthroughSymbolNormalizerTest(+1)`、`DividendProgressFooterTextTest(5)`；变异验证 2 点（去掉 `totalFundKeys` 过滤后新用例变红 1 条；去掉新浪 `.replace('.', '$')` 后变红 2 条，均已恢复）；`bash tools/check_gate.sh` 完整档 **GATE PASSED**（compileDebugKotlin / compileDebugAndroidTestKotlin / 静态不变量 / 迁移校验全过；单测 **2926 例 / 0 失败 / 0 错误 / 0 跳过 / 268 XML**）；收息文案改动为纯 UI（`compileDebugKotlin` + 定向 `DividendProgressFooterTextTest(5)` + `DividendProgressCalculatorTest(39)` 全绿）。**未出包**。
 - **只能真机确认的点**：
   1. 恢复备份/清空所有数据期间，页面在途刷新与后台 Worker 不再把旧数据写回；清空后主题回到「跟随系统」；设置页多个操作按钮在任一进行中时互斥不可点。
   2. 快照历史页编辑某天金额、同日重新覆盖或删除某天后，备份导出再恢复不再带出孤儿明细（以数据库/备份抽样核对）。
@@ -88,6 +89,8 @@
   4. 穿透覆盖卡回落文案与二次穿透计数在含已清仓基金/异常档案时显示正确；清空 Sp500 代理缓存后页面重新下载而不被旧结果覆盖。
   5. 日历页首次进入在跨零点/非北京时区设备上显示当月无误。
   6. 真机搜索/录入 `BRK.B`（或 `BRK B`）后新浪/腾讯能取到价（新浪请求 `gb_brk$b`、腾讯 `usBRK.B`），穿透页代理表出现 BRK.B / BF.B 且与自持 `usBRK.B` 合并同一行；升级后首次进穿透页旧代理缓存被删、重新下载一次（日志可见行数 503）。
+  7. 收息进度卡片已收=预计（¥3882.58）时只显示「今年预计已全部到账」，不再出现「超额 ¥-0.00（请检查分红数据）」；真超额时仍提示并给正金额。
+  8. 已装包 `3bdfe2aa`（build 11）诊断里仍有旧版现象（WorkDiagnostics 下次计划 `+292278994-08-17`、币安批量整片 400 且重启后重复请求 SHIB2/SPY 无效对）——对应修复 `61397011` / `8d461eff` 已在 12-30 提交但**未进该包**，下次出包才会生效；诊断快照的 101 只「基金净值未更新」是 13:03 当日净值尚未发布（正常），514/429 为 0、崩溃 0 份。`app.log` 曾有 1 次「队列溢出丢弃 2 条」（11:19 爆发期，1000 行队列上限，良性）。
 
 ## 本次交接（2026-12-30 · 按 host 共享限流：同域共享令牌桶 / 514·429 熔断 / 负缓存 + 交互优先，未出包）
 

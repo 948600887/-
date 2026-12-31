@@ -67,7 +67,11 @@ class AssetDetailViewModelTest {
             // getAssetById 是 suspend，录桩要用 coEvery（every 的录制 lambda 不在 coroutine 中）
             coEvery { assetRepo.getAssetById(assetId) } returns current
         }
-        return AssetDetailViewModel(container, assetId)
+        return AssetDetailViewModel(container, assetId).also {
+            // P3-13：VM 的 init 不再自动加载（加载入口收口到页面 LaunchedEffect），
+            // 测试里用同样的入口把首屏数据读进 state（Main 是 UnconfinedTestDispatcher，立即跑完）。
+            it.loadAssetData()
+        }
     }
 
     private val current = Asset(
@@ -127,7 +131,7 @@ class AssetDetailViewModelTest {
 
     @Test
     fun `当前资产为空时 adjustPosition 直接返回不崩溃`() {
-        // 不传 current，init 里 getAssetById 返回 null，uiState.asset 为空
+        // 不传 current：buildVm 里 loadAssetData 后 getAssetById 返回 null，uiState.asset 为空
         coEvery { assetRepo.getAssetById(any()) } returns null
         val vm = buildVm()
 
@@ -136,6 +140,35 @@ class AssetDetailViewModelTest {
         coVerify(exactly = 0) { assetRepo.addOrUpdateStockAsset(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
         coVerify(exactly = 0) { assetRepo.sellStockAsset(any(), any(), any()) }
         coVerify(exactly = 0) { assetRepo.updateAsset(any()) }
+    }
+
+    @Test
+    fun `P2-08 错误页重试先切回 loading 并清错误文案_等待期间可见进度`() = runBlocking {
+        coEvery { assetRepo.getAssetById(1L) } throws IllegalStateException("db down")
+        val vm = buildVm()
+        assertNull("加载失败时不应有资产", vm.uiState.value.asset)
+        assertEquals("加载失败，请稍后重试", vm.uiState.value.errorMessage)
+        assertFalse(vm.uiState.value.isLoading)
+
+        // 重试：这一次读库挂起，模拟错误页点「重试」后的等待期
+        val gate = CompletableDeferred<Unit>()
+        coEvery { assetRepo.getAssetById(1L) } coAnswers {
+            gate.await()
+            current
+        }
+        vm.loadAssetData()
+        assertTrue("重试等待期必须置 isLoading，否则按钮点了没有任何反馈", vm.uiState.value.isLoading)
+        assertNull("重试开始时应先清掉旧错误文案", vm.uiState.value.errorMessage)
+
+        gate.complete(Unit)
+        assertTrue(
+            "重试成功后应回到有资产、无错误、非 loading",
+            waitUntil {
+                vm.uiState.value.asset == current &&
+                    vm.uiState.value.errorMessage == null &&
+                    !vm.uiState.value.isLoading
+            }
+        )
     }
 
     private fun waitUntil(timeoutMs: Long = 2000, cond: () -> Boolean): Boolean {

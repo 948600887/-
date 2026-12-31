@@ -72,6 +72,7 @@ fun AssetDetailScreen(
     // 而它的 init 只加载一次 —— 不重读的话，用户刷新行情/改账户后再进同一资产，
     // 看到的是上次打开时的旧价与旧分红，并且会据此编辑或删除。
     // loadAssetData 只读库、不打网络（forceRefreshDividend 默认 false）。
+    // P3-13（2026-12-31）：VM 的 init 已不再加载，这里是**唯一**加载入口（首次进组合即首屏加载）。
     LaunchedEffect(viewModel) { viewModel.loadAssetData() }
 
     var showEditDialog by remember { mutableStateOf(false) }

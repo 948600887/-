@@ -106,6 +106,17 @@ open class HoldingSnapshotViewModel(
      * 基金E账户那张是「名称带代码、表头、数值」三行一组的卡片。
      */
     fun onImageSelected(uri: Uri) {
+        // P3-16（2026-12-31）：主线程先落「识别中」并清掉上一轮结果，再进 IO。
+        // 原先 recognizing=true 写在 IO 线程的 block 里：连选两张图时第一轮还在跑、第二轮已排队，
+        // 界面先停在旧态，且 first 的识别结果可能晚到覆盖 second 的预览。
+        // 现在 launchIo 启动前会取消上一轮 IO 并作废其回调（见 ImportWizardViewModel.launchIo），
+        // 识别态在点击那一刻就到位。
+        updateState { state ->
+            state.copy(
+                recognizing = true, error = null, preview = null, result = null,
+                recognizedText = null, lines = emptyList(), step = Step.SELECT_IMAGE
+            )
+        }
         launchIo(
             logTag = "HoldingSnapshotVM",
             logMessage = { e -> "持仓截图导入失败: ${e.message}" },
@@ -119,12 +130,6 @@ open class HoldingSnapshotViewModel(
             },
             onCancel = { updateState { it.copy(recognizing = false, step = Step.SELECT_IMAGE) } }
         ) {
-            updateState { state ->
-                state.copy(
-                    recognizing = true, error = null, preview = null, result = null,
-                    recognizedText = null, lines = emptyList(), step = Step.SELECT_IMAGE
-                )
-            }
             val recognized = recognizer.recognize(uri)
             val parsed = when (source) {
                 Source.STOCK_SNAPSHOT -> HoldingSnapshotParser.parse(recognized.lines)
@@ -210,6 +215,14 @@ open class HoldingSnapshotViewModel(
      * 区别只在数据来源：这里是官方导出的数字，比 OCR 少了一整层不确定。
      */
     fun onFileSelected(uri: Uri) {
+        // P3-16：与 onImageSelected 同一口径——主线程先置识别态；launchIo 负责取消上一轮
+        // （选图后立刻选文件、或连选多次，只保留最后一次，互不覆盖）。
+        updateState { state ->
+            state.copy(
+                recognizing = true, error = null, preview = null, result = null,
+                recognizedText = null, lines = emptyList(), step = Step.SELECT_IMAGE
+            )
+        }
         launchIo(
             logTag = "HoldingSnapshotVM",
             logMessage = { e -> "读取基金E账户导出失败: ${e.message}" },
@@ -224,12 +237,6 @@ open class HoldingSnapshotViewModel(
             },
             onCancel = { updateState { it.copy(recognizing = false, step = Step.SELECT_IMAGE) } }
         ) {
-            updateState { state ->
-                state.copy(
-                    recognizing = true, error = null, preview = null, result = null,
-                    recognizedText = null, lines = emptyList(), step = Step.SELECT_IMAGE
-                )
-            }
             val rows = context.contentResolver.openInputStream(uri)?.use { input ->
                 XlsxTableReader.read(input).rows
             } ?: throw IllegalStateException("打不开这个文件")

@@ -47,7 +47,13 @@ open class ImportBrokerageViewModel(
          */
         val suggestions: Map<Int, List<SymbolResolver.Candidate>> = emptyMap(),
         /** 本次自动回填了多少行（预览页顶部展示「自动匹配 N 行」） */
-        val autoFilledCount: Int = 0
+        val autoFilledCount: Int = 0,
+        /**
+         * 正在按新编码重新解析（P2-09）。
+         * 期间旧 [parseResult] 还是上一编码的内容：UI 必须禁用「下一步」，
+         * [applyMapping] 也会直接忽略，避免把乱码预览写进 [transactions] 甚至落库。
+         */
+        val reparsing: Boolean = false
     )
 
     /** 逐行的「补填证券代码」校验任务，用于防抖 */
@@ -100,7 +106,7 @@ open class ImportBrokerageViewModel(
             updateState { state ->
                 state.copy(
                     uri = uri, step = Step.MAPPING, error = null,
-                    transactions = emptyList(), commitResult = null
+                    transactions = emptyList(), commitResult = null, reparsing = false
                 )
             }
             val result = service.parse(uri)
@@ -116,15 +122,20 @@ open class ImportBrokerageViewModel(
     /** 切换编码后重新解析（保留用户已调的列映射索引） */
     fun changeCharset(charsetName: String) {
         val uri = _uiState.value.uri ?: return
+        val charset = supportedCharsets.firstOrNull { it.first == charsetName }?.second ?: return
+        // P2-09：同步段先置「重解析中」——UI 立刻禁用「下一步」，applyMapping 也会拒绝用旧解析结果；
+        // launchIo 会取消在途的旧解析/旧映射任务并作废其回调，避免旧编码结果晚到覆盖新结果。
+        updateState { it.copy(reparsing = true, error = null) }
         launchIo(
             logTag = "ImportVM",
             logMessage = { e -> "重新解析失败: ${e.message}" },
             onError = { e ->
-                updateState { state -> state.copy(error = "重新解析失败: ${e.message}") }
-            }
+                updateState { state ->
+                    state.copy(reparsing = false, error = "重新解析失败: ${e.message}")
+                }
+            },
+            onCancel = { updateState { it.copy(reparsing = false) } }
         ) {
-            val charset = supportedCharsets.firstOrNull { it.first == charsetName }?.second
-                ?: return@launchIo
             val oldMapping = _uiState.value.parseResult?.mapping
             val result = service.reparse(uri, charset)
             val headers = result.csv.headers
@@ -141,7 +152,8 @@ open class ImportBrokerageViewModel(
             updateState { state ->
                 state.copy(
                     parseResult = result.copy(mapping = clamped),
-                    charsetName = charset.name()
+                    charsetName = charset.name(),
+                    reparsing = false
                 )
             }
         }
@@ -168,7 +180,11 @@ open class ImportBrokerageViewModel(
 
     /** 确认列映射 → mapRows → 进入预览 */
     fun applyMapping() {
-        val parsed = _uiState.value.parseResult ?: return
+        val snapshot = _uiState.value
+        // P2-09（2026-12-31）：重解析未完成时不能拿旧的 parseResult 生成预览——那时 charsetName
+        // 已经换成新编码、内容却还是旧编码的乱码，写进 transactions 会一路带到落库。
+        if (snapshot.reparsing) return
+        val parsed = snapshot.parseResult ?: return
         launchIo(
             logTag = "ImportVM",
             logMessage = { e -> "转换交易记录失败: ${e.message}" },

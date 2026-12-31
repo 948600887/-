@@ -75,12 +75,26 @@ class AssetDetailViewModel(private val container: AppContainer, private val asse
     private val _uiState = MutableStateFlow(AssetDetailUiState())
     val uiState: StateFlow<AssetDetailUiState> = _uiState.asStateFlow()
 
-    init {
-        loadAssetData()
-    }
+    // P3-13（2026-12-31）：原先这里 init 调一次 loadAssetData()，同时 AssetDetailScreen 的
+    // LaunchedEffect(viewModel) 又调一次（「每次进入都重读本地库」——VM 挂在 Activity 级
+    // ViewModelStore 上，返回后实例不销毁），首次进入并发两遍读库 + 两遍分红加载。
+    // 加载入口唯一收口到页面的 LaunchedEffect：首屏进组合即加载（isLoading 初值 true），
+    // 从详情页返回再进也会重读，语义不变。
+    //
+    // 说明：不要为了省调用方而重新在 init 里加加载——那会让首次进入双调复发。
+
+    /** 分红加载代际号：只让最新一轮写回 dividends / isDividendLoading（P3-13） */
+    private var dividendLoadGeneration = 0L
 
     fun loadAssetData(forceRefreshDividend: Boolean = false) {
         viewModelScope.launch {
+            // P2-08（2026-12-31）：错误页点「重试」时 asset 还是 null，必须先切回 loading 并清掉
+            // 旧错误文案——否则等待期间无任何加载提示，再失败写入同一句「加载失败，请稍后重试」
+            // 时 StateFlow 内容相等不发射，界面完全没变化，用户以为按钮坏了。
+            // 正常进页/已有内容的后台重读不置 loading，避免把已显示的资产内容整页闪成转圈。
+            if (_uiState.value.asset == null) {
+                _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            }
             try {
                 loadAssetDataSuspending(forceRefreshDividend)
             } finally {
@@ -137,6 +151,10 @@ class AssetDetailViewModel(private val container: AppContainer, private val asse
         val currentAsset = _uiState.value.asset
         if (currentAsset == null || (currentAsset.type != AssetType.STOCK && currentAsset.type != AssetType.FUND)) return
 
+        // P3-13：代际守卫。loadDividendData 会被 loadAssetData（进场/重试）与 refreshData 并发调用，
+        // 旧轮 finally 无条件清 isDividendLoading 会让新轮的转圈提前消失；旧轮结果晚到还会覆盖
+        // 新轮刚写入的分红记录。只有最新一轮能写 dividends / 收 isDividendLoading。
+        val generation = ++dividendLoadGeneration
         _uiState.update { it.copy(isDividendLoading = true) }
         try {
             val rawSymbol = currentAsset.symbol ?: ""
@@ -150,14 +168,18 @@ class AssetDetailViewModel(private val container: AppContainer, private val asse
                     freshness = dividendRepository.dividendFreshness(symbol),
                     now = System.currentTimeMillis()
                 )
-                _uiState.update { it.copy(dividends = result, dividendStaleHint = staleHint) }
+                if (generation == dividendLoadGeneration) {
+                    _uiState.update { it.copy(dividends = result, dividendStaleHint = staleHint) }
+                }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             AppLogger.e("加载分红数据异常: ${e.message}", tag = "AssetDetailVM")
         } finally {
-            _uiState.update { it.copy(isDividendLoading = false) }
+            if (generation == dividendLoadGeneration) {
+                _uiState.update { it.copy(isDividendLoading = false) }
+            }
         }
     }
 

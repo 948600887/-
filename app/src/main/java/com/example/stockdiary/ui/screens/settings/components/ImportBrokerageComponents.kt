@@ -70,8 +70,9 @@ internal fun BottomActionBar(
                     OutlinedButton(onClick = onDismiss) { Text("取消") }
                     Button(
                         onClick = { viewModel.applyMapping() },
-                        enabled = state.parseResult != null
-                    ) { Text("下一步：预览") }
+                        // P2-09：重解析进行中禁用「下一步」，避免按旧编码的解析结果生成预览
+                        enabled = state.parseResult != null && !state.reparsing
+                    ) { Text(if (state.reparsing) "正在重新解析…" else "下一步：预览") }
                 }
                 ImportBrokerageViewModel.Step.PREVIEW -> {
                     OutlinedButton(onClick = { viewModel.backToMapping() }) { Text("上一步") }
@@ -153,6 +154,18 @@ internal fun MappingStep(
                 options = viewModel.supportedCharsets.map { it.first },
                 onSelected = { viewModel.changeCharset(it) }
             )
+            if (state.reparsing) {
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.height(16.dp).width(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "正在按新编码重新解析，下面的映射与预览会随新编码刷新…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
             Spacer(Modifier.height(8.dp))
             Text(
                 "检测到 ${headers.size} 列，${parsed.csv.rows.size} 行数据",

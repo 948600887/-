@@ -80,9 +80,13 @@ abstract class ImportWizardViewModel<S>(initialState: S) : ViewModel() {
         onCancel: () -> Unit = {},
         block: suspend () -> Unit,
     ) {
-        // 代际号：cancelActiveJob 递增它，用来作废「上一轮在途 IO」的回调。
-        // 没有它的话，「IO 进行中关掉对话框」会先 reset 状态、随后被取消的协程
-        // 才执行 onCancel 把 step 改回 PREVIEW —— 用户立刻重开就看到一个空白预览页。
+        // P2-09（2026-12-31）：同一向导同一时刻只允许一轮在途 IO。
+        // 启动新 IO 前先取消上一轮并作废它的回调代际——否则旧解析/旧识别的结果晚到，
+        // 会覆盖新一轮刚写入的状态（典型现场：切编码后立刻点下一步，预览按旧编码生成；
+        // 或连续选两张图，前一张的识别结果后到把后一张的预览覆盖）。
+        // 注意顺序：cancelActiveJob 先递增 resetEpoch 再取消，旧协程的 onCancel/onError
+        // 因代际不符被作废；本次的 myEpoch 取的是递增后的新值。
+        cancelActiveJob()
         val myEpoch = resetEpoch.get()
         activeJob = viewModelScope.launch(Dispatchers.IO) {
             try {

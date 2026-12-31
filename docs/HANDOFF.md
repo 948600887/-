@@ -81,14 +81,15 @@
 - **穿透列表保持全铺开、不设最小金额门槛**：不隐藏小额持仓。
 - **保底点不加列表角标**：保底点身份只在详情页说明，不在列表加角标。
 
-## 本次交接（2026-12-31 · 续查 R-01~R-05 修复，4 笔提交，未出包）
+## 本次交接（2026-12-31 · 续查 R-01~R-05 修复，5 笔提交，未出包）
 
 - **依据**：`docs/reviews/2026-12-31-续查-状态复位与交互细节.md` 的 R-01~R-05 与用户原话「全部」；授权记录见上方 2026-12-31 21:00 条。未动 Room 版本（v18）与 schema、快照落点与收盘语义、并发常量与熔断阈值、OkHttp 头、AI-B 单主清单、出包脚本。
-- **改了什么（4 笔）**：
+- **改了什么（5 笔）**：
   1. `38e02502`（R-01）：`SettingsViewModel.deleteAllData` 在清空偏好后补 `AssetSyncFailureStore.getInstance(appContext).clear()` 与 `EastmoneySkillApi.applyUserApiKey(null)`，与 `resetInMemoryStateAfterRestore` 对齐——清空后妙想用户 Key 不再在进程内继续生效、旧失败资产 id 不会在下次新失败时被整集合写回磁盘。
   2. `b3700bdb`（R-02）：`AssetDetailViewModel` 把加载主体抽成 `suspend loadAssetDataSuspending`；`refreshData` 等它完成后再写独立的 `UiState.refreshError`（不再写 `errorMessage`），`loadAssetData` 包一层 `launch` 保持原调用方式；`AssetDetailScreen` 用 `LaunchedEffect(refreshError)` 走应用级 Snackbar 并 `clearRefreshError()`，同步失败不再整页顶掉详情。
   3. `972d5ea6`（R-03）：`TwoPhaseRefreshRunner` 单飞合并分支给调用页 `setRefreshing(true)` 并在其 scope 里 `join` 在途轮次，结束后回放本轮 `SyncResult` 与错误文案（companion 易失字段，新一轮开始清零、取消轮次不写），再 `setRefreshing(false)`；`resetSingleFlightForTesting` 同步清暂存字段。
-  4. `d032db92`（R-04）：`HoldingSnapshotViewModel` 新增 `syncJob` 句柄，`reset()` 取消它；`syncPrices` 回调按启动时 `resetEpoch` 代际号过滤（`updateIfCurrent`），`syncing` 防重入同时看 `syncJob?.isActive`；旧同步不再把进度/结果文案写进新会话。`7dc4cebf`（R-05）：`DividendDialogs` 近 12 个月起点与 `MonthlyCashFlowCard` 默认选中月改用 `MarketClock.today()`（北京日期）。
+  4. `d032db92`（R-04）：`HoldingSnapshotViewModel` 新增 `syncJob` 句柄，`reset()` 取消它；`syncPrices` 回调按启动时 `resetEpoch` 代际号过滤（`updateIfCurrent`），`syncing` 防重入同时看 `syncJob?.isActive`；旧同步不再把进度/结果文案写进新会话。
+  5. `7dc4cebf`（R-05）：`DividendDialogs` 近 12 个月起点与 `MonthlyCashFlowCard` 默认选中月改用 `MarketClock.today()`（北京日期），移除不再使用的 `LocalDate` 导入。
 - **取舍**：R-03 只回放「本轮结果/错误」给被合并页（成功写 `pendingSyncResult`、失败走 `setErrorIfAbsent`，与发起页 Snackbar 文案同源），不重跑第二次同步；取消/被取消轮次不回放。R-02 保留 `errorMessage` 只给「加载资产失败」整页错误用，`refreshError` 消费后即清。R-04 取消后仍原样重抛 `CancellationException`，不吞取消。
 - **验证**：新增测试 4 例——`SettingsViewModelTest`(29,+1 R-01)、`AssetDetailViewModelTest`(5,+1 R-02)、`TwoPhaseRefreshRunnerSingleFlightTest`(2,+1 R-03 并更新原合并断言)、`ImportWizardCancellationTest`(3,+1 R-04)；变异验证 1 点（去掉合并分支 `ui.setRefreshing(true)` → `TwoPhaseRefreshRunnerSingleFlightTest` 2 例变红，恢复后通过）；`bash tools/check_gate.sh` 完整档 **GATE PASSED**（compileDebugKotlin / compileDebugAndroidTestKotlin / 静态不变量 / 迁移校验全过；单测 **2992 例 / 0 失败 / 0 错误 / 0 跳过 / 275 XML**）。**未出包**。
 - **只能真机确认的点**：

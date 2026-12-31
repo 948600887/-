@@ -5,6 +5,7 @@ import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.network.FundHoldingParser
 import com.example.stockdiary.network.FundHoldingTtlPolicy
 import com.example.stockdiary.network.FundNavParser
+import com.example.stockdiary.network.QdiiFundHoldings
 import com.example.stockdiary.network.Sp500ProxyApi
 import com.example.stockdiary.utils.totalValueCny
 import java.util.Locale
@@ -87,6 +88,15 @@ object PortfolioLookthroughCalculator {
          * 基金投资 93%~95%），页面上不应显示成「纯债」或「尚未披露」。
          */
         QDII_FOF("QDII 基金中基金（不支持穿透）"),
+
+        /**
+         * QDII 基金中基金已拿到季报「前十名基金投资明细」：已列到底层基金层。
+         *
+         * 海外基金/ETF 到此为止（不再往下拆到股票）；若底层是境内 ETF 且能解析出基金代码，
+         * 会继续穿透到股票并把这只基金计入「有股票敞口」。只有没有任何股票敞口时
+         * 才落这个状态（仍进未穿透列表，但市值对账口径不变）。
+         */
+        QDII_FOF_FUNDS("QDII 基金中基金（已列底层基金）"),
 
         /**
          * 指数型海外股票 / 联接基金：FTYPE 与 INDEXCODE 已确认是指数产品，
@@ -182,6 +192,36 @@ object PortfolioLookthroughCalculator {
         val status: LookthroughStatus = LookthroughStatus.UNKNOWN
     )
 
+    /** QDII-FOF 一层基金穿透里的一行底层基金（季报口径）。 */
+    data class QdiiUnderlyingFundRow(
+        val name: String,
+        /** 占本基金净值的百分数值（季报原值） */
+        val ratioPercent: Double,
+        /** 按当前基金市值折算的金额（CNY）：基金市值 × 占净值比 */
+        val allocatedCny: Double,
+        val fundType: String = "",
+        val manager: String = "",
+        /** 是否已继续穿透到股票（仅境内 ETF 且持仓快照可用时为 true） */
+        val penetratedToStocks: Boolean = false,
+        /** 已核验可解析的境内基金代码；null = 海外基金或未收录的境内基金 */
+        val resolvedDomesticCode: String? = null
+    )
+
+    /** 一只 QDII-FOF 的一层基金穿透结果（季报「前十名基金投资明细」）。 */
+    data class QdiiFundLookthrough(
+        val fundKey: String,
+        val fundName: String,
+        val marketValueCny: Double,
+        val reportDate: String,
+        val funds: List<QdiiUnderlyingFundRow>,
+        /** 继续穿透到股票的底层基金只数（境内 ETF 且持仓可用） */
+        val domesticPenetratedCount: Int,
+        /** 只到基金层的底层基金只数（海外基金/ETF 或境内未取到持仓） */
+        val fundOnlyCount: Int,
+        /** 这只 QDII 已穿透到股票的敞口合计（CNY） */
+        val stockExposureCny: Double
+    )
+
     /** 基金构成：债券 / FOF 占比不再只数条数，而是给出占总净值的比例。 */
     data class FundComposition(
         val fundKey: String,
@@ -273,7 +313,9 @@ object PortfolioLookthroughCalculator {
         /** 权重来源标签（当前固定 `IVV`）。 */
         val proxySource: String = "",
         /** 代理权重表覆盖的权重合计（百分数值，实测 99.87；不是 100）。 */
-        val proxyCoveragePercent: Double = 0.0
+        val proxyCoveragePercent: Double = 0.0,
+        /** QDII 基金中基金的一层基金穿透明细（季报口径）；非空时页面单列一卡。 */
+        val qdiiLookthroughs: List<QdiiFundLookthrough> = emptyList()
     ) {
         /**
          * 覆盖率 = [attributedExposureCny] ÷ [exposureDenominatorCny]；分母为 0 时返回 null。
@@ -447,7 +489,17 @@ object PortfolioLookthroughCalculator {
         failureReasons: Map<String, String> = emptyMap(),
         penetrationPaths: Map<String, LookthroughEtfResolver.Path> = emptyMap(),
         pendingKeys: Set<String> = emptySet(),
-        proxySnapshot: Sp500ProxyApi.Snapshot? = null
+        proxySnapshot: Sp500ProxyApi.Snapshot? = null,
+        /**
+         * QDII 基金中基金的季报底层基金（key = 基金归一键）。
+         * 只有确实抓到季报「前十名基金投资明细」的基金才放进来。
+         */
+        qdiiHoldings: Map<String, QdiiFundHoldings> = emptyMap(),
+        /**
+         * 境内底层 ETF 的持仓快照（key = 6 位基金代码），用于 QDII → 境内 ETF → 股票
+         * 的二次穿透。海外 ETF 没有可用持仓源，不在表里。
+         */
+        qdiiUnderlyingSnapshots: Map<String, FundHoldingParser.Snapshot> = emptyMap()
     ): Result {
         val funds = assets.filter { asset ->
             asset.type == AssetType.FUND && !asset.symbol.isNullOrBlank()
@@ -465,6 +517,7 @@ object PortfolioLookthroughCalculator {
         val penetratedKeys = HashSet<String>()
         val totalFundKeys = LinkedHashSet<String>()
         val compositions = LinkedHashMap<String, FundComposition>()
+        val qdiiLookthroughs = ArrayList<QdiiFundLookthrough>()
         var fundMarketValueTotal = 0.0
         var indirectExposureTotal = 0.0
         // 待补抓：没有快照、且本轮没轮到。金额必须单列，否则对账恒等式会出现缺口。
@@ -532,6 +585,101 @@ object PortfolioLookthroughCalculator {
                         fundKey, fund.name, marketValue, "持仓占比异常（>100%）",
                         LookthroughStatus.UNKNOWN
                     )
+                }
+                // QDII 基金中基金：季报披露了底层基金（前十名基金投资明细）。
+                // 海外基金/ETF 只列到基金层；境内 ETF 若已核验映射到基金代码且持仓可用，
+                // 再乘权重穿透到股票（敞口 = 基金市值 × 底层基金占比 × 个股权重）。
+                validRows.isEmpty() && snapshot != null && isQdiiFundOfFunds(snapshot) &&
+                    !qdiiHoldings[fundKey]?.funds.isNullOrEmpty() -> {
+                    val qdii = qdiiHoldings.getValue(fundKey)
+                    val rows = ArrayList<QdiiUnderlyingFundRow>(qdii.funds.size)
+                    var stockExposureTotal = 0.0
+                    var domesticPenetrated = 0
+                    qdii.funds.forEach { underlying ->
+                        val allocatedCny = marketValue * (underlying.ratioPercent / 100.0)
+                        val domesticCode = QdiiUnderlyingFundResolver.domesticFundCode(underlying.name)
+                        val target = domesticCode?.let { qdiiUnderlyingSnapshots[it] }
+                        val targetStocks = target?.validStocks.orEmpty()
+                        val targetAnomalous = target?.stocks?.any {
+                            it.ratioPercent > FundHoldingParser.MAX_RATIO_PERCENT
+                        } == true
+                        val penetrated = domesticCode != null && !targetAnomalous &&
+                            targetStocks.isNotEmpty()
+                        var rowStockExposure = 0.0
+                        if (penetrated && target != null) {
+                            domesticPenetrated++
+                            targetStocks.forEach { stock ->
+                                val stockKey = LookthroughSymbolNormalizer.normalizeUnderlying(
+                                    stock.code, stock.exchange
+                                )
+                                if (stockKey.isEmpty()) return@forEach
+                                val stockExposure = allocatedCny * (stock.ratioPercent / 100.0)
+                                if (stockExposure <= 0.0) return@forEach
+                                val acc = accumulators.getOrPut(stockKey) { Accumulator() }
+                                acc.offerName(stock.name)
+                                acc.offerIndustry(stock.industry)
+                                acc.offerReportDate(qdii.reportDate)
+                                acc.indirectCny += stockExposure
+                                acc.sources += ExposureSource(
+                                    fundSymbol = fundKey,
+                                    fundName = fund.name,
+                                    fundMarketValue = marketValue,
+                                    // 折算成「相对本 QDII 净值的有效占比」，与 exposure 对得上：
+                                    // exposure = marketValue × ratioPercent / 100
+                                    ratioPercent = underlying.ratioPercent * stock.ratioPercent / 100.0,
+                                    exposureCny = stockExposure,
+                                    reportDate = qdii.reportDate,
+                                    penetrationNote = "经 QDII 底层基金 ${underlying.name}" +
+                                        "（占本基金 ${formatPercent(underlying.ratioPercent)}）穿透"
+                                )
+                                stockExposureTotal += stockExposure
+                                rowStockExposure += stockExposure
+                            }
+                        }
+                        rows += QdiiUnderlyingFundRow(
+                            name = underlying.name,
+                            ratioPercent = underlying.ratioPercent,
+                            allocatedCny = allocatedCny,
+                            fundType = underlying.fundType,
+                            manager = underlying.manager,
+                            penetratedToStocks = rowStockExposure > 0.0,
+                            resolvedDomesticCode = domesticCode
+                        )
+                    }
+                    qdiiLookthroughs += QdiiFundLookthrough(
+                        fundKey = fundKey,
+                        fundName = fund.name,
+                        marketValueCny = marketValue,
+                        reportDate = qdii.reportDate,
+                        funds = rows,
+                        domesticPenetratedCount = domesticPenetrated,
+                        fundOnlyCount = rows.count { !it.penetratedToStocks },
+                        stockExposureCny = stockExposureTotal
+                    )
+                    if (stockExposureTotal > 0.0) {
+                        // 有股票敞口即算「已穿透」：未穿透部分（海外基金/ETF 及境内 ETF
+                        // 前十大之外）进「未披露明细」残差，对账恒等式保持成立。
+                        penetratedKeys += fundKey
+                        penetratedFundValue += marketValue
+                        indirectExposureTotal += stockExposureTotal
+                    } else {
+                        val hasUnfetchedDomestic = rows.any {
+                            it.resolvedDomesticCode != null && !it.penetratedToStocks
+                        }
+                        val reason = if (hasUnfetchedDomestic) {
+                            "已披露底层基金 ${rows.size} 只（境内 ETF 持仓暂未取到，未再穿透到股票）"
+                        } else {
+                            val ratio = snapshot.fundInvestmentPercent.takeIf { it > 0.0 }
+                                ?: rows.sumOf { it.ratioPercent }.coerceAtMost(100.0)
+                            val ratioText = if (ratio > 0.0) "约 ${formatPercent(ratio)}，" else ""
+                            "持有海外基金/ETF ${ratioText}已披露底层基金 ${rows.size} 只" +
+                                "（仅到基金层，海外基金未再穿透）"
+                        }
+                        markUnpenetrated(
+                            fundKey, fund.name, marketValue, reason,
+                            LookthroughStatus.QDII_FOF_FUNDS
+                        )
+                    }
                 }
                 validRows.isEmpty() -> {
                     val (status, reason) = describe(
@@ -689,7 +837,8 @@ object PortfolioLookthroughCalculator {
             proxyExposureCny = proxyExposure,
             proxyAsOf = proxySnapshot?.asOfDate.orEmpty(),
             proxySource = proxySnapshot?.source.orEmpty(),
-            proxyCoveragePercent = proxyCoveragePercent
+            proxyCoveragePercent = proxyCoveragePercent,
+            qdiiLookthroughs = qdiiLookthroughs
         )
     }
 
@@ -929,7 +1078,7 @@ object PortfolioLookthroughCalculator {
      *
      * 只对**零股票行**生效；QDII 债基（有债券行）仍走债券归因。
      */
-    private fun isQdiiFundOfFunds(snapshot: FundHoldingParser.Snapshot): Boolean {
+    internal fun isQdiiFundOfFunds(snapshot: FundHoldingParser.Snapshot): Boolean {
         if (snapshot.validStocks.isNotEmpty()) return false
         if (snapshot.bondCount > 0) return false
         if (snapshot.fundType.contains("指数型") || snapshot.indexCode.isNotBlank()) return false

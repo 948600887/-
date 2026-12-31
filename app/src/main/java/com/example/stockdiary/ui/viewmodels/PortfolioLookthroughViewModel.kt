@@ -10,12 +10,15 @@ import com.example.stockdiary.data.calculator.IndexWeightReconciler
 import com.example.stockdiary.data.calculator.LookthroughEtfResolver
 import com.example.stockdiary.data.calculator.LookthroughSymbolNormalizer
 import com.example.stockdiary.data.calculator.PortfolioLookthroughCalculator
+import com.example.stockdiary.data.calculator.QdiiUnderlyingFundResolver
 import com.example.stockdiary.data.calculator.Sp500ProxyTarget
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.di.AppContainer
 import com.example.stockdiary.network.FundHoldingLoader
 import com.example.stockdiary.network.FundHoldingParser
+import com.example.stockdiary.network.QdiiFundHoldings
+import com.example.stockdiary.network.QdiiFundHoldingsLoader
 import com.example.stockdiary.network.Sp500ProxyApi
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.utils.AppLogger
@@ -45,7 +48,12 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class PortfolioLookthroughViewModel(
     private val assetRepository: AssetRepository,
-    private val holdingLoader: FundHoldingLoader
+    private val holdingLoader: FundHoldingLoader,
+    /**
+     * QDII 基金中基金的季报底层基金取数入口；null = 不启用该增强（旧测试 / 灰度）。
+     * 生产由 `AppContainer.qdiiFundHoldingsLoader` 注入。
+     */
+    private val qdiiFundLoader: QdiiFundHoldingsLoader? = null
 ) : ViewModel() {
 
     data class UiState(
@@ -330,6 +338,11 @@ class PortfolioLookthroughViewModel(
 
             // 抓取结果用线程安全容器：二次穿透与索引对账会在后续协程里读。
             val snapshots = ConcurrentHashMap<String, FundHoldingParser.Snapshot>()
+            // QDII 基金中基金的一层基金穿透（季报底层基金）与其境内 ETF 持仓快照。
+            // key 分别是基金归一键 / 6 位 ETF 代码；与 snapshots 分开放，不改变现有
+            // progress / TTL / 磁盘结构。
+            val qdiiHoldings = ConcurrentHashMap<String, QdiiFundHoldings>()
+            val qdiiUnderlyingSnapshots = ConcurrentHashMap<String, FundHoldingParser.Snapshot>()
             // 请求码（6 位）→ 本轮已抓到的快照：二次穿透时若目标 ETF 用户自己也持有，
             // 直接复用，不再回源（否则 fund_515080 与 515080 会各打一次）。
             val knownByRequestCode = ConcurrentHashMap<String, FundHoldingParser.Snapshot>()
@@ -378,6 +391,100 @@ class PortfolioLookthroughViewModel(
                 return snapshots[key]?.fetchedAt ?: 0L
             }
 
+            /** 需要补 QDII 底层基金列表的基金归一键（快照形态属于 QDII-FOF）。 */
+            fun qdiiFofKeysOf(snaps: Map<String, FundHoldingParser.Snapshot>): List<String> {
+                if (qdiiFundLoader == null) return emptyList()
+                return ordered.map { keyOf.getValue(it) }.distinct().filter { key ->
+                    val snap = snaps[key]
+                    snap != null && PortfolioLookthroughCalculator.isQdiiFundOfFunds(snap)
+                }
+            }
+
+            /** 首屏先读 QDII 缓存与境内 ETF 缓存（绝不出网），避免冷启动闪一屏「不支持穿透」。 */
+            suspend fun preloadQdiiCache(snaps: Map<String, FundHoldingParser.Snapshot>) {
+                val loader = qdiiFundLoader ?: return
+                for (key in qdiiFofKeysOf(snaps)) {
+                    val cached = loader.getHoldings(key, cacheOnly = true).getOrNull() ?: continue
+                    qdiiHoldings[key] = cached
+                    for (row in cached.funds) {
+                        val code = QdiiUnderlyingFundResolver.domesticFundCode(row.name) ?: continue
+                        val snap = holdingLoader.getHoldings(code, cacheOnly = true).getOrNull() ?: continue
+                        qdiiUnderlyingSnapshots[code] = snap
+                    }
+                }
+            }
+
+            /**
+             * 回源补 QDII 底层基金 + 境内 ETF 持仓（海外基金只到基金层，不发请求）。
+             * 失败只记日志、不写页面 error，也不影响既有持仓快照；下次再补。
+             */
+            suspend fun loadQdiiFundHoldings(
+                force: Boolean,
+                snaps: Map<String, FundHoldingParser.Snapshot>
+            ) {
+                val loader = qdiiFundLoader ?: return
+                for (key in qdiiFofKeysOf(snaps)) {
+                    val outcome = try {
+                        loader.getHoldings(key, forceRefresh = force)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        com.example.stockdiary.common.Result.failure<QdiiFundHoldings>(e)
+                    }
+                    val data = outcome.getOrNull()
+                    if (data == null) {
+                        AppLogger.w(
+                            "QDII 底层基金取数失败: key=$key 原因=${outcome.exceptionOrNull()?.message}",
+                            "LookthroughVM"
+                        )
+                        continue
+                    }
+                    qdiiHoldings[key] = data
+                    var domesticOk = 0
+                    val seenCodes = HashSet<String>()
+                    for (row in data.funds) {
+                        val code = QdiiUnderlyingFundResolver.domesticFundCode(row.name) ?: continue
+                        if (!seenCodes.add(code)) continue
+                        val existing = qdiiUnderlyingSnapshots[code]
+                        val snapshot = if (!force && existing != null) {
+                            existing
+                        } else {
+                            val known = if (!force) knownByRequestCode[code] else null
+                            known ?: try {
+                                val fetched = holdingLoader.getHoldings(code, forceRefresh = force)
+                                val snap = fetched.getOrNull()
+                                if (snap == null) {
+                                    AppLogger.w(
+                                        "QDII 境内底层 ETF 取数失败: $code（${row.name}）" +
+                                            fetched.exceptionOrNull()?.message,
+                                        "LookthroughVM"
+                                    )
+                                }
+                                snap
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                AppLogger.w(
+                                    "QDII 境内底层 ETF 取数异常: $code（${row.name}）${e.message}",
+                                    "LookthroughVM"
+                                )
+                                null
+                            }
+                        }
+                        if (snapshot != null) {
+                            qdiiUnderlyingSnapshots[code] = snapshot
+                            domesticOk++
+                        }
+                    }
+                    AppLogger.i(
+                        "QDII 底层基金: key=$key reportDate=${data.reportDate.ifEmpty { "-" }} " +
+                            "底层基金 ${data.funds.size} 只 境内ETF已穿透 $domesticOk 只 " +
+                            "cache=${data.isFromCache}",
+                        "LookthroughVM"
+                    )
+                }
+            }
+
             // 强刷本轮进度：首屏先 0/N，每补完一只 +1；非强刷保持 0/0。
             var forceRoundDone = 0
             var forceRoundTotal = 0
@@ -387,7 +494,10 @@ class PortfolioLookthroughViewModel(
                 pendingKeys: Set<String>
             ): FetchProgress {
                 // 「档案无数据」不算补到：它既没有明细，也不是这次没抓到（2026-12-21）。
-                val noData = activeSnapshots.values.count { it.isEmptyArchive }
+                // 但 QDII 基金中基金拿到季报底层基金后属于「已补到（基金层）」，不再计入无数据。
+                val noData = activeSnapshots.count { (key, snapshot) ->
+                    snapshot.isEmptyArchive && !qdiiHoldings.containsKey(key)
+                }
                 return FetchProgress(
                     filled = activeSnapshots.size - noData,
                     total = ordered.size,
@@ -413,7 +523,9 @@ class PortfolioLookthroughViewModel(
                     pendingKeys = pendingKeys,
                     // 先带上一次代理快照：代理任务回来之前，页面也能按上一份权重折算，
                     // 不会每次进页面都先掉成「权重不可用 + 整笔未覆盖」（2026-12-21）。
-                    proxySnapshot = lastProxySnapshot
+                    proxySnapshot = lastProxySnapshot,
+                    qdiiHoldings = HashMap(qdiiHoldings),
+                    qdiiUnderlyingSnapshots = HashMap(qdiiUnderlyingSnapshots)
                 )
                 val progress = progressOf(activeSnapshots, pendingKeys)
                 _uiState.update {
@@ -493,6 +605,8 @@ class PortfolioLookthroughViewModel(
             }
             val firstFrame = HashMap<String, FundHoldingParser.Snapshot>(snapshots)
             priorPenetrated.forEach { (key, snapshot) -> firstFrame[key] = snapshot }
+            // QDII 底层基金也有落盘缓存：首屏先读回，冷启动即可直接展示上一层基金列表。
+            preloadQdiiCache(firstFrame)
 
             // 2) 增量补一批：
             // - 进入态（force=false）：只补「缺失 / 过期」的基金（cacheOnly 没命中的），按游标
@@ -682,6 +796,8 @@ class PortfolioLookthroughViewModel(
             var resolution = resolveDirect(forceRefresh)
             logFallbacks(resolution.paths)
             var mergedSnapshots = absorbSelfHeldTargets(resolution)
+            // QDII 基金中基金：本轮回源/刷新季报底层基金，境内 ETF 再走一次持仓源。
+            loadQdiiFundHoldings(force = forceRefresh, snaps = mergedSnapshots)
             // 待补抓 = 没有快照、且本轮**没被尝试**的基金；尝试过但失败的进未穿透（带原因）。
             var pendingKeys = ordered.map { keyOf.getValue(it) }
                 .filter { !snapshots.containsKey(it) && it !in attempted }
@@ -720,6 +836,7 @@ class PortfolioLookthroughViewModel(
                 resolution = resolveDirect(force = false)
                 logFallbacks(resolution.paths)
                 mergedSnapshots = absorbSelfHeldTargets(resolution)
+                loadQdiiFundHoldings(force = false, snaps = mergedSnapshots)
                 pendingKeys = ordered.map { keyOf.getValue(it) }
                     .filter { !snapshots.containsKey(it) && it !in attempted }
                     .toSet()
@@ -804,7 +921,9 @@ class PortfolioLookthroughViewModel(
                             failureReasons = failures,
                             penetrationPaths = resolution.paths,
                             pendingKeys = pendingKeys,
-                            proxySnapshot = outcome.snapshot
+                            proxySnapshot = outcome.snapshot,
+                            qdiiHoldings = HashMap(qdiiHoldings),
+                            qdiiUnderlyingSnapshots = HashMap(qdiiUnderlyingSnapshots)
                         )
                         _uiState.update {
                             it.copy(
@@ -864,7 +983,11 @@ class PortfolioLookthroughViewModel(
         /** DI 工厂：依赖从容器取，不构造任何持久化 store（本功能是纯内存缓存）。 */
         fun factory(container: AppContainer): ViewModelProvider.Factory = viewModelFactory {
             initializer {
-                PortfolioLookthroughViewModel(container.assetRepository, container.fundHoldingLoader)
+                PortfolioLookthroughViewModel(
+                    container.assetRepository,
+                    container.fundHoldingLoader,
+                    container.qdiiFundHoldingsLoader
+                )
             }
         }
     }

@@ -28,6 +28,8 @@ import com.example.stockdiary.common.PriceCacheMaintenance
 import com.example.stockdiary.database.StockDatabase
 import com.example.stockdiary.network.FundHoldingAPI
 import com.example.stockdiary.network.FundHoldingLoader
+import com.example.stockdiary.network.QdiiFundHoldingsApi
+import com.example.stockdiary.network.QdiiFundHoldingsLoader
 import com.example.stockdiary.network.FundNavCacheStore
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.CrashRecoveryManager
@@ -110,6 +112,13 @@ class AppContainer(private val context: Context) {
      * 缓存过期才回源。这里暴露接口类型，VM 只依赖契约，便于单测替换假源。
      */
     val fundHoldingLoader: FundHoldingLoader by lazy { FundHoldingAPI }
+
+    /**
+     * QDII 基金中基金（QDII-FOF）一层基金穿透的取数入口：证监会 XBRL 季报
+     * 「前十名基金投资明细」，带文件级缓存（`filesDir/lookthrough/qdii_funds.json`），
+     * 不建 Room 表、不升库版本。
+     */
+    val qdiiFundHoldingsLoader: QdiiFundHoldingsLoader by lazy { QdiiFundHoldingsApi }
 
     val dataExporter: DataExporter by lazy { DataExporter.getInstance(context) }
     val brokerageImportService: BrokerageImportService by lazy { BrokerageImportService.getInstance(context) }

@@ -1,0 +1,191 @@
+package com.example.stockdiary.data.calculator
+
+import com.example.stockdiary.database.Asset
+import com.example.stockdiary.database.AssetType
+import com.example.stockdiary.network.FundHoldingParser
+import com.example.stockdiary.network.QdiiFundHoldings
+import com.example.stockdiary.network.QdiiUnderlyingFund
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** QDII 基金中基金一层基金穿透（含境内 ETF 二次穿透）的计算口径。 */
+class PortfolioLookthroughQdiiTest {
+
+    private fun fund(
+        id: Long,
+        symbol: String,
+        name: String,
+        balance: Double,
+        price: Double
+    ) = Asset(
+        id = id,
+        name = name,
+        type = AssetType.FUND,
+        symbol = symbol,
+        account = "测试账户",
+        balance = balance,
+        currentPrice = price,
+        currency = "CNY"
+    )
+
+    private fun qdiiSnapshot(code: String, fundInvestmentPercent: Double = 94.67) =
+        FundHoldingParser.Snapshot(
+            fundCode = code,
+            reportDate = "2026-09-30",
+            stocks = emptyList(),
+            bondCount = 0,
+            fofCount = 0,
+            fundType = "QDII-普通股票",
+            indexCode = "",
+            fundInvestmentPercent = fundInvestmentPercent,
+            source = FundHoldingParser.SOURCE_ARCHIVE_FULL,
+            fetchedAt = 0L
+        )
+
+    private fun etfSnapshot(
+        code: String,
+        vararg rows: Triple<String, String, Double>
+    ): FundHoldingParser.Snapshot {
+        val stocks = rows.map { (symbol, name, ratio) ->
+            FundHoldingParser.StockHolding(
+                code = symbol,
+                name = name,
+                ratioPercent = ratio,
+                exchange = "1",
+                indexCode = "",
+                industry = "半导体"
+            )
+        }
+        return FundHoldingParser.Snapshot(
+            fundCode = code,
+            reportDate = "2026-09-30",
+            stocks = stocks,
+            bondCount = 0,
+            fofCount = 0,
+            coveragePercent = stocks.sumOf { it.ratioPercent },
+            source = FundHoldingParser.SOURCE_ARCHIVE_FULL,
+            fetchedAt = 0L
+        )
+    }
+
+    @Test
+    fun `QDII拿到季报底层基金后列一层基金明细且不误算股票敞口`() {
+        val qdii = fund(1, "sh501312", "华宝海外科技(QDII-LOF)A", 100.0, 2.0) // 市值 200
+        val holdings = QdiiFundHoldings(
+            fundCode = "501312",
+            reportDate = "2026-09-30",
+            funds = listOf(
+                QdiiUnderlyingFund("ARK Innovation ETF", 18.72, "指数基金", "ARK"),
+                QdiiUnderlyingFund("Invesco QQQ Trust Series 1", 5.33, "指数基金", "Invesco")
+            )
+        )
+
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(qdii),
+            snapshots = mapOf("sh501312" to qdiiSnapshot("501312")),
+            qdiiHoldings = mapOf("sh501312" to holdings)
+        )
+
+        val lookthrough = result.qdiiLookthroughs.single()
+        assertEquals("sh501312", lookthrough.fundKey)
+        assertEquals("2026-09-30", lookthrough.reportDate)
+        assertEquals(2, lookthrough.funds.size)
+        assertEquals(0, lookthrough.domesticPenetratedCount)
+        assertEquals(2, lookthrough.fundOnlyCount)
+        assertEquals(0.0, lookthrough.stockExposureCny, 1e-9)
+        assertFalse(lookthrough.funds[0].penetratedToStocks)
+        assertEquals(200.0 * 0.1872, lookthrough.funds[0].allocatedCny, 1e-6)
+        assertEquals(200.0 * 0.0533, lookthrough.funds[1].allocatedCny, 1e-6)
+
+        assertTrue(result.exposures.isEmpty())
+        val row = result.unpenetrated.single()
+        assertEquals(PortfolioLookthroughCalculator.LookthroughStatus.QDII_FOF_FUNDS, row.status)
+        assertTrue(row.reason.contains("已披露底层基金 2 只"))
+        assertTrue(row.reason.contains("仅到基金层"))
+        assertEquals(200.0, result.unpenetratedValueCny, 1e-6)
+        assertEquals(0.0, result.reconciliationGapCny, 1e-6)
+    }
+
+    @Test
+    fun `QDII境内ETF继续穿透到股票_权重连乘且对账成立`() {
+        val qdii = fund(2, "sh501225", "景顺长城全球半导体芯片(QDII-LOF)", 100.0, 10.0) // 市值 1000
+        val holdings = QdiiFundHoldings(
+            fundCode = "501225",
+            reportDate = "2026-09-30",
+            funds = listOf(
+                QdiiUnderlyingFund("景顺长城中证芯片产业ETF", 6.64, "股票型", "景顺长城基金"),
+                QdiiUnderlyingFund("VanEck Semiconductor ETF", 18.17, "股票型", "Van Eck")
+            )
+        )
+        val domesticEtf = etfSnapshot(
+            "159560",
+            Triple("688981", "中芯国际", 10.0),
+            Triple("002371", "北方华创", 8.0)
+        )
+
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(qdii),
+            snapshots = mapOf("sh501225" to qdiiSnapshot("501225", 93.73)),
+            qdiiHoldings = mapOf("sh501225" to holdings),
+            qdiiUnderlyingSnapshots = mapOf("159560" to domesticEtf)
+        )
+
+        val lookthrough = result.qdiiLookthroughs.single()
+        assertEquals(1, lookthrough.domesticPenetratedCount)
+        assertEquals(1, lookthrough.fundOnlyCount)
+        assertTrue(lookthrough.funds[0].penetratedToStocks)
+        assertEquals("159560", lookthrough.funds[0].resolvedDomesticCode)
+        assertFalse(lookthrough.funds[1].penetratedToStocks)
+
+        // 基金市值 1000 × 境内 ETF 占比 6.64% × 个股 10% = 6.64；另一只 8% = 5.312
+        val smic = result.exposures.first { it.key == "sh688981" }
+        assertEquals(6.64, smic.totalExposureCny, 1e-6)
+        val naura = result.exposures.first { it.key == "sz002371" }
+        assertEquals(5.312, naura.totalExposureCny, 1e-6)
+        assertEquals(1000.0 * 0.0664 * (0.10 + 0.08), lookthrough.stockExposureCny, 1e-9)
+        // 来源占比是按本 QDII 净值的有效占比 6.64% × 10% = 0.664%
+        val source = smic.sources.single()
+        assertEquals(0.664, source.ratioPercent, 1e-9)
+        assertEquals("sh501225", source.fundSymbol)
+        assertTrue(source.penetrationNote.orEmpty().contains("景顺长城中证芯片产业ETF"))
+
+        // 有股票敞口 → 计入已穿透；未穿透的海外部分进「未披露明细」，对账缺口为 0
+        assertEquals(1, result.penetratedFundCount)
+        assertTrue(result.unpenetrated.isEmpty())
+        assertEquals(1000.0, result.penetratedFundMarketValueCny, 1e-6)
+        assertEquals(0.0, result.reconciliationGapCny, 1e-6)
+        assertEquals(
+            1000.0 - lookthrough.stockExposureCny,
+            result.beyondTop10ValueCny,
+            1e-6
+        )
+    }
+
+    @Test
+    fun `QDII境内ETF持仓取不到时仍列基金明细并进未穿透`() {
+        val qdii = fund(3, "sh501225", "景顺长城全球半导体芯片(QDII-LOF)", 100.0, 10.0)
+        val holdings = QdiiFundHoldings(
+            fundCode = "501225",
+            reportDate = "2026-09-30",
+            funds = listOf(QdiiUnderlyingFund("华夏国证半导体芯片ETF", 6.63, "股票型", "华夏基金"))
+        )
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(qdii),
+            snapshots = mapOf("sh501225" to qdiiSnapshot("501225", 93.73)),
+            qdiiHoldings = mapOf("sh501225" to holdings)
+        )
+
+        val lookthrough = result.qdiiLookthroughs.single()
+        assertEquals(0, lookthrough.domesticPenetratedCount)
+        assertEquals("159995", lookthrough.funds.single().resolvedDomesticCode)
+        assertFalse(lookthrough.funds.single().penetratedToStocks)
+        assertTrue(result.exposures.isEmpty())
+        val row = result.unpenetrated.single()
+        assertEquals(PortfolioLookthroughCalculator.LookthroughStatus.QDII_FOF_FUNDS, row.status)
+        assertTrue(row.reason.contains("境内 ETF 持仓暂未取到"))
+        assertEquals(1000.0, result.unpenetratedValueCny, 1e-6)
+        assertEquals(0.0, result.reconciliationGapCny, 1e-6)
+    }
+}

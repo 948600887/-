@@ -287,6 +287,12 @@ fun PortfolioLookthroughScreen(
                         }
                     }
 
+                    if (result.qdiiLookthroughs.isNotEmpty()) {
+                        item {
+                            QdiiFundLookthroughCard(lookthroughs = result.qdiiLookthroughs)
+                        }
+                    }
+
                     if (result.unpenetrated.isNotEmpty()) {
                         item {
                             UnpenetratedCard(funds = result.unpenetrated)
@@ -581,6 +587,18 @@ private fun CoverageCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = AppTheme.colors.onSurfaceVariant
             )
+            if (result.qdiiLookthroughs.isNotEmpty()) {
+                Text(
+                    "QDII 底层基金：" +
+                        result.qdiiLookthroughs.joinToString("、") {
+                            it.fundName.ifBlank { it.fundKey }
+                        } +
+                        " 已列季报前十名基金/ETF；仅境内 ETF 继续穿透到股票，" +
+                        "海外基金/ETF 市值计入「未披露明细」",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AppTheme.colors.onSurfaceVariant
+                )
+            }
             if (result.throttledFallbackCount > 0) {
                 // 限流回落是短 TTL 的临时产物，直接写「预计何时重试」，
                 // 不再用「稍后重试可改善」这种与实际行为对不上的话。
@@ -886,6 +904,105 @@ private fun FundCompositionCard(compositions: List<PortfolioLookthroughCalculato
                         color = AppTheme.colors.primary
                     )
                 }
+            }
+        }
+    }
+}
+
+/**
+ * QDII 基金中基金的一层基金穿透卡：季报披露的底层基金/ETF 名称与占净值比。
+ *
+ * 海外基金/ETF 只到基金层（没有可用的股票持仓源）；境内 ETF 若已核验映射到基金代码，
+ * 会继续穿透到股票并标「已穿透到股票」。金额按当前 QDII 市值折算，仅供观察。
+ */
+@Composable
+private fun QdiiFundLookthroughCard(
+    lookthroughs: List<PortfolioLookthroughCalculator.QdiiFundLookthrough>
+) {
+    Card(colors = CardDefaults.cardColors(containerColor = AppTheme.colors.surfaceContainer)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                "QDII 底层基金（季报）",
+                style = MaterialTheme.typography.titleMedium,
+                color = AppTheme.colors.onSurface
+            )
+            Text(
+                "来源：基金季报「前十名基金投资明细」。海外基金/ETF 仅到基金层；" +
+                    "境内 ETF 已继续穿透到股票。季报口径，季度更新。",
+                style = MaterialTheme.typography.labelSmall,
+                color = AppTheme.colors.onSurfaceVariant
+            )
+            lookthroughs.forEach { item ->
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                item.fundName.ifBlank { item.fundKey },
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val penetrateText = if (item.domesticPenetratedCount > 0) {
+                                " · 继续穿透到股票 ${item.domesticPenetratedCount} 只"
+                            } else {
+                                ""
+                            }
+                            Text(
+                                "${item.fundKey} · 报告期 ${item.reportDate.ifEmpty { "—" }} · " +
+                                    "底层基金 ${item.funds.size} 只$penetrateText",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AppTheme.colors.onSurfaceVariant
+                            )
+                        }
+                        Text(
+                            "¥${formatAmount(item.marketValueCny)}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = AppTheme.colors.onSurface
+                        )
+                    }
+                    item.funds.forEach { fund ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(start = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    fund.name,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val typeText = if (fund.fundType.isNotEmpty()) "${fund.fundType} · " else ""
+                                Text(
+                                    typeText + if (fund.penetratedToStocks) {
+                                        "已穿透到股票"
+                                    } else {
+                                        "仅到基金层"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (fund.penetratedToStocks) {
+                                        AppTheme.colors.primary
+                                    } else {
+                                        AppTheme.colors.onSurfaceVariant
+                                    }
+                                )
+                            }
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(
+                                    "${String.format(Locale.CHINA, "%.2f", fund.ratioPercent)}%",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = AppTheme.colors.onSurface
+                                )
+                                Text(
+                                    "¥${formatAmount(fund.allocatedCny)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = AppTheme.colors.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+                HorizontalDivider(color = AppTheme.colors.outlineVariant)
             }
         }
     }

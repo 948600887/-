@@ -9,6 +9,7 @@ import com.example.stockdiary.network.FundAPI
 import com.example.stockdiary.network.FundHoldingAPI
 import com.example.stockdiary.network.FundHoldingAttemptLedger
 import com.example.stockdiary.network.FundHoldingDiskStore
+import com.example.stockdiary.network.QdiiFundHoldingsApi
 import com.example.stockdiary.network.Sp500ProxyApi
 import com.example.stockdiary.network.Sp500ProxyDiskStore
 import com.example.stockdiary.network.UnifiedPriceService
@@ -88,6 +89,8 @@ class StockDiaryApplication : Application() {
         // 持仓快照落盘（一只一个 JSON）：进程被杀后下次打开直接读回，有效期按披露期判。
         // 未注入时 FundHoldingAPI 自动降级为纯内存，不会 NPE；不碰 Room、不改库版本。
         FundHoldingAPI.init(FundHoldingDiskStore(filesDir), FundHoldingAttemptLedger(filesDir))
+        // QDII 基金中基金季报底层基金缓存（证监会 XBRL）：同样只落文件、不碰 Room。
+        QdiiFundHoldingsApi.init(filesDir)
         // 标普500 代理权重（IVV 持仓 csv）落盘：冷启动 / 断网时仍能展示，7 天后强制回源。
         // 同样不碰 Room、不改库版本；未注入时自动降级为纯内存。
         Sp500ProxyApi.init(Sp500ProxyDiskStore(filesDir))

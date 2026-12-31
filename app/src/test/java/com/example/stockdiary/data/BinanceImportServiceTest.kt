@@ -858,6 +858,35 @@ class BinanceImportServiceTest {
     }
 
     @Test
+    fun 库内同币种多账户_合计相等判未变_合计不等判冲突不覆盖第一条() = runBlocking {
+        // P2-07 回归：库里同一币种有两条（分属两账户）时，旧口径 multiAccountConflict=false
+        // 会按「API 总量 ↦ 第一条」判 UPDATE，总持仓变成 新总量 + 旧第二条（虚增）。
+        val btc = balance("BTC", free = 3.0)
+        val split = listOf(
+            cryptoAsset(id = 1, symbol = "BTCUSDT", balance = 1.0, account = "账户A"),
+            cryptoAsset(id = 2, symbol = "BTCUSDT", balance = 2.0, account = "账户B")
+        )
+        val unchanged = service.buildPreview(listOf(btc), existingAssets = split)
+        assertEquals(
+            "合计 3.0 与币安一致 → 未变，一条都不动",
+            BinanceImportService.ItemStatus.UNCHANGED,
+            unchanged.items.single().status
+        )
+
+        val mismatch = split + listOf(
+            cryptoAsset(id = 3, symbol = "BTCUSDT", balance = 1.0, account = "账户C")
+        )
+        val conflict = service.buildPreview(listOf(btc), existingAssets = mismatch)
+        assertEquals(
+            "合计 4.0 与币安 3.0 对不上 → 冲突（不动任何一条，绝不把总量覆盖进第一条）",
+            BinanceImportService.ItemStatus.CONFLICT,
+            conflict.items.single().status
+        )
+        assertEquals(listOf("BTCUSDT"), conflict.conflictItems.map { it.symbol })
+        assertEquals("冲突项不得计入待落库条数", 0, conflict.pendingCount)
+    }
+
+    @Test
     fun 老口径落库的负债行被认领_不会与新版并存() = runBlocking {
         // 升级前负债按剥掉后缀的交易对落库（symbol=USDT、余额为负）。升级后 key 变成
         // USDT#loan，若不认领旧行就会新增一条，同一笔欠款记两遍。

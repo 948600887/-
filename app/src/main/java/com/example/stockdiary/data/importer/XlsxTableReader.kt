@@ -38,6 +38,12 @@ object XlsxTableReader {
      */
     private const val MAX_XML_BYTES = 32 * 1024 * 1024
 
+    /** Excel 最大列数（XFD = 16384）：超过它的列号一定是畸形/损坏文件，绝不能拿去分配行列表 */
+    internal const val MAX_COLUMNS = 16_384
+
+    /** 单表行数上限：正常对账单最多几千行，超过即视为异常文件，避免逐行对象把堆吃光 */
+    internal const val MAX_ROWS = 100_000
+
     /**
      * 读第一个工作表。
      *
@@ -131,6 +137,11 @@ object XlsxTableReader {
             when (event) {
                 XmlPullParser.START_TAG -> when (parser.name) {
                     "row" -> {
+                        if (rows.size >= MAX_ROWS) {
+                            throw IllegalArgumentException(
+                                "表格行数超出上限（最多 $MAX_ROWS 行），已放弃读取"
+                            )
+                        }
                         cells = LinkedHashMap()
                         // 行内列号游标：`r` 属性缺失时按出现顺序递增。
                         // 有些导出工具会省略 `r`，若此时一律返回第 1 列，
@@ -140,6 +151,11 @@ object XlsxTableReader {
                     "c" -> {
                         val declared = columnIndex(parser.getAttributeValue(null, "r"))
                         val column = if (declared > 0) declared else nextColumn
+                        if (column > MAX_COLUMNS) {
+                            throw IllegalArgumentException(
+                                "表格列数超出上限（最多 $MAX_COLUMNS 列），已放弃读取"
+                            )
+                        }
                         nextColumn = column + 1
                         cells?.put(column, cellValue(parser, sharedStrings))
                     }
@@ -188,13 +204,21 @@ object XlsxTableReader {
     /**
      * "B6" → 2。没有列字母（`r` 缺失或格式异常）时返回 0，
      * 由调用方按行内游标递补——见 [parseSheet]。
+     *
+     * 超出 Excel 上限（[MAX_COLUMNS]）的畸形列号（如 `ZZZZZZ1` 会被算成约 3.2 亿）
+     * 直接抛中文异常拒绝：不拦的话 [sparseToList] 会按该宽度分配上亿个空串把堆打爆（P3-08）。
      */
-    private fun columnIndex(ref: String?): Int {
+    internal fun columnIndex(ref: String?): Int {
         if (ref.isNullOrBlank()) return 0
         var index = 0
         for (ch in ref) {
             if (ch !in 'A'..'Z') break
             index = index * 26 + (ch - 'A' + 1)
+            if (index > MAX_COLUMNS) {
+                throw IllegalArgumentException(
+                    "表格列号超出上限（最多 $MAX_COLUMNS 列），文件可能已损坏"
+                )
+            }
         }
         return index
     }

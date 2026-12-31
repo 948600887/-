@@ -376,6 +376,9 @@ private fun BinancePreviewStep(
                         buildString {
                             append("新增 ${preview.newItems.size} · 覆盖 ${preview.updatedItems.size} · ")
                             append("未变 ${preview.unchangedItems.size}")
+                            if (preview.conflictItems.isNotEmpty()) {
+                                append(" · 待处理 ${preview.conflictItems.size}")
+                            }
                         },
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -395,6 +398,34 @@ private fun BinancePreviewStep(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            }
+        }
+
+        // 多账户冲突：必须说清为什么跳过，否则用户只看到这行没进去、以为是解析失败
+        if (preview.conflictItems.isNotEmpty()) {
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
+                    )
+                ) {
+                    Row(modifier = Modifier.padding(12.dp)) {
+                        Icon(
+                            Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "${preview.conflictItems.joinToString("、") { it.symbol }} 在库里有多条" +
+                                "同名持仓（分属不同账户），币安只给一个总量且合计对不上 → 已跳过不动，" +
+                                "请在持仓页手动合并或删除多余的。",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                 }
             }
         }
@@ -535,6 +566,7 @@ private fun BinancePreviewItemRow(
             "覆盖 ${item.existing?.balance?.formatCryptoQuantity() ?: 0.0.formatCryptoQuantity()} → ${item.quantity.formatCryptoQuantity()}" to
                 MaterialTheme.colorScheme.tertiary
         BinanceImportService.ItemStatus.UNCHANGED -> "未变" to MaterialTheme.colorScheme.onSurfaceVariant
+        BinanceImportService.ItemStatus.CONFLICT -> "待你处理" to AppTheme.colors.lossRed
     }
 
     // 估算人民币市值：拿不到价显示「—」（这类资产会被保留，不会被过滤）

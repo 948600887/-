@@ -27,8 +27,10 @@ import kotlin.math.abs
  * ## 与持仓快照的区别
  *
  * - 快照吃的是 OCR/xlsx，这里是签名 HTTP，没有「解析失败」这一步。
- * - 币安一个账户只有一份持仓，不存在「同代码跨多个账户」的冲突，
- *   所以状态只有 NEW / UPDATE / UNCHANGED，没有 [HoldingSnapshotService.ItemStatus.CONFLICT]。
+ * - 币安账户接口给的是一个账户的总量，但**库里同一币种可能分属多个账户**
+ *   （用户此前手动建过多个账户的 BTC 行）：此时与持仓快照同口径 —— 合计相等判
+ *   UNCHANGED，对不上判 [ItemStatus.CONFLICT]（一条都不动，绝不把 API 总量覆盖进
+ *   第一条导致总额虚增）。
  * - 多一步来源特有的处理：dust 过滤（[DUST_THRESHOLD]）与 USDT 交易对映射
  *   （[baseAssetToSymbol]）。
  *
@@ -94,7 +96,13 @@ class BinanceImportService(
         UPDATE,
 
         /** 库里已有且数量一致，不用动 */
-        UNCHANGED
+        UNCHANGED,
+
+        /**
+         * 库里同一币种有多条（分属不同账户），而币安只给一个总量且合计对不上：
+         * 一条都不敢动（覆盖第一条会把总持仓算成「新总量 + 旧第二条」），交给用户手动处理
+         */
+        CONFLICT
     }
 
     /**
@@ -142,8 +150,9 @@ class BinanceImportService(
         val newItems: List<PreviewItem> get() = items.filter { it.status == ItemStatus.NEW }
         val updatedItems: List<PreviewItem> get() = items.filter { it.status == ItemStatus.UPDATE }
         val unchangedItems: List<PreviewItem> get() = items.filter { it.status == ItemStatus.UNCHANGED }
+        val conflictItems: List<PreviewItem> get() = items.filter { it.status == ItemStatus.CONFLICT }
 
-        /** 需要落库的条数（NEW + UPDATE，未变不算） */
+        /** 需要落库的条数（NEW + UPDATE，未变与冲突不算） */
         val pendingCount: Int
             get() = items.count { it.status == ItemStatus.NEW || it.status == ItemStatus.UPDATE }
     }
@@ -333,8 +342,10 @@ class BinanceImportService(
             // 参与净值计算时自动扣减。
             rows = balances.filter { abs(it.total) >= DUST_THRESHOLD },
             existing = existingAssets,
-            // 币安一个账户只有一份持仓，不存在「同代码跨多个账户」的冲突
-            multiAccountConflict = false
+            // 库里同一币种可能有多条（分属不同账户）：与持仓快照同口径开启多账户冲突判定。
+            // 合计相等 → UNCHANGED；对不上 → CONFLICT（不动任何一条）。此前固定 false 时
+            // 命中第一条按 UPDATE 覆盖成 API 总量，总持仓变成「新总量 + 旧第二条」虚增（P2-07）。
+            multiAccountConflict = true
         ) { balance ->
             SnapshotAlignment.RawHolding(
                 // 基础资产名 → 交易对代码（BTC → BTCUSDT），落库/取价都用这个形态。
@@ -366,7 +377,8 @@ class BinanceImportService(
         AppLogger.i(
             "币安持仓对齐完成：共 ${items.size} 条，新增 ${items.count { it.status == ItemStatus.NEW }}，" +
                 "覆盖 ${items.count { it.status == ItemStatus.UPDATE }}，" +
-                "未变 ${items.count { it.status == ItemStatus.UNCHANGED }}",
+                "未变 ${items.count { it.status == ItemStatus.UNCHANGED }}，" +
+                "冲突 ${items.count { it.status == ItemStatus.CONFLICT }}",
             "BinanceImport"
         )
 
@@ -458,9 +470,8 @@ class BinanceImportService(
         SnapshotAlignment.ItemStatus.NEW -> ItemStatus.NEW
         SnapshotAlignment.ItemStatus.UPDATE -> ItemStatus.UPDATE
         SnapshotAlignment.ItemStatus.UNCHANGED -> ItemStatus.UNCHANGED
-        // 本链路 multiAccountConflict=false，内核永远不会产出 CONFLICT；
-        // 真出现了说明调用方传错参数，按「未变」兜底（不写库）比崩溃好
-        SnapshotAlignment.ItemStatus.CONFLICT -> ItemStatus.UNCHANGED
+        // 多账户同币种且合计对不上：原样透出给预览页提示用户手动处理（落库时内核跳过）
+        SnapshotAlignment.ItemStatus.CONFLICT -> ItemStatus.CONFLICT
     }
 
     /** 本链路 UI 状态 → 内核状态 */
@@ -468,6 +479,7 @@ class BinanceImportService(
         ItemStatus.NEW -> SnapshotAlignment.ItemStatus.NEW
         ItemStatus.UPDATE -> SnapshotAlignment.ItemStatus.UPDATE
         ItemStatus.UNCHANGED -> SnapshotAlignment.ItemStatus.UNCHANGED
+        ItemStatus.CONFLICT -> SnapshotAlignment.ItemStatus.CONFLICT
     }
 
     companion object {

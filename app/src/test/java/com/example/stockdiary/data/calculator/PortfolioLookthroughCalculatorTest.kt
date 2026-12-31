@@ -1265,4 +1265,71 @@ class PortfolioLookthroughCalculatorTest {
         )
         assertEquals(0.0, result.reconciliationGapCny, 1e-6)
     }
+
+    @Test
+    fun `不在当前持有基金集合里的旧穿透路径不计入二次穿透数`() {
+        val feeder = fund(50, "fund_012345", "某某ETF联接A", 100.0, 2.0)
+        val own = snapshot(
+            "012345", "2026-03-31",
+            Triple("600519", "贵州茅台", 3.0),
+            etfCode = "515080",
+            etfName = "中证500ETF"
+        )
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(feeder),
+            snapshots = mapOf("fund_012345" to own),
+            penetrationPaths = mapOf(
+                "fund_012345" to LookthroughEtfResolver.Path(
+                    etfCode = "515080",
+                    etfName = "中证500ETF",
+                    etfRatioPercent = 90.0,
+                    fallbackReason = null
+                ),
+                // 已清仓 / 不在本轮资产里的残留路径
+                "fund_999999" to LookthroughEtfResolver.Path(
+                    etfCode = "510300",
+                    etfName = "沪深300ETF",
+                    fallbackReason = "HTTP 502"
+                )
+            )
+        )
+
+        assertEquals("只计当前持有的基金", 1, result.etfPenetratedFundCount)
+        assertEquals("残留路径不得计入回落数", 0, result.etfFallbackFundCount)
+    }
+
+    @Test
+    fun `合法行与超100行混合时整只归异常_不静默按合法行穿透`() {
+        val bad = FundHoldingParser.Snapshot(
+            fundCode = "012345",
+            reportDate = "2026-06-30",
+            stocks = listOf(
+                FundHoldingParser.StockHolding(
+                    code = "600519", name = "贵州茅台", ratioPercent = 120.0,
+                    exchange = "1", indexCode = "", industry = "食品饮料"
+                ),
+                FundHoldingParser.StockHolding(
+                    code = "000001", name = "平安银行", ratioPercent = 3.0,
+                    exchange = "0", indexCode = "", industry = "银行"
+                )
+            ),
+            bondCount = 0,
+            fofCount = 0,
+            etfCode = "",
+            fetchedAt = 0L
+        )
+        val f = fund(51, "fund_012345", "混合异常基金", 100.0, 10.0) // 市值 1000
+
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(f),
+            snapshots = mapOf("fund_012345" to bad)
+        )
+
+        assertTrue("异常快照不得产出任何敞口", result.exposures.isEmpty())
+        val item = result.unpenetrated.single()
+        assertEquals(PortfolioLookthroughCalculator.LookthroughStatus.UNKNOWN, item.status)
+        assertEquals("持仓占比异常（>100%）", item.reason)
+        assertEquals(1000.0, result.unpenetratedValueCny, 1e-6)
+        assertEquals(0.0, result.reconciliationGapCny, 1e-6)
+    }
 }

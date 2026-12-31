@@ -613,8 +613,10 @@ private fun CoverageCard(
                 } else {
                     ""
                 }
+                // 回落不只「目标 ETF 未取到」：目标 ETF 无股票持仓 / 本轮超上限未尝试也会回落。
+                // 统一写「已回落自身前十大（目标 ETF 未穿透）」，别把没取到当成唯一原因。
                 val fallback = if (result.etfFallbackFundCount > 0) {
-                    "${result.etfFallbackFundCount} 只目标 ETF 未取到、已回落自身前十大"
+                    "${result.etfFallbackFundCount} 只已回落自身前十大（目标 ETF 未取到或暂无可用持仓）"
                 } else {
                     ""
                 }

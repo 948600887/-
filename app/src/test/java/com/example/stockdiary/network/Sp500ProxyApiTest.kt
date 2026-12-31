@@ -264,4 +264,37 @@ class Sp500ProxyApiTest {
         gate.complete(Unit)
         assertNotNull(withTimeout(5_000) { first.await() }.snapshot)
     }
+
+    @Test
+    fun `下载期间清缓存_旧结果不写回内存与磁盘`() = runBlocking {
+        val dir = tempDir()
+        var calls = 0
+        val started = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        Sp500ProxyApi.nowProvider = { 1_700_000_000_000L }
+        Sp500ProxyApi.init(Sp500ProxyDiskStore(dir))
+        Sp500ProxyApi.textFetcher = {
+            calls += 1
+            if (calls == 1) {
+                started.complete(Unit)
+                gate.await()
+            }
+            csv("Dec 18, 2026")
+        }
+
+        val loadJob = async(Dispatchers.Default) { Sp500ProxyApi.load() }
+        withTimeout(5_000) { started.await() }
+        // 下载在途时清空缓存（清库 / 清缓存联动）
+        Sp500ProxyApi.clearCache()
+        gate.complete(Unit)
+        val outcome = withTimeout(5_000) { loadJob.await() }
+
+        // 本次调用仍把结果交给调用方
+        assertEquals("2026-12-18", outcome.snapshot!!.asOfDate)
+        // 但不得写回任何一层缓存：磁盘为空，下一次 load 必须重新回源且不是缓存命中
+        assertNull("清缓存后旧下载结果不得落盘", Sp500ProxyDiskStore(dir).load())
+        val second = Sp500ProxyApi.load()
+        assertEquals("内存缓存未写回，应再次回源", 2, calls)
+        assertTrue("第二次应走新鲜下载而非缓存", !second.snapshot!!.fromCache)
+    }
 }

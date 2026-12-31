@@ -97,6 +97,15 @@ object Sp500ProxyApi {
     @Volatile
     private var diskStore: Sp500ProxyDiskStore? = null
 
+    /**
+     * 缓存代数：每次 [clearCache] / 复位自增。
+     *
+     * [load] 在拿到代数后**不持锁跨网络**，下载回来若代数已变（期间用户清了缓存/清库），
+     * 旧下载结果不得再写回内存、负缓存或磁盘，否则刚清掉的旧权重会复活。
+     */
+    @Volatile
+    private var cacheEpoch = 0L
+
     /** 取数注入点（单测替换成假 csv，生产永不改写）。 */
     @Volatile
     internal var textFetcher: suspend (String) -> String? = { url -> httpText(url) }
@@ -122,6 +131,7 @@ object Sp500ProxyApi {
      */
     suspend fun load(forceRefresh: Boolean = false): Outcome = withContext(Dispatchers.IO) {
         val now = nowProvider()
+        val epochAtStart = cacheEpoch
 
         // 1) 读内存 / 磁盘 / 负缓存：只在锁内做缓存与磁盘读，**不持锁跨网络**。
         // 磁盘旧快照：7 天内直接复用；超过 7 天只留作「回源失败时的兜底 + 可见降级」。
@@ -190,13 +200,19 @@ object Sp500ProxyApi {
 
         // 3) 写回内存 / 负缓存 / 磁盘：锁内只做内存与落盘，不跨网络。
         mutex.withLock {
+            // 下载期间缓存被清空（clearCache / 复位）：旧结果不得写回，仍把本次 Outcome 交给调用方
+            val epochChanged = cacheEpoch != epochAtStart
             if (table == null) {
                 val reason = if (text == null) {
                     "代理权重下载失败（网络异常或非 200 响应）"
                 } else {
                     "代理权重解析失败（表头 / 数据格式不符）"
                 }
-                negative = NegativeEntry(now, reason)
+                if (!epochChanged) {
+                    negative = NegativeEntry(now, reason)
+                } else {
+                    AppLogger.i("缓存已清空，本次失败结果不写回负缓存: $reason", TAG)
+                }
                 AppLogger.w("标普500代理权重不可用: $reason", TAG)
                 val fallback = stale?.copy(fromCache = true)
                 return@withLock Outcome(
@@ -212,9 +228,13 @@ object Sp500ProxyApi {
                 source = SOURCE_LABEL,
                 fromCache = false
             )
-            cache = CacheEntry(snapshot, now)
-            negative = null
-            diskStore?.save(snapshot)
+            if (!epochChanged) {
+                cache = CacheEntry(snapshot, now)
+                negative = null
+                diskStore?.save(snapshot)
+            } else {
+                AppLogger.i("缓存已清空，本次下载结果不写回内存/磁盘", TAG)
+            }
             // 下载结果一行（2026-12-21）：asOf / 行数 / 耗时，配 VM 里的「并入 N 行」一起看。
             AppLogger.i(
                 "标普500代理权重下载成功: asOf=${table.asOfDate} 行数=${table.holdings.size} " +
@@ -232,8 +252,14 @@ object Sp500ProxyApi {
         class Miss(val stale: Snapshot?) : Precheck()
     }
 
-    /** 清空内存缓存与磁盘快照（「清空缓存」联动）。 */
+    /**
+     * 清空内存缓存与磁盘快照（「清空缓存」联动）。
+     *
+     * 自增 [cacheEpoch]：清空时若有一次 [load] 正在下载，它回来后会看到代数变化，
+     * 不再把旧结果写回内存 / 磁盘（否则刚清掉的权重立刻复活）。
+     */
     fun clearCache() {
+        cacheEpoch++
         cache = null
         negative = null
         diskStore?.clear()
@@ -256,6 +282,7 @@ object Sp500ProxyApi {
     internal fun resetForTesting() {
         textFetcher = { url -> httpText(url) }
         nowProvider = { System.currentTimeMillis() }
+        cacheEpoch++
         cache = null
         negative = null
         diskStore = null

@@ -524,6 +524,15 @@ object PortfolioLookthroughCalculator {
                         fundKey, fund.name, marketValue, "基金市值无效", LookthroughStatus.UNKNOWN
                     )
                 }
+                // 任意一行占比 >100% 属异常报文：整只快照不可信，整只归未穿透。
+                // 不能只让 validStocks 把异常行滤掉、继续拿其余合法行算敞口——
+                // 「合法行 + 异常行」混合时异常会被静默吞掉，覆盖率还会虚高。
+                snapshot.stocks.any { it.ratioPercent > FundHoldingParser.MAX_RATIO_PERCENT } -> {
+                    markUnpenetrated(
+                        fundKey, fund.name, marketValue, "持仓占比异常（>100%）",
+                        LookthroughStatus.UNKNOWN
+                    )
+                }
                 validRows.isEmpty() -> {
                     val (status, reason) = describe(
                         fund.name, fund.symbol, snapshot, failureReasons[fundKey], path,
@@ -657,8 +666,14 @@ object PortfolioLookthroughCalculator {
             indirectExposureCny = indirectExposureTotal,
             fundMarketValueCny = fundMarketValueTotal,
             penetratedFundMarketValueCny = penetratedFundValue,
-            etfPenetratedFundCount = penetrationPaths.count { (_, path) -> !path.isFallback },
-            etfFallbackFundCount = penetrationPaths.count { (_, path) -> path.isFallback },
+            // 只计当前仍持有的基金：penetrationPaths 来自抓取层，可能残留已清仓/不在本轮
+            // totalFundKeys 里的旧路径，按 Map 全量计数会把它们算进覆盖卡片（虚高）。
+            etfPenetratedFundCount = penetrationPaths.count { (key, path) ->
+                key in totalFundKeys && !path.isFallback
+            },
+            etfFallbackFundCount = penetrationPaths.count { (key, path) ->
+                key in totalFundKeys && path.isFallback
+            },
             compositions = compositions.values.toList(),
             sourceSummary = buildSourceSummary(snapshots),
             fullHoldingsFundCount = snapshots.values.count { it.isFullHoldings && it.hasHoldings },
@@ -767,6 +782,13 @@ object PortfolioLookthroughCalculator {
             }
         }
 
+        // 持仓占比 >100% 的异常报文：必须在「有可用股票行」与「空档案」两个分支之前判——
+        // validStocks 会把 >100% 的行滤掉，混合快照若先走 validStocks 分支会把异常静默吞掉；
+        // 零合法行时若不提前判，又会被当成档案空表归成「无股票持仓」。
+        if (snapshot.stocks.any { it.ratioPercent > FundHoldingParser.MAX_RATIO_PERCENT }) {
+            return LookthroughStatus.UNKNOWN to "持仓占比异常（>100%）"
+        }
+
         if (snapshot.validStocks.isNotEmpty()) {
             if (path != null && path.isFallback) {
                 return LookthroughStatus.VIA_ETF_FALLBACK to fallbackWithOwnHoldingsReason(path)
@@ -777,12 +799,6 @@ object PortfolioLookthroughCalculator {
                     etfScaleSuffix(path) + targetSourceSuffix(path)
             }
             return LookthroughStatus.PENETRATED to ""
-        }
-
-        // 持仓占比 >100% 的异常报文：必须在「空档案」分支之前判，否则 validStocks 为空
-        // 会被当成档案空表归成「无股票持仓」，异常被静默吞掉。
-        if (snapshot.stocks.any { it.ratioPercent > FundHoldingParser.MAX_RATIO_PERCENT }) {
-            return LookthroughStatus.UNKNOWN to "持仓占比异常（>100%）"
         }
 
         // 只有真正取数失败才判 FETCH_FAILED；目标 ETF 自己无股票行 / 超上限未尝试

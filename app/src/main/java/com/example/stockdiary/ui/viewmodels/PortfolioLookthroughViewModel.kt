@@ -558,6 +558,16 @@ class PortfolioLookthroughViewModel(
                         val snapshot = outcome.getOrNull()
                         if (snapshot != null) {
                             snapshots[key] = snapshot
+                            // 同一 key 先失败后成功（续跑/自持目标 ETF 回填）时清掉旧失败痕迹：
+                            // 否则 result 已按成功快照算，error 文案与「失败 N」仍把它报成失败。
+                            // 同名多账户时，只有没有别的 key 仍失败才从名字列表移除。
+                            if (failures.remove(key) != null) {
+                                val stillFailedSameName = failures.keys.any { nameByKey[it] == fund.name }
+                                if (!stillFailedSameName) {
+                                    failedNames.remove(fund.name)
+                                    staleRefreshNames.remove(fund.name)
+                                }
+                            }
                             StockCodeManager.fundRequestCode(fund.symbol)
                                 .takeIf { it.isNotEmpty() }
                                 ?.let { knownByRequestCode[it] = snapshot }

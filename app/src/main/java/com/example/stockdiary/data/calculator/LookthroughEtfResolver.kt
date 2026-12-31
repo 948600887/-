@@ -123,6 +123,10 @@ object LookthroughEtfResolver {
     fun isFeeder(snapshot: FundHoldingParser.Snapshot): Boolean {
         if (snapshot.etfCode.isBlank()) return false
         if (!LookthroughSymbolNormalizer.isValidFundCode(snapshot.etfCode)) return false
+        // 任意一行占比 >100% 属异常报文：不能据此认定为联接基金去追目标 ETF（与计算层同口径）
+        if (snapshot.stocks.any { it.ratioPercent > FundHoldingParser.MAX_RATIO_PERCENT }) {
+            return false
+        }
         val top10 = snapshot.stocks.sumOf { stock ->
             stock.ratioPercent.takeIf {
                 it > 0.0 && it <= FundHoldingParser.MAX_RATIO_PERCENT

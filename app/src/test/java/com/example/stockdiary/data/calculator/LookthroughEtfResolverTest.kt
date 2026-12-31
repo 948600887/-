@@ -61,6 +61,12 @@ class LookthroughEtfResolverTest {
                 snapshot("003", listOf("600519" to 60.0), etfCode = "515080")
             )
         )
+        // 含 >100% 异常行的快照不可信：不得据此认定为联接基金去追目标 ETF
+        assertTrue(
+            !LookthroughEtfResolver.isFeeder(
+                snapshot("004", listOf("600519" to 120.0, "000001" to 3.0), etfCode = "515080")
+            )
+        )
     }
 
     @Test

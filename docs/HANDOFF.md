@@ -12,6 +12,9 @@
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
+- **2026-12-31 16:05** 依据 `docs/reviews/2026-12-31-资产日历与收支日历审查.md` 第 CAL-01～CAL-06 条与用户原话「全部处理」，用户已授权（2026-12-31）：本机实施修复全部 6 条（CAL-01 切换 Tab/月份清旧 calendarData、CAL-02 刷新重读全量资产、CAL-03 订阅汇率版本流、CAL-04 无数据日 hasData 口径、CAL-05 收支格子小额格式、CAL-06 改名进资产签名）。范围仅 `CalendarViewModel.kt` / `CalendarScreen.kt` / `CalendarCard.kt` 及对应测试；**不碰** Room 版本（v18）、快照落点与收盘语义、并发常量、OkHttp 头、AI-B 单主清单。
+
+
 - **2026-12-31 12:50** 依据上轮交接遗留（`Sp500HoldingsCsvParser` 丢弃带空格类别股 ticker，根因在 `utils/StockCodeManager.kt` 的 `US_TICKER_REGEX` 不支持类别股）与用户原话「另一个ai的问题也要解决」，用户已授权（2026-12-31）：本机实施修复。涉及 **AI-B 单主清单**内的 `utils/StockCodeManager.kt`（按 AGENTS.md「符号归一」归属 AI-B；`tools/check_collab.py` 的 CHAIN_AI_B 未列该文件，仍按跨链路记录）。
   **范围**：只支持美股类别股 ticker 归一（`BRK.B` / `BRK B` / `BRK-B` / `BRK_B` → 内部 `usBRK.B`；新浪请求码 `gb_brk$b`、腾讯 `usBRK.B`）与随之修改的 `SinaStockAPI`/`TencentStockAPI` 响应变量名正则、`Sp500HoldingsCsvParser` 保留类别股、`Sp500ProxyDiskStore` 缓存版本 +1、相关注释与测试。**不碰**：其它归一规则（A 股号段 / fund_ / 可转债 / US 前缀防误剥）、修复链（`AssetRepository` 修复段 / `*SymbolRepair`）、并发常量、OkHttp 头、DB 版本。实施后请 AI-B 复审（`docs/AI-BOX/2026-12-31-01-to-AI-B.md`），保留回滚权。
 
@@ -67,6 +70,21 @@
 - **未知币种继续拒绝落点**：快照落点遇未知币种保持抛异常拒绝，不做 1:1 兜底。
 - **穿透列表保持全铺开、不设最小金额门槛**：不隐藏小额持仓。
 - **保底点不加列表角标**：保底点身份只在详情页说明，不在列表加角标。
+
+## 本次交接（2026-12-31 · 资产日历/收支日历审查 6 条修复，2 笔提交，未出包）
+
+- **依据**：`docs/reviews/2026-12-31-资产日历与收支日历审查.md` 的 CAL-01~CAL-06 与用户原话「全部处理」；授权记录见上方 2026-12-31 16:05 条。仅改 `CalendarViewModel.kt` / `CalendarScreen.kt` / `CalendarCard.kt` 与对应测试，未动 Room/快照/并发常量/OkHttp 头/AI-B 单主清单。
+- **改了什么（2 笔）**：
+  1. `933501b6`（CAL-04/CAL-05）：`CalendarScreen.hasCalendarValue` 按「非零即有数据」判定（负净资产仍算有数据，0.0 是无数据哨兵），`SelectedDateDetail.hasData` 不再用恒 true 的 `containsKey`，空白日显示「暂无数据」；`CalendarCard.formatIncomeCellAmount` 收支格子绝对值 <10 元保留两位小数（不再 +0/+1）、≥10 元沿用取整；同步月汇总注释与测试。
+  2. `583ab443`（CAL-01/CAL-02/CAL-03/CAL-06）：`selectTab/selectMonth/rollMonthIfFollowingToday` 先清 `calendarData/dividendDates/dividends/coverageHint/errorMessage`（旧口径数字不再按新 Tab/月份渲染，生成失败不残留）；`generateCalendarData` 的 `forceRefresh` 分支重读 `getAllAssets()` 并登记 `liveSnapshot/fireAssets`（刷新后今天格用最新价，普通切月/切 Tab 仍复用 fireAssets）；新增 `ExchangeRateManager.rateRevisionFlow.drop(1).distinctUntilChanged()` 订阅，汇率刷新后以 `invalidateCache=true` 轻量重算（分红命中缓存）；`calendarSignature` 纳入 `name`（仅改名也更新 `UiState.assets` 与详情名称）。
+- **取舍**：切 Tab/月份清数据后加载期显示空网格/整屏进度而非旧数字；汇率变化走缓存命中重算、不额外回源；`name` 进签名会让改名触发一次日历重算与缓存失效；测试类新增 `createdVms` + `@AfterClass` 统一取消本类创建的 VM 作用域（新增的进程级汇率流收集器若在 Main 撤销后复活会污染后续测试类）。
+- **验证**：新增 `CalendarViewModelTest` 5 例（切 Tab 立即清旧数据、切月失败不残留、手动刷新重读全量资产、汇率刷新后 7250→7000、仅改名更新资产表），扩展 `CalendarMonthTest`(+1 `hasCalendarValue` 四态)、`CalendarCardTest`(+1 小额/大额/负值格式)；定向 CalendarViewModelTest(34)/CalendarMonthTest(6)/CalendarCardTest(4) 全绿；变异 1 点（`hasCalendarValue` 改回 `containsKey` → CalendarMonthTest 1 failed，已恢复）；`bash tools/check_gate.sh` 完整档 **GATE PASSED**（compileDebugKotlin / compileDebugAndroidTestKotlin / 静态不变量 / 迁移校验全过；单测 **2938 例 / 0 失败 / 0 错误 / 0 跳过 / 269 XML**）。首轮完整门禁曾因新汇率流收集器在测试类结束后触发 `ExchangeRateManagerTest` 2 例失败，补 `@AfterClass` 取消全部 VM 作用域后复跑通过。**未出包**。
+- **只能真机确认的点**：
+  1. 切到收支日历/翻月过程中不再闪现上一 Tab/上月的数字；生成失败只显示错误卡与空网格。
+  2. 页面停留期间等一轮后台同步后点顶栏刷新，今天格净资产跟着更新到最新价。
+  3. 汇率刷新（冷启动 / 币安导入 / 设置页）后收支日历格子与当日明细金额一致。
+  4. 资产日历点无快照的空白格显示「暂无数据」而非 ¥0.00；小额分红格子显示「+0.40」这类两位小数。
+  5. 给资产改名后日历详情卡/当日分红立即显示新名称。
 
 ## 本次交接（2026-12-31 · 全功能检查 F-01~F-07 全部修复 + 持仓穿透复查 5 项 + 美股类别股 ticker（AI-B 遗留）+ 收息文案误报，8 笔提交，未出包）
 

@@ -84,4 +84,90 @@ class FundDataParserTest {
         val result = FundDataParser.parseNawData(fake)
         assertEquals("非有限净值必须按解析失败处理（上层按 <=0 丢弃）", 0.0, result.naw, 0.0001)
     }
+
+    // ---------- LMK 护栏扫尾（2026-12-31）：extractJsVar 线性扫描 ----------
+    //
+    // 旧实现是 Regex("(\w+)\s*=\s*\"([^\"]+)\"") + findAll().find{组1==varName}：
+    // 在 0.5~2MB 的 legacy 文件上每个 `x = "y"` 都要建一个 MatchResult、还要扫两遍。
+    // 改成一次 indexOf 线性扫描，语义必须与旧正则逐条对齐（下面每条都是一个语义点）。
+
+    @Test
+    fun `extractJsVar_取到指定变量的值`() {
+        val js = """var fS_name = "易方达蓝筹";var fS_code = "005827";"""
+        assertEquals("易方达蓝筹", FundDataParser.extractJsVar(js, "fS_name"))
+        assertEquals("005827", FundDataParser.extractJsVar(js, "fS_code"))
+    }
+
+    @Test
+    fun `extractJsVar_变量名必须独立_不能切在更长标识符中间`() {
+        val js = """var xfS_name = "别人的名字";"""
+        assertNull("fS_name 在 xfS_name 里出现的只是后缀，不算独立变量名", FundDataParser.extractJsVar(js, "fS_name"))
+    }
+
+    @Test
+    fun `extractJsVar_变量名后紧跟单词字符不算`() {
+        val js = """var fS_name2 = "二号";"""
+        assertNull("fS_name2 不是 fS_name", FundDataParser.extractJsVar(js, "fS_name"))
+    }
+
+    @Test
+    fun `extractJsVar_空值不算匹配`() {
+        val js = """var fS_name = "";var fS_code = "000001";"""
+        assertNull("旧正则要求 [^\"]+（非空），空串必须跳过", FundDataParser.extractJsVar(js, "fS_name"))
+        assertEquals("后面的同名变量仍能取到", "000001", FundDataParser.extractJsVar(js, "fS_code"))
+    }
+
+    @Test
+    fun `extractJsVar_等号必须只有一个_比较表达式不算`() {
+        val js = """var fS_name == "不是赋值";"""
+        assertNull(FundDataParser.extractJsVar(js, "fS_name"))
+    }
+
+    @Test
+    fun `extractJsVar_值不是字符串时不匹配`() {
+        assertNull(FundDataParser.extractJsVar("""var fS_name = 12345;""", "fS_name"))
+    }
+
+    @Test
+    fun `extractJsVar_取第一个匹配_空白随意`() {
+        val js = "var fS_name   =   \"甲\";\nvar fS_name = \"乙\";"
+        assertEquals("甲", FundDataParser.extractJsVar(js, "fS_name"))
+        assertNull("没有这个变量返回 null", FundDataParser.extractJsVar(js, "fS_nope"))
+    }
+
+    // ---------- 尾部对象匹配失败时的兜底（不物化整段数组） ----------
+
+    @Test
+    fun `尾部对象不匹配时兜底取数组内最后一个有效数据点`() {
+        // 最后一个 {...} 是脏数据（缺 y），尾部单点匹配失败 → 兜底在边界内扫一遍取上一个
+        val fake = """var Data_netWorthTrend = [{"x":1700000000000,"y":2.345,"equityReturn":1.2},{"bad":"x"}];"""
+        val result = FundDataParser.parseNawData(fake)
+        assertEquals(2.345, result.naw, 0.0001)
+        assertEquals(1.2, result.equityReturn!!, 0.0001)
+    }
+
+    @Test
+    fun `兜底只扫数组边界内_数组之后的数据点不算`() {
+        val fake = """var Data_netWorthTrend = [{"x":1700000000000,"y":2.345,"equityReturn":1.2},{"bad":1}];""" +
+            """var Other = [{"x":1790000000000,"y":999.0,"equityReturn":9.9}];"""
+        val result = FundDataParser.parseNawData(fake)
+        assertEquals("兜底不得越出 Data_netWorthTrend 的边界", 2.345, result.naw, 0.0001)
+    }
+
+    @Test
+    fun `货币基金尾部脏对时兜底取最后一对有效收益`() {
+        val fake = """var Data_millionCopiesIncome = [[1700000000000,1.0113],[1700086400000,1.0224],["bad"]];"""
+        val result = FundDataParser.parseNawData(fake)
+        assertEquals(1.0, result.naw, 0.0001)
+        assertEquals(1.0224, result.millionCopiesIncome!!, 0.0001)
+    }
+
+    @Test
+    fun `空走势数组_按没有数据点处理`() {
+        // 空数组 `[]` 的边界是 first > last 的空区间：prices 路径返回 NawData()，不能拿去反问货币基金
+        assertEquals(0.0, FundDataParser.parseNawData("""var Data_netWorthTrend = [];""").naw, 0.0001)
+        val money = FundDataParser.parseNawData("""var Data_millionCopiesIncome = [];""")
+        assertEquals("货币基金单位净值恒为 1.0", 1.0, money.naw, 0.0001)
+        assertNull("空数组没有万份收益", money.millionCopiesIncome)
+    }
 }

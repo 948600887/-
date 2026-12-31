@@ -45,6 +45,44 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
+ * 同步心跳日志的 status 文案（P2-11）。
+ *
+ * ## 为什么抽出来
+ *
+ * 原来是在 [withHeartbeat] 的 lambda 里现拼的一串 `+`：
+ * ```
+ * "已完成 c/t" + "，进行中 n 个" +
+ *     if (doing.isNotEmpty()) "（$doing）" else "" +
+ *     "，${heapSummary()}"
+ * ```
+ * Kotlin 里 `if … else …` 的优先级问题让 **else 分支吞掉了后面的 `+ 堆摘要`**：
+ * `doing` 非空时输出 `…进行中 3 个（A、B、C）`，堆摘要整段消失——`e5ed9ef3` 新加的
+ * LMK 观测基本失效（`doing` 为空时反而正常，所以随手一测看不出来）。
+ *
+ * 抽成纯函数、把 `heapSummary` 作为参数传入，既能用单测钉死「两种分支都带堆摘要」，
+ * 也不改变心跳格式（前四段文案逐字未动）。
+ *
+ * @param completed 已完成标的数
+ * @param total 本轮总标的数
+ * @param inFlightCount 在途数
+ * @param doing 在途标的摘要（已用「、」连接）
+ * @param heapSummary 堆水位摘要（[com.example.stockdiary.data.sync.SyncMemoryDiagnostics.heapSummary]）
+ */
+internal fun buildSyncHeartbeatStatus(
+    completed: Int,
+    total: Int,
+    inFlightCount: Int,
+    doing: String,
+    heapSummary: String
+): String {
+    val doingPart = if (doing.isNotEmpty()) "（$doing）" else ""
+    return "已完成 $completed/$total" +
+        "，进行中 $inFlightCount 个" +
+        doingPart +
+        "，$heapSummary"
+}
+
+/**
  * Asset 同步管理器
  * 负责资产价格同步，使用并发控制避免过载
  */
@@ -699,367 +737,382 @@ object AssetSyncManager {
             )
         }
 
-        withHeartbeat(
-            tag = TAG,
-            phase = "价格同步",
-            status = {
-                val doing = inFlightAssets.take(3).joinToString("、")
-                "已完成 ${stats.completedCount}/${stats.totalCount}" +
-                    "，进行中 ${inFlightAssets.size} 个" +
-                    if (doing.isNotEmpty()) "（$doing）" else "" +
-                    "，${SyncMemoryDiagnostics.heapSummary()}"
-            }
-        ) {
-            // ===== 看门狗：强制时间预算 =====
-            // 必须挂在整轮最前面：此前它要等批量预取（新浪/币安）跑完才启动，而预取本身就
-            // 可能卡在 OkHttp 上；一旦卡住，看门狗根本还没开始计时，预算形同虚设。
-            // 现在从进入价格同步阶段起就独立计时，到点无条件取消本轮所有在途工作（含批量预取），
-            // 不依赖 onResume/onStart 等任何生命周期回调。
-            // 取消集合用并发 Set：子任务完成时 invokeOnCompletion 会移除自己，遍历前先快照。
-            val workJobs = ConcurrentHashMap.newKeySet<Job>()
-            val watchdog = if (enforceTimeLimit) {
-                launch {
-                    while (isActive) {
-                        // 维护期（清空数据/恢复备份）立即取消在途请求并收尾，不等预算耗尽
-                        if (DataMaintenanceGate.isActive()) {
-                            AppLogger.w("数据维护开始，看门狗取消在途同步并收尾", TAG)
-                            workJobs.toList().forEach { it.cancel() }
-                            return@launch
-                        }
-                        val remaining = startTime + timeLimitMs - System.currentTimeMillis()
-                        if (remaining <= 0L ||
-                            SyncBudget.isExceeded(startTime, timeLimitMs, System.currentTimeMillis())
-                        ) {
-                            if (stats.markTruncated()) {
-                                AppLogger.w(
-                                    "看门狗触发：已达时间预算（${timeLimitMs}ms），取消在途请求并收尾",
-                                    TAG
-                                )
-                            }
-                            workJobs.toList().forEach { it.cancel() }
-                            return@launch
-                        }
-                        delay(minOf(WATCHDOG_INTERVAL_MS, remaining))
-                    }
-                }
-            } else {
-                null
-            }
-
-            // 顺序很重要：场外基金是日更净值，且每只都要下 0.5~2MB 历史文件，最重、最不紧急；
-            // 把它排到最后，让股票 / 虚拟货币这些轻量、用户最关心的实时行情优先在预算内刷完，
-            // 基金被截断也只影响日更数据、下次（或后台 Worker）补上即可。
-            val orderedAssets = assets.sortedBy { if (it.type == AssetType.FUND) 1 else 0 }
-
-            // P3：STOCK/场内基金批量预取——把原本「逐标的各打一次」的 N 次请求，
-            // 合并成走新浪批量接口的 ~⌈N/20⌉ 次请求（请求量不增反降，安全说明见下）。
-            // 在逐标的扇出之前只做一次：网络可用性 / 用户偏好数据源也只在此读一次（P4），
-            // 随后每个标的的 getPrice 要么命中 batchResult 短路、要么命中门面 60s 缓存，
-            // 完全不再逐标的打网络或读系统状态。批量失败 / 停牌 / 退市整理期的标的
-            // batchResult 为 null，会落回逐标的的多源兜底，正确性不丢、也不会因此多烧请求。
-            // 只把真正「股票」代码送进新浪批量：batchStockCode 会返回 STOCK 资产里
-            // 装着 ETF/场内基金代码的标的（5xxxxx/159/16/18 开头），新浪不支持它们，
-            // 送进去只会白占批槽位。滤掉后它们落到逐标的 getPrice → 腾讯路径，正确性不变，
-            // 还省掉白占的批槽位。reportBatchTotalMiss 的 hasPlainStock 检查仍只看到纯股票
-            // 代码，语义正确（不会把「整批都是场内基金」误判成源级故障）。
-            val batchStockCodes = orderedAssets.mapNotNull { batchStockCode(it) }
-                .filter {
-                    // 美股也走新浪批量：SinaStockAPI 会在请求前转成 gb_ 形态。
-                    // 带市场前缀的可转债同样走新浪批量，不能在这里被滤掉。
-                    val category = StockCodeManager.classifyCode(it)
-                    category == StockCodeManager.CodeCategory.STOCK ||
-                        category == StockCodeManager.CodeCategory.US_STOCK ||
-                        category == StockCodeManager.CodeCategory.CONVERTIBLE_BOND
-                }
-                .distinct()
-            val stockManager = StockDataManager.getInstance(context)
-            val networkAvailable = stockManager.isNetworkAvailableNow()
-            // 批量阶段也必须受本轮预算管辖：它跑在逐标的扇出与看门狗**之前**，
-            // 从前这里没有任何预算口径——调用方已经拖到预算边缘时，这一批仍会照发，
-            // 单次请求最长吃满 callTimeout(20s)，把整轮推过 SyncBudget 记录的
-            // 「~83s 被系统 LMK 静默击毙」线（真机形态：转圈很久然后闪退）。
-            val batchDeadline = if (enforceTimeLimit) startTime + timeLimitMs else Long.MAX_VALUE
-            val batchPriceMap: Map<String, AssetPrice> = if (batchStockCodes.isNotEmpty()) {
-                val prewarmJob = async {
-                    UnifiedPriceService.prewarmStockPrices(
-                        batchStockCodes,
-                        forceRefresh,
-                        networkAvailable,
-                        deadlineMs = batchDeadline
-                    ).getOrDefault(emptyMap())
-                }
-                workJobs.add(prewarmJob)
-                prewarmJob.invokeOnCompletion { workJobs.remove(prewarmJob) }
-                try {
-                    prewarmJob.await()
-                } catch (e: CancellationException) {
-                    // 外部取消必须继续上抛；只是被看门狗取消时按「批量未命中」继续，
-                    // 后续标的会因预算已尽走超时跳过，不影响收尾。
-                    if (!shouldContinueAfterChildCancel(currentCoroutineContext().isActive)) throw e
-                    AppLogger.w("股票批量预取被看门狗取消，按未命中继续逐标的兜底", TAG)
-                    emptyMap()
-                }
-            } else {
-                emptyMap()
-            }
-            // 改口径（2026-12-21）：标明**源**与未命中数。同一轮里股票批走新浪、
-            // 加密批走币安，两行长得一样时无法回答「哪一路没命中」，补 `源=` 即可；
-            // 未命中数 = 随后逐标的回落要补的请求量，直接决定这一轮的耗时。
-            AppLogger.i(
-                "批量预取 源=${PriceSourceCatalog.preferredBatchStockSource()?.apiName ?: "unknown"} " +
-                    "codes=${batchStockCodes.size} hit=${batchPriceMap.size} " +
-                    "miss=${batchStockCodes.size - batchPriceMap.size}",
-                TAG
-            )
-            // 整体 0 命中且批里有普通股票：不是「这些代码此源不支持」，而是源在返回空报价。
-            // 真机日志坐实过：新浪 44 次请求全 41 字节、0 成功，却因为逐只被判成符号级
-            // （代码不在此源支持范围）而熔断器永不开，导致每轮每个标的白打一次新浪。
-            // 喂一次源级失败，让熔断器看见（阈值 8 次才禁，半开探测自动恢复）。
-            // 若这次确实记了账，就把该源登记进本轮上下文：随后逐标的回落对同一源不再
-            // 重复喂熔断（币安侧同款「整轮只记一次成败」），避免「1 次批量 + N 个标的」
-            // 凑成 1+N 次、把单波并发抖动放大成误熔。返回 false（批内没有普通股票）时
-            // 不登记，逐标的真实 IO 失败照常记账。
-            if (batchPriceMap.isEmpty()) {
-                // 批量源与预取共用同一份配置表，别在这里再写死一次新浪。
-                val batchSource = PriceSourceCatalog.preferredBatchStockSource()?.apiName
-                if (batchSource != null) {
-                    val reported = stockManager.reportBatchTotalMiss(
-                        batchSource, batchStockCodes, roundId
+        // ===== P3-03（2026-12-31）：整段取价 + 汇总包进 try/finally =====
+        // 取消（退后台 / 看门狗超时 / 维护期）或任何异常都会抛出去，原先「轮末回收」的三行
+        // 写在 withHeartbeat 之后，那些路径上永不执行 → 本轮源统计桶泄漏。
+        try {
+            withHeartbeat(
+                tag = TAG,
+                phase = "价格同步",
+                status = {
+                    val doing = inFlightAssets.take(3).joinToString("、")
+                    // P2-11：交给纯函数拼，别再在这里手写 `+ if … else +`（else 会吞掉堆摘要）
+                    buildSyncHeartbeatStatus(
+                        completed = stats.completedCount,
+                        total = stats.totalCount,
+                        inFlightCount = inFlightAssets.size,
+                        doing = doing,
+                        heapSummary = SyncMemoryDiagnostics.heapSummary()
                     )
-                    if (reported) {
-                        roundFailureScope.reportedSources.add(batchSource)
-                    }
                 }
-            }
-
-            // 加密货币批量预取：与上面的 STOCK 批量同构——逐标的扇出**之前**只发
-            // ⌈N/60⌉ 次币安批量请求（真机一轮约 129 次单标的请求 → 2~3 次），
-            // 结果双写门面 60s 缓存并作为 batchResult 回填。
-            //
-            // getPrice 的 batchResult 短路位于 `when(type)` **之前**（UnifiedPriceService
-            // 第 108 行 `if (batchResult != null) return Result.success(batchResult)`），
-            // 已确认对 CRYPTO 分支同样生效，故无需改动 getPrice。
-            // 批量失败/取不到的标的 cryptoPriceMap 里没有，回落逐标的 getCryptoPrice 原路径，
-            // 正确性不丢、也不会因此多烧请求（见 prewarmCryptoPrices 的失败语义）。
-            val batchCryptoCodes = orderedAssets
-                .filter { it.type == AssetType.CRYPTO }
-                .mapNotNull { it.symbol }
-                .distinct()
-            // 截止点必须传进去：预取阻塞在 OkHttp 里、看门狗要等它跑完才启动，
-            // 不传预算它可以把整轮刷新（70s 手动 / 9min 后台）吃光在请求超时上。
-            // 加密批量与股票批量共用同一个本轮截止点（batchDeadline）。
-            // 预算已尽时**不再启动**：它的片间检查只在两片之间生效，第一片发出去
-            // 至少再吃 20s，正好把整轮推过 LMK 线。
-            val cryptoBudgetLeft = batchCryptoCodes.isNotEmpty() && networkAvailable &&
-                System.currentTimeMillis() < batchDeadline
-            val cryptoPriceMap: Map<String, AssetPrice> =
-                if (cryptoBudgetLeft) {
-                    val prewarmJob = async {
-                        // 必须带上本轮上下文：prewarmCryptoPrices 用 RoundSourceFailureScope
-                        // 读轮次 ID 记源统计。批量预取在逐标的扇出的 withContext 之外，
-                        // 从前没这层 → roundId 取默认 0 → 统计写进 0 号桶，轮次汇总按
-                        // 本轮 ID 读不到，币安的源统计行整条消失（诊断 11-12 起）。
-                        withContext(roundFailureScope) {
-                            UnifiedPriceService.prewarmCryptoPrices(
-                                batchCryptoCodes,
-                                forceRefresh,
-                                deadlineMs = batchDeadline
-                            ).getOrDefault(emptyMap())
+            ) {
+                // ===== 看门狗：强制时间预算 =====
+                // 必须挂在整轮最前面：此前它要等批量预取（新浪/币安）跑完才启动，而预取本身就
+                // 可能卡在 OkHttp 上；一旦卡住，看门狗根本还没开始计时，预算形同虚设。
+                // 现在从进入价格同步阶段起就独立计时，到点无条件取消本轮所有在途工作（含批量预取），
+                // 不依赖 onResume/onStart 等任何生命周期回调。
+                // 取消集合用并发 Set：子任务完成时 invokeOnCompletion 会移除自己，遍历前先快照。
+                val workJobs = ConcurrentHashMap.newKeySet<Job>()
+                val watchdog = if (enforceTimeLimit) {
+                    launch {
+                        while (isActive) {
+                            // 维护期（清空数据/恢复备份）立即取消在途请求并收尾，不等预算耗尽
+                            if (DataMaintenanceGate.isActive()) {
+                                AppLogger.w("数据维护开始，看门狗取消在途同步并收尾", TAG)
+                                workJobs.toList().forEach { it.cancel() }
+                                return@launch
+                            }
+                            val remaining = startTime + timeLimitMs - System.currentTimeMillis()
+                            if (remaining <= 0L ||
+                                SyncBudget.isExceeded(startTime, timeLimitMs, System.currentTimeMillis())
+                            ) {
+                                if (stats.markTruncated()) {
+                                    AppLogger.w(
+                                        "看门狗触发：已达时间预算（${timeLimitMs}ms），取消在途请求并收尾",
+                                        TAG
+                                    )
+                                }
+                                workJobs.toList().forEach { it.cancel() }
+                                return@launch
+                            }
+                            delay(minOf(WATCHDOG_INTERVAL_MS, remaining))
                         }
+                    }
+                } else {
+                    null
+                }
+
+                // 顺序很重要：场外基金是日更净值，且每只都要下 0.5~2MB 历史文件，最重、最不紧急；
+                // 把它排到最后，让股票 / 虚拟货币这些轻量、用户最关心的实时行情优先在预算内刷完，
+                // 基金被截断也只影响日更数据、下次（或后台 Worker）补上即可。
+                val orderedAssets = assets.sortedBy { if (it.type == AssetType.FUND) 1 else 0 }
+
+                // P3：STOCK/场内基金批量预取——把原本「逐标的各打一次」的 N 次请求，
+                // 合并成走新浪批量接口的 ~⌈N/20⌉ 次请求（请求量不增反降，安全说明见下）。
+                // 在逐标的扇出之前只做一次：网络可用性 / 用户偏好数据源也只在此读一次（P4），
+                // 随后每个标的的 getPrice 要么命中 batchResult 短路、要么命中门面 60s 缓存，
+                // 完全不再逐标的打网络或读系统状态。批量失败 / 停牌 / 退市整理期的标的
+                // batchResult 为 null，会落回逐标的的多源兜底，正确性不丢、也不会因此多烧请求。
+                // 只把真正「股票」代码送进新浪批量：batchStockCode 会返回 STOCK 资产里
+                // 装着 ETF/场内基金代码的标的（5xxxxx/159/16/18 开头），新浪不支持它们，
+                // 送进去只会白占批槽位。滤掉后它们落到逐标的 getPrice → 腾讯路径，正确性不变，
+                // 还省掉白占的批槽位。reportBatchTotalMiss 的 hasPlainStock 检查仍只看到纯股票
+                // 代码，语义正确（不会把「整批都是场内基金」误判成源级故障）。
+                val batchStockCodes = orderedAssets.mapNotNull { batchStockCode(it) }
+                    .filter {
+                        // 美股也走新浪批量：SinaStockAPI 会在请求前转成 gb_ 形态。
+                        // 带市场前缀的可转债同样走新浪批量，不能在这里被滤掉。
+                        val category = StockCodeManager.classifyCode(it)
+                        category == StockCodeManager.CodeCategory.STOCK ||
+                            category == StockCodeManager.CodeCategory.US_STOCK ||
+                            category == StockCodeManager.CodeCategory.CONVERTIBLE_BOND
+                    }
+                    .distinct()
+                val stockManager = StockDataManager.getInstance(context)
+                val networkAvailable = stockManager.isNetworkAvailableNow()
+                // 批量阶段也必须受本轮预算管辖：它跑在逐标的扇出与看门狗**之前**，
+                // 从前这里没有任何预算口径——调用方已经拖到预算边缘时，这一批仍会照发，
+                // 单次请求最长吃满 callTimeout(20s)，把整轮推过 SyncBudget 记录的
+                // 「~83s 被系统 LMK 静默击毙」线（真机形态：转圈很久然后闪退）。
+                val batchDeadline = if (enforceTimeLimit) startTime + timeLimitMs else Long.MAX_VALUE
+                val batchPriceMap: Map<String, AssetPrice> = if (batchStockCodes.isNotEmpty()) {
+                    val prewarmJob = async {
+                        UnifiedPriceService.prewarmStockPrices(
+                            batchStockCodes,
+                            forceRefresh,
+                            networkAvailable,
+                            deadlineMs = batchDeadline
+                        ).getOrDefault(emptyMap())
                     }
                     workJobs.add(prewarmJob)
                     prewarmJob.invokeOnCompletion { workJobs.remove(prewarmJob) }
                     try {
                         prewarmJob.await()
                     } catch (e: CancellationException) {
+                        // 外部取消必须继续上抛；只是被看门狗取消时按「批量未命中」继续，
+                        // 后续标的会因预算已尽走超时跳过，不影响收尾。
                         if (!shouldContinueAfterChildCancel(currentCoroutineContext().isActive)) throw e
-                        AppLogger.w("加密货币批量预取被看门狗取消，按未命中继续逐标的兜底", TAG)
+                        AppLogger.w("股票批量预取被看门狗取消，按未命中继续逐标的兜底", TAG)
                         emptyMap()
                     }
                 } else {
-                    if (batchCryptoCodes.isNotEmpty() && networkAvailable) {
-                        AppLogger.w("批量预取加密货币已达时间预算，跳过本次预取（回落逐标的/下一轮）", TAG)
-                    }
                     emptyMap()
                 }
-            AppLogger.i(
-                "批量预取 源=币安 codes=${batchCryptoCodes.size} hit=${cryptoPriceMap.size} " +
-                    "miss=${batchCryptoCodes.size - cryptoPriceMap.size}",
-                TAG
-            )
+                // 改口径（2026-12-21）：标明**源**与未命中数。同一轮里股票批走新浪、
+                // 加密批走币安，两行长得一样时无法回答「哪一路没命中」，补 `源=` 即可；
+                // 未命中数 = 随后逐标的回落要补的请求量，直接决定这一轮的耗时。
+                AppLogger.i(
+                    "批量预取 源=${PriceSourceCatalog.preferredBatchStockSource()?.apiName ?: "unknown"} " +
+                        "codes=${batchStockCodes.size} hit=${batchPriceMap.size} " +
+                        "miss=${batchStockCodes.size - batchPriceMap.size}",
+                    TAG
+                )
+                // 整体 0 命中且批里有普通股票：不是「这些代码此源不支持」，而是源在返回空报价。
+                // 真机日志坐实过：新浪 44 次请求全 41 字节、0 成功，却因为逐只被判成符号级
+                // （代码不在此源支持范围）而熔断器永不开，导致每轮每个标的白打一次新浪。
+                // 喂一次源级失败，让熔断器看见（阈值 8 次才禁，半开探测自动恢复）。
+                // 若这次确实记了账，就把该源登记进本轮上下文：随后逐标的回落对同一源不再
+                // 重复喂熔断（币安侧同款「整轮只记一次成败」），避免「1 次批量 + N 个标的」
+                // 凑成 1+N 次、把单波并发抖动放大成误熔。返回 false（批内没有普通股票）时
+                // 不登记，逐标的真实 IO 失败照常记账。
+                if (batchPriceMap.isEmpty()) {
+                    // 批量源与预取共用同一份配置表，别在这里再写死一次新浪。
+                    val batchSource = PriceSourceCatalog.preferredBatchStockSource()?.apiName
+                    if (batchSource != null) {
+                        val reported = stockManager.reportBatchTotalMiss(
+                            batchSource, batchStockCodes, roundId
+                        )
+                        if (reported) {
+                            roundFailureScope.reportedSources.add(batchSource)
+                        }
+                    }
+                }
 
-            val jobs = orderedAssets.map { asset ->
-                val job = async {
-                    semaphore.withPermit {
-                        // 时间预算检查必须放在「拿到信号量之后」：上面的 112 个 async 是一次性
-                        // 全部 launch 的，若在 withPermit 之前检查，全都在 t≈0 落空、之后在信号量
-                        // 上排队恢复时早已错过检查点，预算形同虚设——这正是手动刷新曾跑满数分钟、
-                        // 被系统 LMK 静默击毙、且币安行情永远排不到的根因。
-                        if (SyncBudget.isExceeded(startTime, timeLimitMs, System.currentTimeMillis())) {
-                            if (stats.markTruncated()) {
-                                AppLogger.w(
-                                    "已达时间预算（${timeLimitMs}ms），后续未开始的标的本次跳过",
+                // 加密货币批量预取：与上面的 STOCK 批量同构——逐标的扇出**之前**只发
+                // ⌈N/60⌉ 次币安批量请求（真机一轮约 129 次单标的请求 → 2~3 次），
+                // 结果双写门面 60s 缓存并作为 batchResult 回填。
+                //
+                // getPrice 的 batchResult 短路位于 `when(type)` **之前**（UnifiedPriceService
+                // 第 108 行 `if (batchResult != null) return Result.success(batchResult)`），
+                // 已确认对 CRYPTO 分支同样生效，故无需改动 getPrice。
+                // 批量失败/取不到的标的 cryptoPriceMap 里没有，回落逐标的 getCryptoPrice 原路径，
+                // 正确性不丢、也不会因此多烧请求（见 prewarmCryptoPrices 的失败语义）。
+                val batchCryptoCodes = orderedAssets
+                    .filter { it.type == AssetType.CRYPTO }
+                    .mapNotNull { it.symbol }
+                    .distinct()
+                // 截止点必须传进去：预取阻塞在 OkHttp 里、看门狗要等它跑完才启动，
+                // 不传预算它可以把整轮刷新（70s 手动 / 9min 后台）吃光在请求超时上。
+                // 加密批量与股票批量共用同一个本轮截止点（batchDeadline）。
+                // 预算已尽时**不再启动**：它的片间检查只在两片之间生效，第一片发出去
+                // 至少再吃 20s，正好把整轮推过 LMK 线。
+                val cryptoBudgetLeft = batchCryptoCodes.isNotEmpty() && networkAvailable &&
+                    System.currentTimeMillis() < batchDeadline
+                val cryptoPriceMap: Map<String, AssetPrice> =
+                    if (cryptoBudgetLeft) {
+                        val prewarmJob = async {
+                            // 必须带上本轮上下文：prewarmCryptoPrices 用 RoundSourceFailureScope
+                            // 读轮次 ID 记源统计。批量预取在逐标的扇出的 withContext 之外，
+                            // 从前没这层 → roundId 取默认 0 → 统计写进 0 号桶，轮次汇总按
+                            // 本轮 ID 读不到，币安的源统计行整条消失（诊断 11-12 起）。
+                            withContext(roundFailureScope) {
+                                UnifiedPriceService.prewarmCryptoPrices(
+                                    batchCryptoCodes,
+                                    forceRefresh,
+                                    deadlineMs = batchDeadline
+                                ).getOrDefault(emptyMap())
+                            }
+                        }
+                        workJobs.add(prewarmJob)
+                        prewarmJob.invokeOnCompletion { workJobs.remove(prewarmJob) }
+                        try {
+                            prewarmJob.await()
+                        } catch (e: CancellationException) {
+                            if (!shouldContinueAfterChildCancel(currentCoroutineContext().isActive)) throw e
+                            AppLogger.w("加密货币批量预取被看门狗取消，按未命中继续逐标的兜底", TAG)
+                            emptyMap()
+                        }
+                    } else {
+                        if (batchCryptoCodes.isNotEmpty() && networkAvailable) {
+                            AppLogger.w("批量预取加密货币已达时间预算，跳过本次预取（回落逐标的/下一轮）", TAG)
+                        }
+                        emptyMap()
+                    }
+                AppLogger.i(
+                    "批量预取 源=币安 codes=${batchCryptoCodes.size} hit=${cryptoPriceMap.size} " +
+                        "miss=${batchCryptoCodes.size - cryptoPriceMap.size}",
+                    TAG
+                )
+
+                val jobs = orderedAssets.map { asset ->
+                    val job = async {
+                        semaphore.withPermit {
+                            // 时间预算检查必须放在「拿到信号量之后」：上面的 112 个 async 是一次性
+                            // 全部 launch 的，若在 withPermit 之前检查，全都在 t≈0 落空、之后在信号量
+                            // 上排队恢复时早已错过检查点，预算形同虚设——这正是手动刷新曾跑满数分钟、
+                            // 被系统 LMK 静默击毙、且币安行情永远排不到的根因。
+                            if (SyncBudget.isExceeded(startTime, timeLimitMs, System.currentTimeMillis())) {
+                                if (stats.markTruncated()) {
+                                    AppLogger.w(
+                                        "已达时间预算（${timeLimitMs}ms），后续未开始的标的本次跳过",
+                                        TAG
+                                    )
+                                }
+                                // 没来得及开始的标的也是「跳过」，必须进轮次摘要，
+                                // 否则 total 与 成功/失败/跳过 三项之和对不上。
+                                stats.markBudgetSkipped(asset.id)
+                                stats.countSkip("超时截断")
+                                return@withPermit
+                            }
+                            val label = "${asset.name}（${asset.symbol ?: "无代码"}）".take(24)
+                            // 逐标的「开始同步」是纯高频流水：259 个标的 × 每一轮 × 每次刷新，
+                            // 真机 app.log 里这一行（连同上面对应的「成功」收尾行）占 52.1%。
+                            // 它的信息量是 0（下一行立刻给出结果），故降为 v() 不落盘。
+                            AppLogger.v("开始同步 $label", TAG)
+                            inFlightAssets.add(label)
+                            try {
+                                // 把本轮「已记账源」上下文注入回落链路：门面 / StockDataManager
+                                // 从 currentCoroutineContext 读取，同一源不再重复喂熔断。
+                                // 子任务结束即失效，一轮一个 scope，不残留跨轮状态。
+                                withContext(roundFailureScope) {
+                                    syncSingleAsset(
+                                        asset,
+                                        repository,
+                                        priceWriter,
+                                        delistedQuoteCache,
+                                        stats,
+                                        forceRefresh,
+                                        correctNames,
+                                        batchResult = batchPriceMap[asset.symbol] ?: cryptoPriceMap[asset.symbol],
+                                        networkAvailable = networkAvailable
+                                    )
+                                }
+                            } finally {
+                                inFlightAssets.remove(label)
+                            }
+                            // 同步流程正常走完（含显式跳过）：之后才登记为 settled。
+                            // 被取消的标的走不到这一句，留给收尾统一计入「取消级联」。
+                            stats.markSettled(asset.id)
+                            val completed = stats.recordCompleted()
+                            // 收尾那一次强制发出：否则标题栏会停在「103 / 106」这类中间态
+                            notifyProgress(
+                                SyncProgress(completed, stats.totalCount, "同步 ${asset.name}..."),
+                                completed >= stats.totalCount
+                            )
+                        }
+                    }
+                    workJobs.add(job)
+                    job.invokeOnCompletion { workJobs.remove(job) }
+                    job
+                }
+
+                // 逐条 await + try/catch：区分「被看门狗取消的子任务」与「外部取消（退后台 / VM 销毁）」。
+                // 前者（当前协程仍 active）吞掉、继续收尾其余，最终照常构建 SyncResult（truncatedByTimeLimit=true）；
+                // 后者（当前协程已 inactive）原样重抛——项目铁律：取消不吞，否则退后台取消会被误当成「刷新失败」。
+                try {
+                    jobs.forEach { job ->
+                        try {
+                            job.await()
+                        } catch (e: CancellationException) {
+                            if (!shouldContinueAfterChildCancel(currentCoroutineContext().isActive)) {
+                                throw e
+                            }
+                            // 只是被看门狗取消的子任务：吞掉，继续收尾
+                        }
+                    }
+                    // 取消级联如实计入 skipped：被看门狗取消的在途标的既不成功也不失败，
+                    // 不计的话轮次摘要会出现「总数 106，但成功+失败+跳过只有 50」的缺口。
+                    // 只加统计，不改取消传播（外部取消仍原样上抛）。
+                    if (stats.truncated) {
+                        val cancelledCascade = stats.countCancelledCascade(orderedAssets.map { it.id })
+                        stats.addSkipCount("取消级联", cancelledCascade)
+                    }
+                } finally {
+                    // 无论正常收尾还是外部取消，都要把看门狗停掉，否则 withHeartbeat 会一直等它空转
+                    watchdog?.cancel()
+                    // ===== 收尾 flush：把缓冲区里最后不足一批的落价意图写掉 =====
+                    // 为什么必须放在这个 finally 里，而不是 withHeartbeat 之后：
+                    // 取消（退后台 / VM 销毁）会让整个块直接抛 CancellationException，
+                    // 正常收尾那句根本执行不到；而 SyncPriceWriter 的 KDoc 承诺
+                    // 「同步被取消时也要调用，否则会丢价」——缓冲区里不足一批（最多 7 个）
+                    // **已经抓到**的价格会白抓，且往往总是同一批标的，现价长期停在旧值。
+                    // NonCancellable 保证清理写库不被取消打断；只吞写库异常，
+                    // 取消信号本身交给外层继续正常传播。
+                    withContext(NonCancellable) {
+                        try {
+                            priceWriter.flushAll()
+                        } catch (e: Exception) {
+                            // 收尾这批无法归属到单个标的（不像逐标的写库能记进那个资产的失败计数），
+                            // 所以只告警、不让整轮同步判失败——上面已成功的计数仍然有效。
+                            AppLogger.e("收尾批量落价失败，本轮最后一批价格未写入: ${e.message}", e, TAG)
+                        }
+                        // 卡片提示的落盘也必须在 NonCancellable 里：取消时本轮已判定的
+                        // 成功 / 失败结果不能丢，否则提示会停在上一轮的旧状态。
+                        // 按轮次单调落盘：旧轮（被取消/看门狗截断）若比新轮晚收尾，
+                        // 不能用旧结果覆盖新轮已经写下的失败标记。
+                        // 数据维护中（清空数据/恢复备份）不落盘同步结果标记：
+                        // 这轮本就在维护窗口里被让行，写进去只会污染清空后的干净状态。
+                        if (DataMaintenanceGate.isActive()) {
+                            AppLogger.i("数据维护中，跳过落盘同步结果标记 [轮次#$roundId]", TAG)
+                        } else {
+                            var shouldApplyOutcomes = false
+                            while (true) {
+                                val previous = lastAppliedOutcomeRoundId.get()
+                                if (roundId <= previous) break
+                                if (lastAppliedOutcomeRoundId.compareAndSet(previous, roundId)) {
+                                    shouldApplyOutcomes = true
+                                    break
+                                }
+                            }
+                            if (shouldApplyOutcomes) {
+                                try {
+                                    AssetSyncFailureStore.getInstance(context)
+                                        .applyOutcomes(stats.succeededIds, stats.failedIds)
+                                } catch (e: Exception) {
+                                    // 提示状态是纯展示信息，写失败绝不能让整轮同步判失败
+                                    AppLogger.e("落盘上次同步失败标记出错: ${e.message}", e, TAG)
+                                }
+                            } else {
+                                AppLogger.i(
+                                    "轮次#$roundId 收尾晚于更新轮次，跳过旧结果覆盖失败标记",
                                     TAG
                                 )
                             }
-                            // 没来得及开始的标的也是「跳过」，必须进轮次摘要，
-                            // 否则 total 与 成功/失败/跳过 三项之和对不上。
-                            stats.markBudgetSkipped(asset.id)
-                            stats.countSkip("超时截断")
-                            return@withPermit
                         }
-                        val label = "${asset.name}（${asset.symbol ?: "无代码"}）".take(24)
-                        // 逐标的「开始同步」是纯高频流水：259 个标的 × 每一轮 × 每次刷新，
-                        // 真机 app.log 里这一行（连同上面对应的「成功」收尾行）占 52.1%。
-                        // 它的信息量是 0（下一行立刻给出结果），故降为 v() 不落盘。
-                        AppLogger.v("开始同步 $label", TAG)
-                        inFlightAssets.add(label)
-                        try {
-                            // 把本轮「已记账源」上下文注入回落链路：门面 / StockDataManager
-                            // 从 currentCoroutineContext 读取，同一源不再重复喂熔断。
-                            // 子任务结束即失效，一轮一个 scope，不残留跨轮状态。
-                            withContext(roundFailureScope) {
-                                syncSingleAsset(
-                                    asset,
-                                    repository,
-                                    priceWriter,
-                                    delistedQuoteCache,
-                                    stats,
-                                    forceRefresh,
-                                    correctNames,
-                                    batchResult = batchPriceMap[asset.symbol] ?: cryptoPriceMap[asset.symbol],
-                                    networkAvailable = networkAvailable
-                                )
-                            }
-                        } finally {
-                            inFlightAssets.remove(label)
-                        }
-                        // 同步流程正常走完（含显式跳过）：之后才登记为 settled。
-                        // 被取消的标的走不到这一句，留给收尾统一计入「取消级联」。
-                        stats.markSettled(asset.id)
-                        val completed = stats.recordCompleted()
-                        // 收尾那一次强制发出：否则标题栏会停在「103 / 106」这类中间态
-                        notifyProgress(
-                            SyncProgress(completed, stats.totalCount, "同步 ${asset.name}..."),
-                            completed >= stats.totalCount
-                        )
                     }
                 }
-                workJobs.add(job)
-                job.invokeOnCompletion { workJobs.remove(job) }
-                job
             }
 
-            // 逐条 await + try/catch：区分「被看门狗取消的子任务」与「外部取消（退后台 / VM 销毁）」。
-            // 前者（当前协程仍 active）吞掉、继续收尾其余，最终照常构建 SyncResult（truncatedByTimeLimit=true）；
-            // 后者（当前协程已 inactive）原样重抛——项目铁律：取消不吞，否则退后台取消会被误当成「刷新失败」。
-            try {
-                jobs.forEach { job ->
-                    try {
-                        job.await()
-                    } catch (e: CancellationException) {
-                        if (!shouldContinueAfterChildCancel(currentCoroutineContext().isActive)) {
-                            throw e
-                        }
-                        // 只是被看门狗取消的子任务：吞掉，继续收尾
-                    }
-                }
-                // 取消级联如实计入 skipped：被看门狗取消的在途标的既不成功也不失败，
-                // 不计的话轮次摘要会出现「总数 106，但成功+失败+跳过只有 50」的缺口。
-                // 只加统计，不改取消传播（外部取消仍原样上抛）。
-                if (stats.truncated) {
-                    val cancelledCascade = stats.countCancelledCascade(orderedAssets.map { it.id })
-                    stats.addSkipCount("取消级联", cancelledCascade)
-                }
-            } finally {
-                // 无论正常收尾还是外部取消，都要把看门狗停掉，否则 withHeartbeat 会一直等它空转
-                watchdog?.cancel()
-                // ===== 收尾 flush：把缓冲区里最后不足一批的落价意图写掉 =====
-                // 为什么必须放在这个 finally 里，而不是 withHeartbeat 之后：
-                // 取消（退后台 / VM 销毁）会让整个块直接抛 CancellationException，
-                // 正常收尾那句根本执行不到；而 SyncPriceWriter 的 KDoc 承诺
-                // 「同步被取消时也要调用，否则会丢价」——缓冲区里不足一批（最多 7 个）
-                // **已经抓到**的价格会白抓，且往往总是同一批标的，现价长期停在旧值。
-                // NonCancellable 保证清理写库不被取消打断；只吞写库异常，
-                // 取消信号本身交给外层继续正常传播。
-                withContext(NonCancellable) {
-                    try {
-                        priceWriter.flushAll()
-                    } catch (e: Exception) {
-                        // 收尾这批无法归属到单个标的（不像逐标的写库能记进那个资产的失败计数），
-                        // 所以只告警、不让整轮同步判失败——上面已成功的计数仍然有效。
-                        AppLogger.e("收尾批量落价失败，本轮最后一批价格未写入: ${e.message}", e, TAG)
-                    }
-                    // 卡片提示的落盘也必须在 NonCancellable 里：取消时本轮已判定的
-                    // 成功 / 失败结果不能丢，否则提示会停在上一轮的旧状态。
-                    // 按轮次单调落盘：旧轮（被取消/看门狗截断）若比新轮晚收尾，
-                    // 不能用旧结果覆盖新轮已经写下的失败标记。
-                    // 数据维护中（清空数据/恢复备份）不落盘同步结果标记：
-                    // 这轮本就在维护窗口里被让行，写进去只会污染清空后的干净状态。
-                    if (DataMaintenanceGate.isActive()) {
-                        AppLogger.i("数据维护中，跳过落盘同步结果标记 [轮次#$roundId]", TAG)
-                    } else {
-                    var shouldApplyOutcomes = false
-                    while (true) {
-                        val previous = lastAppliedOutcomeRoundId.get()
-                        if (roundId <= previous) break
-                        if (lastAppliedOutcomeRoundId.compareAndSet(previous, roundId)) {
-                            shouldApplyOutcomes = true
-                            break
-                        }
-                    }
-                    if (shouldApplyOutcomes) {
-                        try {
-                            AssetSyncFailureStore.getInstance(context)
-                                .applyOutcomes(stats.succeededIds, stats.failedIds)
-                        } catch (e: Exception) {
-                            // 提示状态是纯展示信息，写失败绝不能让整轮同步判失败
-                            AppLogger.e("落盘上次同步失败标记出错: ${e.message}", e, TAG)
-                        }
-                    } else {
-                        AppLogger.i(
-                            "轮次#$roundId 收尾晚于更新轮次，跳过旧结果覆盖失败标记",
-                            TAG
-                        )
-                    }
-                    }
+            // ===== 轮次末的结构化汇总 =====
+            // 排障时最先想知道的三件事——「这轮跑了多少、卡在哪、哪个数据源在掉链子」——
+            // 从前全散落在上百行里，只能靠人肉 grep 才能拼出来（真机日志分析时为确认
+            // "新浪是否全挂"连跑多次 grep -c）。现在一轮一段，打开日志尾部就能看完。
+            // 快照只取一次：日志汇总、返回给 UI 的 SyncResult 必须看到同一份数字，
+            // 分两次调用会在并发收尾时产生「日志 8 次失败、提示 7 次」这种对不上。
+            val completedAtMillis = System.currentTimeMillis()
+            val elapsedMs = completedAtMillis - startTime
+            // 三条链路（股票 / 基金 / 加密）的快照合成一份，顺序稳定：股票在前，基金次之，加密最后
+            // 全部按 roundId 取：并发轮次各看各的，轮次汇总只含本轮
+            val sourceStats = stockManagerForStats.sourceStatsSnapshot(roundId) +
+                FundAPI.sourceStatsSnapshot(roundId) +
+                UnifiedPriceService.cryptoSourceStatsSnapshot(roundId)
+
+            val summary = stats.logSummary(elapsedMs, sourceStats)
+            synchronized(roundSummaryLock) {
+                if (roundId >= lastRoundSummaryRoundId) {
+                    lastRoundSummaryRoundId = roundId
+                    lastRoundSummary = summary
                 }
             }
+            val result = stats.toResult(elapsedMs, sourceStats, completedAtMillis)
+            AppLogger.i(
+                "价格同步结束 [轮次#$roundId][$syncTrigger]：成功 ${result.successCount}，失败 ${result.failedCount}，" +
+                    "跳过 ${result.skippedCount}，超时截断=${result.truncatedByTimeLimit}",
+                TAG
+            )
+            // try 的最后一个表达式即本轮返回值（与改造前 `...; result` 同值）
+            result
+        } finally {
+            // ===== 轮末回收（P3-03）=====
+            // 统计按 roundId 隔离，快照已取完，及时释放避免轮次字典无限增长。
+            // **放在 finally 里**：原先这三行在 withHeartbeat 之后，取消（退后台 / 看门狗 /
+            // 维护期）或异常时永不执行 → 本轮的价格源统计桶泄漏在进程字典里，一轮一个，
+            // 直到进程结束。**必须在取快照之后**：先删再取会让汇总变空——finally 贴着 try 收尾，
+            // 正常路径与原先完全同序，不改变任何统计/返回值。
+            stockManagerForStats.discardSourceStats(roundId)
+            FundAPI.discardSourceStats(roundId)
+            UnifiedPriceService.discardSourceStats(roundId)
         }
-
-        // ===== 轮次末的结构化汇总 =====
-        // 排障时最先想知道的三件事——「这轮跑了多少、卡在哪、哪个数据源在掉链子」——
-        // 从前全散落在上百行里，只能靠人肉 grep 才能拼出来（真机日志分析时为确认
-        // "新浪是否全挂"连跑多次 grep -c）。现在一轮一段，打开日志尾部就能看完。
-        // 快照只取一次：日志汇总、返回给 UI 的 SyncResult 必须看到同一份数字，
-        // 分两次调用会在并发收尾时产生「日志 8 次失败、提示 7 次」这种对不上。
-        val completedAtMillis = System.currentTimeMillis()
-        val elapsedMs = completedAtMillis - startTime
-        // 三条链路（股票 / 基金 / 加密）的快照合成一份，顺序稳定：股票在前，基金次之，加密最后
-        // 全部按 roundId 取：并发轮次各看各的，轮次汇总只含本轮
-        val sourceStats = stockManagerForStats.sourceStatsSnapshot(roundId) +
-            FundAPI.sourceStatsSnapshot(roundId) +
-            UnifiedPriceService.cryptoSourceStatsSnapshot(roundId)
-
-        val summary = stats.logSummary(elapsedMs, sourceStats)
-        synchronized(roundSummaryLock) {
-            if (roundId >= lastRoundSummaryRoundId) {
-                lastRoundSummaryRoundId = roundId
-                lastRoundSummary = summary
-            }
-        }
-        val result = stats.toResult(elapsedMs, sourceStats, completedAtMillis)
-        AppLogger.i(
-            "价格同步结束 [轮次#$roundId][$syncTrigger]：成功 ${result.successCount}，失败 ${result.failedCount}，" +
-                "跳过 ${result.skippedCount}，超时截断=${result.truncatedByTimeLimit}",
-            TAG
-        )
-        // 轮末回收：统计按 roundId 隔离，快照已取完，及时释放避免轮次字典无限增长。
-        // **必须在快照之后**：先删再取会让汇总变空
-        stockManagerForStats.discardSourceStats(roundId)
-        FundAPI.discardSourceStats(roundId)
-        UnifiedPriceService.discardSourceStats(roundId)
-        result
     }
 
     /**

@@ -2,6 +2,7 @@ package com.example.stockdiary.data.sync
 
 import com.example.stockdiary.data.contract.PendingPriceWrite
 import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -32,26 +33,51 @@ import java.util.concurrent.ConcurrentLinkedQueue
  */
 internal class SyncPriceWriter(
     private val repository: AssetRepository,
-    private val batchSize: Int
+    private val batchSize: Int,
+    /**
+     * 写闸（F-01）：数据维护期（恢复备份 / 清空所有数据）返回 false。
+     *
+     * 逐标的落价包在 `withContext(NonCancellable)` 里，取消信号拦不住它；
+     * 必须在真正落库前再查一次进程级维护闸，否则维护期刚删/替换完数据，
+     * 旧同步轮仍能把价格写进库。默认恒 true，老调用方（含单测）行为不变。
+     */
+    private val canWrite: () -> Boolean = { true }
 ) {
     private val pending = ConcurrentLinkedQueue<PendingPriceWrite>()
     private val flushMutex = Mutex()
 
     /** 放入一条落价意图；缓冲区够大就顺手 flush 一批（可能抛，交由调用方的 catch 记账） */
     suspend fun write(write: PendingPriceWrite) {
+        if (!canWrite()) {
+            AppLogger.i(
+                "数据维护中，丢弃价格落库: ${write.symbol}",
+                TAG
+            )
+            return
+        }
         pending.offer(write)
         flushIfBatchFull()
     }
 
     /** 收尾：把缓冲区里剩下的全写掉。同步被取消时也要调用，否则会丢价 */
     suspend fun flushAll() {
-        flushMutex.withLock { drainAllLocked() }
+        flushMutex.withLock {
+            if (!canWrite()) {
+                discardPendingLocked("收尾 flush")
+                return
+            }
+            drainAllLocked()
+        }
     }
 
     private suspend fun flushIfBatchFull() {
         if (pending.size < batchSize) return
         if (!flushMutex.tryLock()) return
         try {
+            if (!canWrite()) {
+                discardPendingLocked("批量 flush")
+                return
+            }
             drainAllLocked()
         } finally {
             flushMutex.unlock()
@@ -64,7 +90,25 @@ internal class SyncPriceWriter(
             val batch = ArrayList<PendingPriceWrite>(batchSize)
             repeat(batchSize) { pending.poll()?.let(batch::add) }
             if (batch.isEmpty()) return
+            if (!canWrite()) {
+                // 取出到写入之间维护期刚开始：这批也不写，并把队列里剩下的一并丢弃。
+                AppLogger.i("数据维护中，丢弃待落库价格 ${batch.size} 条", TAG)
+                pending.clear()
+                return
+            }
             repository.updatePricesInTransaction(batch)
         }
+    }
+
+    private fun discardPendingLocked(phase: String) {
+        val dropped = pending.size
+        pending.clear()
+        if (dropped > 0) {
+            AppLogger.i("数据维护中，$phase 丢弃待落库价格 $dropped 条", TAG)
+        }
+    }
+
+    private companion object {
+        const val TAG = "SyncPriceWriter"
     }
 }

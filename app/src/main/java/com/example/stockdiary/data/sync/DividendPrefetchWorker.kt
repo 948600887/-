@@ -3,6 +3,7 @@ package com.example.stockdiary.data.sync
 import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import com.example.stockdiary.common.DataMaintenanceGate
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.data.dividend.DividendCleanupRunner
 import com.example.stockdiary.data.repository.AssetRepository
@@ -42,6 +43,11 @@ class DividendPrefetchWorker(
 ) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
+        // F-01：清空数据/恢复备份期间不抓分红、不写抓取状态
+        if (DataMaintenanceGate.isActive()) {
+            AppLogger.i("数据维护中，跳过本轮定期分红补齐", TAG)
+            return Result.success()
+        }
         // 一次性脏数据清理：本地操作，不受「自动刷新」总开关影响。
         // 必须在任何分红抓取之前执行，避免先抓再清；Runner 内部有备份/守卫/异常兜底，
         // 失败不会让 Worker 失败，只会保持守卫未置位、下个周期重试。

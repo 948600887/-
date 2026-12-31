@@ -2,6 +2,7 @@ package com.example.stockdiary.data.repository
 
 import android.content.Context
 import android.os.Looper
+import com.example.stockdiary.common.DataMaintenanceGate
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.StockCodeManager
@@ -121,7 +122,18 @@ internal class DividendFetchStateStore(
         synchronized(lock) {
             if (batchDepth == 0) return
             batchDepth--
-            if (batchDepth == 0) flushLocked(synchronous = true)
+            if (batchDepth == 0) {
+                // F-01：维护期（清空数据/恢复备份）丢弃本轮待落盘簿记，别把旧状态写回刚清空的 prefs
+                if (DataMaintenanceGate.isActive()) {
+                    AppLogger.i(
+                        "数据维护中，丢弃本轮分红抓取状态落盘（${pendingEntryCountLocked()} 条）",
+                        TAG
+                    )
+                    clearPendingLocked()
+                } else {
+                    flushLocked(synchronous = true)
+                }
+            }
         }
     }
 
@@ -170,7 +182,9 @@ internal class DividendFetchStateStore(
     }
 
     /** 记录一次抓取完成（不管抓没抓到）。必须在抓取**成功**后写，失败时写会把错误固化 24 小时 */
-    fun markFetched(symbol: String) {        val now = clock()
+    fun markFetched(symbol: String) {
+        if (DataMaintenanceGate.isActive()) return
+        val now = clock()
         synchronized(lock) {
             if (batchDepth > 0) {
                 pendingFetched[symbol] = now
@@ -190,6 +204,7 @@ internal class DividendFetchStateStore(
      * 批次内失败次数先在内存累加（以持久化值为基数），读取立即反映新档位；轮末一次落盘。
      */
     fun markFailed(symbol: String) {
+        if (DataMaintenanceGate.isActive()) return
         val now = clock()
         synchronized(lock) {
             if (batchDepth > 0) {
@@ -217,6 +232,7 @@ internal class DividendFetchStateStore(
 
     /** 抓取成功即清除失败标记与连续失败计数，让它立刻回到正常的 TTL 节奏 */
     fun clearFailure(symbol: String) {
+        if (DataMaintenanceGate.isActive()) return
         synchronized(lock) {
             if (batchDepth > 0) {
                 pendingFailureAt.remove(symbol)
@@ -259,6 +275,7 @@ internal class DividendFetchStateStore(
      * 时间戳，下一轮仍排在队首先被处理；本轮真正处理过的则排到队尾，保证轮次推进。
      */
     fun markPrefetchAttempted(symbol: String) {
+        if (DataMaintenanceGate.isActive()) return
         val now = clock()
         synchronized(lock) {
             if (batchDepth > 0) {
@@ -305,6 +322,7 @@ internal class DividendFetchStateStore(
      * 不能把标记洗回 false，否则对账会重新开始误报。
      */
     fun markHasSplit(symbol: String) {
+        if (DataMaintenanceGate.isActive()) return
         runCatching { prefs.edit().putBoolean(SPLIT_KEY_PREFIX + symbol, true).apply() }
     }
 
@@ -313,6 +331,7 @@ internal class DividendFetchStateStore(
         runCatching { prefs.getBoolean(SPLIT_KEY_PREFIX + symbol, false) }.getOrDefault(false)
 
     private fun writeAuxTimestamp(symbol: String, prefix: String, pending: MutableMap<String, Long>) {
+        if (DataMaintenanceGate.isActive()) return
         val now = clock()
         synchronized(lock) {
             if (batchDepth > 0) {
@@ -388,6 +407,7 @@ internal class DividendFetchStateStore(
      * 同一 symbol 后写覆盖先写：它描述的是「当前库里这批自动记录最近来自哪一页」。
      */
     fun recordProvenance(provenance: DividendProvenance) {
+        if (DataMaintenanceGate.isActive()) return
         val key = PROVENANCE_KEY_PREFIX + StockCodeManager.normalizeSymbol(provenance.symbol)
         runCatching {
             prefs.edit().putString(key, encodeProvenance(provenance)).apply()
@@ -514,6 +534,19 @@ internal class DividendFetchStateStore(
      * 读取会直接命中 SharedPreferences 的内存副本（apply 同步改内存），所以清空是安全的。
      */
     private fun flushLocked(synchronous: Boolean) {
+        // F-01：维护期不落盘（含检查点），待落盘表直接丢弃
+        if (DataMaintenanceGate.isActive()) {
+            if (pendingFetched.isNotEmpty() || pendingFailureAt.isNotEmpty() ||
+                pendingFailureCount.isNotEmpty() || pendingFailureCleared.isNotEmpty() ||
+                pendingDataAt.isNotEmpty() || pendingMissAt.isNotEmpty() ||
+                pendingPrefetchAttemptAt.isNotEmpty()
+            ) {
+                AppLogger.i("数据维护中，丢弃分红抓取状态落盘（${pendingEntryCountLocked()} 条）", TAG)
+                clearPendingLocked()
+                lastFlushAtMs = clock()
+            }
+            return
+        }
         val hasPending = pendingFetched.isNotEmpty() || pendingFailureAt.isNotEmpty() ||
             pendingFailureCount.isNotEmpty() || pendingFailureCleared.isNotEmpty() ||
             pendingDataAt.isNotEmpty() || pendingMissAt.isNotEmpty() ||

@@ -22,6 +22,8 @@ import androidx.compose.ui.unit.dp
 fun ClearDataDialog(
     assetCount: Int,
     isDeleting: Boolean,
+    /** F-02：导出 / 备份 / 恢复在途时为 true，确认按钮同样禁用 */
+    isBusy: Boolean = false,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -44,7 +46,7 @@ fun ClearDataDialog(
         confirmButton = {
             Button(
                 onClick = onConfirm,
-                enabled = !isDeleting,
+                enabled = !isDeleting && !isBusy,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.error
                 )

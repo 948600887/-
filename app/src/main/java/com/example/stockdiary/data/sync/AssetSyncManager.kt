@@ -1,6 +1,7 @@
 package com.example.stockdiary.data.sync
 
 import android.content.Context
+import com.example.stockdiary.common.DataMaintenanceGate
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.common.SyncLimits
 import com.example.stockdiary.data.contract.PendingPriceWrite
@@ -41,6 +42,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Asset 同步管理器
@@ -322,6 +324,13 @@ object AssetSyncManager {
         if (assets.isEmpty()) {
             return SyncResult(0, 0)
         }
+        // F-01：清空数据/恢复备份期间 [DataMaintenanceGate] 开启，本轮同步直接让行——
+        // 不取价、不落价、不写失败标记、不启动分红预取，避免维护事务与在途同步交错。
+        // 抛 CancellationException 而不是普通异常：各调用方按「取消不弹错」的既定路径收尾。
+        if (DataMaintenanceGate.isActive()) {
+            AppLogger.i("数据维护中，跳过价格同步（$syncTrigger）", TAG)
+            throw CancellationException("数据维护期，价格同步让行")
+        }
 
         // 不传 startTime 的都是 UI 触发的刷新（资产页/持仓页的刷新按钮、
         // 资产详情页、导入持仓后的同步），走「互斥 + 默认预算」保护；
@@ -470,6 +479,23 @@ object AssetSyncManager {
         lastAppliedOutcomeRoundId.set(0)
     }
 
+    /**
+     * 等待登记在途的手动同步全部收尾（总等待上限 [timeoutMs]）。
+     *
+     * 供清空数据/恢复备份使用：打开 [DataMaintenanceGate] 后先取消手动轮次再等它们退出，
+     * 尽量把维护窗开干净。超时不抛异常——闸门与各写入口自检已兜底，这里只是尽力而为。
+     */
+    suspend fun awaitManualSyncIdle(timeoutMs: Long = 2_000L) {
+        val snapshot = manualSyncJobs.toList()
+        if (snapshot.isEmpty()) return
+        val deadline = System.currentTimeMillis() + timeoutMs
+        for (job in snapshot) {
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0L) break
+            withTimeoutOrNull(remaining) { job.join() }
+        }
+    }
+
     /** 测试专用读数：当前后台分红预取 job（供「预取不阻塞」用例断言它确实在跑） */
     internal fun backgroundDividendPrefetchJobForTesting(): Job? = dividendPrefetchJob
 
@@ -553,6 +579,11 @@ object AssetSyncManager {
         correctNames: Boolean,
         syncTrigger: String
     ): SyncResult = withContext(Dispatchers.IO) {
+        // 入口闸门二次自检：syncAllAssets 入口检查通过后、拿到 IO 线程前可能刚打开维护闸门
+        if (DataMaintenanceGate.isActive()) {
+            AppLogger.i("数据维护中，跳过本轮价格同步（$syncTrigger）", TAG)
+            throw CancellationException("数据维护期，价格同步让行")
+        }
         val enforceTimeLimit = timeLimitMs > 0L
 
         // 轮次 ID：进程内自增。几轮同步混在同一份日志里时，靠它把散落各处的行归属到同一轮
@@ -580,8 +611,13 @@ object AssetSyncManager {
         val semaphore = Semaphore(MAX_CONCURRENT_SYNC)
         val dividendRepository = DividendRepository.getInstance(context)
 
-        // 价格批量落库器：落价不再逐条 UPDATE，而是攒够一批走一个事务（见 [SyncPriceWriter]）
-        val priceWriter = SyncPriceWriter(repository, PRICE_WRITE_BATCH_SIZE)
+        // 价格批量落库器：落价不再逐条 UPDATE，而是攒够一批走一个事务（见 [SyncPriceWriter]）。
+        // 维护期由 [DataMaintenanceGate] 关写闸：已攒在缓冲区里的价格直接丢弃，不落库。
+        val priceWriter = SyncPriceWriter(
+            repository,
+            PRICE_WRITE_BATCH_SIZE,
+            canWrite = { !DataMaintenanceGate.isActive() }
+        )
 
         // 退市股兜底：每个自然日最多向东财确认一次最后收盘，避免逐轮重复请求。
         // 交易日只用于内部去重/日志，不进入界面。
@@ -683,6 +719,12 @@ object AssetSyncManager {
             val watchdog = if (enforceTimeLimit) {
                 launch {
                     while (isActive) {
+                        // 维护期（清空数据/恢复备份）立即取消在途请求并收尾，不等预算耗尽
+                        if (DataMaintenanceGate.isActive()) {
+                            AppLogger.w("数据维护开始，看门狗取消在途同步并收尾", TAG)
+                            workJobs.toList().forEach { it.cancel() }
+                            return@launch
+                        }
                         val remaining = startTime + timeLimitMs - System.currentTimeMillis()
                         if (remaining <= 0L ||
                             SyncBudget.isExceeded(startTime, timeLimitMs, System.currentTimeMillis())
@@ -951,6 +993,11 @@ object AssetSyncManager {
                     // 成功 / 失败结果不能丢，否则提示会停在上一轮的旧状态。
                     // 按轮次单调落盘：旧轮（被取消/看门狗截断）若比新轮晚收尾，
                     // 不能用旧结果覆盖新轮已经写下的失败标记。
+                    // 数据维护中（清空数据/恢复备份）不落盘同步结果标记：
+                    // 这轮本就在维护窗口里被让行，写进去只会污染清空后的干净状态。
+                    if (DataMaintenanceGate.isActive()) {
+                        AppLogger.i("数据维护中，跳过落盘同步结果标记 [轮次#$roundId]", TAG)
+                    } else {
                     var shouldApplyOutcomes = false
                     while (true) {
                         val previous = lastAppliedOutcomeRoundId.get()
@@ -973,6 +1020,7 @@ object AssetSyncManager {
                             "轮次#$roundId 收尾晚于更新轮次，跳过旧结果覆盖失败标记",
                             TAG
                         )
+                    }
                     }
                 }
             }
@@ -1032,12 +1080,17 @@ object AssetSyncManager {
         timeBudgetMs: Long,
         roundId: Int
     ) {
+        if (DataMaintenanceGate.isActive()) {
+            AppLogger.i("数据维护中，跳过后台分红预取 [轮次#$roundId]", TAG)
+            return
+        }
         synchronized(dividendPrefetchLock) {
             dividendPrefetchJob?.takeIf { it.isActive }?.let { previous ->
                 AppLogger.i("上一轮分红预取仍在后台推进，先取消再启动本轮 [轮次#$roundId]", TAG)
                 previous.cancel()
             }
             dividendPrefetchJob = dividendPrefetchScope.launch {
+                if (DataMaintenanceGate.isActive()) return@launch
                 AppLogger.i(
                     "分红预取转入后台 [轮次#$roundId]：${symbols.size} 个代码，" +
                         "预算=${if (timeBudgetMs > 0) "${timeBudgetMs}ms" else "无"}",
@@ -1439,6 +1492,8 @@ object AssetSyncManager {
     }
 
     private suspend fun correctAssetName(asset: Asset, canonicalName: String?, repository: AssetRepository) {
+        // 维护期不改名：恢复备份后表里可能已是另一套数据，别把旧结果写上去
+        if (DataMaintenanceGate.isActive()) return
         val corrected = nameCorrectionOrNull(asset.name, canonicalName) ?: return
         repository.updateNameById(asset.id, corrected)
         AppLogger.i("校正证券名：${asset.symbol} 「${asset.name}」→「$corrected」（按代码取行情标准名）", TAG)

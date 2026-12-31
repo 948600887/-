@@ -98,4 +98,10 @@ data class SettingsUiState(
     val stockIntradaySyncEnabled: Boolean = false,
     /** 盘中是否也自动刷虚拟货币。关=非交易时段随自动同步刷新，交易时段不刷(默认) */
     val cryptoAutoSyncEnabled: Boolean = false
-)
+) {
+    /**
+     * F-02：任一「数据写操作」在途（导出 / 备份与恢复 / 清空）。
+     * 三类操作都动库或偏好，必须互斥：ViewModel 入口守卫与界面按钮禁用共用这一口径。
+     */
+    val isBusy: Boolean get() = isDeleting || isExporting || isBackingUp
+}

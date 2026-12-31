@@ -15,11 +15,13 @@ import com.example.stockdiary.data.prefs.SortOrder
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.common.PriceCacheMaintenance
 import com.example.stockdiary.data.sync.AssetSyncFailureStore
+import com.example.stockdiary.data.sync.AssetSyncManager
 import com.example.stockdiary.data.sync.DividendAuditScheduler
 import com.example.stockdiary.data.sync.DividendPrefetchScheduler
 import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
 import com.example.stockdiary.data.sync.PriceSyncScheduler
 import com.example.stockdiary.data.sync.SnapshotScheduler
+import com.example.stockdiary.common.DataMaintenanceGate
 import com.example.stockdiary.common.Result
 import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.data.repository.SnapshotRepository
@@ -39,6 +41,8 @@ import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.slot
 import io.mockk.verify
+import com.example.stockdiary.ui.theme.ThemeManager
+import com.example.stockdiary.ui.theme.ThemeMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -156,6 +160,7 @@ class SettingsViewModelTest {
 
     @After
     fun tearDown() {
+        DataMaintenanceGate.resetForTesting()
         io.mockk.unmockkAll()
     }
 
@@ -212,6 +217,111 @@ class SettingsViewModelTest {
         verify { DividendAuditScheduler.cancel(any()) }
         // 终态应为成功
         assertTrue(vm.uiState.value.deleteResult?.isSuccess == true)
+    }
+
+    @Test
+    fun `F02 导出进行中时 deleteAllData 与 exportBackup 被守卫拒绝`() = runBlocking {
+        val release = java.util.concurrent.CountDownLatch(1)
+        val started = java.util.concurrent.CountDownLatch(1)
+        every { dataExporter.exportToText(any()) } answers {
+            started.countDown()
+            release.await()
+            Result.success(mockk<Uri>(relaxed = true))
+        }
+        coEvery { assetRepository.deleteAllData() } just Runs
+
+        vm.exportData(mockk(relaxed = true), SettingsViewModel.ExportType.TEXT)
+        assertTrue("导出协程应已进入阻塞点", started.await(3, java.util.concurrent.TimeUnit.SECONDS))
+        assertTrue(vm.uiState.value.isExporting)
+
+        // 导出在途：清空与备份都必须被拒绝，且不置位 isDeleting / isBackingUp
+        vm.deleteAllData()
+        vm.exportBackup(mockk<Uri>(relaxed = true))
+        assertFalse(vm.uiState.value.isDeleting)
+        assertFalse(vm.uiState.value.isBackingUp)
+
+        release.countDown()
+        assertTrue(
+            "导出应正常收尾",
+            waitUntil { !vm.uiState.value.isExporting && vm.uiState.value.exportResult != null }
+        )
+        coVerify(exactly = 0) { assetRepository.deleteAllData() }
+        coVerify(exactly = 0) { backupManager.buildPayload() }
+    }
+
+    @Test
+    fun `F01F03 deleteAllData 期间维护闸门打开并复位主题为跟随系统`() = runBlocking {
+        mockkObject(ThemeManager)
+        every { ThemeManager.setThemeMode(any(), any()) } just Runs
+        var gateActiveDuringDelete = false
+        coEvery { assetRepository.deleteAllData() } answers {
+            gateActiveDuringDelete = DataMaintenanceGate.isActive()
+        }
+
+        vm.deleteAllData()
+        assertTrue(waitUntil { vm.uiState.value.deleteResult != null })
+        assertTrue(waitUntil { !DataMaintenanceGate.isActive() })
+
+        assertTrue("清空期间维护闸门必须打开（在途同步才能让行）", gateActiveDuringDelete)
+        assertFalse("清空结束后闸门必须关闭", DataMaintenanceGate.isActive())
+        verify { ThemeManager.setThemeMode(appContext, ThemeMode.SYSTEM) }
+    }
+
+    @Test
+    fun `F01 restoreBackup 期间维护闸门打开并先取消在途手动同步`() = runTest {
+        mockkObject(AssetSyncManager)
+        every { AssetSyncManager.cancelActiveManualSync(any()) } just Runs
+        coEvery { AssetSyncManager.awaitManualSyncIdle(any()) } just Runs
+
+        val uri = mockk<Uri>(relaxed = true)
+        val json = backupJson(1_700_000_000_000L)
+        every { appContext.contentResolver } returns contentResolver
+        every { contentResolver.openInputStream(uri) } answers {
+            ByteArrayInputStream(json.toByteArray(Charsets.UTF_8))
+        }
+        var gateActiveDuringRestore = false
+        coEvery { backupManager.restore(any()) } answers {
+            gateActiveDuringRestore = DataMaintenanceGate.isActive()
+        }
+
+        vm.readBackup(uri)
+        assertTrue(waitUntil { vm.uiState.value.pendingRestore != null })
+        vm.restoreBackup()
+        assertTrue(waitUntil { vm.uiState.value.backupResult != null })
+        assertTrue(waitUntil { !DataMaintenanceGate.isActive() })
+
+        verify(exactly = 1) { AssetSyncManager.cancelActiveManualSync("恢复备份") }
+        assertTrue("恢复期间维护闸门必须打开", gateActiveDuringRestore)
+        assertFalse("恢复结束后闸门必须关闭", DataMaintenanceGate.isActive())
+    }
+
+    @Test
+    fun `F02 清空进行中时 restoreBackup 被守卫拒绝`() = runBlocking {
+        val started = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        coEvery { assetRepository.deleteAllData() } answers {
+            started.countDown()
+            release.await()
+        }
+        val uri = mockk<Uri>(relaxed = true)
+        val json = backupJson(1_700_000_000_000L)
+        every { appContext.contentResolver } returns contentResolver
+        every { contentResolver.openInputStream(uri) } answers {
+            ByteArrayInputStream(json.toByteArray(Charsets.UTF_8))
+        }
+        coEvery { backupManager.restore(any()) } just Runs
+
+        vm.readBackup(uri)
+        assertTrue(waitUntil { vm.uiState.value.pendingRestore != null })
+        vm.deleteAllData()
+        assertTrue("清空协程应已进入阻塞点", started.await(3, java.util.concurrent.TimeUnit.SECONDS))
+
+        vm.restoreBackup()
+        assertFalse("清空在途期间不得进入恢复（isBackingUp 不应置位）", vm.uiState.value.isBackingUp)
+
+        release.countDown()
+        assertTrue(waitUntil { vm.uiState.value.deleteResult != null })
+        coVerify(exactly = 0) { backupManager.restore(any()) }
     }
 
     @Test

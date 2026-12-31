@@ -2,6 +2,7 @@ package com.example.stockdiary.data.repository
 
 import android.content.Context
 import androidx.room.withTransaction
+import com.example.stockdiary.common.DataMaintenanceGate
 import com.example.stockdiary.data.calculator.SnapshotAmountEditor
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
 import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
@@ -116,6 +117,12 @@ class SnapshotRepository private constructor(
             // 从注入的 [now] 推导而不是另取一次 todayKey()：日期与判定用的时刻必须是同一瞬间，
             // 否则跨零点那一刻可能出现「按今天判、写到昨天」的错位。
             val today = now.toLocalDate().format(DateTimeFormatter.ISO_LOCAL_DATE)
+            // 数据维护期（恢复备份 / 清空所有数据）内拒绝自动快照写入：否则在途刷新/导入收尾
+            // 会把旧持仓的新快照写进刚替换/刚清空的库。
+            if (DataMaintenanceGate.isActive()) {
+                AppLogger.i("数据维护中，资产变更后不写当日快照: $today", "SnapshotRepository")
+                return
+            }
             // 最近一轮全组合同步不完整时，资产变更也不重写：宁可保留旧点，
             // 也不拿「部分新价 + 部分旧价」覆盖。
             val lastFullSync = runCatching {
@@ -153,6 +160,10 @@ class SnapshotRepository private constructor(
      * @return 新建的快照；当天没有任何可计入的持仓时返回 null（主动跳过，不删旧行）
      */
     suspend fun createSnapshot(date: String): AssetSnapshot? = snapshotWriteMutex.withLock {
+        if (DataMaintenanceGate.isActive()) {
+            AppLogger.i("数据维护中，放弃创建快照（不删已有行）: $date", "SnapshotRepository")
+            return@withLock null
+        }
         val prefs = runCatching { PriceSyncPreferencesManager.getInstance(context) }.getOrNull()
         // 血缘只认「真正产出当前库内价格的同步轮次」；0/缺失时退回旧口径（老用户升级）。
         val priceRound = runCatching { prefs?.getLastPriceRound() }.getOrNull()
@@ -162,6 +173,11 @@ class SnapshotRepository private constructor(
         var committed = false
         val created = try {
             db.withTransaction {
+                // 事务内再确认一次：锁外检查到真正写库之间维护期可能刚开始。
+                if (DataMaintenanceGate.isActive()) {
+                    AppLogger.i("数据维护中，跳过创建快照: $date", "SnapshotRepository")
+                    return@withTransaction null
+                }
                 // 先取持仓、确认非空，才删同日旧行。
                 //
                 // 顺序反过来的后果很隐蔽：从前是先 deleteSnapshotsByDate 再判空，而这里的
@@ -233,6 +249,9 @@ class SnapshotRepository private constructor(
                         return@withTransaction existingToday
                     }
                 }
+                // F-05：先清旧明细再删旧表头。旧行删除后其 snapshotId 不再存在，
+                // 明细若留下就成孤儿（旧明细挂在新快照之外，备份/恢复也会原样带着）。
+                snapshotDao.deleteSnapshotDetailsByDate(date)
                 snapshotDao.deleteSnapshotsByDate(date)
                 val snapshotId = snapshotDao.insertSnapshot(snapshot)
                 committed = true
@@ -320,10 +339,19 @@ class SnapshotRepository private constructor(
      * @return 是否真的写入了一行
      */
     suspend fun updateSnapshotAmounts(date: String, input: SnapshotAmountInput): Boolean {
+        if (DataMaintenanceGate.isActive()) {
+            AppLogger.i("数据维护中，拒绝编辑快照金额: $date", "SnapshotRepository")
+            return false
+        }
         val snapshot = snapshotDao.getSnapshotByDate(date) ?: return false
         val updated = SnapshotAmountEditor.apply(snapshot, input)
         if (updated == snapshot) return false
-        snapshotDao.updateSnapshot(updated)
+        // F-05：金额是用户自己改的口径，库里的逐资产明细仍是旧值；表头与明细同事务处理，
+        // 清掉该日明细，避免「明细小计 ≠ 表头合计」的错误小计继续被备份/恢复带出。
+        db.withTransaction {
+            snapshotDao.updateSnapshot(updated)
+            snapshotDao.deleteSnapshotDetailsByDate(date)
+        }
         // 用户把这天的金额改成自己的口径后，它就不再是「保底点」，标记必须一起清掉，
         // 否则历史页会把一个手改过的点显示成机器强补的保底点。
         SnapshotFloorPointStore.getInstance(context).clear(date)
@@ -370,10 +398,20 @@ class SnapshotRepository private constructor(
     fun getRecentSnapshots(limit: Int): Flow<List<AssetSnapshot>> =
         snapshotDao.getRecentSnapshots(limit)
 
-    suspend fun deleteSnapshot(snapshot: AssetSnapshot) = snapshotDao.deleteSnapshot(snapshot)
+    suspend fun deleteSnapshot(snapshot: AssetSnapshot) {
+        db.withTransaction {
+            snapshotDao.deleteSnapshotDetailsBySnapshotId(snapshot.id)
+            snapshotDao.deleteSnapshot(snapshot)
+        }
+    }
 
     suspend fun deleteSnapshotsByDate(date: String) {
-        snapshotDao.deleteSnapshotsByDate(date)
+        // F-05：明细按 snapshotId 挂在表头下，删表头不删明细会留下孤儿行。
+        // 先删明细再删表头（明细查询依赖 asset_snapshots 里的行），同事务保证原子。
+        db.withTransaction {
+            snapshotDao.deleteSnapshotDetailsByDate(date)
+            snapshotDao.deleteSnapshotsByDate(date)
+        }
         // 行没了，保底点身份也必须一起消失：否则下次同一天再补保底点会因「已是保底点」
         // 被排除在收盘点之外，而库里其实一行都没有（M2 清理路径 ①）。
         SnapshotFloorPointStore.getInstance(context).clear(date)

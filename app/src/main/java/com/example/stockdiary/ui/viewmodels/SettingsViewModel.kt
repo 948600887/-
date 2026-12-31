@@ -18,8 +18,10 @@ import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.prefs.DashboardPreferences
 import com.example.stockdiary.data.prefs.DashboardPreferencesManager
 import com.example.stockdiary.data.export.DataExporter
+import com.example.stockdiary.common.DataMaintenanceGate
 import com.example.stockdiary.common.PriceCacheMaintenance
 import com.example.stockdiary.data.sync.AssetSyncFailureStore
+import com.example.stockdiary.data.sync.AssetSyncManager
 import com.example.stockdiary.data.sync.DividendAuditScheduler
 import com.example.stockdiary.data.sync.DividendPrefetchScheduler
 import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
@@ -37,6 +39,8 @@ import com.example.stockdiary.utils.DataSourceHealthChecker
 import com.example.stockdiary.utils.LogDiagnostics
 import com.example.stockdiary.utils.ExchangeRateManager
 import com.example.stockdiary.utils.maskApiKey
+import com.example.stockdiary.ui.theme.ThemeManager
+import com.example.stockdiary.ui.theme.ThemeMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -248,9 +252,10 @@ class SettingsViewModel(
     }
 
     fun exportData(context: Context, type: ExportType) {
-        // 导出中再次点击（比如分享面板取消后立刻重试）直接忽略，避免两份并发落盘、状态互相覆盖。
+        // 导出中/备份中/清空中再次点击（比如分享面板取消后立刻重试）直接忽略，
+        // 避免两份并发落盘、状态互相覆盖（F-02：三类写操作互斥，统一看 isBusy）。
         // 标记必须在 launch 之前同步置位，否则连点两下时第二个调用还看不到 true，守卫形同虚设。
-        if (_uiState.value.isExporting) return
+        if (_uiState.value.isBusy) return
         _uiState.update { state -> state.copy(isExporting = true, exportResult = null) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -351,9 +356,9 @@ class SettingsViewModel(
      * 空文件/残件，避免误以为备份成功。
      */
     fun exportBackup(uri: Uri) {
-        // 与既有 6 种导出共用 isExporting 守卫（连点只跑一次）；isBackingUp 额外挡住
-        // 「恢复进行中又点导出」这类跨操作并发写库。标记必须在 launch 之前同步置位。
-        if (_uiState.value.isExporting || _uiState.value.isBackingUp) return
+        // 与既有 6 种导出共用守卫（连点只跑一次）；F-02：清空中也挡住「恢复进行中又点导出」
+        // 这类跨操作并发写库。标记必须在 launch 之前同步置位。
+        if (_uiState.value.isBusy) return
         // L1：导出会清掉残留的待恢复确认框，那份 Uri 的持久读授权也要一并释放
         _uiState.value.pendingRestore?.uri?.let { releaseBackupUri(it) }
         _uiState.update {
@@ -426,7 +431,7 @@ class SettingsViewModel(
      * 这样旋转屏幕重建后两者仍同在 ViewModel 里；守卫拒绝或解析失败也不会留下错配。
      */
     fun readBackup(uri: Uri) {
-        if (_uiState.value.isBackingUp) {
+        if (_uiState.value.isBusy) {
             // 守卫被拒也算「取消」：清掉可能残留的旧确认框，避免 Uri/摘要错配
             // L1：那份旧确认框的 Uri 读授权一并释放
             _uiState.value.pendingRestore?.uri?.let { releaseBackupUri(it) }
@@ -489,10 +494,16 @@ class SettingsViewModel(
             _uiState.update { it.copy(exportResult = failure, backupResult = failure) }
             return
         }
-        if (_uiState.value.isBackingUp) return
+        if (_uiState.value.isBusy) return
         _uiState.update { it.copy(isBackingUp = true, exportResult = null, backupResult = null) }
         viewModelScope.launch(Dispatchers.IO) {
+            // F-01：恢复期间打开数据维护闸门——在途同步/预取/落价/快照写入全部让行，
+            // 避免维护事务与在途同步交错。先取消再等在途手动轮次退出，最后在 finally 里无条件关闸。
+            DataMaintenanceGate.begin()
             try {
+                AssetSyncManager.cancelActiveManualSync("恢复备份")
+                AssetSyncManager.awaitManualSyncIdle()
+                try {
                 val payload = BackupCodec.decode(readBackupText(pending.uri))
                 // B3：确认期间文件被替换/改写，重算摘要与缓存摘要必须完全一致，否则绝不写库
                 if (!BackupCodec.hasSameIdentity(payload, pending.summary)) {
@@ -553,6 +564,9 @@ class SettingsViewModel(
                         backupResult = failure
                     )
                 }
+                }
+            } finally {
+                DataMaintenanceGate.end()
             }
         }
     }
@@ -701,11 +715,22 @@ class SettingsViewModel(
     }
 
     fun deleteAllData() {
+        // F-02：任一数据写操作（导出/备份/恢复）在途时不进清空流程，避免两套流程同时改库与偏好
+        if (_uiState.value.isBusy) return
+        // 标记在 launch 之前同步置位：连点两下时第二个调用必须立刻被挡住（UI 对话框也靠它禁用按钮）
+        _uiState.update { state -> state.copy(isDeleting = true, deleteResult = null, deletePartialNotice = null) }
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { state -> state.copy(isDeleting = true, deleteResult = null, deletePartialNotice = null) }
+            // F-01：清空期间打开数据维护闸门，在途同步/预取/落价/快照写入全部让行
+            DataMaintenanceGate.begin()
             try {
+                AssetSyncManager.cancelActiveManualSync("清空所有数据")
+                AssetSyncManager.awaitManualSyncIdle()
+                try {
                 assetRepository.deleteAllData()
                 clearAllPreferences()
+                // F-03：主题偏好刚被清掉，把进程内 ThemeManager 也复位成默认跟随系统；
+                // 否则当前会话仍沿用清空前的模式（且 SharedPreferences 监听拿不到「文件被删」事件）。
+                runCatching { ThemeManager.setThemeMode(appContext, ThemeMode.SYSTEM) }
                 // AppLogger 的 VERBOSE 开关是进程级内存值：偏好被清空后磁盘默认=开，
                 // 内存若不跟着复位，当前进程仍停用 app.verbose.log，与默认状态不一致。
                 AppLogger.setVerboseFileEnabled(true)
@@ -751,6 +776,9 @@ class SettingsViewModel(
             } catch (e: Exception) {
                 AppLogger.e("删除数据失败: ${e.message}", e, "SettingsVM")
                 _uiState.update { state -> state.copy(isDeleting = false, deleteResult = Result.failure(e)) }
+            }
+            } finally {
+                DataMaintenanceGate.end()
             }
         }
     }

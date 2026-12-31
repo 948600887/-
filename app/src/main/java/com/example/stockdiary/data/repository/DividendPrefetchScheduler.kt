@@ -1,5 +1,6 @@
 package com.example.stockdiary.data.repository
 
+import com.example.stockdiary.common.DataMaintenanceGate
 import com.example.stockdiary.data.contract.withHeartbeat
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.dividend.isFetchedToday
@@ -102,6 +103,11 @@ internal class DividendPrefetchScheduler(
          */
         sourceSegments: (() -> String)? = null
     ) {
+        // F-01：清空数据/恢复备份期间不抓分红、不写抓取状态
+        if (DataMaintenanceGate.isActive()) {
+            AppLogger.i("数据维护中，跳过分红预取", "DividendRepository")
+            return
+        }
         val request = PrefetchRequest(
             symbols = symbols,
             forceRefresh = forceRefresh,
@@ -125,6 +131,12 @@ internal class DividendPrefetchScheduler(
             var current: PrefetchRequest? = request
             while (current != null) {
                 val req = current
+                // 维护期（清空数据/恢复备份）到来：放弃剩余排队请求，本轮直接收尾
+                if (DataMaintenanceGate.isActive()) {
+                    AppLogger.i("数据维护中，终止分红预取轮次（含待续跑队列）", "DividendRepository")
+                    synchronized(pendingLock) { pendingRequests.clear() }
+                    break
+                }
                 // 整轮抓取状态改成「内存即时 + 轮末一次 commit」：逐只 apply 的异步落盘
                 // 在进程刚被回收时会丢，导致下一轮冷启动重抓。批次内的读取仍即时准确。
                 fetchStateStore.beginBatch()
@@ -192,6 +204,7 @@ internal class DividendPrefetchScheduler(
             // 轮末用前后差值判断「这一轮」是否新增了限流。
             val rateLimitSignalAtStart = FundDividendApiService.otcRateLimitSignal
 
+            if (DataMaintenanceGate.isActive()) return@withContext
             val normalizedSymbols = symbols.map { StockCodeManager.normalizeSymbol(it) }.distinct()
 
             val batchResults = prefetchBatch(normalizedSymbols, forceRefresh)
@@ -268,6 +281,11 @@ internal class DividendPrefetchScheduler(
                     for (chunk in toFetch.chunked(maxConcurrentFetch)) {
                         chunk.map { symbol ->
                             async {
+                                // 维护期到来：本片不发请求（也不记尝试进度）
+                                if (DataMaintenanceGate.isActive()) {
+                                    skippedCodes.add(symbol)
+                                    return@async
+                                }
                                 // 预算检查放在真正启动这一片之前（而不是创建协程时）：
                                 // 排在后面的片要等前一片结束才进入，预算耗尽时会被拦下。
                                 if (deadline > 0L && System.currentTimeMillis() > deadline) {

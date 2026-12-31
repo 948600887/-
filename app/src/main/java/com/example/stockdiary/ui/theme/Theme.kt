@@ -129,7 +129,9 @@ fun rememberThemeMode(): ThemeMode {
 
     DisposableEffect(prefs) {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == "theme_mode") {
+            // clear() 触发的回调 key 为 null（清空所有数据时清掉 theme_prefs）：
+            // 必须跟 key == "theme_mode" 一样重读，否则主题停在清空前的值。
+            if (key == null || key == "theme_mode") {
                 themeMode = getThemeModeFromPrefs(prefs)
             }
         }

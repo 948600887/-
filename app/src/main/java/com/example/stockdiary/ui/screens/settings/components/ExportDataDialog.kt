@@ -67,6 +67,8 @@ fun ExportDataDialog(
     totalDividendCount: Int,
     isExporting: Boolean,
     isBackingUp: Boolean,
+    /** F-02：清空数据在途时为 true，导出与备份按钮一并禁用 */
+    isDeleting: Boolean = false,
     onExport: (SettingsViewModel.ExportType) -> Unit,
     onBackupExport: () -> Unit,
     onBackupRestore: () -> Unit,
@@ -95,7 +97,7 @@ fun ExportDataDialog(
         selectedFormat = ExportFormat.CSV
     }
 
-    val canExport = contents.isNotEmpty() && !isExporting
+    val canExport = contents.isNotEmpty() && !isExporting && !isDeleting
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -200,7 +202,7 @@ fun ExportDataDialog(
                 // 那时 isExporting 仍是 false，只挡 isExporting 会让用户在恢复途中再点一次备份。
                 OutlinedButton(
                     onClick = onBackupExport,
-                    enabled = !isExporting && !isBackingUp,
+                    enabled = !isExporting && !isBackingUp && !isDeleting,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("导出全量备份（可恢复）")
@@ -208,7 +210,7 @@ fun ExportDataDialog(
                 Spacer(modifier = Modifier.height(4.dp))
                 OutlinedButton(
                     onClick = onBackupRestore,
-                    enabled = !isExporting && !isBackingUp,
+                    enabled = !isExporting && !isBackingUp && !isDeleting,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("从备份恢复")

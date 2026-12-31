@@ -1,6 +1,7 @@
 package com.example.stockdiary.data.sync
 
 import android.content.Context
+import com.example.stockdiary.common.DataMaintenanceGate
 import com.example.stockdiary.common.DateFormats
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.common.TradingCalendar
@@ -330,6 +331,11 @@ suspend fun saveTodaySnapshotIfEligible(
     // 午间 / 盘中价写进当日快照，15:00 后再刷会按同日覆盖变为收盘价（用户明确接受）。
     // 冷启动 / 15:10 兜底自己的闸门仍在各自入口，不在此处。
     val today = now.toLocalDate().format(SNAPSHOT_DATE_FORMATTER)
+    // F-01：清空数据/恢复备份期间不写当日快照（维护完由下一次刷新/兜底补）
+    if (DataMaintenanceGate.isActive()) {
+        AppLogger.i("数据维护中，跳过本次当日快照落点: $today", tag)
+        return false
+    }
     // 并发全量轮次：本轮收尾时若另一轮还在途，先不写中间态（库里价格才落了一半），
     // 由最后完成的那轮统一按最新价写一次，避免同一分钟先旧后新互相覆盖。
     if (PriceSyncCoordinator.isFullSyncInProgress()) {
@@ -470,6 +476,10 @@ suspend fun refreshTodaySnapshotAfterImport(
     now: LocalDateTime = nowShanghai()
 ) {
     if (result.successCount <= 0) return
+    if (DataMaintenanceGate.isActive()) {
+        AppLogger.i("数据维护中，跳过导入后的当日快照落点", tag)
+        return
+    }
     if (PriceSyncCoordinator.isFullSyncInProgress()) {
         AppLogger.i(
             "另一轮全量同步进行中，合并导入后的快照落点（等该轮完成后统一写最新价）",
@@ -607,6 +617,10 @@ internal suspend fun saveFloorSnapshotAt(
     trigger: FloorSnapshotTrigger
 ): Boolean {
     val today = now.toLocalDate().format(SNAPSHOT_DATE_FORMATTER)
+    if (DataMaintenanceGate.isActive()) {
+        AppLogger.i("数据维护中，跳过补保底点: $today", tag)
+        return false
+    }
     // 读当天快照判「有没有点」。读失败按「有点」处理：不能在读不到库状态时盲写，
     // 否则可能把已有的收盘点顶掉（createSnapshot 是同日先删后插）。
     val existing = try {

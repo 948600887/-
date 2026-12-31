@@ -3,6 +3,7 @@ package com.example.stockdiary.data.sync
 import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import com.example.stockdiary.common.DataMaintenanceGate
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.dividend.DividendReconcileDirection
@@ -47,6 +48,11 @@ class DividendAuditWorker(
 ) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
+        // F-01：清空数据/恢复备份期间不对账（读到的可能是半截状态）
+        if (DataMaintenanceGate.isActive()) {
+            AppLogger.i("数据维护中，跳过分红对账", TAG)
+            return Result.success()
+        }
         if (!PriceSyncPreferencesManager.getInstance(applicationContext).isAutoSyncEnabled()) {
             AppLogger.i("自动同步总开关已关闭，跳过分红对账", TAG)
             return Result.success()

@@ -1,5 +1,6 @@
 package com.example.stockdiary.data.sync
 
+import com.example.stockdiary.common.DataMaintenanceGate
 import com.example.stockdiary.common.DateFormats
 import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
 import com.example.stockdiary.data.repository.AssetRepository
@@ -37,6 +38,11 @@ class SnapshotWorker(
 ) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
+        // F-01：清空数据/恢复备份期间不补刷、不落快照、不补保底点
+        if (DataMaintenanceGate.isActive()) {
+            AppLogger.i("数据维护中，跳过本轮兜底快照", "SnapshotWorker")
+            return Result.success()
+        }
         return try {
             val now = nowShanghai()
             val todayDate = now.toLocalDate()

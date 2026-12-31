@@ -97,6 +97,19 @@ interface SnapshotDao {
     @Query("SELECT * FROM asset_snapshot_details ORDER BY snapshotId LIMIT :limit OFFSET :offset")
     suspend fun getSnapshotDetailsPaged(offset: Int, limit: Int): List<AssetSnapshotDetail>
 
+    @Query("DELETE FROM asset_snapshot_details WHERE snapshotId = :snapshotId")
+    suspend fun deleteSnapshotDetailsBySnapshotId(snapshotId: Long)
+
+    /**
+     * 删除某一天全部快照的明细行（F-05）。
+     *
+     * 明细按 snapshotId 挂在表头下；同日覆盖写会删旧表头、插新表头（新 id），
+     * 若不先清明细，旧明细就成了指向不存在表头的孤儿；手改金额只改表头，
+     * 明细仍是旧值，子项小计与表头合计对不上。
+     */
+    @Query("DELETE FROM asset_snapshot_details WHERE snapshotId IN (SELECT id FROM asset_snapshots WHERE date = :date)")
+    suspend fun deleteSnapshotDetailsByDate(date: String)
+
     @Query("DELETE FROM asset_snapshot_details")
     suspend fun deleteAllSnapshotDetails()
     

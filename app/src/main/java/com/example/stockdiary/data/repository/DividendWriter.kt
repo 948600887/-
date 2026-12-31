@@ -3,6 +3,7 @@ package com.example.stockdiary.data.repository
 import android.content.Context
 import androidx.room.withTransaction
 import com.example.stockdiary.common.DateFormats
+import com.example.stockdiary.common.DataMaintenanceGate
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.database.Dividend
@@ -114,6 +115,11 @@ internal class DividendWriter(
         isIncremental: Boolean = false
     ) {
         if (records.isEmpty()) return
+        // F-01：清空数据/恢复备份期间丢弃自动抓取结果，别把旧数据写回刚恢复/清空的库
+        if (DataMaintenanceGate.isActive()) {
+            AppLogger.w("数据维护中，丢弃分红写入: $symbol（${records.size} 条）", "DividendRepository")
+            return
+        }
 
         // 过滤异常分红数据：基金/ETF 上限 100 元/10份，股票上限 1000 元/10股（茅台类高分红不误杀）
         // symbol 是规范化后的（fund_ 前缀原样保留）。isStock 对带该前缀的场外份额返回 false，

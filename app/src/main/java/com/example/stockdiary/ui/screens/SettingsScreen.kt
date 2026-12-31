@@ -560,6 +560,8 @@ fun SettingsScreen(
         ClearDataDialog(
             assetCount = assetCount,
             isDeleting = uiState.isDeleting,
+            // F-02：导出/备份/恢复在途时同样不许点确认清空
+            isBusy = uiState.isExporting || uiState.isBackingUp,
             onConfirm = { viewModel.deleteAllData() },
             onDismiss = { showClearDataDialog = false }
         )
@@ -575,6 +577,7 @@ fun SettingsScreen(
             totalDividendCount = uiState.totalDividendCount,
             isExporting = uiState.isExporting,
             isBackingUp = uiState.isBackingUp,
+            isDeleting = uiState.isDeleting,
             onExport = { type ->
                 viewModel.exportData(context, type)
                 showExportDialog = false
@@ -640,7 +643,7 @@ fun SettingsScreen(
             confirmButton = {
                 Button(
                     onClick = { viewModel.restoreBackup() },
-                    enabled = !uiState.isBackingUp
+                    enabled = !uiState.isBackingUp && !uiState.isDeleting && !uiState.isExporting
                 ) {
                     Text("确认恢复")
                 }

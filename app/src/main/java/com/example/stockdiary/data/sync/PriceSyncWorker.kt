@@ -1,5 +1,6 @@
 package com.example.stockdiary.data.sync
 
+import com.example.stockdiary.common.DataMaintenanceGate
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.data.contract.SyncErrorType
 import com.example.stockdiary.data.contract.SyncStrategy
@@ -51,6 +52,13 @@ class PriceSyncWorker(
 
     override suspend fun doWork(): Result {
         val startTime = System.currentTimeMillis()
+
+        // F-01：清空数据/恢复备份期间不跑同步。周期任务本身仍在队列里，下一周期照常触发，
+        // 这里不重排也不写失败计数，直接按成功收尾（避免 WorkManager 退避重试）。
+        if (DataMaintenanceGate.isActive()) {
+            AppLogger.i("数据维护中，跳过本轮后台价格同步", "PriceSyncWorker")
+            return Result.success()
+        }
 
         // 总开关：用户关掉「自动刷新价格与分红」后本 Worker 必须停手。
         // 原先只看分类型开关（盘中同步股票 / 自动同步加密），从不看总开关。

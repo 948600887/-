@@ -2,6 +2,7 @@ package com.example.stockdiary.ui.viewmodels
 
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.repository.DividendRepository
+import com.example.stockdiary.data.sync.PriceSyncCoordinator
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.di.AppContainer
@@ -9,7 +10,10 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkObject
 import io.mockk.slot
+import io.mockk.unmockkObject
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.runBlocking
@@ -18,6 +22,9 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.BeforeClass
 import org.junit.Test
 
@@ -129,5 +136,46 @@ class AssetDetailViewModelTest {
         coVerify(exactly = 0) { assetRepo.addOrUpdateStockAsset(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
         coVerify(exactly = 0) { assetRepo.sellStockAsset(any(), any(), any()) }
         coVerify(exactly = 0) { assetRepo.updateAsset(any()) }
+    }
+
+    private fun waitUntil(timeoutMs: Long = 2000, cond: () -> Boolean): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (cond()) return true
+            Thread.sleep(5)
+        }
+        return cond()
+    }
+
+    @Test
+    fun `R02 刷新同步失败写 refreshError 且等加载完成才写_不占用页面级 errorMessage`() = runBlocking {
+        val vm = buildVm(current = current)
+        mockkObject(PriceSyncCoordinator)
+        try {
+            coEvery { PriceSyncCoordinator.sync(any(), any(), any()) } throws RuntimeException("network down")
+            // refreshData 里的加载先挂起，确认同步错误不会提前写进去再被加载清掉
+            val gate = CompletableDeferred<Unit>()
+            coEvery { assetRepo.getAssetById(1L) } coAnswers {
+                gate.await()
+                current
+            }
+
+            vm.refreshData()
+            Thread.sleep(50)
+            assertNull("加载未完成前不能先写 refreshError（否则会被随后的加载清掉）", vm.uiState.value.refreshError)
+            assertNull("同步失败不得占用页面级 errorMessage（会把整页换成错误页）", vm.uiState.value.errorMessage)
+
+            gate.complete(Unit)
+            assertTrue(
+                "加载完成后应写入刷新失败提示",
+                waitUntil { vm.uiState.value.refreshError != null && !vm.uiState.value.isRefreshing }
+            )
+            assertEquals("价格同步失败: network down", vm.uiState.value.refreshError)
+            assertNull("同步失败后页面级 errorMessage 仍应为空", vm.uiState.value.errorMessage)
+            assertEquals("资产内容应仍保留", current, vm.uiState.value.asset)
+            assertFalse(vm.uiState.value.isRefreshing)
+        } finally {
+            unmockkObject(PriceSyncCoordinator)
+        }
     }
 }

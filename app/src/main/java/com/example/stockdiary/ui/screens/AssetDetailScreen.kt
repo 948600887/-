@@ -60,6 +60,7 @@ fun AssetDetailScreen(
     val isLoading = uiState.isLoading
     val isDividendLoading = uiState.isDividendLoading
     val errorMessage = uiState.errorMessage
+    val refreshError = uiState.refreshError
     val isRefreshing = uiState.isRefreshing
     val dividendStaleHint = uiState.dividendStaleHint
     val ambiguousSymbolHint = uiState.ambiguousSymbolHint
@@ -80,6 +81,13 @@ fun AssetDetailScreen(
     val scope = rememberCoroutineScope()
     // 提示宿主在导航层（见 GoldVaultNavHost）：本页只发消息，不持有 SnackbarHostState
     val appSnackbar = LocalAppSnackbar.current
+    // R-02：刷新（价格同步）失败改用 Snackbar 提示：不再占用整页错误页，也不会被加载流程清掉
+    LaunchedEffect(refreshError) {
+        refreshError?.let { message ->
+            viewModel.clearRefreshError()
+            appSnackbar.show(message)
+        }
+    }
 
     val shareBonus = remember(asset, dividends) {
         val assetVal = asset ?: return@remember null

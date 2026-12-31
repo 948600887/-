@@ -65,7 +65,10 @@ class AssetDetailViewModel(private val container: AppContainer, private val asse
         val ambiguousSymbolHint: String? = null,
         val isLoading: Boolean = true,
         val isDividendLoading: Boolean = false,
+        /** 整页加载失败（资产读不出来才用）；价格同步失败走 [refreshError] */
         val errorMessage: String? = null,
+        /** 最近一次刷新的失败提示（Snackbar 展示、消费后清空），不影响已加载的资产内容 */
+        val refreshError: String? = null,
         val isRefreshing: Boolean = false,
     )
 
@@ -79,25 +82,41 @@ class AssetDetailViewModel(private val container: AppContainer, private val asse
     fun loadAssetData(forceRefreshDividend: Boolean = false) {
         viewModelScope.launch {
             try {
-                val foundAsset = repository.getAssetById(assetId)
-                _uiState.update {
-                    it.copy(
-                        asset = foundAsset,
-                        errorMessage = null,
-                        ambiguousSymbolHint = foundAsset?.let { asset -> ambiguousSymbolHintOf(asset) }
-                    )
-                }
-                if (foundAsset != null) {
-                    loadDividendData(forceRefresh = forceRefreshDividend)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _uiState.update { it.copy(errorMessage = "加载失败，请稍后重试") }
-                AppLogger.e("加载资产详情失败: ${e.message}", e, "AssetDetailVM")
+                loadAssetDataSuspending(forceRefreshDividend)
             } finally {
                 _uiState.update { it.copy(isLoading = false, isRefreshing = false) }
             }
+        }
+    }
+
+    /**
+     * 真正加载资产与分红（R-02：供 [loadAssetData] 与 [refreshData] 共用）。
+     *
+     * 失败只写页面级 [AssetDetailUiState.errorMessage]（整页错误页）；刷新失败请用
+     * [AssetDetailUiState.refreshError]。返回是否加载成功，便于 [refreshData] 等它
+     * 完成后再写刷新错误，避免被本方法的 `errorMessage = null` 清掉。
+     */
+    private suspend fun loadAssetDataSuspending(forceRefreshDividend: Boolean): Boolean {
+        return try {
+            val foundAsset = repository.getAssetById(assetId)
+            _uiState.update {
+                it.copy(
+                    asset = foundAsset,
+                    errorMessage = null,
+                    refreshError = null,
+                    ambiguousSymbolHint = foundAsset?.let { asset -> ambiguousSymbolHintOf(asset) }
+                )
+            }
+            if (foundAsset != null) {
+                loadDividendData(forceRefresh = forceRefreshDividend)
+            }
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            _uiState.update { it.copy(errorMessage = "加载失败，请稍后重试") }
+            AppLogger.e("加载资产详情失败: ${e.message}", e, "AssetDetailVM")
+            false
         }
     }
 
@@ -144,8 +163,9 @@ class AssetDetailViewModel(private val container: AppContainer, private val asse
 
     fun refreshData() {
         viewModelScope.launch {
-            _uiState.update { it.copy(isRefreshing = true) }
-            // 同步失败的提示必须等 loadAssetData 跑完再写：它一进来就把 errorMessage 清成 null
+            _uiState.update { it.copy(isRefreshing = true, refreshError = null) }
+            // 同步失败的提示必须等加载真正跑完再写（R-02：原先是异步 launch，下面的
+            // errorMessage = null 会把刚写的错误清掉；现在改 await 并用独立的 refreshError）
             var syncErrorMessage: String? = null
             try {
                 val currentAsset = _uiState.value.asset
@@ -170,19 +190,24 @@ class AssetDetailViewModel(private val container: AppContainer, private val asse
                         throw e
                     } catch (e: Exception) {
                         AppLogger.w("资产详情页同步失败: ${e.message}", "AssetDetailViewModel")
-                        // 不立刻写 errorMessage：下一句 loadAssetData 会无条件把它清成 null，
-                        // 于是「价格同步失败」一闪而过甚至完全不显示。先存局部，等它跑完再写回。
+                        // 先存局部，等 loadAssetDataSuspending 真正跑完后再写独立的 refreshError：
+                        // 不占用页面级 errorMessage（整页错误页），也不会被加载完成时的置空清掉。
                         syncErrorMessage = "价格同步失败: ${e.localizedMessage ?: e.message}"
                     }
                 }
-                loadAssetData(forceRefreshDividend = true)
+                loadAssetDataSuspending(forceRefreshDividend = true)
                 syncErrorMessage?.let { msg ->
-                    _uiState.update { it.copy(errorMessage = msg) }
+                    _uiState.update { it.copy(refreshError = msg) }
                 }
             } finally {
                 _uiState.update { it.copy(isRefreshing = false) }
             }
         }
+    }
+
+    /** 页面消费完刷新失败提示（Snackbar）后调用 */
+    fun clearRefreshError() {
+        _uiState.update { it.copy(refreshError = null) }
     }
 
     suspend fun deleteAsset() {

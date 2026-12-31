@@ -22,7 +22,6 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.test.runCurrent
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -180,7 +179,16 @@ class PortfolioLookthroughProxyLoadingTest {
 
         vm.onEnter()
         runCurrent()
-        withTimeout(5_000) { started.await() }
+        // 不能用 runTest 的虚拟时间 withTimeout 等真实 IO 线程：调度器空闲时虚拟时钟会
+        // 直接快进到超时（全量测试 CPU 一忙就误报 TimeoutCancellationException）。
+        // 与下方等待回写一样，用真实时间 + 10ms 轮询等 IO 线程发起下载。
+        var startWaited = 0
+        while (!started.isCompleted && startWaited < 1000) {
+            runCurrent()
+            Thread.sleep(10)
+            startWaited++
+        }
+        assertTrue("代理权重下载应已发起（IO 线程未在 10s 内启动下载）", started.isCompleted)
         assertTrue(vm.uiState.value.proxyLoading)
         assertEquals(1, calls)
 

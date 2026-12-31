@@ -757,6 +757,12 @@ class SettingsViewModel(
                 // 统一走数据层门面：设置页不再直接认识各个数据源单例。
                 priceCacheMaintenance.clearDerivedCaches()
                 runCatching { dividendRepository.clearCache() }
+                // R-01：清空后复位进程内状态（与 resetInMemoryStateAfterRestore 对齐）：
+                // - 同步失败集合的内存 StateFlow 仍带旧资产 id，下次出现新失败会被整集合写回磁盘；
+                // - 妙想用户 Key 的进程内镜像仍在生效：磁盘 Key 已随偏好清掉、界面已刷成未配置，
+                //   但 effectiveApiKey() 仍返回旧用户 Key，直到进程重启。
+                runCatching { AssetSyncFailureStore.getInstance(appContext).clear() }
+                runCatching { EastmoneySkillApi.applyUserApiKey(null) }
                 // 汇率单例还持有内存里的旧汇率与刷新时间（磁盘偏好已清），
                 // 不同步复位的话设置页会一直显示清除前的值，直到重启进程
                 ExchangeRateManager.resetToDefaultRates()

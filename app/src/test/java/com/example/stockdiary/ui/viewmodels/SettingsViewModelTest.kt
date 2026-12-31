@@ -29,6 +29,7 @@ import com.example.stockdiary.data.repository.TransactionRepository
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.DataSourceHealth
 import com.example.stockdiary.utils.DataSourceHealthChecker
+import com.example.stockdiary.network.EastmoneySkillApi
 import com.example.stockdiary.utils.ExchangeRateManager
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -985,5 +986,23 @@ class SettingsViewModelTest {
         assertFalse(vm.uiState.value.isExporting)
         assertFalse(vm.uiState.value.isBackingUp)
         verify { contentResolver.delete(backupUri, null, null) }
+    }
+
+    @Test
+    fun `R01 清空数据后复位同步失败集合与妙想 Key 进程内镜像`() = runBlocking {
+        mockkObject(EastmoneySkillApi)
+        every { EastmoneySkillApi.applyUserApiKey(null) } just Runs
+        mockkObject(AssetSyncFailureStore)
+        val failureStore = mockk<AssetSyncFailureStore>(relaxed = true)
+        every { AssetSyncFailureStore.getInstance(any()) } returns failureStore
+        every { failureStore.clear() } just Runs
+        coEvery { assetRepository.deleteAllData() } just Runs
+
+        vm.deleteAllData()
+        assertTrue(waitUntil { vm.uiState.value.deleteResult != null })
+
+        // 恢复备份路径一直会清的两处进程内状态，清空路径也必须清（R-01）
+        verify(exactly = 1) { failureStore.clear() }
+        verify(exactly = 1) { EastmoneySkillApi.applyUserApiKey(null) }
     }
 }

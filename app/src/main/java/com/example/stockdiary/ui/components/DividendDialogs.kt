@@ -1,7 +1,7 @@
 package com.example.stockdiary.ui.components
 
 import com.example.stockdiary.common.DateFormats
-import java.time.LocalDate
+import com.example.stockdiary.common.MarketClock
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -176,7 +176,7 @@ fun DividendDetailDialog(
                     // 跨年边界对不齐（2024-02-29 减 365 天落到 2023-03-01，减 1 年才正确落 2023-02-28）。
                     // 日期是 yyyy-MM-dd，字典序即时间序，字符串直接比即可。
                     val oneYearAgo = remember {
-                        LocalDate.now().minusYears(1).format(DateFormats.ISO_DATE_FORMATTER)
+                        MarketClock.today().minusYears(1).format(DateFormats.ISO_DATE_FORMATTER)
                     }
                     val recentRecords = records.filter { it.date >= oneYearAgo }
                     val recentAmount = perTenSharesToAmount(

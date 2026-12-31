@@ -34,7 +34,7 @@ import androidx.compose.ui.unit.sp
 import com.example.stockdiary.data.dividend.DividendProgressCalculator
 import com.example.stockdiary.ui.theme.AppTheme
 import com.example.stockdiary.utils.format
-import java.time.LocalDate
+import com.example.stockdiary.common.MarketClock
 
 /**
  * 收息进度卡片底部状态文案（纯函数，供单测）。
@@ -234,7 +234,8 @@ fun MonthlyCashFlowCard(
     // 选中的月份：默认当前月，点柱子可切换，用于下方明细行与柱图高亮。
     // 用 mutableIntStateOf 而非 mutableStateOf<Int>：后者每次读写都要装箱拆箱，
     // 点柱子时这块会连着下方明细一起重组， Int 态能省掉这笔无效分配（lint: AutoboxingStateCreation）。
-    var selectedMonth by remember { mutableIntStateOf(LocalDate.now().monthValue) }
+    // R-05：默认月份按北京时间（与 progress.monthly 的年度口径一致），不用设备时区
+    var selectedMonth by remember { mutableIntStateOf(MarketClock.today().monthValue) }
 
     Card(
         modifier = modifier.fillMaxWidth(),

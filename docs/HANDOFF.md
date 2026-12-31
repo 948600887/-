@@ -12,6 +12,10 @@
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
+- **2026-12-31 23:30** 依据用户截图（历史页周期行最右侧空白，要求「修复」），用户已授权（2026-12-31）：本机修复 `HistoryCards.kt` 的 `HistoryPeriodSelector` 布局（去掉 horizontalScroll，7 个 chip 按 weight 铺满整行，3 字 chip 权重 1.35，文字居中、内边距收紧），不改周期逻辑/文案/回调与其它页面；同时顺带修复 `PortfolioLookthroughProxyLoadingTest` 的虚拟时间超时竞态（仅测试等待方式）。**不碰** Room 版本、快照语义、并发常量、OkHttp 头、AI-B 单主清单、出包脚本。
+
+- **2026-12-31 22:50** 依据用户原话「刚刚刷新时又闪退了」与 22:36 诊断包（设备 AppExitInfo 记录 `LOW_MEMORY(LMK)` 时间 22:35:51.735、rss=736280KB/pss=611926KB；日志显示移动端轻量净值源对 86 次请求返回同一只基金 161226 的数据、65 只基金回退下载 pingzhongdata 全量历史，其中 260101/000385 两个最大文件在解析期间进程被杀），用户已授权（2026-12-31）：本机实施 LMK 修复。范围：`network/FundNavParser.kt`（解析结果区分身份不符/普通失败）、`network/FundAPI.kt`（身份不符按源级故障计入整源熔断；legacy 下载内部并发闸 2；下载前堆水位 3/4 护栏）、`network/FundDataParser.kt`（legacy 历史数组只从尾部取最后一条解析，不再全量 findAll().toList()）、`data/sync/AssetSyncManager.kt` 与 `SyncMemoryDiagnostics.kt`（进度心跳附带堆水位），及对应测试。**不碰** Room 版本（v18）与 schema、快照落点与收盘语义、并发常量（`MAX_CONCURRENT_SYNC=6`、`FUND_MAX_CONCURRENT_LIGHTWEIGHT=4`、`FUND_MAX_CONCURRENT_LEGACY=2` 均不变）、OkHttp 请求头、AI-B 单主清单、出包脚本。
+
 - **2026-12-31 21:00** 依据 `docs/reviews/2026-12-31-续查-状态复位与交互细节.md` 的 R-01～R-05 与用户原话「全部」，用户已授权（2026-12-31）：本机实施修复全部 5 条（R-01 清空数据补复位妙想 Key 进程内镜像与 `AssetSyncFailureStore`；R-02 资产详情刷新错误拆为 `refreshError` 且加载完成后再写、改走 Snackbar；R-03 刷新单飞被合并页置刷新态并在在途结束后回放结果/错误；R-04 持仓导入 `reset()` 取消在途 `syncPrices` 且按代际号屏蔽旧回调；R-05 分红两处 UI 日期改用 `MarketClock.today()`）。范围仅上述 ViewModel/Screen/组件及对应测试；**不碰** Room 版本（v18）与 schema、快照落点与收盘语义、并发常量与熔断阈值、OkHttp 头、AI-B 单主清单、出包脚本。
 
 - **2026-12-31 20:05** 依据用户截图与原话「把截至那一行删掉，另外加一个自定义，可以搜索一个区间内的资产增值等数据」，用户已授权（2026-12-31）：本机实施历史页 UI 与 ViewModel 改动（删除「截至 …」行、周期选择器新增「自定义」、自定义起止日期选择与按区间查询/统计、相关纯函数与测试）。范围仅 `HistoryViewModel.kt` / `HistoryScreen.kt` / `HistoryCards.kt` 及对应测试；**不碰** Room 版本（v18）与 schema、快照存储格式、并发常量、OkHttp 头、AI-B 单主清单、出包脚本。
@@ -80,6 +84,22 @@
 - **未知币种继续拒绝落点**：快照落点遇未知币种保持抛异常拒绝，不做 1:1 兜底。
 - **穿透列表保持全铺开、不设最小金额门槛**：不隐藏小额持仓。
 - **保底点不加列表角标**：保底点身份只在详情页说明，不在列表加角标。
+
+## 本次交接（2026-12-31 23:30 · 刷新 LMK（内存不足被杀）修复 + 代理权重测试抖动 + 历史页周期行铺满，3 笔提交，未出包）
+
+- **依据**：用户 22:37「刚刚刷新时又闪退了」+ 22:36:55 诊断包；用户 23:24 截图「为什么日期选择那一行最右边是空白的，修复」。授权记录见上方 22:50（LMK 修复）与 23:30（周期行 + 测试）两条。
+- **诊断结论（LMK）**：诊断包 0 份崩溃报告；AppExitInfo 记录 `LOW_MEMORY(LMK)` 时间 22:35:51.735、rss=736280KB / pss=611926KB（不是 Java 崩溃，是被系统按内存回收）。进程 22:34:57 冷启动补刷 267 标的，22:35:05 用户点刷新合并进在途；22:34:57–22:35:48 移动端轻量净值源对 86 次请求全部返回 FID 161226 的数据（`来源身份不符[fund_nav] requested=X observed=161226`），65 只基金被拒收后回退下载 0.5~2MB 的 pingzhongdata 全量历史；旧实现把身份不符记成符号级缺口，轻量源整源熔断永不触发，AssetSyncManager 仍按轻量档给 4 路并发（应为 legacy 档 2 路）；进程在解析最后两个最大文件 260101（741KB）与 000385（494KB）期间被杀。22:59 用户截图里的持仓穿透页为渐进补抓（63/110 → 67/110，已补 4 只后中国银行穿透 889.61→1022.50，自持 12,492 未变，属阶段性合计非算错；剩余 41 只补完后才是完整值）。
+- **改了什么（3 笔）**：
+  1. `e5ed9ef3`：`FundNavParser` 新增 `parseBasicInfoOutcome`（Success / IdentityMismatch / Failed），`parseBasicInfo` 保留包装；`FundAPI` 身份不符按源级故障 `recordSourceFailure` 并 `noteLightweightFailure`（连续 3 次熔断轻量源，后续跳过轻量直接 legacy 且 AssetSyncManager 选 legacy 2 并发档）；`fetchFundInfoLegacy` 加内部 `legacyDownloadGate = Semaphore(2)`（任何调用路径最多 2 个 legacy 下载并发）与下载前堆水位护栏（已用 > 3/4 maxMemory 暂缓本轮 legacy 下载，上层按旧缓存 isStale 跳过，下次再补）；`FundDataParser` 的 `Data_netWorthTrend` / `Data_millionCopiesIncome` 改为 indexOf 线性定位数组 + 只摘末尾最后一个对象/最后一对做小正则（不再对整段历史 `findAll().toList()`）；`AssetSyncManager` 进度心跳附带 `SyncMemoryDiagnostics.heapSummary()`（堆已用/上限）。测试：`FundNavParserTest` 断言 outcome、`FundDataParserTest` +1（3000 点多行缩进只取末条）。
+  2. `fc0b35a2`：`PortfolioLookthroughProxyLoadingTest` 的虚拟时间 `withTimeout(5_000){started.await()}` 改为真实时间轮询（全量跑 CPU 忙时虚拟时钟会快进超时；单类重跑全绿）。
+  3. `cc5f89be`：`HistoryCards.kt` 的 `HistoryPeriodSelector` 去掉 `horizontalScroll`，7 个 chip 改用 `weight` 等宽铺满整行（3 字「自定义」权重 1.35，文字居中、水平内边距 2dp），消除 412dp 屏最右空白；窄屏仍放得下无需滑动。
+- **取舍**：并发常量（总闸 6 / 轻量 4 / legacy 2）未改，legacy 内部限流只是把既有「LEGACY=2」语义落实到所有调用路径；身份不符计源故障在单只错误代码夹杂成功轮次时会被 `recordSuccess` 重置，不会误熔断；内存护栏触发时本轮该基金按「净值未更新」跳过而非失败（可能少更新部分基金，下轮再补）；解析器保留原字段/日期/货币基金/Infinity 过滤口径，仅去掉全历史物化。不动 Room v18、快照落点与收盘语义、OkHttp 头、AI-B 单主清单。
+- **验证**：定向 7 类 114 例全绿（FundNavParserTest 27 / FundDataParserTest 8 / FundAPIHostBackoffTest / FundAPISourceStatsTest / FundNavCachePolicyTest / FundNavHolidayReuseTest / AssetSyncManagerTest）；变异 1 点（`IdentityMismatch` 改回 `Failed` → FundNavParserTest 1 例红，已恢复）；完整门禁 `bash tools/check_gate.sh` **GATE PASSED**（compileDebugKotlin / compileDebugAndroidTestKotlin / 静态不变量 / 迁移校验全过；单测 **2993 例 / 0 失败 / 0 错误 / 0 跳过 / 275 XML**）；周期行改动后 `:app:compileDebugKotlin` BUILD SUCCESSFUL。
+- **只能真机确认的点**：
+  1. 轻量源若再次串号：日志出现「返回其他基金的数据，计入源故障」连续 3 条后应有「轻量净值源连续失败 3 次…本进程后续基金直接走旧数据源」，之后刷新不再闪退；进度日志每 5 秒带「堆已用MB/384MB」。
+  2. 若日志出现「内存水位偏高…暂缓 legacy 净值下载」，本轮部分基金显示「净值未更新」（旧值保留），下次刷新补齐；不应再出现进程无声消失。
+  3. 历史页周期选择行 7 个 chip 等宽铺满整行、无右侧空白，点按与选中态正常（360dp/320dp 屏不换行不裁字）。
+  4. 注意：当前 `releases/` 最新包为 `a4332cd8`，**不含**本次 3 笔提交（LMK 修复/测试/周期行）；要验证需重新出包。
 
 ## 本次交接（2026-12-31 · 续查 R-01~R-05 修复，5 笔提交，未出包）
 

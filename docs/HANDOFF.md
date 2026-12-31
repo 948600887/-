@@ -12,6 +12,8 @@
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
+- **2026-12-31 21:00** 依据 `docs/reviews/2026-12-31-续查-状态复位与交互细节.md` 的 R-01～R-05 与用户原话「全部」，用户已授权（2026-12-31）：本机实施修复全部 5 条（R-01 清空数据补复位妙想 Key 进程内镜像与 `AssetSyncFailureStore`；R-02 资产详情刷新错误拆为 `refreshError` 且加载完成后再写、改走 Snackbar；R-03 刷新单飞被合并页置刷新态并在在途结束后回放结果/错误；R-04 持仓导入 `reset()` 取消在途 `syncPrices` 且按代际号屏蔽旧回调；R-05 分红两处 UI 日期改用 `MarketClock.today()`）。范围仅上述 ViewModel/Screen/组件及对应测试；**不碰** Room 版本（v18）与 schema、快照落点与收盘语义、并发常量与熔断阈值、OkHttp 头、AI-B 单主清单、出包脚本。
+
 - **2026-12-31 20:05** 依据用户截图与原话「把截至那一行删掉，另外加一个自定义，可以搜索一个区间内的资产增值等数据」，用户已授权（2026-12-31）：本机实施历史页 UI 与 ViewModel 改动（删除「截至 …」行、周期选择器新增「自定义」、自定义起止日期选择与按区间查询/统计、相关纯函数与测试）。范围仅 `HistoryViewModel.kt` / `HistoryScreen.kt` / `HistoryCards.kt` 及对应测试；**不碰** Room 版本（v18）与 schema、快照存储格式、并发常量、OkHttp 头、AI-B 单主清单、出包脚本。
 
 - **2026-12-31 18:25** 依据 `docs/reviews/2026-12-31-数据源只读审查.md` 第 DS-01～DS-08 条与用户原话「全部优化」，用户已授权（2026-12-31）：本机实施修复全部 8 条（DS-01 东财批量分红异常响应返 failure、DS-02 `HostTrafficGate.acquire` 排队期间复查熔断并让各调用方短路、DS-03 股票缓存保留报价日且不伪造涨跌额、DS-04 币安价格有限正数护栏、DS-05 QDII 过期缓存兜底与限流闸接入、DS-06 CsiIndex 指数名精确归一匹配与权重读取封顶、DS-07 基金净值日期校验与日期比较、DS-08 年度分红库缺页/邻页失败按源未应答处理）。范围仅上述数据源与对应测试；**不碰**：Room 版本（v18）与 schema、OkHttp 请求头（不加 Accept / Accept-Encoding）、并发常量（`MAX_CONCURRENT_SYNC`/熔断阈值等）、快照落点与收盘语义、AI-B 单主清单、出包脚本。
@@ -78,6 +80,23 @@
 - **未知币种继续拒绝落点**：快照落点遇未知币种保持抛异常拒绝，不做 1:1 兜底。
 - **穿透列表保持全铺开、不设最小金额门槛**：不隐藏小额持仓。
 - **保底点不加列表角标**：保底点身份只在详情页说明，不在列表加角标。
+
+## 本次交接（2026-12-31 · 续查 R-01~R-05 修复，4 笔提交，未出包）
+
+- **依据**：`docs/reviews/2026-12-31-续查-状态复位与交互细节.md` 的 R-01~R-05 与用户原话「全部」；授权记录见上方 2026-12-31 21:00 条。未动 Room 版本（v18）与 schema、快照落点与收盘语义、并发常量与熔断阈值、OkHttp 头、AI-B 单主清单、出包脚本。
+- **改了什么（4 笔）**：
+  1. `38e02502`（R-01）：`SettingsViewModel.deleteAllData` 在清空偏好后补 `AssetSyncFailureStore.getInstance(appContext).clear()` 与 `EastmoneySkillApi.applyUserApiKey(null)`，与 `resetInMemoryStateAfterRestore` 对齐——清空后妙想用户 Key 不再在进程内继续生效、旧失败资产 id 不会在下次新失败时被整集合写回磁盘。
+  2. `b3700bdb`（R-02）：`AssetDetailViewModel` 把加载主体抽成 `suspend loadAssetDataSuspending`；`refreshData` 等它完成后再写独立的 `UiState.refreshError`（不再写 `errorMessage`），`loadAssetData` 包一层 `launch` 保持原调用方式；`AssetDetailScreen` 用 `LaunchedEffect(refreshError)` 走应用级 Snackbar 并 `clearRefreshError()`，同步失败不再整页顶掉详情。
+  3. `972d5ea6`（R-03）：`TwoPhaseRefreshRunner` 单飞合并分支给调用页 `setRefreshing(true)` 并在其 scope 里 `join` 在途轮次，结束后回放本轮 `SyncResult` 与错误文案（companion 易失字段，新一轮开始清零、取消轮次不写），再 `setRefreshing(false)`；`resetSingleFlightForTesting` 同步清暂存字段。
+  4. `d032db92`（R-04）：`HoldingSnapshotViewModel` 新增 `syncJob` 句柄，`reset()` 取消它；`syncPrices` 回调按启动时 `resetEpoch` 代际号过滤（`updateIfCurrent`），`syncing` 防重入同时看 `syncJob?.isActive`；旧同步不再把进度/结果文案写进新会话。`7dc4cebf`（R-05）：`DividendDialogs` 近 12 个月起点与 `MonthlyCashFlowCard` 默认选中月改用 `MarketClock.today()`（北京日期）。
+- **取舍**：R-03 只回放「本轮结果/错误」给被合并页（成功写 `pendingSyncResult`、失败走 `setErrorIfAbsent`，与发起页 Snackbar 文案同源），不重跑第二次同步；取消/被取消轮次不回放。R-02 保留 `errorMessage` 只给「加载资产失败」整页错误用，`refreshError` 消费后即清。R-04 取消后仍原样重抛 `CancellationException`，不吞取消。
+- **验证**：新增测试 4 例——`SettingsViewModelTest`(29,+1 R-01)、`AssetDetailViewModelTest`(5,+1 R-02)、`TwoPhaseRefreshRunnerSingleFlightTest`(2,+1 R-03 并更新原合并断言)、`ImportWizardCancellationTest`(3,+1 R-04)；变异验证 1 点（去掉合并分支 `ui.setRefreshing(true)` → `TwoPhaseRefreshRunnerSingleFlightTest` 2 例变红，恢复后通过）；`bash tools/check_gate.sh` 完整档 **GATE PASSED**（compileDebugKotlin / compileDebugAndroidTestKotlin / 静态不变量 / 迁移校验全过；单测 **2992 例 / 0 失败 / 0 错误 / 0 跳过 / 275 XML**）。**未出包**。
+- **只能真机确认的点**：
+  1. 清空所有数据后不重启进程：设置页数据源分组显示妙想/扶摇「未配置」，抓行情不再带旧妙想 Key；重新添加曾同步失败的标的，卡片不会先挂「上次更新未成功」。
+  2. 资产详情页点刷新遇同步异常：底部 Snackbar 提示「价格同步失败：…」，详情内容仍在；不再闪整屏错误页、提示不消失。
+  3. 首页刷新进行中切到持仓页点刷新：持仓页按钮先转圈，等首页那轮结束后弹出同一轮「刷新完成…」结果并收起转圈。
+  4. 基金E账户导入后自动行情同步中关闭弹窗：下次打开/再导入看不到上一轮的「同步完成…」残留文案。
+  5. 设备时区改到非东八区或在跨日附近打开分红弹窗：近 12 个月累计与默认选中月份与北京口径一致。
 
 ## 本次交接（2026-12-31 · 历史页删除「截至」行 + 自定义日期区间，1 笔提交，未出包）
 

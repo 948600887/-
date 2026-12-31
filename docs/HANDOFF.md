@@ -9,8 +9,11 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
+| 小伍 | 12-31 23:55 | 全量检查修复批次：`network/`、`data/sync/`、`data/importer/`、`data/dividend/`、`data/export/`、`data/backup/`、`data/calculator/`、`data/repository/`（非修复段）、`ui/` | 依据 `docs/reviews/2026-12-31-全面只读检查.md` 全部 29 条 |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
+
+- **2026-12-31 23:55** 依据 `docs/reviews/2026-12-31-全面只读检查.md` 第 P2-01～P2-11、P3-01～P3-18 条与用户原话「全部优化」，用户已授权（2026-12-31）：本机实施上述 29 条修复及同报告存疑项中风险可控的收口。范围：取价缓存/网络数据源、快照落点与收盘补偿调度、导入对齐、分红导出与收入缓存、QDII 穿透守卫、界面/ViewModel 交互与并发守卫，及对应测试。**不碰**：Room 版本（v18）与 schema、OkHttp 请求头、并发常量与熔断阈值、AI-B 单主清单修复段（`StockCodeManager` / `AssetRepository` 修复段 / `*SymbolRepair` / `AddAssetDialog` / `EditAssetDialog` / `AssetInputValidation`）、出包脚本；恢复备份 sanitize 如涉及 `BackupManager` 只在落库前调用既有 sanitizer，不改备份格式。
 
 - **2026-12-31 23:30** 依据用户截图（历史页周期行最右侧空白，要求「修复」），用户已授权（2026-12-31）：本机修复 `HistoryCards.kt` 的 `HistoryPeriodSelector` 布局（去掉 horizontalScroll，7 个 chip 按 weight 铺满整行，3 字 chip 权重 1.35，文字居中、内边距收紧），不改周期逻辑/文案/回调与其它页面；同时顺带修复 `PortfolioLookthroughProxyLoadingTest` 的虚拟时间超时竞态（仅测试等待方式）。**不碰** Room 版本、快照语义、并发常量、OkHttp 头、AI-B 单主清单、出包脚本。
 

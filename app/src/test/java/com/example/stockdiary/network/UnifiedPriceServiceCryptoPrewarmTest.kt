@@ -677,8 +677,49 @@ class UnifiedPriceServiceCryptoPrewarmTest {
         assertEquals("HTTP 500 服务端异常", stat.lastFailureReason)
         assertEquals(1, stat.batchShards)
         assertEquals(1, stat.batchFailedShards)
-        // 5xx 不喂熔断器，也不应产生「已熔断」的降级原因
+        // 5xx 按瞬断计 1 次（未达阈值仍 CLOSED），不应产生「已熔断」的降级原因
         assertNull(stat.degradedReason)
+    }
+
+    @Test
+    fun `批量整片429记一次瞬断_逐只429达阈值后熔断短路不再打满全部标的`() = runBlocking {
+        // P2-06 回归：整片 429 此前 type=null 不喂闸，逐只 429 也不记账 →
+        // 分片失败后 100+ 只标的全部回落逐只、把限流窗口越拉越长。
+        val codes = (1..12).map { "TOK$it" }
+        val client = recordingClient { req ->
+            respond(429, """{"code":-1003,"msg":"Too many requests"}""", req)
+        }
+
+        val map = UnifiedPriceService.prewarmCryptoPrices(
+            codes, forceRefresh = true, client = client
+        ).getOrNull()!!
+        assertTrue("整片 429 时这些 code 不进 map（回落逐只）", map.isEmpty())
+        assertEquals("一次预取只记一次瞬断", 1, BinanceHostGate.consecutiveFailuresForTesting())
+        assertEquals(Phase.CLOSED, BinanceHostGate.phaseForTesting())
+
+        val failures = codes.map { code -> UnifiedPriceService.getCryptoPrice(code, client = client) }
+        assertTrue("429 风暴下逐只回落应全部失败", failures.none { it.isSuccess })
+        assertEquals("逐只 429 累计到阈值应熔断", Phase.OPEN, BinanceHostGate.phaseForTesting())
+        assertEquals(
+            "逐只 429 最多再发 FAIL_THRESHOLD-1 次即短路，不是把 12 只全打完",
+            1 + BinanceHostGate.FAIL_THRESHOLD - 1,
+            requestCount.get()
+        )
+    }
+
+    @Test
+    fun `批量整片5xx也按瞬断计一次_单次未达阈值不熔断`() = runBlocking {
+        val client = recordingClient { req -> respond(503, "", req) }
+
+        UnifiedPriceService.prewarmCryptoPrices(
+            listOf("BTC", "ETH"),
+            forceRefresh = true,
+            client = client
+        )
+
+        assertEquals("整片 503 记 1 次瞬断", 1, BinanceHostGate.consecutiveFailuresForTesting())
+        assertEquals("1 次未达阈值 8，仍是 CLOSED", Phase.CLOSED, BinanceHostGate.phaseForTesting())
+        assertEquals("5xx 不切小重试", 1, requestCount.get())
     }
 
     @Test

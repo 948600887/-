@@ -539,11 +539,15 @@ object UnifiedPriceService {
      *
      * ## 熔断口径（照抄 [getCryptoPrice]）：一次预取只记一次
      *
-     * 451/403 → [FailureType.REGION_BLOCKED]，网络异常 → [FailureType.TRANSIENT]；**确有分片取到
-     * 行情**才 [BinanceHostGate.onSuccess] 复位计数。400/5xx/429/解析失败既不喂失败、也不清零
-     * （与 [getCryptoPrice] 同口径）——否则一次机房 5xx 就把累计的瞬断计数洗白。
+     * 451/403 → [FailureType.REGION_BLOCKED]；网络异常、429 限流、5xx 服务端异常 →
+     * [FailureType.TRANSIENT]；**确有分片取到行情**才 [BinanceHostGate.onSuccess] 复位计数。
+     * 400/解析失败既不喂失败、也不清零——否则一次机房 5xx 就把累计的瞬断计数洗白。
      * ⚠️ 一次预取**只调一次**熔断记账，绝不按片数、更不按片内标的数量重复记账——
      * 否则一次批量超时就把阈值（8）打满，整机误熔。
+     *
+     * 429/5xx 喂瞬断是为了打断回落风暴（P2-06）：整片 429 后对应 code 会回落逐只
+     * [getCryptoPriceFromBinance]，逐只 429/5xx 同样逐次计入瞬断（阈值 8 不变），
+     * 累计到阈值即熔断短路剩余标的，不再把 ~129 只全部各打一遍。
      *
      * @param forceRefresh false 时跳过门面 60s 缓存里仍新鲜的标的（它们本就会命中缓存，
      *   预取纯属浪费请求）；true 时全部回源。
@@ -681,7 +685,7 @@ object UnifiedPriceService {
             when (type) {
                 FailureType.REGION_BLOCKED -> sawRegionBlocked = true
                 FailureType.TRANSIENT -> sawTransient = true
-                null -> Unit // 400/5xx/解析失败：与 getCryptoPrice 同口径，不喂熔断器
+                null -> Unit // 400/解析失败：与 getCryptoPrice 同口径，不喂熔断器
             }
         }
 
@@ -707,11 +711,13 @@ object UnifiedPriceService {
         fun shardFailureReason(fetched: ShardFetch): String = when {
             fetched.failureType == FailureType.REGION_BLOCKED ->
                 "HTTP ${fetched.httpCode ?: 451} 地区封锁"
-            fetched.failureType == FailureType.TRANSIENT ->
-                fetched.httpCode?.let { "HTTP $it" } ?: "网络异常/超时"
+            // 429 / 5xx 也带 TRANSIENT（P2-06 喂熔断闸），但统计展示保留各自的专用文案，
+            // 所以这两类要排在通用 TRANSIENT 分支之前，避免「服务端异常」等字样丢失
             fetched.httpCode == 429 -> "HTTP 429 限流"
             fetched.httpCode != null && fetched.httpCode in 500..599 ->
                 "HTTP ${fetched.httpCode} 服务端异常"
+            fetched.failureType == FailureType.TRANSIENT ->
+                fetched.httpCode?.let { "HTTP $it" } ?: "网络异常/超时"
             fetched.httpCode != null -> "HTTP ${fetched.httpCode}"
             else -> "响应解析为空"
         }
@@ -927,7 +933,8 @@ object UnifiedPriceService {
      *
      * @param quotes 解析出的 `交易对 -> 报价`；null = 本片失败，对应 code 应回落逐标的
      * @param failureType 失败时要喂给 [BinanceHostGate] 的类型；null = 不喂
-     *   （400 / 5xx / 解析为空，与 [getCryptoPrice] 同口径：只有地区封锁与网络异常才记账）
+     *   （400 / 解析为空：与 [getCryptoPrice] 同口径不记账；429 与 5xx 为
+     *   [FailureType.TRANSIENT]，用于打断「整片失败 → 逐只回落」的限流风暴）
      * @param httpCode 失败时的 HTTP 状态码；null = 网络异常或解析为空。
      * @param timedOut 失败是**超时**收尾（不是连不上/解析为空）：这类整片失败值得切小重试
      *   （见 [isBatchTimeoutWorthSplitting] 与 [prewarmCryptoPrices]）。
@@ -968,8 +975,15 @@ object UnifiedPriceService {
                         "加密货币批量行情 HTTP ${resp.code}（${shard.size} 个交易对），本片回落逐标的",
                         TAG
                     )
-                    // 451/403 = 地区封锁（主机可达但本用户用不了）；400/5xx 不喂熔断器
-                    val type = if (resp.code == 451 || resp.code == 403) FailureType.REGION_BLOCKED else null
+                    // 451/403 = 地区封锁（主机可达但本用户用不了），走粘死小阈值；
+                    // 429 限流与 5xx 服务端异常 = 主机级瞬断，喂 TRANSIENT 计入主机熔断
+                    // （阈值 8 不变），连续异常时短路后续逐只回落，不再放大成请求风暴；
+                    // 其它 4xx（如 400 参数/符号问题）不喂。
+                    val type = when {
+                        resp.code == 451 || resp.code == 403 -> FailureType.REGION_BLOCKED
+                        resp.code == 429 || resp.code in 500..599 -> FailureType.TRANSIENT
+                        else -> null
+                    }
                     ShardFetch(null, type, resp.code)
                 } else {
                     val quotes = parseBinanceTickerArray(body)
@@ -1413,6 +1427,12 @@ object UnifiedPriceService {
                             AppLogger.d("币安 400 非法符号 $pricedPair，尝试下一个候选交易对", TAG)
                             lastFailure = BinanceAccountAPI.binanceError(body, it.code)
                             return@use
+                        }
+                        // 429 限流 / 5xx 服务端异常：与批量分片同口径记一次主机瞬断（阈值 8 不变）。
+                        // 批量整片 429 后这里会被逐只回落调用：每只 429 都计数，达阈值即熔断短路，
+                        // 剩余标的在 tryAcquireProbe 处直接失败，不再把整轮持仓全部打一遍。
+                        if (it.code == 429 || it.code in 500..599) {
+                            BinanceHostGate.onNetworkFailure(System.currentTimeMillis(), FailureType.TRANSIENT)
                         }
                         val err = BinanceAccountAPI.binanceError(body, it.code)
                         // 币安明确回 400「-1121 Invalid symbol」：这个代码在现货没有市场。

@@ -29,6 +29,24 @@ object PriceSyncCoordinator {
     internal fun isFullSyncInProgress(): Boolean = activeFullSyncCount.get() > 0
 
     /**
+     * **仅测试用**接缝：在「已有一轮全量同步在途」的状态下执行 [block]，结束后恢复计数。
+     *
+     * P2-02 的回归点正是 `isFullSyncInProgress() == true` 这一刻（手动刷新 / 导入落点曾经被
+     * 它吞掉）。计数是私有 `AtomicInteger`，JVM 单测里没有办法通过真实 `sync`（要 Context +
+     * Room + 网络）造出这个前置状态，所以开一个 internal 接缝——与
+     * `PriceLineage.resetForTesting` / `StockDataManager.seedCacheForTesting` 同一手法。
+     * 只影响进程内计数，不参与任何生产判定。
+     */
+    internal suspend fun <T> withSimulatedFullSyncInProgressForTesting(block: suspend () -> T): T {
+        activeFullSyncCount.incrementAndGet()
+        try {
+            return block()
+        } finally {
+            activeFullSyncCount.decrementAndGet()
+        }
+    }
+
+    /**
      * 最近一次写入的「全量同步结果」的完成时间（单调闸门）。
      *
      * 旧轮被取消/看门狗截断后若比新轮晚收尾，不能用更旧的 SyncResult 覆盖
@@ -96,7 +114,8 @@ object PriceSyncCoordinator {
                 if (shouldRecord) {
                     // 记录失败绝不能影响同步结果本身：兜底落点最坏退回旧口径。
                     runCatching {
-                        PriceSyncPreferencesManager.getInstance(context).setLastFullSyncResult(result)
+                        PriceSyncPreferencesManager.getInstance(context)
+                            .setLastFullSyncResult(result, completedAtMillis = completedAt)
                     }.onFailure {
                         com.example.stockdiary.utils.AppLogger.w(
                             "记录最近全量同步结果失败（兜底落点退回旧口径）: ${it.message}",

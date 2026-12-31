@@ -31,6 +31,7 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.time.LocalDate
 import java.time.LocalDateTime
 import java.util.concurrent.Executor
 
@@ -86,7 +87,7 @@ class SnapshotRepositoryAssetChangeGuardTest {
         mockkObject(PriceSyncPreferencesManager)
         every { PriceSyncPreferencesManager.getInstance(any()) } returns prefs
         // 默认没有全量同步记录：沿用旧口径，避免老用户升级后被无端拦住。
-        every { prefs.getLastFullSyncResult() } returns null
+        every { prefs.getLastFullSyncResult(any()) } returns null
 
         mockkObject(ExchangeRateManager)
         every { ExchangeRateManager.isKnownCurrency(any()) } returns true
@@ -211,7 +212,7 @@ class SnapshotRepositoryAssetChangeGuardTest {
     fun `盘中同步不完整_资产变更仍不写`() = runBlocking {
         // 放开闸门不等于放开完整性：截断轮照样不许拿半旧数据落点。
         every { MarketClock.now() } returns LocalDateTime.of(2026, 12, 6, 10, 30)
-        every { prefs.getLastFullSyncResult() } returns SyncResult(
+        every { prefs.getLastFullSyncResult(any()) } returns SyncResult(
             successCount = 20,
             failedCount = 0,
             truncatedByTimeLimit = true
@@ -290,7 +291,7 @@ class SnapshotRepositoryAssetChangeGuardTest {
 
     @Test
     fun `最近一轮全量同步被截断_资产变更不覆盖`() = runBlocking {
-        every { prefs.getLastFullSyncResult() } returns SyncResult(
+        every { prefs.getLastFullSyncResult(any()) } returns SyncResult(
             successCount = 20,
             failedCount = 0,
             truncatedByTimeLimit = true
@@ -314,7 +315,7 @@ class SnapshotRepositoryAssetChangeGuardTest {
         // 日期跟着注入的 now 走（today 由 now 推导），否则「今日旧点」的桩会落不到当天。
         val tradingDay = "2026-12-07"
         every { MarketClock.now() } returns LocalDateTime.of(2026, 12, 7, 21, 0)
-        every { prefs.getLastFullSyncResult() } returns SyncResult(
+        every { prefs.getLastFullSyncResult(any()) } returns SyncResult(
             successCount = 20,
             failedCount = 0,
             skippedByReason = mapOf(SKIP_REASON_FUND_NAV_STALE to 2)
@@ -333,7 +334,7 @@ class SnapshotRepositoryAssetChangeGuardTest {
         // 同上反转的第二个方向：没有当日快照时，快照仍照落（旧规则会整条 return 掉）。
         val tradingDay = "2026-12-07"
         every { MarketClock.now() } returns LocalDateTime.of(2026, 12, 7, 21, 0)
-        every { prefs.getLastFullSyncResult() } returns SyncResult(
+        every { prefs.getLastFullSyncResult(any()) } returns SyncResult(
             successCount = 20,
             failedCount = 0,
             skippedByReason = mapOf(SKIP_REASON_FUND_NAV_STALE to 2)
@@ -346,8 +347,24 @@ class SnapshotRepositoryAssetChangeGuardTest {
     }
 
     @Test
+    fun `资产变更落点只问当日那一轮全量结果_P2-04`() = runBlocking {
+        // 「隔夜不完整不否决」由 PriceSyncPreferencesLastFullSyncTest 钉（真实偏好实现）；
+        // 这里钉**调用侧**：传入的日期必须就是本次落点那一天，否则跨日回落白做。
+        coEvery { snapshotDao.getSnapshotByDate("2026-12-06") } returns null
+
+        repository().refreshTodayAfterAssetChange(
+            modifiedAtMillis = 2_000L,
+            now = LocalDateTime.of(2026, 12, 6, 16, 0)
+        )
+
+        // 落点判定与快照写入的日志归因各问一次，两次都必须是「今天」这一天
+        verify(atLeast = 1) { prefs.getLastFullSyncResult(LocalDate.of(2026, 12, 6)) }
+        verify(exactly = 0) { prefs.getLastFullSyncResult(LocalDate.of(2026, 12, 5)) }
+    }
+
+    @Test
     fun `最近一轮同步完整_仍按时间戳覆盖旧点`() = runBlocking {
-        every { prefs.getLastFullSyncResult() } returns SyncResult(successCount = 20, failedCount = 0)
+        every { prefs.getLastFullSyncResult(any()) } returns SyncResult(successCount = 20, failedCount = 0)
         coEvery { snapshotDao.getSnapshotByDate(today) } returns
             editedSnapshot(999.0, timestamp = 1_000L)
 

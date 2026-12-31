@@ -84,7 +84,7 @@ class SnapshotIntradayOverlayQaTest {
 
         mockkObject(PriceSyncPreferencesManager)
         every { PriceSyncPreferencesManager.getInstance(any()) } returns prefs
-        every { prefs.getLastFullSyncResult() } returns null
+        every { prefs.getLastFullSyncResult(any()) } returns null
 
         // 默认钉成周日 16:00；时区 / 跨零点用例单独改 now。
         mockkObject(MarketClock)
@@ -264,7 +264,7 @@ class SnapshotIntradayOverlayQaTest {
         // 刷新入口拆掉 15:00 闸门，10:00 也落当日快照。这里用能装多行的内存 DAO
         // 跑真实落点，资产 = 10 股 @ 100 → 快照 netAssets 必须是 1_000（当时市值）。
         val store = MultiRowSnapshotStore().also { it.install(snapshotDao) }
-        every { prefs.getLastFullSyncResult() } returns null
+        every { prefs.getLastFullSyncResult(any()) } returns null
         coEvery { assetDao.getAllAssets() } returns flowOf(listOf(stockAsset(10.0, 100.0)))
 
         val saved = saveTodaySnapshotIfEligible(
@@ -314,7 +314,7 @@ class SnapshotIntradayOverlayQaTest {
     fun `盘中同步失败率过半_资产变更仍不写`() = runBlocking {
         // 放开闸门 ≠ 放开完整性：1 成 3 败（25%）时不许拿半旧数据落点。
         val store = MultiRowSnapshotStore().also { it.install(snapshotDao) }
-        every { prefs.getLastFullSyncResult() } returns
+        every { prefs.getLastFullSyncResult(any()) } returns
             SyncResult(successCount = 1, failedCount = 3)
         coEvery { assetDao.getAllAssets() } returns flowOf(listOf(deposit(1_000.0)))
 

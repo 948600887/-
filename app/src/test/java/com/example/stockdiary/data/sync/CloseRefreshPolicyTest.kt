@@ -714,4 +714,184 @@ class CloseRefreshPolicyTest {
             )
         )
     }
+
+    // ---------- P2-03：调度器侧的「收盘补偿重试窗口」 ----------
+    //
+    // 现场：21:30 补偿失败 → scheduleCloseRefreshRetry 以同一个 unique name 排 15 分钟周期；
+    // 21:33 冷启动 scheduleSmartSync(runImmediately=false) 已过 21:30 → 不预排 → 4 小时初始
+    // 延迟，ExistingPeriodicWorkPolicy.UPDATE 把重试顶掉，当晚补偿就此结束（净值停在 T-1）。
+
+    @Test
+    fun `21点33分补偿已尝试1次未成功_重试窗口成立`() {
+        assertTrue(
+            "21:33 已过 21:30、今晚试过 1 次还没成功 → 必须继续排重试",
+            shouldScheduleCloseRefreshRetry(
+                now = at("2026-11-30", 21, 33),
+                lastSuccessMillis = 0L,
+                attemptsToday = 1
+            )
+        )
+    }
+
+    @Test
+    fun `今晚尝试次数耗尽_不再排重试`() {
+        val now = at("2026-11-30", 22, 30)
+        assertTrue("第 2 次（重试 1）还要排", shouldScheduleCloseRefreshRetry(now, 0L, 1))
+        assertTrue("第 3 次（重试 2）还要排", shouldScheduleCloseRefreshRetry(now, 0L, 2))
+        assertFalse("第 4 次起放弃，不再排重试", shouldScheduleCloseRefreshRetry(now, 0L, 3))
+    }
+
+    @Test
+    fun `今日已成功补偿_不再排重试`() {
+        assertFalse(
+            shouldScheduleCloseRefreshRetry(
+                now = at("2026-11-30", 21, 33),
+                lastSuccessMillis = millisAt("2026-11-30", 21, 31),
+                attemptsToday = 1
+            )
+        )
+    }
+
+    @Test
+    fun `非交易日不排重试`() {
+        // 2026-12-05 是周六：周末 21:30 本来就不做补偿，排 15 分钟只会白醒
+        assertFalse(
+            shouldScheduleCloseRefreshRetry(
+                now = at("2026-12-05", 21, 33),
+                lastSuccessMillis = 0L,
+                attemptsToday = 1
+            )
+        )
+    }
+
+    @Test
+    fun `21点30前不排重试`() {
+        assertFalse(
+            shouldScheduleCloseRefreshRetry(
+                now = at("2026-11-30", 21, 29),
+                lastSuccessMillis = 0L,
+                attemptsToday = 1
+            )
+        )
+    }
+
+    @Test
+    fun `21点33分冷启动续期_保15分钟档_不被4小时周期顶掉`() {
+        // 这一条是 P2-03 的核心回归：修之前 interval=240 分钟 / 首跑延迟 4 小时 → UPDATE 把重试顶掉。
+        val decision = planPeriodicSyncSchedule(
+            now = at("2026-11-30", 21, 33),
+            runImmediately = false,
+            inTrading = false,
+            intradaySyncActive = false,
+            lastCloseRefreshMillis = 0L,
+            closeRefreshAttemptsToday = 1
+        )
+
+        assertTrue("必须识别为「收盘补偿重试窗口」", decision.retryWindow)
+        assertFalse("21:33 已过 21:30，不再是「提前到 21:30 预排」档", decision.preScheduled)
+        assertEquals(
+            "间隔必须回到 15 分钟档（与 scheduleCloseRefreshRetry 同款）",
+            15L,
+            decision.intervalMinutes
+        )
+        assertEquals(
+            "首跑延迟也必须是 15 分钟，而不是 4 小时",
+            15 * 60_000L,
+            decision.initialDelayMillis
+        )
+    }
+
+    @Test
+    fun `今晚补偿已完成_21点33分续期回到4小时档`() {
+        val decision = planPeriodicSyncSchedule(
+            now = at("2026-11-30", 21, 33),
+            runImmediately = false,
+            inTrading = false,
+            intradaySyncActive = false,
+            lastCloseRefreshMillis = millisAt("2026-11-30", 21, 31),
+            closeRefreshAttemptsToday = 0
+        )
+
+        assertFalse(decision.retryWindow)
+        assertEquals("非交易时段的常规档就是 4 小时", 240L, decision.intervalMinutes)
+        assertEquals(4 * 60 * 60 * 1000L, decision.initialDelayMillis)
+    }
+
+    @Test
+    fun `今晚尝试次数耗尽_21点33分续期也回到4小时档`() {
+        val decision = planPeriodicSyncSchedule(
+            now = at("2026-11-30", 22, 30),
+            runImmediately = false,
+            inTrading = false,
+            intradaySyncActive = false,
+            lastCloseRefreshMillis = 0L,
+            closeRefreshAttemptsToday = 3
+        )
+
+        assertFalse("已放弃今晚，别再按 15 分钟空转", decision.retryWindow)
+        assertEquals(240L, decision.intervalMinutes)
+    }
+
+    @Test
+    fun `冷启动立即跑_不受重试窗口影响`() {
+        // runImmediately=true 的调度初始延迟恒为 0（调度器里写死），档位仍按 4 小时；
+        // 真正的补偿由随后那一轮 Worker 自己判（shouldAttemptCloseRefresh）。
+        val decision = planPeriodicSyncSchedule(
+            now = at("2026-11-30", 21, 33),
+            runImmediately = true,
+            inTrading = false,
+            intradaySyncActive = false,
+            lastCloseRefreshMillis = 0L,
+            closeRefreshAttemptsToday = 1
+        )
+
+        assertFalse(decision.retryWindow)
+        assertEquals(240L, decision.intervalMinutes)
+    }
+
+    @Test
+    fun `19点07分未补偿_预排21点30仍优先于重试窗口`() {
+        // 15:00~21:30 是「预排」窗口，不能同时被「重试窗口」接走（两档延迟语义不同）
+        val decision = planPeriodicSyncSchedule(
+            now = at("2026-11-30", 19, 7),
+            runImmediately = false,
+            inTrading = false,
+            intradaySyncActive = false,
+            lastCloseRefreshMillis = 0L,
+            closeRefreshAttemptsToday = 1
+        )
+
+        assertTrue(decision.preScheduled)
+        assertFalse(decision.retryWindow)
+        assertEquals(
+            "下一轮必须落在 21:30（2 小时 23 分后）",
+            2 * 60 * 60 * 1000L + 23 * 60 * 1000L,
+            decision.initialDelayMillis
+        )
+    }
+
+    @Test
+    fun `盘中交易时段续期_重试窗口不介入`() {
+        // 10:30 交易时段、盘中同步开着：原样 15 分钟档，不能被「重试窗口」掺和
+        val decision = planPeriodicSyncSchedule(
+            now = at("2026-11-30", 10, 30),
+            runImmediately = false,
+            inTrading = true,
+            intradaySyncActive = true,
+            lastCloseRefreshMillis = 0L,
+            closeRefreshAttemptsToday = 0
+        )
+
+        assertFalse(decision.retryWindow)
+        assertEquals(15L, decision.intervalMinutes)
+    }
+
+    @Test
+    fun `北京时间转毫秒时间戳_按上海时区`() {
+        // P2-05 的基础件：Worker 写「今晚已完成」时用的是轮次开头那个 now 的毫秒值
+        assertEquals(
+            millisAt("2026-11-30", 23, 56),
+            at("2026-11-30", 23, 56).toEpochMillis()
+        )
+    }
 }

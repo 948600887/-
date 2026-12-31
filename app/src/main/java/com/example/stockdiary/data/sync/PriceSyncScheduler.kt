@@ -46,7 +46,6 @@ object PriceSyncScheduler {
         val prefs = PriceSyncPreferencesManager.getInstance(context)
         val intradaySyncActive =
             prefs.isStockIntradaySyncEnabled() || prefs.isCryptoAutoSyncEnabled()
-        val intervalMillis = SyncStrategy.getCurrentSyncIntervalMillis(inTrading, intradaySyncActive)
         // 4 小时档下，20:00 那轮之后的下一轮会落到次日 00:00，把 21:30 补偿整个跳过。
         // 这时把下一轮提前到 21:30；仍取 min(原间隔, 距 21:30 的时长)，白天轮次不受影响。
         //
@@ -56,19 +55,28 @@ object PriceSyncScheduler {
         // 之后直接跳到 23:07，21:30 的补偿窗口被整段跳过，当晚 20:00 后公布的基金净值
         // 永远进不来（用户实测：21:33 看到的净资产比手动刷新少 ¥382.66）。
         // 15:00 前的白天轮次由判定内部挡住，删掉这个条件不会让白天误介入。
-        val preScheduled = shouldPreScheduleForCompensation(
-            now = now,
-            lastCloseRefreshMillis = prefs.getLastCloseRefreshTimeMillis(),
-            intradaySyncActive = intradaySyncActive,
-            runImmediately = runImmediately
-        )
-        val initialDelayMillis = if (preScheduled) {
-            millisUntilCompensation(now).coerceIn(1_000L, intervalMillis)
+        //
+        // P2-03（2026-12-31）：再加一档「收盘补偿重试窗口」。21:30 补偿失败后排的 15 分钟重试
+        // 用的是同一个 unique name；21:33 冷启动走 runImmediately=false 续期时，已过 21:30
+        // → 上面那条预排不成立 → 之前会按 4 小时档 UPDATE 把重试顶掉（当晚补偿就此结束）。
+        // 现在交给纯函数 [planPeriodicSyncSchedule] 统一算：已过 21:30 且今晚补偿未完成、
+        // 尝试次数未耗尽 → 间隔与首跑延迟都取 15 分钟档（与 scheduleCloseRefreshRetry 一致）。
+        val todayKey = now.toLocalDate().toString()
+        val attemptsToday = if (prefs.getCloseRefreshAttemptDate() == todayKey) {
+            prefs.getCloseRefreshAttemptCount()
         } else {
-            intervalMillis
+            0
         }
-        // 下限复用 SyncStrategy 的单一真相源，避免在此处再硬编码「15」分钟
-        val intervalMinutes = (intervalMillis / 60_000).coerceAtLeast(SyncStrategy.MIN_SYNC_INTERVAL_MINUTES.toLong())
+        val schedule = planPeriodicSyncSchedule(
+            now = now,
+            runImmediately = runImmediately,
+            inTrading = inTrading,
+            intradaySyncActive = intradaySyncActive,
+            lastCloseRefreshMillis = prefs.getLastCloseRefreshTimeMillis(),
+            closeRefreshAttemptsToday = attemptsToday
+        )
+        val intervalMinutes = schedule.intervalMinutes
+        val initialDelayMillis = schedule.initialDelayMillis
 
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -100,12 +108,14 @@ object PriceSyncScheduler {
         AppLogger.i(
             "智能价格同步已调度，当前${if (inTrading) "交易时段" else "非交易时段"}，" +
                 "间隔: ${intervalMinutes}分钟" +
-                if (preScheduled) {
-                    "，下一轮提前到 21:30 收盘补偿（约 ${initialDelayMillis / 60_000} 分钟后）"
-                } else if (runImmediately) {
-                    "，立即执行一次"
-                } else {
-                    ""
+                when {
+                    schedule.preScheduled ->
+                        "，下一轮提前到 21:30 收盘补偿（约 ${initialDelayMillis / 60_000} 分钟后）"
+                    schedule.retryWindow ->
+                        "，收盘补偿重试窗口（今晚已尝试 ${attemptsToday} 次，" +
+                            "约 ${initialDelayMillis / 60_000} 分钟后重试，仍按 $intervalMinutes 分钟周期续期）"
+                    runImmediately -> "，立即执行一次"
+                    else -> ""
                 },
             "PriceSyncScheduler"
         )
@@ -123,6 +133,11 @@ object PriceSyncScheduler {
      * 这里改排 15 分钟周期、15 分钟后首跑，让同一晚还能再补 1~2 次（上限见
      * [MAX_CLOSE_REFRESH_RETRIES]）；补偿成功或放弃后，Worker 会调用
      * [scheduleSmartSync] 把间隔恢复成 15 分钟/4 小时自适应。
+     *
+     * P2-03（2026-12-31）：这条重试档曾会被 21:33 冷启动的 [scheduleSmartSync]
+     * （`runImmediately=false`，4 小时周期 + UPDATE）当场顶掉。现在
+     * [shouldScheduleCloseRefreshRetry] 为真时 [scheduleSmartSync] 走同一档（15 分钟周期 +
+     * 15 分钟首跑），两处口径一致，谁后调度都不会把当晚的重试取消。
      */
     fun scheduleCloseRefreshRetry(context: Context) {
         val constraints = Constraints.Builder()

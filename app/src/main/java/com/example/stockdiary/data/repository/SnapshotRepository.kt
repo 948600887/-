@@ -3,6 +3,7 @@ package com.example.stockdiary.data.repository
 import android.content.Context
 import androidx.room.withTransaction
 import com.example.stockdiary.common.DataMaintenanceGate
+import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.data.calculator.SnapshotAmountEditor
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
 import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
@@ -20,6 +21,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 
@@ -125,8 +127,10 @@ class SnapshotRepository private constructor(
             }
             // 最近一轮全组合同步不完整时，资产变更也不重写：宁可保留旧点，
             // 也不拿「部分新价 + 部分旧价」覆盖。
+            // P2-04（2026-12-31）：只认**今天**那一轮。昨天的不完整记录不能跨日否决今天的
+            // 资产变更快照（首页数字已变、历史页今日点不动，纯加密/存款组合能一直卡到手动刷新）。
             val lastFullSync = runCatching {
-                PriceSyncPreferencesManager.getInstance(context).getLastFullSyncResult()
+                PriceSyncPreferencesManager.getInstance(context).getLastFullSyncResult(now.toLocalDate())
             }.getOrNull()
             if (lastFullSync != null && !isSyncResultCompleteForSnapshot(lastFullSync, now)) {
                 AppLogger.i(
@@ -262,7 +266,12 @@ class SnapshotRepository private constructor(
                 // - staleAssets = 本轮没取到新价、只能沿用旧价的行情资产数（与新增成功数区分）
                 // - currencies = 组合里出现的币种数（>1 说明含汇率折算）
                 // - skipped = 上一轮被跳过标的的原因归集（Top 3，够判断「为什么少了几只」）
-                val lastFullSync = runCatching { prefs?.getLastFullSyncResult() }.getOrNull()
+                // 同一日期口径（P2-04）：这是「今天这张快照是用哪一轮的价算的」的日志归因，
+                // 隔夜那轮与它无关，传快照自身的日期免得跨零点错位。
+                val snapshotDate = runCatching { LocalDate.parse(date) }.getOrNull()
+                val lastFullSync = runCatching {
+                    prefs?.getLastFullSyncResult(snapshotDate ?: MarketClock.today())
+                }.getOrNull()
                 val skippedText = lastFullSync?.skippedByReason
                     ?.entries
                     ?.sortedByDescending { it.value }

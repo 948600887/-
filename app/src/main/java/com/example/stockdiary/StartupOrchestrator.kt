@@ -306,8 +306,10 @@ class StartupOrchestrator(
             // 混合价，且写入后 timestamp ≥ 15:00 会被当成收盘点，挡住后续修正。
             // NotAttempted（数据新鲜）也要复用上一轮全量结果：截断轮同样会推进 lastSyncTime，
             // 「新鲜」不等于「完整」——这是 P1-3 的收敛点。
+            // P2-04（2026-12-31）：只复用**今天**那一轮全量同步的完整性结论，
+            // 隔夜的不完整记录不能否决今天的落点。
             val lastFullSyncResult = runCatching {
-                container.priceSyncPreferencesManager.getLastFullSyncResult()
+                container.priceSyncPreferencesManager.getLastFullSyncResult(now.toLocalDate())
             }.getOrNull()
             // H1：判定必须早于任何写库动作。这一点由 [ColdStartSnapshotWriteGate] **结构上**保证：
             // 判定不过，下面那个 lambda 根本不会被调用——不是"靠下一个改代码的人记得先写 if"。

@@ -67,7 +67,7 @@ class SnapshotRepositoryDetailCleanupTest {
 
         mockkObject(PriceSyncPreferencesManager)
         every { PriceSyncPreferencesManager.getInstance(any()) } returns prefs
-        every { prefs.getLastFullSyncResult() } returns null
+        every { prefs.getLastFullSyncResult(any()) } returns null
 
         mockkObject(ExchangeRateManager)
         every { ExchangeRateManager.isKnownCurrency(any()) } returns true

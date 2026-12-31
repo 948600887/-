@@ -2,6 +2,8 @@ package com.example.stockdiary.data.sync
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.example.stockdiary.common.MarketClock
+import java.time.LocalDate
 
 /**
  * 自动价格同步偏好管理
@@ -55,10 +57,25 @@ class PriceSyncPreferencesManager(context: Context) {
      * 只记录全组合场景（见 [PriceSyncCoordinator]），详情页/批量/导入这类局部同步
      * 不写这里，避免用 3 个标的失败率去否决整张快照。
      *
-     * 返回 null 表示从未有过全量同步记录（老用户升级 / 纯手工导入），此时落点沿用旧口径。
+     * 返回 null 表示从未有过全量同步记录（老用户升级 / 纯手工导入），**或那一轮不在
+     * [today] 这一天**（跨日按无记录回落），此时落点沿用旧口径。
+     *
+     * ## P2-04（2026-12-31）：只认「当日」的全量同步结果
+     *
+     * 原先只存计数、不存日期，于是前一日那一轮的「不完整」会**永久生效**：
+     * 次日用户改完持仓走 `SnapshotRepository.refreshTodayAfterAssetChange`，读到的还是
+     * 昨天那条截断记录 → 直接 return，首页数字已变、历史页今日点却不动；纯加密 / 存款
+     * 组合甚至能一直卡到手动刷新。
+     * 现场语义是「兜底落点要不要复用**最近一轮**全量同步的可信度」，隔夜的那轮与今天的
+     * 快照无关（今天的价根本不是它取回来的），所以判据加上日期：缺完成时间戳（老版本
+     * 升级上来的残留）或不在 [today] 这一天 → 一律按「没有记录」回落。
+     *
+     * @param today 判定用的日期（北京时间语义），默认取 [MarketClock.today]
      */
-    fun getLastFullSyncResult(): SyncResult? {
+    fun getLastFullSyncResult(today: LocalDate = MarketClock.today()): SyncResult? {
         if (!prefs.contains(KEY_LAST_FULL_SYNC_SUCCESS)) return null
+        val recordedAt = prefs.getLong(KEY_LAST_FULL_SYNC_AT, 0L)
+        if (recordedAt <= 0L || !isSameShanghaiDate(recordedAt, today)) return null
         val success = prefs.getInt(KEY_LAST_FULL_SYNC_SUCCESS, 0)
         val failed = prefs.getInt(KEY_LAST_FULL_SYNC_FAILED, 0)
         val skipped = prefs.getInt(KEY_LAST_FULL_SYNC_SKIPPED, 0)
@@ -76,13 +93,24 @@ class PriceSyncPreferencesManager(context: Context) {
         )
     }
 
-    fun setLastFullSyncResult(result: SyncResult) {
+    /**
+     * 记录一轮全组合同步的结果摘要。
+     *
+     * @param completedAtMillis 该轮完成时刻（毫秒时间戳），[getLastFullSyncResult] 用它判「当日」。
+     *   调用方有本轮的 `roundCompletedAtMillis` 就传它（与日志里的轮次时间对齐），
+     *   否则用默认的当前时刻。
+     */
+    fun setLastFullSyncResult(
+        result: SyncResult,
+        completedAtMillis: Long = System.currentTimeMillis()
+    ) {
         prefs.edit()
             .putInt(KEY_LAST_FULL_SYNC_SUCCESS, result.successCount)
             .putInt(KEY_LAST_FULL_SYNC_FAILED, result.failedCount)
             .putInt(KEY_LAST_FULL_SYNC_SKIPPED, result.skippedCount)
             .putInt(KEY_LAST_FULL_SYNC_STALE_FUNDS, result.staleFundNavCount)
             .putBoolean(KEY_LAST_FULL_SYNC_TRUNCATED, result.truncatedByTimeLimit)
+            .putLong(KEY_LAST_FULL_SYNC_AT, completedAtMillis)
             .apply()
     }
 
@@ -233,6 +261,7 @@ class PriceSyncPreferencesManager(context: Context) {
             .remove(KEY_LAST_FULL_SYNC_SKIPPED)
             .remove(KEY_LAST_FULL_SYNC_STALE_FUNDS)
             .remove(KEY_LAST_FULL_SYNC_TRUNCATED)
+            .remove(KEY_LAST_FULL_SYNC_AT)
             .remove(KEY_CONSECUTIVE_FAILURES)
             .remove(KEY_LAST_ERROR_TYPE)
             .remove(KEY_LAST_ERROR_TIME)
@@ -260,6 +289,8 @@ class PriceSyncPreferencesManager(context: Context) {
         private const val KEY_LAST_FULL_SYNC_SKIPPED = "last_full_sync_skipped"
         private const val KEY_LAST_FULL_SYNC_STALE_FUNDS = "last_full_sync_stale_funds"
         private const val KEY_LAST_FULL_SYNC_TRUNCATED = "last_full_sync_truncated"
+        /** 那一轮全量同步的完成时刻（[getLastFullSyncResult] 用它判「当日」，P2-04） */
+        private const val KEY_LAST_FULL_SYNC_AT = "last_full_sync_at"
         private const val KEY_CONSECUTIVE_FAILURES = "consecutive_sync_failures"
         private const val KEY_LAST_ERROR_TYPE = "last_sync_error_type"
         private const val KEY_LAST_ERROR_TIME = "last_sync_error_time"

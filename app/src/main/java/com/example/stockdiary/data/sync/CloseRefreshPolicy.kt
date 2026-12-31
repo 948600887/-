@@ -2,6 +2,7 @@ package com.example.stockdiary.data.sync
 
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.common.TradingCalendar
+import com.example.stockdiary.data.contract.SyncStrategy
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetSnapshot
 import com.example.stockdiary.utils.StockCodeManager
@@ -37,6 +38,17 @@ internal const val MAX_CLOSE_REFRESH_RETRIES = 2
 
 /** 当前北京时间 */
 fun nowShanghai(): LocalDateTime = MarketClock.now()
+
+/**
+ * 把一个**北京时间语义**的 [LocalDateTime] 转成毫秒时间戳（按 [SHANGHAI_ZONE]，不看设备时区）。
+ *
+ * 为什么单独抽出来：12-31 修 P2-05 时，Worker 里两处「补偿完成时刻」必须写**轮次开头那个
+ * `now`** 的毫秒值，而不是 `System.currentTimeMillis()`（收尾那一刻）。裸写
+ * `now.atZone(MarketClock.zone).toInstant().toEpochMilli()` 在多个文件里各写一遍既容易
+ * 写成 `ZoneId.systemDefault()`，也没法在纯函数单测里断言——在这里收一份。
+ */
+internal fun LocalDateTime.toEpochMillis(): Long =
+    atZone(SHANGHAI_ZONE).toInstant().toEpochMilli()
 
 /** [now] 是否已过（或恰在）当日 15:00 */
 fun isAfterMarketClose(now: LocalDateTime = nowShanghai()): Boolean =
@@ -148,6 +160,105 @@ internal fun shouldPreScheduleForCompensation(
     // 「立即先跑一次」的调度不需要改初始延迟（它本来就用 0 延迟），也不该被预排覆盖
     if (runImmediately) return false
     return shouldPreScheduleCloseCompensation(now, lastCloseRefreshMillis, isTradingDay)
+}
+
+/**
+ * **调度器视角**的「今晚还有没有一笔没收尾的收盘补偿」判定（P2-03）。
+ *
+ * 与 [shouldAttemptCloseRefresh] 同一口径（交易日 && 已过 21:30 && 尝试次数未耗尽 &&
+ * 今天还没成功补偿过），差别只在**问的人不同**：
+ * - [shouldAttemptCloseRefresh]：Worker 这一轮要不要按补偿轮跑；
+ * - 本函数：[PriceSyncScheduler.scheduleSmartSync] 在 `runImmediately=false` 续期时，
+ *   要不要保住 15 分钟档，而不是按 4 小时周期把 21:30 补偿/重试顶掉。
+ *
+ * ## 为什么必须与 Worker 同一口径（现场）
+ *
+ * 21:30 补偿失败 → `scheduleCloseRefreshRetry` 以**同一个 unique name** 排 15 分钟周期；
+ * 21:33 用户冷启动 App → `scheduleSmartSync(runImmediately=false)`，此时已过 21:30，
+ * [shouldPreScheduleForCompensation] 只认 15:00~21:30 窗口 → 不预排 → 初始延迟 4 小时，
+ * `ExistingPeriodicWorkPolicy.UPDATE` 把 15 分钟重试直接顶掉。当晚后续补偿全部取消，
+ * 用户拿了一晚上 T-1 净值。
+ *
+ * 判定直接委托 [shouldAttemptCloseRefresh]（不在两边各写一遍条件）：**只要 Worker 还会
+ * 尝试补偿，调度器就必须给 15 分钟档**；两边一旦漂移，要么整晚白醒，要么把重试顶掉。
+ *
+ * @param attemptsToday 今晚已完成的补偿尝试次数（日期不同由调用方归零）
+ */
+internal fun shouldScheduleCloseRefreshRetry(
+    now: LocalDateTime,
+    lastSuccessMillis: Long,
+    attemptsToday: Int,
+    isTradingDay: Boolean = TradingCalendar.isTradingDay(now)
+): Boolean = shouldAttemptCloseRefresh(now, lastSuccessMillis, attemptsToday, isTradingDay)
+
+/**
+ * [PriceSyncScheduler.scheduleSmartSync] 的**纯**调度决策（抽出来是为了能钉死边界，
+ * 真实调度要 Context / WorkManager，JVM 单测碰不到）。
+ *
+ * @param intervalMinutes 周期任务的间隔（分钟），下限 [SyncStrategy.MIN_SYNC_INTERVAL_MINUTES]
+ * @param initialDelayMillis 首次触发前的延迟（毫秒）
+ * @param preScheduled 是否「提前到 21:30 收盘补偿」的预排档（15:00~21:30 未补偿）
+ * @param retryWindow 是否「收盘补偿重试窗口」档（P2-03：已过 21:30、今晚补偿未完成、
+ *   尝试次数未耗尽 → 必须保 15 分钟档，不能被 4 小时周期顶掉）
+ */
+internal data class SyncScheduleDecision(
+    val intervalMinutes: Long,
+    val initialDelayMillis: Long,
+    val preScheduled: Boolean,
+    val retryWindow: Boolean
+)
+
+/**
+ * 算出「下一轮何时醒、按多长周期跑」。
+ *
+ * 三档优先级：
+ * 1. `runImmediately=true`（冷启动 / 用户刚打开开关）：延迟 0，按当前交易时段选间隔；
+ * 2. [preScheduled]：首轮提前到 21:30，间隔仍按当前档；
+ * 3. [shouldScheduleCloseRefreshRetry]：**收盘补偿重试窗口**——间隔与首轮延迟都取
+ *    [SyncStrategy.MIN_SYNC_INTERVAL_MINUTES]（与 `scheduleCloseRefreshRetry` 同款），
+ *    否则 4 小时周期会把 15 分钟重试顶掉（P2-03 现场）。
+ */
+internal fun planPeriodicSyncSchedule(
+    now: LocalDateTime,
+    runImmediately: Boolean,
+    inTrading: Boolean,
+    intradaySyncActive: Boolean,
+    lastCloseRefreshMillis: Long,
+    closeRefreshAttemptsToday: Int,
+    isTradingDay: Boolean = TradingCalendar.isTradingDay(now)
+): SyncScheduleDecision {
+    val baseIntervalMillis = SyncStrategy.getCurrentSyncIntervalMillis(inTrading, intradaySyncActive)
+    val preScheduled = shouldPreScheduleForCompensation(
+        now = now,
+        lastCloseRefreshMillis = lastCloseRefreshMillis,
+        intradaySyncActive = intradaySyncActive,
+        runImmediately = runImmediately,
+        isTradingDay = isTradingDay
+    )
+    // 只有「续期」（runImmediately=false）才会撞上 21:33 冷启动那个场景；
+    // 「立即先跑一次」本来延迟就是 0，不需要改档，也不该被重试窗口覆盖。
+    val retryWindow = !runImmediately && !preScheduled && shouldScheduleCloseRefreshRetry(
+        now = now,
+        lastSuccessMillis = lastCloseRefreshMillis,
+        attemptsToday = closeRefreshAttemptsToday,
+        isTradingDay = isTradingDay
+    )
+    val retryIntervalMillis = SyncStrategy.MIN_SYNC_INTERVAL_MINUTES * 60_000L
+    val intervalMillis = if (retryWindow) retryIntervalMillis else baseIntervalMillis
+    val initialDelayMillis = when {
+        preScheduled -> millisUntilCompensation(now).coerceIn(1_000L, baseIntervalMillis)
+        retryWindow -> retryIntervalMillis
+        else -> baseIntervalMillis
+    }
+    // 下限复用 SyncStrategy 的单一真相源，避免在此处再硬编码「15」分钟
+    val intervalMinutes = (intervalMillis / 60_000)
+        .coerceAtLeast(SyncStrategy.MIN_SYNC_INTERVAL_MINUTES.toLong())
+    return SyncScheduleDecision(
+        intervalMinutes = intervalMinutes,
+        initialDelayMillis = initialDelayMillis,
+        preScheduled = preScheduled,
+        retryWindow = retryWindow
+    )
 }
 
 /** 距当晚 21:30 补偿时刻还有多少毫秒；已过该时刻返回 0 */

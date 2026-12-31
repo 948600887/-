@@ -307,6 +307,10 @@ enum class SnapshotWriteOrigin(val label: String) {
  *
  * 失败隔离：[AssetRepository.replaceSnapshotForDate] 抛异常只记一笔日志，绝不向上抛——
  * 快照是刷新的附属动作，不能搞崩刷新完成态 / UI / Snackbar。
+ * P2-02（2026-12-31）：并发全量轮的「合并落点」闸门（`PriceSyncCoordinator.isFullSyncInProgress()`）
+ * **只对 [SnapshotWriteOrigin.AUTO] 生效**；[SnapshotWriteOrigin.MANUAL_REFRESH] 不再被它拦
+ * （手动轮自己的 sync 已结束，让位后若那轮后台全量也不写就无人补写，见方法内注释）。
+ *
  * CancellationException 照旧重抛（项目铁律：取消不吞）。
  *
  * @param repository 资产仓库（VM 里现成的 container.assetRepository）
@@ -336,9 +340,20 @@ suspend fun saveTodaySnapshotIfEligible(
         AppLogger.i("数据维护中，跳过本次当日快照落点: $today", tag)
         return false
     }
-    // 并发全量轮次：本轮收尾时若另一轮还在途，先不写中间态（库里价格才落了一半），
+    // 并发全量轮次：本轮收尾时若**另一轮**还在途，先不写中间态（库里价格才落了一半），
     // 由最后完成的那轮统一按最新价写一次，避免同一分钟先旧后新互相覆盖。
-    if (PriceSyncCoordinator.isFullSyncInProgress()) {
+    //
+    // ## P2-02（2026-12-31）：这道合并闸**只管自动链路**，手动刷新不再被它拦
+    //
+    // 原实现对所有来源一律 `return false`。现场：后台全量轮在途，用户点手动刷新（两者
+    // 互不互斥）→ 手动轮先收尾，撞这道闸直接不写；那一轮后台全量若截断 / 失败率过半 /
+    // 全跳过，它自己也不写 —— 于是**没有任何人补写**，价格已更新、首页已变，历史页今日点
+    // 却仍是旧值（21:40 前显示「今日快照未保存」）。
+    // 手动刷新这一轮自己的同步已经结束（12-19 口径：mix 新旧价的微小误差用户已接受），
+    // 它没有任何理由把落点让给「还没结束的另一轮」。所以闸门按 origin 收口：
+    // - [SnapshotWriteOrigin.AUTO]：保留原合并语义（该轮确实可能是半新半旧的中间态）；
+    // - [SnapshotWriteOrigin.MANUAL_REFRESH]：不拦，本轮同步已完成即落。
+    if (origin == SnapshotWriteOrigin.AUTO && PriceSyncCoordinator.isFullSyncInProgress()) {
         AppLogger.i(
             "另一轮全量同步进行中，合并本次快照落点（等该轮完成后统一写最新价）: $today",
             tag
@@ -460,6 +475,13 @@ suspend fun saveTodaySnapshotIfEligible(
  * `successCount > 0`；15:00 闸门 12-18 起两边都已拆掉，
  * 全时段落点），与完整性判据无关。
  *
+ * ## P2-02（2026-12-31）：不再让位给「另一轮在途的全量同步」
+ *
+ * 原先本函数在 `PriceSyncCoordinator.isFullSyncInProgress()` 时直接 return。但它的前置条件
+ * 已经要求「本轮 sync 完成」，让位之后只有「那一轮后台全量」会写——而它若截断 / 失败率过半 /
+ * 全跳过同样不写，导入后的当日快照就永久缺一个点（首页已变、历史页仍是旧值）。
+ * 现在按上面的硬约束照常落点，完整性仍走共享判据。
+ *
  * ## 硬约束（调用方必须遵守）
  *
  * **调用方必须先完成 `PriceSyncCoordinator.sync`，并把该轮的 [SyncResult] 原样传入；
@@ -480,13 +502,12 @@ suspend fun refreshTodaySnapshotAfterImport(
         AppLogger.i("数据维护中，跳过导入后的当日快照落点", tag)
         return
     }
-    if (PriceSyncCoordinator.isFullSyncInProgress()) {
-        AppLogger.i(
-            "另一轮全量同步进行中，合并导入后的快照落点（等该轮完成后统一写最新价）",
-            tag
-        )
-        return
-    }
+    // P2-02（2026-12-31）：删掉原先「另一轮全量在途就合并」的提前 return。
+    // 本函数的硬约束是「调用方必须先完成 PriceSyncCoordinator.sync 并把该轮结果原样传入」，
+    // 所以走到这里时**本轮的取价早就结束了**，不存在「等它那轮结束才写到半新半旧的中间态」，
+    // 拦下来只会让导入后的落点凭空消失（在途的后台全量若截断 / 失败率过半 / 全跳过也不写，
+    // 那天就再没人补写）。完整性仍由下面的 [isSyncResultCompleteForSnapshot] 把守，
+    // 12-19 口径已明确接受同一天里混合新旧价的微小误差。
     val today = now.toLocalDate().format(SNAPSHOT_DATE_FORMATTER)
     // 2026-12-18 起导入后刷新与 [saveTodaySnapshotIfEligible] 同一口径：拆掉 15:00 闸门，
     // 全时段（含上午导入拿到的午间价）落点，15:00 后再刷覆盖为收盘价；用户已确认接受

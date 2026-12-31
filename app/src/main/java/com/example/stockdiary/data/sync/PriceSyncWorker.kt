@@ -119,7 +119,7 @@ class PriceSyncWorker(
                 if (isCloseRefresh) {
                     val hasSkippedPriceHolding = allAssets.any { !it.isDebt && it.type.isPriceSynced }
                     if (shouldMarkCloseRefreshCompleteWhenNothingSynced(hasSkippedPriceHolding)) {
-                        prefs.setLastCloseRefreshTimeMillis(System.currentTimeMillis())
+                        prefs.setLastCloseRefreshTimeMillis(now.toEpochMillis())
                         prefs.clearCloseRefreshAttempts()
                     } else {
                         prefs.recordCloseRefreshAttempt(todayKey)
@@ -238,7 +238,11 @@ class PriceSyncWorker(
                     staleFundNavCount = result.staleFundNavCount
                 )
                 if (succeeded) {
-                    prefs.setLastCloseRefreshTimeMillis(System.currentTimeMillis())
+                    // P2-05（2026-12-31）：写的是**本轮开始时刻**，不是收尾时刻。
+                    // 23:56 起跑的补偿轮跨午夜 00:02 才收尾时，收尾时刻的日期已是次日 → 次日 21:30
+                    // 被判成「今天已补偿过」整晚跳过，净值停在 T-1。轮次开头那个 now 与
+                    // `shouldAttemptCloseRefresh` 用的是同一个，跨午夜也只会记在轮次所属的那一天。
+                    prefs.setLastCloseRefreshTimeMillis(now.toEpochMillis())
                     prefs.clearCloseRefreshAttempts()
                     AppLogger.i("收盘后补偿同步完成，已按规则刷新当日快照并记录今晚标记", "PriceSyncWorker")
                     rescheduleIfEnabled()
@@ -286,6 +290,16 @@ class PriceSyncWorker(
                 PriceSyncRoundOutcome.FAILURE -> handleFailure(result.dominantErrorType)
             }
         } catch (e: CancellationException) {
+            // 存疑 1（2026-12-31）：维护期（恢复备份 / 清空数据）里的取消是上游主动中止，
+            // 不是失败。重抛会让 WorkManager 把这轮记成异常终态并按指数退避再排一次
+            // （刚恢复完备份就又跑一轮同步）。闸开着就按成功收尾；闸没开照旧重抛（取消不吞）。
+            if (shouldSwallowCancellationDuringMaintenance()) {
+                AppLogger.i(
+                    "数据维护中，本轮后台价格同步被取消按成功收尾（不重抛以免 WorkManager 记为异常）",
+                    "PriceSyncWorker"
+                )
+                return Result.success()
+            }
             throw e
         } catch (e: Exception) {
             AppLogger.e("自动价格同步异常: ${e.message}", e, "PriceSyncWorker")

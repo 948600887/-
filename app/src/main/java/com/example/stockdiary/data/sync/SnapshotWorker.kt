@@ -116,7 +116,8 @@ class SnapshotWorker(
             } else {
                 // 开启自动同步：不在这里补刷（21:30 补偿是主路径），只复用最近一轮全量结果。
                 // 截断 / 全跳过 / 失败率过半时，绝不写混合点（12-16 起基金 T-1 不再拦）。
-                val lastFullSync = prefs.getLastFullSyncResult()
+                // P2-04（2026-12-31）：只认今天那一轮；昨天的不完整记录不能跨日否决今晚的兜底落点。
+                val lastFullSync = prefs.getLastFullSyncResult(todayDate)
                 if (lastFullSync != null && !isSyncResultCompleteForSnapshot(lastFullSync, now)) {
                     AppLogger.i(
                         "最近一轮全量同步不完整（success=${lastFullSync.successCount}, " +
@@ -170,6 +171,17 @@ class SnapshotWorker(
                 Result.retry()
             }
         } catch (e: CancellationException) {
+            // 存疑 1（2026-12-31）：维护期（恢复备份 / 清空数据）里的取消是**上游主动中止**，
+            // 不是失败。原先一律重抛，WorkManager 会把这轮记成异常终态并按退避重试——
+            // 用户刚恢复完备份，兜底快照又醒一次（还会去补保底点）。这里按成功收尾不重抛；
+            // 闸未激活时照旧重抛（项目铁律：取消不吞，否则手动取消没法真正停下）。
+            if (shouldSwallowCancellationDuringMaintenance()) {
+                AppLogger.i(
+                    "数据维护中，本轮兜底快照被取消按成功收尾（不重抛以免 WorkManager 记为异常）",
+                    "SnapshotWorker"
+                )
+                return Result.success()
+            }
             throw e
         } catch (e: Exception) {
             AppLogger.e("自动快照异常: ${e.message}", e, "SnapshotWorker")

@@ -76,7 +76,7 @@ class RenameHistoryGuardTest {
         // 从而把断言留在改名迁移上，不把三例变成快照写入的副产物。
         mockkObject(PriceSyncPreferencesManager)
         every { PriceSyncPreferencesManager.getInstance(any()) } returns prefs
-        every { prefs.getLastFullSyncResult() } returns SyncResult(
+        every { prefs.getLastFullSyncResult(any()) } returns SyncResult(
             successCount = 5,
             failedCount = 0,
             truncatedByTimeLimit = true

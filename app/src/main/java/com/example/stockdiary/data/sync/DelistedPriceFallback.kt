@@ -71,7 +71,17 @@ internal class DelistedPriceFallback(
             // 这只退市股的价格就会一直停在旧值。
             val written = runCatching {
                 withContext(NonCancellable) {
-                    priceWriter.write(PendingPriceWrite(delistedSymbol, quote.price))
+                    // P3-02（2026-12-31）：必须带上行情的交易日 —— 与下面血缘的 asOf 同一口径。
+                    // 不带的话 `lastSyncTime` 会被写成 `now`，而快照准入把「asOf 缺失」当今日价
+                    // （回落 lastSyncTime >= 今日 15:00），于是一周前的老三板周收盘价就被当成
+                    // 今日收盘点固化进历史曲线。
+                    priceWriter.write(
+                        PendingPriceWrite(
+                            symbol = delistedSymbol,
+                            price = quote.price,
+                            asOfDate = quote.tradeDate
+                        )
+                    )
                 }
             }.isSuccess
             if (written) {

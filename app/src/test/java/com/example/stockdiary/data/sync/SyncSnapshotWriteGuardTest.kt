@@ -504,4 +504,87 @@ class SyncSnapshotWriteGuardTest {
         assertTrue("取价成功后必须立即落点", saved)
         coVerify(exactly = 1) { repository.replaceSnapshotForDate("2026-12-22") }
     }
+
+    // ---------- P2-02：并发全量轮的「合并落点」闸门只拦自动链路 ----------
+    //
+    // 现场：后台全量轮在途，用户点手动刷新（两者互不互斥）→ 手动轮先收尾，撞
+    // `isFullSyncInProgress()` 直接不写；那一轮后台全量若截断 / 失败率过半 / 全跳过也不写，
+    // 于是没人补写（价格已更新、首页已变，历史页今日点仍是旧值）。
+
+    @Test
+    fun `另一轮全量在途_手动刷新照常落点`() = runBlocking {
+        val repository = mockk<AssetRepository>(relaxed = true)
+        coEvery { repository.replaceSnapshotForDate("2026-11-30") } returns AssetSnapshot(
+            date = "2026-11-30",
+            totalAssets = 100.0,
+            totalLiabilities = 0.0,
+            netAssets = 100.0
+        )
+
+        val saved = PriceSyncCoordinator.withSimulatedFullSyncInProgressForTesting {
+            saveTodaySnapshotIfEligible(
+                repository = repository,
+                result = result(),
+                tag = "test",
+                now = LocalDateTime.of(2026, 11, 30, 21, 35),
+                origin = SnapshotWriteOrigin.MANUAL_REFRESH
+            )
+        }
+
+        assertTrue("手动刷新自己这轮 sync 已结束，不得把落点让给还没结束的另一轮", saved)
+        coVerify(exactly = 1) { repository.replaceSnapshotForDate("2026-11-30") }
+    }
+
+    @Test
+    fun `另一轮全量在途_自动链路仍按合并处理不落点`() = runBlocking {
+        // 自动链路（后台 Worker / 冷启动 / 补偿）保留原合并语义：它写的可能是半新半旧的中间态，
+        // 留给最后完成的那一轮统一按最新价写一次。这条是「把闸门整个删掉」这一变异点的探针。
+        val repository = mockk<AssetRepository>(relaxed = true)
+
+        val saved = PriceSyncCoordinator.withSimulatedFullSyncInProgressForTesting {
+            saveTodaySnapshotIfEligible(
+                repository = repository,
+                result = result(),
+                tag = "test",
+                now = LocalDateTime.of(2026, 11, 30, 21, 35)
+            )
+        }
+
+        assertFalse("自动链路在另一轮全量在途时必须继续合并", saved)
+        coVerify(exactly = 0) { repository.replaceSnapshotForDate(any()) }
+    }
+
+    @Test
+    fun `另一轮全量在途_导入后落点不再被吞`() = runBlocking {
+        // 导入后落点的前置条件本就要求「本轮 sync 已完成」，让位只会让今天缺点（P2-02）。
+        val repository = mockk<AssetRepository>(relaxed = true)
+
+        PriceSyncCoordinator.withSimulatedFullSyncInProgressForTesting {
+            refreshTodaySnapshotAfterImport(
+                repository = repository,
+                result = result(),
+                tag = "test",
+                now = LocalDateTime.of(2026, 11, 30, 21, 35)
+            )
+        }
+
+        coVerify(exactly = 1) { repository.replaceSnapshotForDate("2026-11-30") }
+    }
+
+    @Test
+    fun `另一轮全量在途_导入后同步不完整仍不落点`() = runBlocking {
+        // 删掉的是「让位」这个提前 return，完整性判据（截断 / 全跳过 / 失败率过半）一字未动。
+        val repository = mockk<AssetRepository>(relaxed = true)
+
+        PriceSyncCoordinator.withSimulatedFullSyncInProgressForTesting {
+            refreshTodaySnapshotAfterImport(
+                repository = repository,
+                result = SyncResult(successCount = 2, failedCount = 0, truncatedByTimeLimit = true),
+                tag = "test",
+                now = LocalDateTime.of(2026, 11, 30, 21, 35)
+            )
+        }
+
+        coVerify(exactly = 0) { repository.replaceSnapshotForDate(any()) }
+    }
 }

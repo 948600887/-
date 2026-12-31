@@ -37,6 +37,31 @@ import com.example.stockdiary.utils.format
 import java.time.LocalDate
 
 /**
+ * 收息进度卡片底部状态文案（纯函数，供单测）。
+ *
+ * 三种状态按 **0.005 元**（金额展示两位小数的四舍五入阈值）分界：
+ * - 还差 > 0.005：显示完成百分比与剩余金额；
+ * - 已收 − 预计 > 0.005：真超额，才提示「请检查分红数据」；
+ * - 其余（含已收比预计少不到半分、或完全相等）：显示「今年预计已全部到账」。
+ *
+ * 旧实现把「未还差半分」一律当成超额：已收 3882.577 / 预计 3882.580 时会显示
+ * 「超额 ¥-0.00（请检查分红数据）」——负零与误报警同时出现；已验证齐的 500/500 也会
+ * 显示「超额 ¥0.00（请检查分红数据）」。自然年口径下已收本就不超过预计，只有真超额
+ * 才该打「请检查分红数据」。
+ */
+internal fun dividendProgressFooterText(progress: DividendProgressCalculator.Progress): String {
+    val excess = progress.yearReceived - progress.yearProjected
+    return when {
+        progress.remaining > 0.005 ->
+            "已完成 ${(progress.ratio * 100).format(1)}%，还剩 ¥${progress.remaining.format(2)}"
+        excess > 0.005 ->
+            "今年预计已全部到账，超额 ¥${excess.format(2)}（请检查分红数据）"
+        else ->
+            "今年预计已全部到账"
+    }
+}
+
+/**
  * 今年收息进度：已收 / 今年预计。
  *
  * 这是同类股息 App 的头号卖点 —— 用户打开 App 第一个想知道的就是
@@ -115,13 +140,7 @@ fun DividendProgressCard(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    if (progress.remaining > 0.005) {
-                        "已完成 ${(progress.ratio * 100).format(1)}%，还剩 ¥${progress.remaining.format(2)}"
-                    } else {
-                        // 真出现超额说明分红数据有出入（如到账日跨年、金额录错），仍该提示，
-                        // 但这不是常态——自然年口径下已收本不该超过今年预计
-                        "今年预计已全部到账，超额 ¥${(progress.yearReceived - progress.yearProjected).format(2)}（请检查分红数据）"
-                    },
+                    dividendProgressFooterText(progress),
                     style = MaterialTheme.typography.bodySmall,
                     color = AppTheme.colors.onSurfaceVariant
                 )

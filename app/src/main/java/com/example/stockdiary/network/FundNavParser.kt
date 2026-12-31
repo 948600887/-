@@ -1,5 +1,6 @@
 package com.example.stockdiary.network
 
+import com.example.stockdiary.data.dividend.DividendDateValidator
 import org.json.JSONObject
 
 /**
@@ -75,7 +76,8 @@ object FundNavParser {
      * 3. `Datas` 是对象（不存在/为 null/为数组一律失败 —— 不存在的基金码
      *    返回的就是 `Datas: null`）；
      * 4. `Datas.SHORTNAME` 非空（[FundAPI.FundInfo.name] 的非空契约）；
-     * 5. `Datas.FSRQ` 非空（日期为空的净值落库后从此无法判断新旧）；
+     * 5. `Datas.FSRQ` 能归一为合法 `yyyy-MM-dd`（空值/脏日期落库后无法判断新旧，
+     *    还会让字符串日期比较与复用判定失真，2026-12-31 DS-07）；
      * 6. `Datas.DWJZ` 能解析成有限且 > 0 的数 —— 与 [FundAPI] 里 legacy 路径
      *    `naw <= 0.0` 直接丢弃的语义保持一致。
      *
@@ -99,8 +101,10 @@ object FundNavParser {
         val name = datas.optString("SHORTNAME", "").trim()
         if (name.isEmpty()) return null
 
-        val navDate = datas.optString("FSRQ", "").trim()
-        if (navDate.isEmpty()) return null
+        // 入口日期校验（trim → 取前10字符 → 形态 → 真实日历日期）：与分红日期同口径，
+        // 拒收 2026/12/31、2026-1-5、2026-13-01 等脏值，避免写入缓存后无法复用/覆盖。
+        val navDate = DividendDateValidator.normalizeOrNull(datas.optString("FSRQ", ""))
+            ?: return null
 
         val rawNav = datas.optString("DWJZ", "").trim()
         val nav = rawNav.toDoubleOrNull()

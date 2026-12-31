@@ -266,4 +266,60 @@ class StockDataManagerTest {
 
         assertEquals(SourcePhase.OPEN, manager.sourcePhaseForTesting(ApiManager.API_SINA))
     }
+
+    // ---------- 缓存映射纯函数：报价日与昨收缺失（DS-03） ----------
+
+    @Test
+    fun `缓存映射保留报价日并按昨收重算涨跌`() {
+        val stock = StockData(
+            code = "sh600519",
+            name = "贵州茅台",
+            price = 110.0,
+            change = 0.0,
+            changePercent = 0.0,
+            yesterdayClose = 100.0,
+            quoteDate = "2026-12-31"
+        )
+        val cached = toCachedSinaStockData(stock)
+
+        assertEquals("磁盘缓存必须保留源报价日，供快照准入判断", "2026-12-31", cached.date)
+        assertEquals(100.0, cached.prevClose, 1e-9)
+        assertEquals(10.0, cached.change, 1e-9)
+        assertEquals(10.0, cached.changePercent, 1e-9)
+    }
+
+    @Test
+    fun `源未带昨收且无旧缓存时沿用源涨跌_不拿价格伪造涨跌额`() {
+        val stock = StockData(
+            code = "sh600000",
+            name = "浦发银行",
+            price = 12.5,
+            change = 0.25,
+            changePercent = 2.04,
+            yesterdayClose = null,
+            quoteDate = "2026-12-31"
+        )
+        val cached = toCachedSinaStockData(stock) { null }
+
+        assertEquals(0.0, cached.prevClose, 1e-9)
+        assertEquals("昨收缺失时绝不能把整段股价当涨跌额", 0.25, cached.change, 1e-9)
+        assertEquals(2.04, cached.changePercent, 1e-9)
+        assertEquals("2026-12-31", cached.date)
+    }
+
+    @Test
+    fun `源未带昨收时惰性沿用旧缓存昨收_且不缺省调用旧缓存`() {
+        val missing = StockData(
+            code = "sh600000", name = "浦发银行", price = 12.5,
+            change = 0.25, changePercent = 2.04, yesterdayClose = 0.0, quoteDate = "2026-12-31"
+        )
+        val withFallback = toCachedSinaStockData(missing) { 12.25 }
+        assertEquals(12.25, withFallback.prevClose, 1e-9)
+        assertEquals(0.25, withFallback.change, 1e-9)
+
+        var calls = 0
+        val withOwn = missing.copy(yesterdayClose = 12.25)
+        toCachedSinaStockData(withOwn) { calls++; 99.0 }
+        assertEquals("源已有昨收时不应再读旧缓存", 0, calls)
+    }
 }

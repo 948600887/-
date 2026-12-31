@@ -739,6 +739,29 @@ class UnifiedPriceServiceCryptoPrewarmTest {
     // ---------- helpers ----------
 
     /** 记录请求次数与最后一次 URL 的假客户端 */
+    @Test
+    fun `批量响应里lastPrice为0或负数的标的丢弃_不写进结果且不拖累同片其它标的`() = runBlocking {
+        val client = recordingClient { req ->
+            respond(
+                200,
+                tickers("BTCUSDT" to "67000", "ETHUSDT" to "0", "BNBUSDT" to "-1", "SOLUSDT" to "150"),
+                req
+            )
+        }
+
+        val map = UnifiedPriceService.prewarmCryptoPrices(
+            listOf("BTC", "ETH", "BNB", "SOL"),
+            forceRefresh = true,
+            client = client
+        ).getOrNull()!!
+
+        assertEquals(67000.0, priceOf(map, "BTC"), 1e-9)
+        assertEquals(150.0, priceOf(map, "SOL"), 1e-9)
+        assertFalse("lastPrice=0 不能作为有效报价写进结果", map.containsKey("ETH"))
+        assertFalse("负价不能作为有效报价写进结果", map.containsKey("BNB"))
+        assertEquals("非正价格不应触发切小重试", 1, requestCount.get())
+    }
+
     private fun recordingClient(handle: (Request) -> Response): OkHttpClient =
         OkHttpClient.Builder().addInterceptor { chain ->
             requestCount.incrementAndGet()

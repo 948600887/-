@@ -453,26 +453,12 @@ class StockDataManager(
                     
                     // 同时更新PriceCacheManager持久化缓存
                     //
-                    // 昨收缺失时**不能**直接落成 0.0：离线读回会拿 prevClose=0 去算涨跌，
-                    // 涨跌额等于整价（看上去像涨了 100%）。先沿用磁盘缓存里已有的非零昨收
-                    // （?: 是惰性的，只有 yesterdayClose 真的缺失才会去读一次缓存）。
-                    val prevClose = stockData.yesterdayClose?.takeIf { it > 0.0 }
-                        ?: PriceCacheManager.getCachedPrice(symbol)?.prevClose?.takeIf { it > 0.0 }
-                        ?: 0.0
-                    val sinaData = SinaStockData(
-                        name = stockData.name,
-                        code = stockData.code,
-                        price = stockData.price,
-                        change = stockData.price - prevClose,
-                        changePercent = if (prevClose > 0)
-                            (stockData.price - prevClose) / prevClose * 100 else 0.0,
-                        open = stockData.open ?: 0.0,
-                        // prevClose 必须显式传进来：漏传会让缓存里恒为 0，离线取价的涨跌全错
-                        prevClose = prevClose,
-                        high = stockData.high ?: 0.0,
-                        low = stockData.low ?: 0.0,
-                        volume = stockData.volume ?: 0L
-                    )
+                    // 昨收缺失时**不能**直接落成 0.0 再拿 price-0 伪造涨跌额；报价日必须透传，
+                    // 否则磁盘缓存命中时 quoteDate=null（快照准入退回 lastSyncTime 口径）。
+                    // fallbackPrevClose 只在源未带昨收时惰性读一次缓存。
+                    val sinaData = toCachedSinaStockData(stockData) {
+                        PriceCacheManager.getCachedPrice(symbol)?.prevClose
+                    }
                     val fetchedAtStock = System.currentTimeMillis()
                     PriceCacheManager.cachePrice(symbol, sinaData, SourceIds.normalizeLegacySource(apiName))
                     // G5 血缘：股价落 PriceCacheManager 时上报来源（归一化 sourceId + 落库时间戳）。
@@ -881,6 +867,44 @@ private fun networkStockDataSource(
     override fun getSourceName(): String = apiName
 
     override suspend fun isAvailable(): Boolean = true
+}
+
+/**
+ * 统一行情 [StockData] → 落盘缓存用的 [SinaStockData]（2026-12-31 DS-03）。
+ *
+ * - **必须透传 `date`**：磁盘缓存命中时据此还原 `quoteDate` 供快照准入判断「是不是今天的价」；
+ *   漏传会让所有走单标的源（腾讯/妙想/单只新浪）的股票缓存永久丢报价日。
+ * - **昨收缺失时不伪造涨跌额**：`prevClose <= 0` 时沿用源给的 `change/changePercent`
+ *   （缺失按 0），绝不拿 `price - 0` 把整段股价算成涨跌额。
+ * - 有有效昨收时保持原口径：由 `price` 与 `prevClose` 重算涨跌额与涨跌幅。
+ */
+internal fun toCachedSinaStockData(
+    stockData: StockData,
+    fallbackPrevClose: () -> Double? = { null }
+): SinaStockData {
+    val prevClose = stockData.yesterdayClose?.takeIf { it > 0.0 }
+        ?: fallbackPrevClose()?.takeIf { it > 0.0 }
+        ?: 0.0
+    val hasPrevClose = prevClose > 0.0
+    return SinaStockData(
+        name = stockData.name,
+        code = stockData.code,
+        price = stockData.price,
+        change = if (hasPrevClose) stockData.price - prevClose else stockData.change ?: 0.0,
+        changePercent = if (hasPrevClose) {
+            (stockData.price - prevClose) / prevClose * 100
+        } else {
+            stockData.changePercent ?: 0.0
+        },
+        open = stockData.open ?: 0.0,
+        // prevClose 必须显式传进来：漏传会让缓存里恒为 0，离线取价的涨跌全错
+        prevClose = prevClose,
+        high = stockData.high ?: 0.0,
+        low = stockData.low ?: 0.0,
+        volume = stockData.volume ?: 0L,
+        // 保留源返回的报价日（yyyy-MM-dd），磁盘缓存命中时还原为 quoteDate
+        date = stockData.quoteDate.orEmpty()
+    )
 }
 
 /**

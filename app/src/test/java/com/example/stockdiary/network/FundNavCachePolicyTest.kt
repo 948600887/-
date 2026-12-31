@@ -89,6 +89,20 @@ class FundNavCachePolicyTest {
         assertTrue(isTodaysNav("\t2026-10-14\n", today))
     }
 
+    // ==================== 新旧净值日期比较（DS-07） ====================
+
+    @Test
+    fun `旧净值日期比较按真实日期_脏日期不得挡住新净值写入`() {
+        assertTrue(isNewerNavDate("2026-12-31", "2026-12-30"))
+        assertFalse(isNewerNavDate("2026-12-30", "2026-12-31"))
+        assertFalse(isNewerNavDate("2026-12-30", "2026-12-30"))
+        // 旧行日期脏（如 2026/12/31 字典序大于 2026-12-30）时必须允许覆盖
+        assertFalse(isNewerNavDate("2026/12/31", "2026-12-30"))
+        assertFalse(isNewerNavDate("--", "2026-12-30"))
+        assertFalse(isNewerNavDate(null, "2026-12-30"))
+        assertFalse(isNewerNavDate("2026-12-31", "not-a-date"))
+    }
+
     // ==================== T1：同日即复用（零下载） ====================
 
     @Test

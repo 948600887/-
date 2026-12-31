@@ -141,6 +141,10 @@ class SkillDataSource : StockDataSource {
                 return null
             }
 
+            // 昨收缺失时留 null，不填 0.0：填 0 会被缓存层当成「昨收 0」推算涨跌
+            val prevClose = listOf("previousClose", "prevClose").firstNotNullOfOrNull { key ->
+                dataObj.optDouble(key, Double.NaN).takeIf { it.isFinite() && it > 0.0 }
+            }
             StockData(
                 code = symbol,
                 name = dataObj.optString("name", ""),
@@ -154,8 +158,7 @@ class SkillDataSource : StockDataSource {
                 low = dataObj.optDouble("low", 0.0),
                 volume = dataObj.optLong("volume", 0L),
                 amount = dataObj.optDouble("amount", 0.0),
-                yesterdayClose = dataObj.optDouble("previousClose",
-                    dataObj.optDouble("prevClose", 0.0)),
+                yesterdayClose = prevClose,
                 timestamp = System.currentTimeMillis()
             )
         } catch (e: CancellationException) {

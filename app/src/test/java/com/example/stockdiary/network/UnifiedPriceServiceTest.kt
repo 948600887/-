@@ -441,4 +441,39 @@ class UnifiedPriceServiceTest {
         assertEquals(0, BinanceHostGate.consecutiveFailuresForTesting())
         assertEquals(Phase.CLOSED, BinanceHostGate.phaseForTesting())
     }
+
+    @Test
+    fun `币安单只行情lastPrice为0或非法时按失败处理_不写0价`() = runBlocking {
+        val zeroClient = fakeClient(object : Interceptor {
+            override fun intercept(chain: Interceptor.Chain): Response {
+                val body = """{"lastPrice":"0.00000000","priceChange":"0"}"""
+                return Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+        })
+        val zero = UnifiedPriceService.getCryptoPrice("BTC", client = zeroClient)
+        assertTrue("lastPrice=0 必须拒绝而不是当成功结果", zero.isFailure)
+
+        val badClient = fakeClient(object : Interceptor {
+            override fun intercept(chain: Interceptor.Chain): Response {
+                val body = """{"lastPrice":"NaN","priceChange":"0"}"""
+                return Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+        })
+        assertTrue(
+            "非数字/非有限价格必须拒绝",
+            UnifiedPriceService.getCryptoPrice("ETH", client = badClient).isFailure
+        )
+    }
 }

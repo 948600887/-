@@ -1009,7 +1009,8 @@ object UnifiedPriceService {
                 val symbol = obj.optString("symbol", "").uppercase()
                 if (symbol.isEmpty()) continue
                 val price = obj.optDouble("lastPrice", Double.NaN)
-                if (price.isNaN()) continue
+                // 与其它行情源同口径：非有限值 / 0 / 负价一律丢弃，绝不写进缓存与资产表
+                if (!price.isFinite() || price <= 0.0) continue
                 out[symbol] = CryptoQuote(
                     price = price,
                     change = obj.optDoubleOrNull("priceChange"),
@@ -1517,10 +1518,13 @@ object UnifiedPriceService {
             // 用 optString + toDoubleOrNull：字段缺失→null（与原正则解析语义一致），
             // 且能正确处理带引号/千分位的数字（原正则 [^",\}] 会把 "1,234.56" 截断成 "1"）。
             val price = json.optString("lastPrice", "").toDoubleOrNull() ?: return null
-            val change = json.optString("priceChange", "").toDoubleOrNull()
-            val changePercent = json.optString("priceChangePercent", "").toDoubleOrNull()
-            val high = json.optString("highPrice", "").toDoubleOrNull()
-            val low = json.optString("lowPrice", "").toDoubleOrNull()
+            // 非有限 / 0 / 负价视为无有效行情（同步侧不再校验价格，必须在这里拦住）
+            if (!price.isFinite() || price <= 0.0) return null
+            val change = json.optString("priceChange", "").toDoubleOrNull()?.takeIf { it.isFinite() }
+            val changePercent = json.optString("priceChangePercent", "")
+                .toDoubleOrNull()?.takeIf { it.isFinite() }
+            val high = json.optString("highPrice", "").toDoubleOrNull()?.takeIf { it.isFinite() }
+            val low = json.optString("lowPrice", "").toDoubleOrNull()?.takeIf { it.isFinite() }
             val volume = json.optString("volume", "").toDoubleOrNull()?.toLong()
             CryptoData(
                 code = code,

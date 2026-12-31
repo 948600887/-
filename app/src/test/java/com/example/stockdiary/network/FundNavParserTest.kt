@@ -217,6 +217,19 @@ class FundNavParserTest {
     }
 
     @Test
+    fun 净值日期脏数据_返回null() {
+        // 入口日期校验与分红同口径：空值之外的脏格式/不存在日期也不能落库，
+        // 否则复用判定永远失败且字符串序比较会让旧行挡住后续正确净值（DS-07）
+        for (bad in listOf("2026/10/16", "2026-1-5", "2026-13-01", "2026-02-30", "  ")) {
+            val json = """
+                {"Datas":{"FCODE":"110022","SHORTNAME":"某基金","FTYPE":"股票型","FUNDTYPE":"001",
+                "FSRQ":"$bad","RZDF":"0.51","DWJZ":"2.7850"}}
+            """.trimIndent()
+            assertNull("脏日期应拒收: '$bad'", FundNavParser.parseBasicInfo(json, "110022"))
+        }
+    }
+
+    @Test
     fun 名称为空_返回null_守住name非空契约() {
         // name 为空会被行情门面当成「没找到基金数据」丢弃（UnifiedPriceService），
         // 与其丢在下游，不如在这里就回退

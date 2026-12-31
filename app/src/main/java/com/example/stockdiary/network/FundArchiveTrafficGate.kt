@@ -79,9 +79,13 @@ internal object FundArchiveTrafficGate {
     fun canUseArchive(code: String): Boolean =
         HostTrafficGate.canUse(HostTrafficGate.HOST_FUND_F10, code)
 
-    /** 取一枚令牌；不够就挂起到够为止（与同 host 其它链路共享）。 */
+    /** 取一枚令牌；不够就挂起到够为止（与同 host 其它链路共享）。熔断中抛 [ThrottledException]。 */
     suspend fun acquire() {
-        HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_F10, TrafficPriority.INTERACTIVE)
+        try {
+            HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_F10, TrafficPriority.INTERACTIVE)
+        } catch (e: HostTrafficGate.ThrottledException) {
+            throw ThrottledException(e.message ?: "档案同域流量闸熔断中")
+        }
     }
 
     /** 见到 514：host 熔断 45 分钟 + 该基金负缓存 45 分钟 + 本轮/累计计数各 +1。 */

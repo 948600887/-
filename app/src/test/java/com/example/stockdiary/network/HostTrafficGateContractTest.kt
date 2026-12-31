@@ -202,4 +202,53 @@ class HostTrafficGateContractTest {
         assertEquals(FundArchiveTrafficGate.BLOCK_MS, FundArchiveTrafficGate.NEGATIVE_TTL_MS)
         assertEquals(514, FundArchiveTrafficGate.THROTTLE_HTTP_CODE)
     }
+
+    @Test
+    fun `熔断中acquire直接抛ThrottledException且不等待`() = runBlocking {
+        HostTrafficGate.markThrottled(HostTrafficGate.HOST_SINA_HQ, "sina:batch", 514)
+
+        var thrown: HostTrafficGate.ThrottledException? = null
+        try {
+            HostTrafficGate.acquire(HostTrafficGate.HOST_SINA_HQ, TrafficPriority.BACKGROUND)
+        } catch (e: HostTrafficGate.ThrottledException) {
+            thrown = e
+        }
+        assertTrue("熔断期内必须短路而不是等到有令牌后照发", thrown != null)
+        assertEquals("熔断短路不应进入令牌等待", 0L, sleptMs)
+    }
+
+    @Test
+    fun `排队等令牌期间同域被熔断_醒来后抛异常不再发请求`() = runBlocking {
+        // 先用掉唯一令牌（1 次/秒、桶容量 1）
+        HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_F10, TrafficPriority.BACKGROUND)
+
+        // 第二个请求进入等待；等待期间同域另一个请求撞上 514 开启熔断
+        HostTrafficGate.sleeper = { ms ->
+            sleptMs += ms
+            now += ms
+            HostTrafficGate.markThrottled(HostTrafficGate.HOST_FUND_F10, "other-fund", 514)
+        }
+
+        var thrown: HostTrafficGate.ThrottledException? = null
+        try {
+            HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_F10, TrafficPriority.BACKGROUND)
+        } catch (e: HostTrafficGate.ThrottledException) {
+            thrown = e
+        }
+        assertTrue("等令牌醒来后必须复查熔断并抛异常，不得继续发请求", thrown != null)
+        assertEquals("只等待了一次补令牌周期", 1_000L, sleptMs)
+    }
+
+    @Test
+    fun `熔断窗口内重复markThrottled不延长原截止时间`() {
+        HostTrafficGate.markThrottled(HostTrafficGate.HOST_SINA_HQ, "a", 514)
+        val first = HostTrafficGate.blockedUntil(HostTrafficGate.HOST_SINA_HQ)
+        now += 5_000L
+        HostTrafficGate.markThrottled(HostTrafficGate.HOST_SINA_HQ, "b", 514)
+        assertEquals(
+            "排队晚到的重复 514 不能反复续期熔断窗口",
+            first,
+            HostTrafficGate.blockedUntil(HostTrafficGate.HOST_SINA_HQ)
+        )
+    }
 }

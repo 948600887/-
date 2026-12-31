@@ -494,7 +494,13 @@ class FundDividendApiService {
             }
             // 匀速闸门放在三道退避复查之后：退避命中的请求直接短路，不会白等一个间隔；
             // 只有真正要发 HTTP 的请求才在这里按全局间隔排队（见 OTC_POLITE_INTERVAL_MS）。
-            awaitPoliteInterval()
+            // 等令牌期间同域被 514/429 熔断时 acquire 抛 ThrottledException：跳过本次，不发请求。
+            try {
+                awaitPoliteInterval()
+            } catch (e: HostTrafficGate.ThrottledException) {
+                AppLogger.w("天天基金同域流量闸熔断中（等令牌后复查），跳过 $fundCode 本次抓取", TAG)
+                return Result.failure(Exception("天天基金同域流量闸熔断中，跳过"))
+            }
             // 只做一次抓取就走：解析可疑的重试由 [getFundDividendHistory] 在本函数返回
             // （permit 已释放）之后发起 —— 绝不能在这里递归，否则持锁重入必死锁。
             return fetchFundDividendInner(fundCode, cacheBust)

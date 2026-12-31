@@ -342,14 +342,18 @@ class EastmoneyDividendApiService(private val context: Context) {
                         ResponseBodyLimits.readTextLimited(resp.body)
                     }
 
+                    // 以下三类异常响应（空体/超限、业务错误码、缺 result）必须按「源未应答」
+                    // 返回 failure：绝不能 break 后包装成 success(空/部分列表)，否则
+                    // DividendBatchPrefetcher 会把整块标成「已问过且没有」跳过逐条回落，
+                    // 上层还可能据此写 7 天负缓存；翻页中途出错也不能把前几页当完整历史。
                     if (responseText == null) {
-                        AppLogger.w("批量响应体为空或超过读取上限", "EastmoneyDividendBatch")
-                        break
+                        AppLogger.w("批量响应体为空或超过读取上限，按源未应答处理", "EastmoneyDividendBatch")
+                        return@withContext Result.failure(IOException("东财批量分红接口响应体为空或超限"))
                     }
 
                     if (responseText.isEmpty()) {
-                        AppLogger.w("批量响应为空", "EastmoneyDividendBatch")
-                        break
+                        AppLogger.w("批量响应为空，按源未应答处理", "EastmoneyDividendBatch")
+                        return@withContext Result.failure(IOException("东财批量分红接口返回空响应"))
                     }
 
                     val jsonData = JSONObject(responseText)
@@ -358,13 +362,15 @@ class EastmoneyDividendApiService(private val context: Context) {
                             "批量API返回错误码: ${jsonData.optInt("code", -1)}, 消息: ${jsonData.optString("message")}",
                             "EastmoneyDividendBatch"
                         )
-                        break
+                        return@withContext Result.failure(
+                            IOException("东财批量分红接口错误码 ${jsonData.optInt("code", -1)}")
+                        )
                     }
 
                     val result = jsonData.optJSONObject("result")
                     if (result == null) {
-                        AppLogger.w("批量无result字段", "EastmoneyDividendBatch")
-                        break
+                        AppLogger.w("批量无result字段，按源未应答处理", "EastmoneyDividendBatch")
+                        return@withContext Result.failure(IOException("东财批量分红接口缺 result 字段"))
                     }
 
                     totalPages = result.optInt("pages", 1).coerceIn(1, MAX_DIVIDEND_PAGES)

@@ -4,6 +4,7 @@ import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
@@ -84,6 +85,9 @@ internal object HostTrafficGate {
     /** 东财妙想 Skill API。 */
     const val HOST_EM_SKILL = "mkapi2.dgcfs.com"
 
+    /** 证监会基金电子披露平台（QDII 季报 XBRL 穿透取数）。 */
+    const val HOST_CSRC_EID = "eid.csrc.gov.cn"
+
     /** 514/429 是东财/各源的限流拒绝码。 */
     const val THROTTLE_HTTP_CODE = 514
     const val TOO_MANY_REQUESTS_HTTP_CODE = 429
@@ -117,7 +121,8 @@ internal object HostTrafficGate {
         HOST_SINA_FUND_DIVIDEND to HostPolicy(2.0, 2.0, 60_000L, 60_000L),
         HOST_SINA_DIVIDEND to HostPolicy(1.0, 1.0, 60_000L, 60_000L),
         HOST_FUYAO to HostPolicy(1.0, 1.0, 10 * 60_000L, 10 * 60_000L),
-        HOST_EM_SKILL to HostPolicy(1.0, 1.0, 60_000L, 60_000L)
+        HOST_EM_SKILL to HostPolicy(1.0, 1.0, 60_000L, 60_000L),
+        HOST_CSRC_EID to HostPolicy(1.0, 1.0, 5 * 60_000L, 5 * 60_000L)
     )
 
     private val defaultPolicy = HostPolicy(1.0, 1.0, 60_000L, 60_000L)
@@ -128,8 +133,13 @@ internal object HostTrafficGate {
     /** 后台请求让行时的复查间隔：交互请求拿令牌后立即放行。 */
     private const val BACKGROUND_YIELD_RECHECK_MS = 20L
 
-    /** 采集到的限流异常：调用方据此短路/回退。 */
-    class ThrottledException(message: String) : Exception(message)
+    /**
+     * 流量闸已熔断：调用方据此短路/回退。
+     *
+     * 继承 [IOException] 以保持与网络异常同族；[acquire] 在进入等待前以及每次等待醒来后
+     * 都会检查熔断窗口，命中即抛出，绝不在 514/429 冷却期内继续发请求（2026-12-31 DS-02）。
+     */
+    class ThrottledException(message: String) : IOException(message)
 
     private class HostBudget(val host: String, val policy: HostPolicy) {
         val mutex = Mutex()
@@ -189,6 +199,15 @@ internal object HostTrafficGate {
             while (true) {
                 val waitMs = budget.mutex.withLock {
                     val now = nowProvider()
+                    // 熔断期内一律不发：既拦入口已熔断的情况，也拦「排队等令牌期间
+                    // 同域别的请求撞上 514」后才醒来的请求（旧实现只判 isBlocked 之后
+                    // 就 acquire，醒来直接发 HTTP，是 514 当轮停手的漏口）。
+                    if (now < budget.blockedUntilMillis) {
+                        val remaining = (budget.blockedUntilMillis - now + 999L) / 1000L
+                        throw ThrottledException(
+                            "host=${budget.host} 限流熔断中（剩 ${remaining}s），不再发请求"
+                        )
+                    }
                     refill(budget, now)
                     val interactiveWaiting = synchronized(budget.lock) {
                         budget.interactiveWaiters > 0
@@ -282,7 +301,10 @@ internal object HostTrafficGate {
         synchronized(budget.lock) {
             budget.throttleCountValue += 1
             budget.roundThrottleCountValue += 1
-            budget.blockedUntilMillis = now + blockMs
+            // 已在熔断窗口内不续期（排队晚到/并发在途的重复 514 不得延长原截止时间）
+            if (now >= budget.blockedUntilMillis) {
+                budget.blockedUntilMillis = now + blockMs
+            }
             budget.negativeUntil[resourceKey] = now + negativeTtlMs
             trimNegative(budget, now)
             AppLogger.w(

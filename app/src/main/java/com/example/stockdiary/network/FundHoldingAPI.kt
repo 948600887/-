@@ -1104,7 +1104,14 @@ object FundHoldingAPI : FundHoldingLoader {
                 FundHoldingParser.FailureKind.SOURCE
             )
         }
-        HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_MOBILE, TrafficPriority.INTERACTIVE)
+        try {
+            HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_MOBILE, TrafficPriority.INTERACTIVE)
+        } catch (e: HostTrafficGate.ThrottledException) {
+            throw FundHoldingParser.FundHoldingParseException(
+                "移动端持仓接口同域限流熔断中: fundCode=$code",
+                FundHoldingParser.FailureKind.SOURCE
+            )
+        }
         val fcode = requestFcode(code)
         val url = APIEndpoints.Eastmoney.MOBILE_BASE_URL +
             APIEndpoints.Eastmoney.FUND_HOLDINGS_PATH +
@@ -1164,7 +1171,6 @@ object FundHoldingAPI : FundHoldingLoader {
     private suspend fun fetchFundInvestmentRatio(code: String): Double? {
         // 资产配置接口同样是东财移动端：与移动端持仓共用 fundmobapi 的同域预算。
         if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_MOBILE)) return null
-        HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_MOBILE, TrafficPriority.INTERACTIVE)
         val fcode = requestFcode(code)
         val url = APIEndpoints.Eastmoney.MOBILE_BASE_URL +
             APIEndpoints.Eastmoney.FUND_ASSET_ALLOCATION_PATH +
@@ -1175,6 +1181,8 @@ object FundHoldingAPI : FundHoldingLoader {
             .addHeader("Referer", APIEndpoints.Headers.EASTMONEY_REFERER)
             .build()
         return try {
+            // acquire 在 try 内：排队期间同域熔断抛 ThrottledException → 按未取得处理（null）
+            HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_MOBILE, TrafficPriority.INTERACTIVE)
             val response = client.newCall(request).execute()
             response.use {
                 if (it.code == HostTrafficGate.THROTTLE_HTTP_CODE ||
@@ -1207,7 +1215,6 @@ object FundHoldingAPI : FundHoldingLoader {
      */
     private suspend fun fetchFundProfile(code: String): FundNavParser.FundMeta? {
         if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_MOBILE)) return null
-        HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_MOBILE, TrafficPriority.INTERACTIVE)
         val fcode = requestFcode(code)
         val url = APIEndpoints.Eastmoney.MOBILE_BASE_URL +
             APIEndpoints.Eastmoney.FUND_BASIC_INFO_PATH +
@@ -1219,6 +1226,8 @@ object FundHoldingAPI : FundHoldingLoader {
             .addHeader("Referer", APIEndpoints.Headers.EASTMONEY_REFERER)
             .build()
         return try {
+            // acquire 在 try 内：排队期间同域熔断按画像未取得处理（null）
+            HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_MOBILE, TrafficPriority.INTERACTIVE)
             val response = client.newCall(request).execute()
             response.use {
                 if (it.code == HostTrafficGate.THROTTLE_HTTP_CODE ||

@@ -23,6 +23,7 @@ import okio.buffer
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -405,7 +406,7 @@ class EastmoneyDividendApiServiceTest {
     }
 
     @Test
-    fun `批量 响应体超过读取上限停止翻页且不崩`() = runBlocking {
+    fun `批量 响应体超过读取上限按源未应答处理`() = runBlocking {
         val resp = Response.Builder()
             .request(Request.Builder().url("https://datacenter-web.eastmoney.com/api/data/v1/get").build())
             .protocol(Protocol.HTTP_1_1)
@@ -421,8 +422,47 @@ class EastmoneyDividendApiServiceTest {
 
         val result = service.getDividendHistoryBySecurityCodes(listOf("600519"))
 
-        // 批量路径沿用「空响应则停止翻页」的既有降级：不崩溃、不抛异常
-        assertTrue("批量响应体超限应安全停止翻页；实际=$result", result.isSuccess)
-        assertTrue(result.getOrNull()!!.isEmpty())
+        // 异常响应不能落成「成功且无分红」：上层会跳过逐条回落并可能写 7 天负缓存
+        assertTrue("批量响应体超限必须报失败；实际=$result", result.isFailure)
+    }
+
+    @Test
+    fun `批量业务错误码或缺少result返回失败而不是空列表`() = runBlocking {
+        for (body in listOf(
+            """{"code":500,"message":"busy"}""",
+            """{"code":0,"message":"ok"}"""
+        )) {
+            service.resetForTesting()
+            val call = mockk<Call>()
+            every { call.execute() } returns responseOf(body)
+            val client = mockk<OkHttpClient>(relaxed = true)
+            every { client.newCall(any()) } returns call
+            service.client = client
+
+            val result = service.getDividendHistoryBySecurityCodes(listOf("600519"))
+            assertTrue("异常报文必须报失败: $body 实际=$result", result.isFailure)
+        }
+    }
+
+    @Test
+    fun `批量翻页中途异常整体返回失败不返回残缺历史`() = runBlocking {
+        val page1 = responseOf(
+            """
+            {"code":0,"result":{"pages":2,"data":[
+                {"SECURITY_CODE":"600519","EX_DIVIDEND_DATE":"2023-06-06 00:00:00","PLAN_NOTICE_DATE":"2023-05-20 00:00:00","ASSIGN_PROGRESS":"实施","PRETAX_BONUS_RMB":25.1}
+            ]}}
+            """.trimIndent()
+        )
+        val page2Bad = responseOf("""{"code":500,"message":"busy"}""")
+        val call = mockk<Call>()
+        every { call.execute() } returnsMany listOf(page1, page2Bad)
+        val client = mockk<OkHttpClient>(relaxed = true)
+        every { client.newCall(any()) } returns call
+        service.client = client
+
+        val result = service.getDividendHistoryBySecurityCodes(listOf("600519"))
+
+        assertTrue("第二页异常不能把第一页当完整历史返回；实际=$result", result.isFailure)
+        assertFalse(result.isSuccess)
     }
 }

@@ -533,7 +533,9 @@ object FundAPI {
             AppLogger.w("净值无效，不写持久化缓存: $code = ${info.price}", TAG)
             return
         }
-        if (previous != null && previous.navDate > navDate) {
+        // 按真实日期比较（不是字符串序）：库里若残留脏日期，不能因字典序「更大」
+        // 永久挡住后续正确的新净值写入（2026-12-31 DS-07）。
+        if (previous != null && isNewerNavDate(previous.navDate, navDate)) {
             AppLogger.d(
                 "库内存量净值更新（${previous.navDate} > ${navDate}），跳过写入: $code",
                 TAG
@@ -812,6 +814,21 @@ object FundAPI {
                 return@withContext info
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: HostTrafficGate.ThrottledException) {
+                // 等令牌期间同域被 514/429 熔断（2026-12-31 DS-02）：不是新故障，
+                // 不喂熔断、不记源失败，跳过本次回退 legacy。
+                val trace = currentCoroutineContext()[NavFetchTrace]
+                trace?.failureKind = NavFailureKind.RATE_LIMITED
+                trace?.countsTowardBreaker = false
+                lightweightStats.recordSkip(roundId, "同域流量闸熔断中，跳过本次请求")
+                AppLogger.i(
+                    FailureLogFormat.skipLine(
+                        roundId, fundCode, SOURCE_LIGHTWEIGHT,
+                        "同域流量闸熔断中，跳过本次请求"
+                    ),
+                    TAG
+                )
+                null
             } catch (e: Exception) {
                 val trace = currentCoroutineContext()[NavFetchTrace]
                 trace?.failureKind = NavFailureKind.SOURCE
@@ -958,6 +975,17 @@ object FundAPI {
                 )
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: HostTrafficGate.ThrottledException) {
+                // 等令牌期间同域被熔断：跳过本次，不喂熔断也不记源失败。
+                legacyStats.recordSkip(roundId, "同域流量闸熔断中，跳过本次请求")
+                AppLogger.i(
+                    FailureLogFormat.skipLine(
+                        roundId, fundCode, SOURCE_LEGACY,
+                        "同域流量闸熔断中，跳过本次请求"
+                    ),
+                    TAG
+                )
+                null
             } catch (e: Exception) {
                 if (isHostUnreachable(e)) {
                     legacyHostCooldown.start("主机不可达（DNS 解析失败）")
@@ -996,6 +1024,18 @@ object FundAPI {
 internal fun isTodaysNav(navDate: String?, today: String): Boolean {
     if (navDate.isNullOrBlank()) return false
     return navDate.trim() == today
+}
+
+/**
+ * 库里旧净值日期是否**真的**晚于本次新净值日期（两者都必须是合法 yyyy-MM-dd）。
+ *
+ * 任一不可解析（脏行/空值）一律返回 false，允许新数据覆盖旧行——绝不能按字符串序
+ * 把 `2026/12/31` 判成比 `2026-12-30` 更新而永久拒写（2026-12-31 DS-07）。
+ */
+internal fun isNewerNavDate(previous: String?, current: String?): Boolean {
+    val prevDay = parseNavDateOrNull(previous) ?: return false
+    val curDay = parseNavDateOrNull(current) ?: return false
+    return prevDay.isAfter(curDay)
 }
 
 /** 周末复用窗口：净值在周末不可能变新，往回多少天内都认。 */

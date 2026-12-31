@@ -85,34 +85,55 @@ object FundNavParser {
      * @param fundCode 请求时用的基金码，`Datas.FCODE` 缺失时用它兜底
      * @return 解析成功的最新一期净值；失败返回 null
      */
-    fun parseBasicInfo(json: String, fundCode: String): FundAPI.FundInfo? {
-        if (json.isBlank()) return null
+    /**
+     * 轻量源解析结果。
+     *
+     * 区分 [IdentityMismatch] 与 [Failed] 是为了让调用方把「源返回了**别的基金**的数据」
+     * 按**源级故障**记账（喂整源熔断 / 切 legacy 限流档），而不是按「这只基金没有净值」
+     * 的符号级缺口处理：2026-12-31 22:35 真机事故中移动端接口对多只基金全部返回同一只
+     * 基金（161226）的数据，旧实现把每次身份不符都记成符号级缺口 → 整源熔断永远不触发，
+     * 每只基金都先白请求一次再回退下载 0.5~2MB 的 legacy 全量历史，叠加 4 路并发把进程
+     * 推到约 700MB 被系统 LMK。
+     */
+    internal sealed interface ParseOutcome {
+        data class Success(val info: FundAPI.FundInfo) : ParseOutcome
+        /** 响应 FCODE 与请求代码不一致（源端缓存串号/串页） */
+        object IdentityMismatch : ParseOutcome
+        /** 报文缺失/畸形/字段缺失/业务报错等普通失败 */
+        object Failed : ParseOutcome
+    }
+
+    fun parseBasicInfo(json: String, fundCode: String): FundAPI.FundInfo? =
+        (parseBasicInfoOutcome(json, fundCode) as? ParseOutcome.Success)?.info
+
+    internal fun parseBasicInfoOutcome(json: String, fundCode: String): ParseOutcome {
+        if (json.isBlank()) return ParseOutcome.Failed
 
         val root = try {
             JSONObject(json)
         } catch (e: Exception) {
-            return null
+            return ParseOutcome.Failed
         }
 
-        if (hasBusinessError(root)) return null
+        if (hasBusinessError(root)) return ParseOutcome.Failed
 
-        val datas = root.optJSONObject("Datas") ?: return null
+        val datas = root.optJSONObject("Datas") ?: return ParseOutcome.Failed
 
         val name = datas.optString("SHORTNAME", "").trim()
-        if (name.isEmpty()) return null
+        if (name.isEmpty()) return ParseOutcome.Failed
 
         // 入口日期校验（trim → 取前10字符 → 形态 → 真实日历日期）：与分红日期同口径，
         // 拒收 2026/12/31、2026-1-5、2026-13-01 等脏值，避免写入缓存后无法复用/覆盖。
         val navDate = DividendDateValidator.normalizeOrNull(datas.optString("FSRQ", ""))
-            ?: return null
+            ?: return ParseOutcome.Failed
 
         val rawNav = datas.optString("DWJZ", "").trim()
         val nav = rawNav.toDoubleOrNull()
-        if (nav == null || !nav.isFinite()) return null
+        if (nav == null || !nav.isFinite()) return ParseOutcome.Failed
         // 货币基金 DWJZ 是「每万份收益」而非单位净值，当天无收益时合法为 0；
         // 其单位净值恒为 1.0（下方 isMoneyFund 分支处理），故不在此按 <=0 拒绝，
         // 否则货币基金偶发 0 收益会被整条剔除、退化到 legacy 路径。
-        if (!isMoneyFund(datas) && nav <= 0.0) return null
+        if (!isMoneyFund(datas) && nav <= 0.0) return ParseOutcome.Failed
 
         val observedCode = datas.optString("FCODE", "").trim()
         val code = observedCode.ifEmpty { fundCode }
@@ -132,7 +153,7 @@ object FundNavParser {
                 status = SourceIdentity.MISMATCH,
                 detail = "净值响应属于其他基金"
             )
-            return null
+            return ParseOutcome.IdentityMismatch
         }
 
         // 累计净值只给分红对账用：LJJZ - DWJZ 应约等于历史每份分红之和。
@@ -142,7 +163,7 @@ object FundNavParser {
 
         // 货币基金：DWJZ 是每万份收益，单位净值恒为 1.0（见类注释）
         if (isMoneyFund(datas)) {
-            return FundAPI.FundInfo(
+            return ParseOutcome.Success(FundAPI.FundInfo(
                 name = name,
                 code = code,
                 price = MONEY_FUND_UNIT_NAV,
@@ -151,10 +172,10 @@ object FundNavParser {
                 date = navDate,
                 millionCopiesIncome = nav,
                 cumulativeNav = cumulativeNav
-            )
+            ))
         }
 
-        return FundAPI.FundInfo(
+        return ParseOutcome.Success(FundAPI.FundInfo(
             name = name,
             code = code,
             price = nav,
@@ -168,7 +189,7 @@ object FundNavParser {
             date = navDate,
             millionCopiesIncome = null,
             cumulativeNav = cumulativeNav
-        )
+        ))
     }
 
     /**

@@ -246,4 +246,17 @@ internal object SyncMemoryDiagnostics {
             TAG
         )
     }
+
+    /**
+     * 堆水位摘要（供同步进度心跳行附带）。
+     *
+     * 2026-12-31 22:35 LMK 事故里，同步起点只打了 10MB，直到被系统杀都没有第二帧堆读数；
+     * 挂到每 5 秒一次的心跳上后，下次再出现内存爬升能直接从日志看出增长曲线。
+     */
+    fun heapSummary(): String {
+        val rt = Runtime.getRuntime()
+        val maxHeapMb = rt.maxMemory() / (1024 * 1024)
+        val usedHeapMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
+        return "堆 ${usedHeapMb}MB/${maxHeapMb}MB"
+    }
 }

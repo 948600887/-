@@ -17,12 +17,6 @@ object FundDataParser {
     /** 预编译正则：提取 JS 变量值，如 var fS_name = "xxx" */
     private val jsVarRegex = Regex("""(\w+)\s*=\s*"([^"]+)"""")
     
-    /** 预编译正则：匹配 Data_netWorthTrend 数组 */
-    private val trendArrayRegex = Regex(
-        """Data_netWorthTrend\s*=\s*\[(.*?)]\s*;""",
-        RegexOption.DOT_MATCHES_ALL
-    )
-    
     /**
      * 预编译正则：匹配单个净值数据点。
      * `equityReturn` 允许缺失或为 `null`（字段可选）：旧正则强制数值会让整条记录不匹配，
@@ -32,11 +26,6 @@ object FundDataParser {
         """\{[^}]*"x":(\d+)[^}]*"y":([0-9.]+)(?:[^}]*"equityReturn":([0-9.\-]+))?[^}]*\}"""
     )
     
-    /** 预编译正则：匹配 Data_millionCopiesIncome 数组（货币基金的每万份收益走势） */
-    private val millionCopiesArrayRegex = Regex(
-        """Data_millionCopiesIncome\s*=\s*\[(.*?)\]\s*;""",
-        RegexOption.DOT_MATCHES_ALL
-    )
     /** 预编译正则：匹配单条 [时间戳, 每万份收益] */
     private val millionCopiesItemRegex = Regex("""\[(\d+),([0-9.]+)\]""")
     
@@ -67,12 +56,16 @@ object FundDataParser {
      */
     fun parseNawData(response: String): NawData {
         return try {
-            val trendMatch = trendArrayRegex.find(response)
-            if (trendMatch != null) {
-                val trendContent = trendMatch.groupValues[1]
-                val matches = nawItemRegex.findAll(trendContent).toList()
-                if (matches.isEmpty()) return NawData()
-                val lastItem = matches.last()
+            // 只在定位到 Data_netWorthTrend 数组后，从**末尾**取最后一个对象再匹配：
+            // 完整历史有几千个点（0.5~2MB 的 JS），旧实现 findAll(...).toList() 会把
+            // 整段历史全部匹配进内存（Android 上是 ICU 正则实现，大文件峰值极高；
+            // 2026-12-31 22:35 的 LMK 就发生在两个最大 legacy 文件的解析期间）。
+            // 我们只需要最后一条「最新净值」，不需要把历史全部物化。
+            val trendContent = extractJsArrayContent(response, "Data_netWorthTrend")
+            if (trendContent != null) {
+                val lastItem = lastTrendObjectMatch(trendContent)
+                    ?: nawItemRegex.findAll(trendContent).lastOrNull()
+                    ?: return NawData()
                 val timestamp = lastItem.groupValues[1].toLongOrNull() ?: return NawData()
                 // 超长数字会被 toDoubleOrNull 解析成 Infinity：净值只接受有限值，否则按解析失败返回 0.0
                 val naw = lastItem.groupValues[2].toDoubleOrNull()?.takeIf { it.isFinite() } ?: 0.0
@@ -98,9 +91,10 @@ object FundDataParser {
      */
     private fun parseMoneyFundNaw(response: String): NawData {
         // 货币基金没有 Data_netWorthTrend，只有每万份收益走势；单位净值恒为 1.0000。
-        val arrMatch = millionCopiesArrayRegex.find(response) ?: return NawData()
-        val content = arrMatch.groupValues[1]
-        val lastItem = millionCopiesItemRegex.findAll(content).lastOrNull()
+        val content = extractJsArrayContent(response, "Data_millionCopiesIncome") ?: return NawData()
+        // 同样只取末尾最后一对，不把整段历史全部 match 进内存
+        val lastItem = lastMoneyPairMatch(content)
+            ?: millionCopiesItemRegex.findAll(content).lastOrNull()
         val timestamp = lastItem?.groupValues?.getOrNull(1)?.toLongOrNull()
         // 万份收益只放行有限且非负的值；格式异常（超长数字→Infinity / 负数）按「无该字段」处理，
         // 落库侧 millionCopiesIncomeToPersist 仍会过滤 0，口径不变。
@@ -108,6 +102,57 @@ object FundDataParser {
             ?.takeIf { it.isFinite() && it >= 0.0 }
         val dateStr = timestamp?.let { formatTrendDate(it) }
         return NawData(naw = 1.0, equityReturn = null, date = dateStr, millionCopiesIncome = income)
+    }
+
+    /**
+     * 取 JS 里 `var X = [...];` 的数组字面量内容（不含外层中括号）。
+     *
+     * 与旧正则 `X\s*=\s*\[(.*?)\]\s*;` 等价（非贪婪取到第一个后面紧跟 `;` 的 `]`），
+     * 但只用 indexOf 线性扫描，不对整个 0.5~2MB 文件跑正则。
+     */
+    private fun extractJsArrayContent(response: String, varName: String): String? {
+        var from = 0
+        while (true) {
+            val nameIdx = response.indexOf(varName, from)
+            if (nameIdx < 0) return null
+            var i = nameIdx + varName.length
+            var sawEquals = false
+            while (i < response.length && (response[i].isWhitespace() || response[i] == '=')) {
+                if (response[i] == '=') sawEquals = true
+                i++
+            }
+            if (sawEquals && i < response.length && response[i] == '[') {
+                val open = i
+                var close = response.indexOf(']', open + 1)
+                while (close >= 0) {
+                    var j = close + 1
+                    while (j < response.length && response[j].isWhitespace()) j++
+                    if (j < response.length && response[j] == ';') {
+                        return response.substring(open + 1, close)
+                    }
+                    close = response.indexOf(']', close + 1)
+                }
+            }
+            from = nameIdx + varName.length
+        }
+    }
+
+    /** 从走势数组内容里只摘出最后一个 `{...}` 对象并匹配（避免整段历史进正则）。 */
+    private fun lastTrendObjectMatch(content: String): MatchResult? {
+        val close = content.lastIndexOf('}')
+        if (close < 0) return null
+        val open = content.lastIndexOf('{', close)
+        if (open < 0 || open >= close) return null
+        return nawItemRegex.find(content.substring(open, close + 1))
+    }
+
+    /** 从每万份收益数组内容里只摘出最后一对 `[...]` 并匹配。 */
+    private fun lastMoneyPairMatch(content: String): MatchResult? {
+        val close = content.lastIndexOf(']')
+        if (close < 0) return null
+        val open = content.lastIndexOf('[', close)
+        if (open < 0 || open >= close) return null
+        return millionCopiesItemRegex.find(content.substring(open, close + 1))
     }
 
     /**

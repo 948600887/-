@@ -59,6 +59,25 @@ class FundDataParserTest {
     }
 
     @Test
+    fun `大量数据点只取最后一条_多行缩进与尾部分号也能解析`() {
+        // 2026-12-31 LMK 之后 legacy 解析改成「只摘最后一个对象」，这里钉住多行/缩进/
+        // 末尾带空白与分号的真实 JS 形态仍然取到末条，不退回全量正则物化。
+        val many = buildString {
+            append("var Data_netWorthTrend = [\n")
+            repeat(3000) { i ->
+                append("  {\"x\":").append(1700000000000L + i * 86_400_000L)
+                append(",\"y\":").append(1.0 + i * 0.001)
+                append(",\"equityReturn\":0.5},\n")
+            }
+            append("  {\"x\":1790000000000,\"y\":2.5,\"equityReturn\":-0.2} \n];\nvar fS_name = \"x\";")
+        }
+        val result = FundDataParser.parseNawData(many)
+        assertEquals(2.5, result.naw, 1e-9)
+        assertEquals(-0.2, result.equityReturn!!, 1e-9)
+        assertEquals("2026-09-21", result.date)
+    }
+
+    @Test
     fun 普通基金_净值格式异常_Infinity按解析失败返回0() {
         val huge = "9".repeat(400)
         val fake = """var Data_netWorthTrend = [{"x":1700000000000,"y":$huge,"equityReturn":1.2}];"""

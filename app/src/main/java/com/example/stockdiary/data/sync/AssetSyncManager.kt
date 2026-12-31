@@ -706,7 +706,8 @@ object AssetSyncManager {
                 val doing = inFlightAssets.take(3).joinToString("、")
                 "已完成 ${stats.completedCount}/${stats.totalCount}" +
                     "，进行中 ${inFlightAssets.size} 个" +
-                    if (doing.isNotEmpty()) "（$doing）" else ""
+                    if (doing.isNotEmpty()) "（$doing）" else "" +
+                    "，${SyncMemoryDiagnostics.heapSummary()}"
             }
         ) {
             // ===== 看门狗：强制时间预算 =====

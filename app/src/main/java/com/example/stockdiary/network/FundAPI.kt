@@ -15,6 +15,8 @@ import com.example.stockdiary.utils.FailureLogFormat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import java.time.DayOfWeek
@@ -159,6 +161,20 @@ object FundAPI {
     // 轮次级源统计（只观测，不影响回退/熔断判定）
     private val lightweightStats = SourceStatsCounter(SOURCE_LIGHTWEIGHT, host = HOST_LIGHTWEIGHT)
     private val legacyStats = SourceStatsCounter(SOURCE_LEGACY, host = HOST_LEGACY)
+
+    /**
+     * legacy 大文件下载闸（**2 并发，别动**）。
+     *
+     * AssetSyncManager 侧按「轻量源是否熔断」选 fundLight/fundLegacy 信号量，但那只是
+     * 下载前的预检：轻量源尚未熔断时它会给 4 个许可，而某个基金一旦轻量失败仍会回退
+     * 下载 0.5~2MB 的完整历史。这里再兜一层，保证**任何调用路径**同时最多 2 个 legacy
+     * 下载在途（2026-12-31 LMK 事故：轻量源串号后回退 legacy 仍按 4 路并发）。
+     */
+    private val legacyDownloadGate = Semaphore(2)
+
+    /** legacy 下载前堆水位护栏：超过 3/4 就暂缓，宁可本轮跳过也不让系统 LMK 杀进程。 */
+    private const val LEGACY_HEAP_GUARD_NUMERATOR = 3L
+    private const val LEGACY_HEAP_GUARD_DENOMINATOR = 4L
 
     /**
      * 主机级 60s 短退避（按主机隔离：轻量源与 legacy 互不影响）。
@@ -796,20 +812,42 @@ object FundAPI {
                 }
 
                 val body = response.body.orEmpty()
-                val info = FundNavParser.parseBasicInfo(body, fundCode)
-                if (info == null) {
-                    // HTTP 成功但这条代码没有可解析数据：算符号级缺口，不是源故障
-                    lightweightStats.recordSymbolFailure(roundId = roundId)
-                    lightweightStats.recordSkip(roundId, "返回无法解析的内容")
-                    currentCoroutineContext()[NavFetchTrace]?.failureKind = NavFailureKind.SYMBOL
-                    AppLogger.i(
-                        FailureLogFormat.skipLine(
-                            roundId, fundCode, SOURCE_LIGHTWEIGHT,
-                            "返回无法解析的内容，回退旧数据源",
-                            System.currentTimeMillis() - startedAt
-                        ),
-                        TAG
-                    )
+                val outcome = FundNavParser.parseBasicInfoOutcome(body, fundCode)
+                val info = when (outcome) {
+                    is FundNavParser.ParseOutcome.Success -> outcome.info
+                    FundNavParser.ParseOutcome.IdentityMismatch -> {
+                        // 2026-12-31 事故：接口对整个组合都返回同一只基金（161226）的数据。
+                        // 这是**源级故障**（喂整源熔断），不能按「这只基金没有净值」的符号级
+                        // 缺口处理，否则熔断永不触发，每只基金都要白跑一次请求再回退 legacy。
+                        val trace = currentCoroutineContext()[NavFetchTrace]
+                        trace?.failureKind = NavFailureKind.SOURCE
+                        trace?.countsTowardBreaker = true
+                        lightweightStats.recordSourceFailure(roundId, "返回其他基金的数据")
+                        AppLogger.w(
+                            FailureLogFormat.failureLine(
+                                roundId, fundCode, SOURCE_LIGHTWEIGHT,
+                                "返回其他基金的数据，计入源故障并回退旧数据源",
+                                System.currentTimeMillis() - startedAt
+                            ),
+                            TAG
+                        )
+                        null
+                    }
+                    FundNavParser.ParseOutcome.Failed -> {
+                        // HTTP 成功但这条代码没有可解析数据：算符号级缺口，不是源故障
+                        lightweightStats.recordSymbolFailure(roundId = roundId)
+                        lightweightStats.recordSkip(roundId, "返回无法解析的内容")
+                        currentCoroutineContext()[NavFetchTrace]?.failureKind = NavFailureKind.SYMBOL
+                        AppLogger.i(
+                            FailureLogFormat.skipLine(
+                                roundId, fundCode, SOURCE_LIGHTWEIGHT,
+                                "返回无法解析的内容，回退旧数据源",
+                                System.currentTimeMillis() - startedAt
+                            ),
+                            TAG
+                        )
+                        null
+                    }
                 }
                 return@withContext info
             } catch (e: CancellationException) {
@@ -869,13 +907,34 @@ object FundAPI {
                 // 同轻量源：纯请求流水（query 已被脱敏掉，行行相同），降为 v() 不落盘。
                 AppLogger.v(AppLogger.sanitizeForLog("GET $url"), TAG)
 
+                // 内存护栏（2026-12-31 LMK 事故）：legacy 单份 0.5~2MB，整批回退时若堆已
+                // 逼近上限，再下大文件只会把进程推向系统 LMK。宁可本轮跳过（上层回退旧缓存并
+                // 标记 isStale、按「净值未更新」跳过），下次刷新再补。
+                val runtime = Runtime.getRuntime()
+                val heapUsed = runtime.totalMemory() - runtime.freeMemory()
+                val heapMax = runtime.maxMemory()
+                if (heapMax > 0L &&
+                    heapUsed * LEGACY_HEAP_GUARD_DENOMINATOR > heapMax * LEGACY_HEAP_GUARD_NUMERATOR
+                ) {
+                    legacyStats.recordSkip(roundId, "内存水位偏高，暂缓 legacy 下载")
+                    AppLogger.w(
+                        "内存水位偏高（已用 ${heapUsed / (1024 * 1024)}MB / 上限 " +
+                            "${heapMax / (1024 * 1024)}MB），暂缓 legacy 净值下载: $fundCode",
+                        TAG
+                    )
+                    return@withContext null
+                }
+
                 val request = Request.Builder()
                     .url(url)
                     .addHeader("User-Agent", USER_AGENT)
                     .addHeader("Referer", LEGACY_REFERER)
                     .build()
 
-                val response = client.newCall(request).awaitTextResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
+                // legacy 大文件并发上限 2（任何调用方路径都绕不过去）
+                val response = legacyDownloadGate.withPermit {
+                    client.newCall(request).awaitTextResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
+                }
                 if (!response.isSuccessful) {
                     legacyStats.recordSourceFailure(roundId, httpFailureReason(response.code))
                     if (response.code == 514 || response.code == 429) {

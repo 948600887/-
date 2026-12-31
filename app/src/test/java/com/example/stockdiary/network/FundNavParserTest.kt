@@ -390,6 +390,16 @@ class FundNavParserTest {
             "DWJZ":"1.0019","LJJZ":"1.0019","JJGS":"南方基金"}}
         """.trimIndent()
         assertNull(FundNavParser.parseBasicInfo(wrongFundJson, "160719"))
+        // 归一化后的结果必须能区分「身份不符」与普通失败：前者按源级故障喂熔断
+        val outcome = FundNavParser.parseBasicInfoOutcome(wrongFundJson, "160719")
+        assertTrue(
+            "FCODE 不符必须返回 IdentityMismatch（否则源端串号永远触发不了整源熔断）",
+            outcome is FundNavParser.ParseOutcome.IdentityMismatch
+        )
+        assertTrue(
+            "报文缺失等普通失败仍是 Failed",
+            FundNavParser.parseBasicInfoOutcome("", "160719") is FundNavParser.ParseOutcome.Failed
+        )
     }
 
     @Test

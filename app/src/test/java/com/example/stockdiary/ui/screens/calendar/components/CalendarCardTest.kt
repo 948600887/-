@@ -65,4 +65,18 @@ class CalendarCardTest {
         adapter.onEpochDay(LocalDate.of(2026, 11, 7).toEpochDay())
         assertEquals("必须调用最新传入的回调", LocalDate.of(2026, 11, 8), received)
     }
+
+    @Test
+    fun `收支格子小额保留两位小数_不出现加零或错误取整`() {
+        // 旧实现一律 format(0)：0.40 显示「+0」、0.50 显示「+1」、1.49 显示「+1」
+        assertEquals("+0.40", formatIncomeCellAmount(0.40))
+        assertEquals("+0.50", formatIncomeCellAmount(0.50))
+        assertEquals("+1.49", formatIncomeCellAmount(1.49))
+        assertEquals("+9.99", formatIncomeCellAmount(9.99))
+        // 大额沿用取整与正号
+        assertEquals("+10", formatIncomeCellAmount(10.0))
+        assertEquals("+1235", formatIncomeCellAmount(1234.6))
+        // 负值保持负号（理论不出现，防御分支）
+        assertEquals("-1.20", formatIncomeCellAmount(-1.20))
+    }
 }

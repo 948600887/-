@@ -203,9 +203,10 @@ fun CalendarScreen(
                 SelectedDateDetail(
                     date = selectedDate,
                     value = calendarData[selectedDate] ?: 0.0,
-                    // 用「当天是否在日历数据中」判定有无数据，而不是 value > 0：否则今天净资产
-                    // 为负（负债>资产）时会被误判成「暂无数据」，漏显真实负值（#A）。
-                    hasData = calendarData.containsKey(selectedDate),
+                    // 不能用 containsKey：buildAssetCalendarMonth 把当月每天预填 0.0，
+                    // containsKey 恒为 true，无快照的空白日也会显示「¥0.00」而不是「暂无数据」。
+                    // 0.0 是「无数据」哨兵，负净资产是合法值（照常显示负号），故按非零判断。
+                    hasData = hasCalendarValue(calendarData, selectedDate),
                     isAssetCalendar = uiState.selectedTab == "资产日历",
                     dividends = dividends,
                     assets = assets
@@ -403,6 +404,17 @@ private fun CalendarHeader(
     }
 }
 
+/**
+ * 选中日期是否有真实日历数据（供 [SelectedDateDetail] 判断显示金额还是「暂无数据」）。
+ *
+ * `buildAssetCalendarMonth` 把当月每一天都预填成 0.0，`containsKey` 恒为 true 不能用来判
+ * 有无数据；0.0 是「无数据」哨兵，负净资产（负债 > 资产）是合法值，所以判据是「非零」，
+ * 与日历格子（[com.example.stockdiary.ui.screens.calendar.components.CalendarDayCell] 的
+ * `day.value != 0.0`）和 [MonthlySummary] 的计数口径一致。
+ */
+internal fun hasCalendarValue(calendarData: Map<LocalDate, Double>, date: LocalDate): Boolean =
+    (calendarData[date] ?: 0.0) != 0.0
+
 private data class DividendAssetSignature(
     val symbol: String?,
     val name: String,
@@ -528,8 +540,8 @@ private fun MonthlySummary(
                     // 净资产为负（负债 > 资产）是合法状态：这天**确实有**快照，只是净值算出来是负的。
                     // 旧写法把它漏在两个分支之外 —— 既不计入「有数据天数」也不计入「无数据天数」，
                     // 且 latestValue 永远取不到它，于是有负债的用户会看到「本月资产总览 ¥0.00 /
-                    // 有数据 0 天」，而日历格里明明有数（与 SelectedDateDetail 用 containsKey
-                    // 判 hasData 的口径自相矛盾）。这里按「有数据」计数。
+                    // 有数据 0 天」，而日历格里明明有数（与 SelectedDateDetail 的 hasCalendarValue
+                    // 同按「非零即有数据」口径）。这里按「有数据」计数。
                     snapshotDays++
                 }
                 else -> {

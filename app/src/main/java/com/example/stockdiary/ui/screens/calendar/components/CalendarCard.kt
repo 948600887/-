@@ -310,7 +310,7 @@ private fun CalendarDayCell(
                 if (hasValue) {
                     Text(
                         text = if (isAssetCalendar) day.value.compactFormat()
-                        else if (day.value > 0) "+${day.value.format(0)}" else day.value.format(0),
+                        else formatIncomeCellAmount(day.value),
                         fontSize = 11.sp,
                         color = if (isAssetCalendar) AppTheme.colors.primary else day.value.profitColor(),
                         fontWeight = FontWeight.SemiBold,
@@ -389,6 +389,19 @@ internal fun TabButton(
             color = if (isSelected) AppTheme.colors.primary else AppTheme.colors.onSurfaceVariant
         )
     }
+}
+
+/**
+ * 收支日历格子里的金额短文案。
+ *
+ * 小于 10 元必须保留两位小数：旧实现一律 `format(0)`，¥0.40 显示「+0」、¥0.50 显示「+1」，
+ * 与当日详情卡和月汇总的两位小数对不上，用户会以为当天没分红或金额错了。
+ * ≥10 元沿用取整（格宽有限，两位小数放不下大额）；正值加 `+` 号。
+ */
+internal fun formatIncomeCellAmount(value: Double): String {
+    val magnitude = if (value < 0) -value else value
+    val text = if (magnitude < 10.0) value.format(2) else value.format(0)
+    return if (value > 0) "+$text" else text
 }
 
 internal data class CalendarDay(

@@ -2,7 +2,10 @@ package com.example.stockdiary.ui.viewmodels
 
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
+import com.example.stockdiary.ui.screens.hasCalendarValue
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
 import java.time.YearMonth
@@ -106,5 +109,22 @@ class CalendarMonthTest {
         assertEquals(2, map.size)
         assertEquals(1000.0, map.getValue("sh600900").balance, 1e-9)
         assertEquals(300.0, map.getValue("sh600519").balance, 1e-9)
+    }
+
+    @Test
+    fun `详情有无数据按非零判断_零是占位负数算有数据`() {
+        val day = LocalDate.of(2026, 12, 5)
+        val month = YearMonth.of(2026, 12)
+        // buildAssetCalendarMonth 会把当月每天预填 0.0：containsKey 恒 true 不能当有数据
+        val data = buildAssetCalendarMonth(
+            month = month,
+            snapshotNetAssets = mapOf(LocalDate.of(2026, 12, 4) to -120.5),
+            liveNetAssetsToday = 0.0,
+            today = day
+        )
+        assertFalse("0.0 = 无数据哨兵", hasCalendarValue(data, LocalDate.of(2026, 12, 1)))
+        assertTrue("负净资产是合法值，必须算有数据", hasCalendarValue(data, LocalDate.of(2026, 12, 4)))
+        assertFalse("今天实时净值为 0 时等同无数据", hasCalendarValue(data, day))
+        assertFalse("不在表中的日期无数据", hasCalendarValue(data, LocalDate.of(2027, 1, 1)))
     }
 }

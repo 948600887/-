@@ -178,7 +178,12 @@ object FundEStatementParser {
 
         return Result(
             holdings = holdings,
-            navDate = dateCounts.maxByOrNull { it.value }?.key,
+            navDate = dateCounts.entries
+                .sortedWith(
+                    compareByDescending<Map.Entry<String, Int>> { it.value }
+                        .thenByDescending { it.key }
+                )
+                .firstOrNull()?.key,
             problems = problems
         )
     }

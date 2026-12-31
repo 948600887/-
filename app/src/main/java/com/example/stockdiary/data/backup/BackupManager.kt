@@ -1,6 +1,7 @@
 package com.example.stockdiary.data.backup
 
 import androidx.room.withTransaction
+import com.example.stockdiary.data.repository.AssetWriteSanitizer
 import com.example.stockdiary.database.AssetDao
 import com.example.stockdiary.database.DividendDao
 import com.example.stockdiary.database.FundNavCacheDao
@@ -80,6 +81,12 @@ class BackupManager(private val db: StockDatabase) {
         if (payload.formatVersion < 1) {
             throw InvalidBackupException("备份格式版本非法：${payload.formatVersion}")
         }
+        // 存疑 7（2026-12-31）：备份 JSON 可被手工编辑/来自旧版本，恢复落库必须与所有写入
+        // 入口同一道门——过一遍 [AssetWriteSanitizer]（空白 name 用 symbol 兜底、负/非有限
+        // 参考价归零、异常现价与利率清为无、非加密负数量归零、符号归一）。对合法备份是无操作；
+        // 脏资产若原样落库会绕过全部入口清洗，并让 totalValue 溢出、之后备份导出永久失败。
+        // 放在事务外：清洗是纯内存映射，不碰 DAO；任何清洗异常也在清表前抛出。
+        val sanitizedAssets = payload.assets.map { AssetWriteSanitizer.sanitize(it) }
 
         val assetDao: AssetDao = db.assetDao()
         val snapshotDao: SnapshotDao = db.snapshotDao()
@@ -98,7 +105,7 @@ class BackupManager(private val db: StockDatabase) {
             stockBasicDao.clearAll()
             fundNavCacheDao.clear()
 
-            assetDao.insertAssets(payload.assets)
+            assetDao.insertAssets(sanitizedAssets)
             snapshotDao.insertAllSnapshots(payload.snapshots)
             snapshotDao.insertAllSnapshotDetails(payload.snapshotDetails)
             dividendDao.insertAll(payload.dividends)

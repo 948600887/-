@@ -53,7 +53,7 @@ class FundSnapshotParserTest {
                 "10,025.31 1.0000 10,025.31"
             )
         )
-        assertEquals("2026年10月08日", r.dataDate)
+        assertEquals("2026-10-08", r.dataDate)
     }
 
     @Test
@@ -81,7 +81,7 @@ class FundSnapshotParserTest {
                 "10,025.31 1.0000 10,025.31"
             )
         )
-        assertEquals("2026年10月08日", r.dataDate)
+        assertEquals("2026-10-08", r.dataDate)
     }
 
     // ---------- 坑一：括号全角半角混用 ----------

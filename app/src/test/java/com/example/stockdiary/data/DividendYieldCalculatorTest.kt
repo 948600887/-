@@ -16,8 +16,8 @@ class DividendYieldCalculatorTest {
      * TTM 断言专用的「今天」：固定为**当前自然年的 12-31**。
      *
      * 不能直接用真实今天：`sampleDividends` 里今年那笔是 6-15，真实日期在 1-1～6-14 之间时
-     * 它还没到除息日，而 `calculateTTMDividendYield` 只卡下界、不卡上界，会把去年 6-15 那笔
-     * 也算进 TTM，`只含今年 15 元` 的断言每年有一半时间必红。
+     * 它还没到除息日（窗口是 [今天-12个月, 今天]，上界卡住未来除息日，见存疑 5），
+     * 会被排除在 TTM 外、`只含今年 15 元` 的断言每年有一半时间必红。
      * 取当年 12-31 后，去年 6-15 永远早于 `ttmToday - 12 个月`（去年 12-31），今年 6-15 永远在窗口内，
      * 与真实运行日期无关。
      */
@@ -74,6 +74,19 @@ class DividendYieldCalculatorTest {
         )
         val result = DividendYieldCalculator.calculateTTMDividendYield(oldDividends, 100.0, ttmToday)
         assertEquals(0.0, result, 0.01)
+    }
+
+    @Test
+    fun `calculateTTMDividendYield 未来除息日不计入TTM_与getTTMDividend同口径`() {
+        // 存疑 5：窗口是 [今天-12个月, 今天]，未来除息日还没发生，不能算进 TTM 收益率
+        val today = LocalDate.of(2026, 10, 9)
+        val records = listOf(
+            DividendRecord("2026-06-15", "15.0", "2026-04-20", "2025"),
+            DividendRecord("2027-03-15", "30.0", "2026-10-01", "2026")
+        )
+        val result = DividendYieldCalculator.calculateTTMDividendYield(records, 100.0, today)
+        // 只有 15.0 在窗口内：15 / 10 / 100 * 100% = 1.5%
+        assertEquals(1.5, result, 0.01)
     }
 
     // ========== calculateStaticDividendYield ==========

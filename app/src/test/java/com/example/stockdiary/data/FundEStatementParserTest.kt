@@ -109,6 +109,19 @@ class FundEStatementParserTest {
     }
 
     @Test
+    fun 净值日期众数平局取较晚日期_不依赖HashMap遍历顺序() {
+        // 存疑 6：1:1 平局时原实现 maxByOrNull 只按次数挑，取到哪个键看 HashMap 遍历顺序；
+        // 现在平局取较晚日期（ISO 字符串比较即时间顺序），结果稳定。
+        val r = FundEStatementParser.parse(
+            table(
+                row("1.0", "004502", "甲基金", "100.0", navDate = "2026/10/08"),
+                row("2.0", "003537", "乙基金", "200.0", navDate = "2026/10/09")
+            )
+        )
+        assertEquals("2026-10-09", r.navDate)
+    }
+
+    @Test
     fun QDII的陈旧净值日期要单独保留() {
         // 纳斯达克100 的净值本来就滞后三天以上。
         // 不保留日期的话，界面会把 09/30 的净值当成 10/08 的显示

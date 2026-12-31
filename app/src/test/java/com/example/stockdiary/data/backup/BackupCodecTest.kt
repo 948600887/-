@@ -19,6 +19,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.slot
 import io.mockk.unmockkAll
 import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
@@ -67,7 +68,7 @@ class BackupCodecTest {
                 account = "默认账户",
                 balance = 0.00012345,
                 purchasePrice = 1688.88,
-                currentPrice = -0.00001,
+                currentPrice = 1700.0,
                 currency = "CNY",
                 lastSyncTime = 1_700_000_000_000L,
                 lastUpdateTime = 1_700_000_001_000L,
@@ -598,6 +599,34 @@ class BackupCodecTest {
             runBlocking { manager.restore(illegal) }
         }
         assertTrue(calls.isEmpty())
+    }
+
+    @Test
+    fun `恢复前资产过AssetWriteSanitizer清洗_脏备份不绕过写入护栏`() = runBlocking {
+        // 存疑 7：备份文件可被手工编辑。空白 name、负数量、负/非有限价格等脏资产若原样落库，
+        // 会绕过所有写入入口的 AssetWriteSanitizer（曾导致 totalValue 溢出、备份导出永久失败）。
+        val dirty = Asset(
+            id = 1L,
+            name = "   ",
+            type = AssetType.STOCK,
+            symbol = "600519",
+            account = "默认",
+            balance = -5.0,
+            purchasePrice = -1.0,
+            currentPrice = Double.POSITIVE_INFINITY,
+            interestRate = -3.0
+        )
+        val captured = slot<List<Asset>>()
+        coEvery { assetDao.insertAssets(capture(captured)) } answers { Unit }
+
+        manager.restore(samplePayload().copy(assets = listOf(dirty)))
+
+        val saved = captured.captured.single()
+        assertTrue("空白 name 必须用（归一后的）symbol 兜底：${saved.name}", saved.name.isNotBlank() && saved.name != "   ")
+        assertEquals("非加密负数量要归零", 0.0, saved.balance, 0.0)
+        assertEquals("负参考价要归零", 0.0, saved.purchasePrice, 0.0)
+        assertNull("非有限现价要清成 null", saved.currentPrice)
+        assertNull("负利率要清成 null", saved.interestRate)
     }
 
     @Test

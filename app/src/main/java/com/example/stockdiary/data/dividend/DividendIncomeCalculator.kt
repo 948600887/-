@@ -221,7 +221,15 @@ object DividendIncomeCalculator {
         }
 
         return lastDate?.let { (month, day) ->
-            "$currentYear-${"%02d".format(month)}-${"%02d".format(day)}"
+            // 存疑 4（2026-12-31）：原先直接拼 "$currentYear-MM-DD"。2/29 在平年拼出
+            // "2027-02-29" 这种不存在的日期字符串，下游按 LocalDate.parse 解析会抛异常
+            // （预测日直接消失）。用 LocalDate.of 校验并负回退：闰日遇平年取 2/28；
+            // 月/日本身超出范围（脏记录）返回 null，不再产假日期。
+            try {
+                LocalDate.of(currentYear, month, day).toString()
+            } catch (e: java.time.DateTimeException) {
+                if (month == 2 && day == 29) LocalDate.of(currentYear, 2, 28).toString() else null
+            }
         }
     }
 }

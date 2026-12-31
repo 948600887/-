@@ -107,10 +107,12 @@ object FundSnapshotParser {
                 // 形态合法还要日历真实：「2026年13月45日」这种 OCR 脏数据不能当数据日期
                 // 展示（与分红除息日同一个坑，见 DividendDateValidator）。不合法就不占位，
                 // 后面行里再出现真日期时仍有机会被认出来。
+                // 存归一后的 ISO（yyyy-MM-dd），与 HoldingSnapshotParser、基金E账户导出的
+                // 数据日期同口径——原先直接存原文「2026年10月08日」，UI 与比较都拿不到统一格式。
                 DATA_DATE_REGEX.find(line)?.let { m ->
                     val (y, mo, d) = m.destructured
-                    val normalized = "%04d-%02d-%02d".format(y.toInt(), mo.toInt(), d.toInt())
-                    if (DividendDateValidator.normalizeOrNull(normalized) != null) dataDate = m.value
+                    val iso = "%04d-%02d-%02d".format(y.toInt(), mo.toInt(), d.toInt())
+                    if (DividendDateValidator.normalizeOrNull(iso) != null) dataDate = iso
                 }
             }
 

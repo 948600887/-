@@ -2,6 +2,7 @@ package com.example.stockdiary.data
 
 import com.example.stockdiary.data.dividend.DividendIncomeCalculator
 import com.example.stockdiary.data.dividend.DividendProgressCalculator
+import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.dividend.daysInCurrentYear
 import com.example.stockdiary.data.dividend.daysInYear
 import com.example.stockdiary.data.dividend.dividendInputFingerprint
@@ -10,6 +11,7 @@ import com.example.stockdiary.database.AssetType
 import java.time.LocalDate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 /**
@@ -249,5 +251,28 @@ class DividendIncomeCalculatorTest {
             dividendInputFingerprint(a),
             dividendInputFingerprint(reversed)
         )
+    }
+
+    // ===== 存疑 4：预测下一个除息日（闰日 2/29 在平年不能产出非法日期串） =====
+
+    @Test
+    fun `predictNextDividendDate 闰日遇平年取2月28日_不产出非法日期`() {
+        val records = listOf(DividendRecord("2028-02-29", "1.0", "", "2027"))
+        assertEquals(
+            "平年 2/29 顺到 2/28，不能拼出 2027-02-29 这种下游解析失败的假日期",
+            "2027-02-28",
+            DividendIncomeCalculator.predictNextDividendDate(records, LocalDate.of(2027, 1, 5))
+        )
+        assertEquals(
+            "闰年 2/29 原样保留",
+            "2028-02-29",
+            DividendIncomeCalculator.predictNextDividendDate(records, LocalDate.of(2028, 1, 5))
+        )
+    }
+
+    @Test
+    fun `predictNextDividendDate 脏月日返回null`() {
+        val records = listOf(DividendRecord("2026-13-45", "1.0", "", "2025"))
+        assertNull(DividendIncomeCalculator.predictNextDividendDate(records, LocalDate.of(2026, 6, 1)))
     }
 }

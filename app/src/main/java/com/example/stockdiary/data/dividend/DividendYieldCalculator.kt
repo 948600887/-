@@ -24,13 +24,15 @@ object DividendYieldCalculator {
     ): Double {
         if (currentPrice <= 0 || dividends.isEmpty()) return 0.0
 
-        // 含边界：正好 12 个月前那天也算在 TTM 内（isAfter 严格大于会漏掉它）
+        // 窗口 [今天-12个月, 今天] 闭区间，与 getTTMDividend 同口径：
+        // 下界含边界（正好 12 个月前那天也算在 TTM 内，isAfter 严格大于会漏掉它）；
+        // 上界必须卡住——未来除息日还没发生，不能算进 TTM 收益率（存疑 5）。
         val twelveMonthsAgo = today.minusMonths(12)
 
         val recentDividends = dividends.filter { dividend ->
             try {
                 val date = parseDate(dividend.exDividendDate)
-                date != null && !date.isBefore(twelveMonthsAgo)
+                date != null && !date.isBefore(twelveMonthsAgo) && !date.isAfter(today)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

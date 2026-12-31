@@ -169,4 +169,79 @@ class TwoPhaseRefreshRunnerSingleFlightTest {
         verify(timeout = 2_000) { portfolioUi.setPendingSyncResult(expected) }
         verify(timeout = 2_000) { portfolioUi.setRefreshing(false) }
     }
+
+    @Test
+    fun `P3-04 同步失败轮向合并页回放失败文案并收起刷新态`() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        coEvery { PriceSyncCoordinator.sync(any(), any(), any()) } coAnswers {
+            gate.await()
+            throw IllegalStateException("network down")
+        }
+        val dashboardUi = mockk<IncomeRefreshUi>(relaxed = true)
+        val portfolioUi = mockk<IncomeRefreshUi>(relaxed = true)
+
+        runner().refresh(
+            tag = "DashboardVM",
+            scenario = SyncScenario.DASHBOARD_FULL_REFRESH,
+            currentAssets = listOf(asset),
+            assetsFrameReady = true,
+            ui = dashboardUi
+        )
+        runner().refresh(
+            tag = "PortfolioVM",
+            scenario = SyncScenario.PORTFOLIO_FULL_REFRESH,
+            currentAssets = listOf(asset),
+            assetsFrameReady = true,
+            ui = portfolioUi
+        )
+
+        gate.complete(Unit)
+
+        // 原先合并页读的是「最近完成字段」，本轮（phase-1 抛错）走到 finally 也会写；现在由本轮
+        // 自己的 RefreshOutcome 回放：同步失败文案必须原样到达合并页，且是同一表述
+        verify(timeout = 2_000) { portfolioUi.setErrorIfAbsent("刷新失败：network down") }
+        verify(timeout = 2_000) { portfolioUi.setRefreshing(false) }
+    }
+
+    @Test
+    fun `P3-04 同一页重复合并只登记一次等待_不重复回放`() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val expected = SyncResult(successCount = 1, failedCount = 0)
+        coEvery { PriceSyncCoordinator.sync(any(), any(), any()) } coAnswers {
+            gate.await()
+            expected
+        }
+        val dashboardUi = mockk<IncomeRefreshUi>(relaxed = true)
+        val portfolioUi = mockk<IncomeRefreshUi>(relaxed = true)
+
+        val round = runner()
+        round.refresh(
+            tag = "DashboardVM",
+            scenario = SyncScenario.DASHBOARD_FULL_REFRESH,
+            currentAssets = listOf(asset),
+            assetsFrameReady = true,
+            ui = dashboardUi
+        )
+        // 持仓页连点两次刷新：只应登记一个等待者，否则回放两遍、转圈也会被提前收掉
+        round.refresh(
+            tag = "PortfolioVM",
+            scenario = SyncScenario.PORTFOLIO_FULL_REFRESH,
+            currentAssets = listOf(asset),
+            assetsFrameReady = true,
+            ui = portfolioUi
+        )
+        round.refresh(
+            tag = "PortfolioVM",
+            scenario = SyncScenario.PORTFOLIO_FULL_REFRESH,
+            currentAssets = listOf(asset),
+            assetsFrameReady = true,
+            ui = portfolioUi
+        )
+        verify(exactly = 1) { portfolioUi.setRefreshing(true) }
+
+        gate.complete(Unit)
+
+        verify(timeout = 2_000, exactly = 1) { portfolioUi.setPendingSyncResult(expected) }
+        verify(timeout = 2_000, exactly = 1) { portfolioUi.setRefreshing(false) }
+    }
 }

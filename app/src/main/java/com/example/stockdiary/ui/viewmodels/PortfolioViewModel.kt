@@ -152,6 +152,11 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
         val dividendWarning: String? = null,
         /** 批量删除结果（成功/失败），用于删除后清理选择态或提示重试（#12） */
         val deleteResult: Result<Unit>? = null,
+        /**
+         * 批量移动账户结果（成功/失败）。P3-14：与 [deleteResult] 同口径——
+         * 成功才清选择态，失败保留选择并给可重试的提示（原先点击即关窗清选择，失败只能重选）。
+         */
+        val moveResult: Result<Unit>? = null,
         /** Room 首帧是否已到：false 时 assets 的空只是初值，不能据此提示「暂无资产」 */
         val assetsFrameReady: Boolean = false,
         /** 未被界面消费的刷新结果；消费后由 clearPendingSyncResult 清掉，避免丢/重复弹 */
@@ -506,23 +511,61 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
         // 产生 (symbol + account) 对不上的脏数据。
         val account = normalizeNewAccountName(targetAccount) ?: return
         viewModelScope.launch {
-            try {
+            val result = runCatching {
                 repository.updateAccountForAssets(assetIds, account)
                 loadExistingAccounts()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
+            }.onFailure { e ->
+                // runCatching 会把协程取消也吞掉，必须重新抛出保证取消语义
+                if (e is CancellationException) throw e
                 AppLogger.e("批量移动账户失败: ${e.message}", e, "PortfolioVM")
-                _uiState.update { it.copy(errorMessage = "批量移动账户失败") }
             }
+            // P3-14：成功/失败都写进 moveResult，由页面决定「清选择态」还是「保留选择 + 重试提示」。
+            // 失败不再写 errorMessage（那会再弹一条无重试按钮的普通提示，与可重试提示重复）。
+            _uiState.update { it.copy(moveResult = result) }
         }
     }
 
+    fun clearMoveResult() {
+        _uiState.update { it.copy(moveResult = null) }
+    }
+
     fun batchSync(assets: List<Asset>) {
+        // P3-05（2026-12-31）：批量同步接入进程级刷新单飞，不再与整页刷新并发（原先两路各自
+        // 打源/写快照，结果互相矛盾；同一 VM 并发时 finally 还会把在途进度抹掉）。
+        // 同步段先占位 isRefreshing：连点/整页刷新在途时后续调用直接忽略，不会出现两条协程
+        // 共用同一份 isRefreshing、先结束的那条把转圈提前收掉。
+        if (_uiState.value.isRefreshing) {
+            AppLogger.i("刷新进行中，忽略重复的批量同步", "PortfolioVM")
+            return
+        }
+        _uiState.update { it.copy(isRefreshing = true) }
         viewModelScope.launch(refreshExceptionHandler) {
-            _uiState.update { it.copy(isRefreshing = true) }
-            AppLogger.i("批量同步开始：${assets.size} 项", "PortfolioVM")
             try {
+                // 已有整页刷新在途（进程级单飞：可能是首页/持仓页的整页刷新）：
+                // 合并等待它完成并回放其结果/错误，而不是在同一次同步之上并发再起一轮子集同步。
+                if (TwoPhaseRefreshRunner.isRefreshInProgress()) {
+                    val outcome = TwoPhaseRefreshRunner.awaitActiveRefreshOutcome()
+                    if (outcome != null) {
+                        outcome.syncResult?.let { syncResult ->
+                            if (syncResult.truncatedByTimeLimit) {
+                                _uiState.update { it.copy(errorMessage = "同步超时，已保留上次数据") }
+                            }
+                            // 与整页刷新同一套反馈：把本轮结果交给页面弹「刷新完成：成功 N…」。
+                            _uiState.update { it.copy(pendingSyncResult = syncResult) }
+                        }
+                        outcome.errorMessage?.let { message ->
+                            _uiState.update { it.copy(errorMessage = message) }
+                        }
+                        if (dividendRepository.consumeOtcRateLimitWarning()) {
+                            _uiState.update {
+                                it.copy(dividendWarning = "今日部分场外基金分红因天天基金限流未能抓取完整，可稍后手动重试")
+                            }
+                        }
+                        return@launch
+                    }
+                    // 在途轮次恰好在「判定在途」与「取结果对象」之间收尾：继续走下面的正常批量同步
+                }
+                AppLogger.i("批量同步开始：${assets.size} 项", "PortfolioVM")
                 // 统一入口：PORTFOLIO_BATCH_REFRESH → 场景推导出 forceRefresh=true。
                 val result = PriceSyncCoordinator.sync(
                     context = container.applicationContext,

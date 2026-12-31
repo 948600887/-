@@ -340,6 +340,9 @@ fun PortfolioScreen(
     var selectedIds by rememberSaveable { mutableStateOf<Set<Long>>(emptySet()) }
     var showMoveAccountDialog by rememberSaveable { mutableStateOf(false) }
     var newAccountName by rememberSaveable { mutableStateOf("") }
+    // P3-14：最近一次批量移动提交的目标账户。失败后的 Snackbar「重试」要按原目标重发，
+    // 不能依赖弹窗里的输入框（弹窗已关、用户可能又改了名字）。
+    var lastMoveTarget by remember { mutableStateOf<String?>(null) }
     var showDeleteConfirmDialog by rememberSaveable { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     // 提示宿主在导航层（见 GoldVaultNavHost）：本页只发消息，不持有 SnackbarHostState，
@@ -743,6 +746,37 @@ fun PortfolioScreen(
             }
     }
 
+    // 批量移动账户结果（P3-14）：与上面的批量删除同一套处理——
+    // 成功才退出多选并清空选择；失败保留选择态，弹带「重试」的提示（按原目标账户重发）。
+    val latestMoveTarget by rememberUpdatedState(lastMoveTarget)
+    LaunchedEffect(Unit) {
+        snapshotFlow { uiState.moveResult }
+            .filterNotNull()
+            .collect { result ->
+                viewModel.clearMoveResult()
+                if (result.isSuccess) {
+                    selectionMode = false
+                    selectedIds = emptySet()
+                } else {
+                    val failedIds = latestSelectedIds
+                    appSnackbar.showWithAction(
+                        message = "批量移动账户失败，请重试",
+                        actionLabel = "重试"
+                    ) {
+                        val retryIds = retrySelectionIds(
+                            screenActive = screenActive,
+                            selectedIds = failedIds,
+                            existingIds = latestExistingIds
+                        )
+                        val target = latestMoveTarget
+                        if (retryIds.isNotEmpty() && target != null) {
+                            viewModel.batchMoveToAccount(retryIds, target)
+                        }
+                    }
+                }
+            }
+    }
+
     // 选择态修剪：资产被删/被其它路径移除后，selectedIds 里残留的失效 id 要清掉，
     // 否则这些幽灵 id 会让「全选/反选」状态算错、删除按钮点数虚高（#12）
     LaunchedEffect(assets) {
@@ -1137,10 +1171,11 @@ fun PortfolioScreen(
                     existingAccounts.forEach { account ->
                         TextButton(
                             onClick = {
+                                // P3-14：关弹窗但保留选择态，结果由 LaunchedEffect(moveResult) 处理——
+                                // 成功才清选择，失败保留并给「重试」（照 batchDelete 的模式）
+                                lastMoveTarget = account
                                 viewModel.batchMoveToAccount(selectedIds, account)
                                 showMoveAccountDialog = false
-                                selectionMode = false
-                                selectedIds = emptySet()
                                 newAccountName = ""
                             },
                             modifier = Modifier.fillMaxWidth()
@@ -1154,10 +1189,9 @@ fun PortfolioScreen(
                 TextButton(
                     onClick = {
                         val target = newAccountTarget ?: return@TextButton
+                        lastMoveTarget = target
                         viewModel.batchMoveToAccount(selectedIds, target)
                         showMoveAccountDialog = false
-                        selectionMode = false
-                        selectedIds = emptySet()
                         newAccountName = ""
                     },
                     enabled = newAccountTarget != null

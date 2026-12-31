@@ -7,7 +7,9 @@ import com.example.stockdiary.data.prefs.DashboardPreferencesManager
 import com.example.stockdiary.data.dividend.DividendIncomeLoader
 import com.example.stockdiary.data.dividend.DividendIncomeUseCase
 import com.example.stockdiary.data.prefs.SortOrder
+import com.example.stockdiary.data.sync.PriceSyncCoordinator
 import com.example.stockdiary.data.sync.SyncResult
+import com.example.stockdiary.data.sync.SyncScenario
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.di.AppContainer
@@ -17,13 +19,19 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkAll
+import io.mockk.unmockkObject
 import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.flow.first
@@ -368,6 +376,24 @@ class PortfolioViewModelTest {
     }
 
     @Test
+    fun `P3-14 批量移动账户失败写 moveResult 失败态供重试_不再写 errorMessage`() = runBlocking {
+        val vm = buildVm()
+        coEvery { assetRepo.updateAccountForAssets(any(), any()) } throws IllegalStateException("db locked")
+        val (trackJob, latest) = vm.uiState.trackIn(this)
+        try {
+            vm.batchMoveToAccount(setOf(1L, 2L), "华泰证券")
+            assertTrue("失败后应写入 moveResult 失败态", waitUntil { latest().moveResult != null })
+            assertTrue("moveResult 必须是 failure", latest().moveResult?.isFailure == true)
+            assertNull("失败提示交给页面带重试的 Snackbar，不再额外写 errorMessage", latest().errorMessage)
+
+            vm.clearMoveResult()
+            assertTrue("clearMoveResult 后应复位，避免回页重复弹", waitUntil { latest().moveResult == null })
+        } finally {
+            trackJob.cancel()
+        }
+    }
+
+    @Test
     fun `refreshAccounts 回持仓页时重读账户列表`() = runBlocking {
         val accounts = mutableListOf("默认账户")
         val vm = buildVm()
@@ -377,5 +403,57 @@ class PortfolioViewModelTest {
         vm.refreshAccounts()
 
         assertTrue(waitUntil { "华泰证券" in vm.existingAccounts.value })
+    }
+
+    @Test
+    fun `P3-05 整页刷新在途时批量同步合并等待并回放结果_不重复发起同步`() = runBlocking {
+        val vm = buildVm()
+        val (trackJob, latest) = vm.uiState.trackIn(this)
+        TwoPhaseRefreshRunner.resetSingleFlightForTesting()
+        val gate = CompletableDeferred<Unit>()
+        var syncCalls = 0
+        mockkObject(PriceSyncCoordinator)
+        val runnerScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            coEvery { PriceSyncCoordinator.sync(any(), any(), any()) } coAnswers {
+                syncCalls++
+                gate.await()
+                SyncResult(successCount = 0, failedCount = 0)
+            }
+            val otherUi = mockk<IncomeRefreshUi>(relaxed = true)
+            TwoPhaseRefreshRunner(
+                scope = runnerScope,
+                context = mockk(relaxed = true),
+                repository = assetRepo,
+                incomeUseCase = useCase,
+                preferencesManager = prefsMgr,
+                dividendRepository = mockk(relaxed = true),
+                exceptionHandler = CoroutineExceptionHandler { _, _ -> }
+            ).refresh(
+                tag = "DashboardVM",
+                scenario = SyncScenario.DASHBOARD_FULL_REFRESH,
+                currentAssets = listOf(stockAsset),
+                assetsFrameReady = true,
+                ui = otherUi
+            )
+            assertTrue("整页刷新应已发起同步", waitUntil { syncCalls == 1 })
+
+            vm.batchSync(listOf(stockAsset))
+            assertTrue("批量同步应立刻进入刷新态", latest().isRefreshing)
+            assertEquals("整页刷新在途时批量同步不得再并发起一轮同步", 1, syncCalls)
+
+            gate.complete(Unit)
+            assertTrue(
+                "合并等待后应回放整页刷新结果并收起刷新态",
+                waitUntil { latest().pendingSyncResult != null && !latest().isRefreshing }
+            )
+            assertEquals("全过程只应有一轮真实同步", 1, syncCalls)
+        } finally {
+            gate.complete(Unit)
+            TwoPhaseRefreshRunner.resetSingleFlightForTesting()
+            unmockkObject(PriceSyncCoordinator)
+            runnerScope.cancel()
+            trackJob.cancel()
+        }
     }
 }

@@ -29,10 +29,8 @@ import org.junit.BeforeClass
 import org.junit.Test
 
 /**
- * AssetDetailViewModel 单测，聚焦 [AssetDetailViewModel.adjustPosition] 的三分支路由：
- * - delta>0  -> addOrUpdateStockAsset（加仓）
- * - delta<0  -> sellStockAsset（减仓）
- * - delta==0 -> updateAsset（只改成本价，不再误走减仓写零流水）
+ * AssetDetailViewModel 单测，聚焦产品方向 B 的份额调整：
+ * 加仓/减仓只按新份额调用 updateAssetPosition，不写成交价、成本价与交易流水。
  *
  * 注意：adjustPosition 与 getAssetById 都是 suspend，调用与录桩都需 coroutine 上下文。
  */
@@ -86,74 +84,39 @@ class AssetDetailViewModelTest {
     )
 
     @Test
-    fun `delta 大于 0 走加仓 addOrUpdateStockAsset`() {
+    fun `加仓只按份额调用 updateAssetPosition_不改成本不写流水`() {
         val vm = buildVm(current = current)
-        val updated = current.copy(balance = 150.0, purchasePrice = 1050.0) // delta = +50
+        val updated = current.copy(balance = 150.0) // delta = +50
 
-        runBlocking { vm.adjustPosition(updated, 1100.0) }
+        runBlocking { vm.adjustPosition(updated) }
 
-        val balanceSlot = slot<Double>()
-        val priceSlot = slot<Double>()
-        coVerify {
-            assetRepo.addOrUpdateStockAsset(
-                any(), any(), capture(balanceSlot), capture(priceSlot),
-                any(), any(), any(), any(), any(), any(), any(), any()
-            )
-        }
-        // 加仓数量必须是增量 delta，而不是新余额
-        assertEquals(50.0, balanceSlot.captured, 0.0001)
-        assertEquals("成交价必须原样传给仓储用于加权成本和流水", 1100.0, priceSlot.captured, 0.0001)
-        coVerify(exactly = 0) { assetRepo.sellStockAsset(any(), any(), any(), any()) }
+        coVerify { assetRepo.updateAssetPosition(eq(current), eq(150.0)) }
+        coVerify(exactly = 0) { assetRepo.addOrUpdateStockAsset(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
         coVerify(exactly = 0) { assetRepo.updateAsset(any()) }
     }
 
     @Test
-    fun `加仓显式填价走用户输入价写流水与成本`() {
-        val vm = buildVm(current = current)
-        val updated = current.copy(balance = 150.0, purchasePrice = 1066.67) // delta = +50
-
-        runBlocking { vm.adjustPosition(updated, 1200.0) }
-
-        coVerify {
-            assetRepo.addOrUpdateStockAsset(
-                any(), any(), eq(50.0), eq(1200.0),
-                any(), any(), any(), any(), any(), any(), any(), any()
-            )
-        }
-    }
-
-    @Test
-    fun `delta 小于 0 走减仓 sellStockAsset`() {
+    fun `减仓只按份额调用 updateAssetPosition_不改成本不写流水`() {
         val vm = buildVm(current = current)
         val updated = current.copy(balance = 80.0) // delta = -20
 
-        runBlocking { vm.adjustPosition(updated, 1100.0) }
+        runBlocking { vm.adjustPosition(updated) }
 
-        coVerify { assetRepo.sellStockAsset(eq(current), eq(20.0), eq(0.0), eq(1100.0)) }
-        coVerify(exactly = 0) { assetRepo.addOrUpdateStockAsset(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        coVerify { assetRepo.updateAssetPosition(eq(current), eq(80.0)) }
+        coVerify(exactly = 0) { assetRepo.addOrUpdateStockAsset(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
         coVerify(exactly = 0) { assetRepo.updateAsset(any()) }
     }
 
     @Test
-    fun `减仓显式填价走用户输入价不再落库 currentPrice`() {
+    fun `份额未变时不做任何写入`() {
         val vm = buildVm(current = current)
-        val updated = current.copy(balance = 80.0)
+        val updated = current.copy(purchasePrice = 1234.0) // balance 不变
 
-        runBlocking { vm.adjustPosition(updated, 1234.5) }
+        runBlocking { vm.adjustPosition(updated) }
 
-        coVerify { assetRepo.sellStockAsset(eq(current), eq(20.0), eq(0.0), eq(1234.5)) }
-    }
-
-    @Test
-    fun `delta 等于 0 只改成本价走 updateAsset`() {
-        val vm = buildVm(current = current)
-        val updated = current.copy(purchasePrice = 1234.0) // balance 不变，只改成本
-
-        runBlocking { vm.adjustPosition(updated, 1100.0) }
-
-        coVerify { assetRepo.updateAsset(eq(updated)) }
-        coVerify(exactly = 0) { assetRepo.addOrUpdateStockAsset(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
-        coVerify(exactly = 0) { assetRepo.sellStockAsset(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { assetRepo.updateAssetPosition(any(), any()) }
+        coVerify(exactly = 0) { assetRepo.addOrUpdateStockAsset(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { assetRepo.updateAsset(any()) }
     }
 
     @Test
@@ -162,10 +125,10 @@ class AssetDetailViewModelTest {
         coEvery { assetRepo.getAssetById(any()) } returns null
         val vm = buildVm()
 
-        runBlocking { vm.adjustPosition(current.copy(balance = 150.0), 1100.0) }
+        runBlocking { vm.adjustPosition(current.copy(balance = 150.0)) }
 
-        coVerify(exactly = 0) { assetRepo.addOrUpdateStockAsset(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
-        coVerify(exactly = 0) { assetRepo.sellStockAsset(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { assetRepo.updateAssetPosition(any(), any()) }
+        coVerify(exactly = 0) { assetRepo.addOrUpdateStockAsset(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) }
         coVerify(exactly = 0) { assetRepo.updateAsset(any()) }
     }
 

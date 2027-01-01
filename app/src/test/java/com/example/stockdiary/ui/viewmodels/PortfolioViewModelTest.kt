@@ -127,7 +127,7 @@ class PortfolioViewModelTest {
             totalAnnualIncome = 888.0,
             hasDividendData = true
         )
-        coEvery { assetRepo.addOrUpdateStockAsset(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns stockAsset
+        coEvery { assetRepo.addOrUpdateStockAsset(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns stockAsset
         coEvery { assetRepo.upsertCryptoAsset(any()) } returns 1L
         coEvery { assetRepo.insertAsset(any()) } returns 1L
         return PortfolioViewModel(
@@ -186,15 +186,13 @@ class PortfolioViewModelTest {
     }
 
     @Test
-    fun `addAsset 股票走 addOrUpdateStockAsset 且不记交易流水`() = runBlocking {
+    fun `addAsset 股票走 addOrUpdateStockAsset 只更新份额不记交易流水`() = runBlocking {
         val vm = buildVm()
         vm.addAsset(stockAsset)
         coVerify {
             assetRepo.addOrUpdateStockAsset(
                 any(), any(), any(), any(), any(), any(), any(),
-                any(), any(), any(), any(), any(),
-                // 与首页一致：手动添加是补录持仓，不能凭空写一笔今日买入
-                recordTransaction = false
+                any(), any(), any(), any()
             )
         }
         coVerify(exactly = 0) { assetRepo.insertAsset(any()) }
@@ -212,8 +210,8 @@ class PortfolioViewModelTest {
         coVerify(exactly = 0) { assetRepo.insertAsset(any()) }
         coVerify(exactly = 0) {
             assetRepo.addOrUpdateStockAsset(
-                any(), any(), any(), any(), any(), any(), any(),
-                any(), any(), any(), any(), any(), any()
+                any(), any(), any(), any(), any(), any(),
+                any(), any(), any(), any(), any()
             )
         }
     }
@@ -225,8 +223,8 @@ class PortfolioViewModelTest {
         coVerify { assetRepo.insertAsset(depositAsset) }
         coVerify(exactly = 0) {
             assetRepo.addOrUpdateStockAsset(
-                any(), any(), any(), any(), any(), any(), any(),
-                any(), any(), any(), any(), any(), any()
+                any(), any(), any(), any(), any(), any(),
+                any(), any(), any(), any(), any()
             )
         }
     }

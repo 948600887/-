@@ -247,32 +247,12 @@ class AssetDetailViewModel(
     }
 
     /**
-     * 提交加减仓。[tradePrice] 是本次成交单价（弹窗在用户留空时已回退为
-     * `currentPrice ?: purchasePrice`），显式传给仓储同时用于流水成交价、成交金额与加权成本，
-     * 不再从摊薄后的成本反解。
+     * 提交加减仓（产品方向 B：只改份额，不写成交价/成本/流水）。
      */
-    suspend fun adjustPosition(updatedAsset: Asset, tradePrice: Double) {
+    suspend fun adjustPosition(updatedAsset: Asset) {
         val currentAsset = _uiState.value.asset ?: return
-        val delta = updatedAsset.balance - currentAsset.balance
-        if (delta > 0) {
-            assetRepository.addOrUpdateStockAsset(
-                symbol = currentAsset.symbol ?: "",
-                name = currentAsset.name,
-                balance = delta,
-                price = tradePrice,
-                account = currentAsset.account,
-                assetType = currentAsset.type
-            )
-        } else if (delta < 0) {
-            assetRepository.sellStockAsset(
-                asset = currentAsset,
-                quantity = kotlin.math.abs(delta),
-                price = tradePrice
-            )
-        } else {
-            // 数量没变（用户只改了成本价）。此前落进「减仓」分支，
-            // 会用 0 数量写一条卖出流水，而用户真正改动的成本价反而不保存。
-            assetRepository.updateAsset(updatedAsset)
+        if (updatedAsset.balance != currentAsset.balance) {
+            assetRepository.updateAssetPosition(currentAsset, updatedAsset.balance)
         }
         _uiState.update { it.copy(asset = assetRepository.getAssetById(currentAsset.id)) }
     }

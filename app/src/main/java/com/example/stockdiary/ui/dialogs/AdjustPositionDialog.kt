@@ -24,8 +24,6 @@ import com.example.stockdiary.ui.components.DialogInfoItem
 import com.example.stockdiary.ui.components.DialogSectionHeader
 import com.example.stockdiary.ui.components.rememberExchangeRateRevision
 import com.example.stockdiary.data.price.ExchangeRateManager
-import com.example.stockdiary.data.calculator.planPositionChange
-import com.example.stockdiary.data.calculator.resolvePositionTradePrice
 import com.example.stockdiary.utils.currencySymbol
 import com.example.stockdiary.utils.format
 import com.example.stockdiary.utils.formatMoney
@@ -40,33 +38,26 @@ import com.example.stockdiary.utils.quantityPrecisionFor
 fun AdjustPositionDialog(
     asset: Asset,
     onDismiss: () -> Unit,
-    /** 第二个参数为本次成交单价（留空时已回退为 currentPrice ?: purchasePrice），显式交给仓储记账 */
-    onConfirm: (Asset, Double) -> Unit
+    onConfirm: (Asset) -> Unit
 ) {
     var action by remember { mutableStateOf(PositionAction.ADD) }
     var amount by remember { mutableStateOf("") }
-    var price by remember { mutableStateOf("") }
     val isSaving = remember { mutableStateOf(false) }
 
-    // 订阅汇率版本：刷新汇率后弹窗里的参考价 / 成交额折算立即更新，而不是等下次重组
+    // 订阅汇率版本：刷新汇率后弹窗里的现价 / 新市值折算立即更新，而不是等下次重组
     rememberExchangeRateRevision()
 
-    // 只有用户改过某个字段后才给那个字段报错，避免刚打开空框就一片红
+    // 只有用户改过字段后才报错，避免刚打开空框就一片红；点了确认后错误全部显形
     var amountTouched by remember { mutableStateOf(false) }
-    var priceTouched by remember { mutableStateOf(false) }
-    // 点了确认之后所有字段都要把错误显形——否则错在用户还没碰过的字段上时，
-    // 点下去界面毫无反应，看起来就是按钮坏了。
     var submitAttempted by remember { mutableStateOf(false) }
 
     val label = quantityLabel(asset.type)
-    val errors by remember(action, amount, price, asset.balance) {
-        derivedStateOf { validatePositionInput(action, amount, price, asset.balance, label) }
+    val errors by remember(action, amount, asset.balance) {
+        derivedStateOf { validatePositionInput(action, amount, asset.balance, label) }
     }
     val amountError = if (amountTouched || submitAttempted) errors.amount?.message else null
-    val priceError = if (priceTouched || submitAttempted) errors.price?.message else null
 
     val amountFocus = remember { FocusRequester() }
-    val priceFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
 
     Dialog(
@@ -147,7 +138,7 @@ fun AdjustPositionDialog(
                                 // 1. 精度原来恒写 3 位，而持仓页是「基金 4 位、ETF 3 位、其余 2 位」——
                                 //    同一只股票在列表显示 12.34、在这里显示 12.340。现在共用
                                 //    utils.pricePrecisionFor 同一套判定。
-                                // 2. 下面「交易金额」是折算后的人民币，这里却是原币裸数字，
+                                // 2. 下面「新市值」是折算后的人民币，这里却是原币裸数字，
                                 //    同一屏两套口径（USD 加密会显示成 67000.000）。统一折算成 ¥；
                                 //    外币资产在标签上标出原币符号，让用户知道行情源给的不是人民币价。
                                 val refPrice = asset.currentPrice ?: asset.purchasePrice
@@ -208,26 +199,6 @@ fun AdjustPositionDialog(
                             .focusRequester(amountFocus),
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Decimal,
-                            imeAction = ImeAction.Next
-                        ),
-                        keyboardActions = KeyboardActions(
-                            onNext = { priceFocus.requestFocus() }
-                        ),
-                        singleLine = true,
-                        isError = amountError != null,
-                        supportingText = { amountError?.let { Text(it) } }
-                    )
-
-                    OutlinedTextField(
-                        value = price,
-                        onValueChange = { price = sanitizeDecimalInput(it); priceTouched = true },
-                        label = { Text("成交单价（可选）") },
-                        placeholder = { Text("留空则使用当前参考价") },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .focusRequester(priceFocus),
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Decimal,
                             imeAction = ImeAction.Done
                         ),
                         keyboardActions = KeyboardActions(
@@ -239,21 +210,17 @@ fun AdjustPositionDialog(
                                         asset = asset,
                                         action = action,
                                         amount = amount,
-                                        price = price,
                                         isSaving = isSaving,
                                         onConfirm = onConfirm
                                     )
                                 } else {
-                                    when (errors.firstField) {
-                                        "amount" -> amountFocus.requestFocus()
-                                        "price" -> priceFocus.requestFocus()
-                                    }
+                                    amountFocus.requestFocus()
                                 }
                             }
                         ),
                         singleLine = true,
-                        isError = priceError != null,
-                        supportingText = { priceError?.let { Text(it) } }
+                        isError = amountError != null,
+                        supportingText = { amountError?.let { Text(it) } }
                     )
 
                     // 只在数量本身没问题时才预览：减超了还显示负持仓只会更迷惑
@@ -267,18 +234,13 @@ fun AdjustPositionDialog(
                             val quantity = amount.toDouble()
                             val delta = if (action == PositionAction.ADD) quantity else -quantity
                             val newBalance = asset.balance + delta
-                            val tradePrice = resolvePositionTradePrice(
-                                inputPrice = price.toDoubleOrNull(),
-                                currentPrice = asset.currentPrice,
-                                purchasePrice = asset.purchasePrice
-                            )
-                            val tradeTotal = Math.abs(delta) * tradePrice
+                            val refPrice = asset.currentPrice ?: asset.purchasePrice
 
                             Column(
                                 modifier = Modifier.padding(12.dp)
                             ) {
                                 Text(
-                                    text = "交易预览",
+                                    text = "份额预览",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -287,20 +249,15 @@ fun AdjustPositionDialog(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    // 与「持有」同一精度口径（基金/其它 2 位、股票 0 位）；
-                                    // 加密货币数量固定 8 位，与持仓页 formatCryptoQuantity 一致
                                     DialogInfoItem(
                                         "新持仓",
                                         if (asset.type == AssetType.CRYPTO) newBalance.formatCryptoQuantity()
                                         else newBalance.format(quantityPrecisionFor(asset.type, asset.symbol))
                                     )
-                                    // 成交价是原币口径，交易金额也要折算成人民币——
-                            // 与持仓页价格行同一口径（不过换算会把 USD 加密货币的
-                            // 成交额显示成人民币数字）
-                            DialogInfoItem(
-                                "交易金额",
-                                ExchangeRateManager.toCny(tradeTotal, asset.currency).formatMoney()
-                            )
+                                    DialogInfoItem(
+                                        "新市值",
+                                        ExchangeRateManager.toCny(newBalance * refPrice, asset.currency).formatMoney()
+                                    )
                                 }
                             }
                         }
@@ -327,21 +284,15 @@ fun AdjustPositionDialog(
                         Button(
                             onClick = {
                                 if (isSaving.value) return@Button
-                                // 先把所有字段标成「已碰过」让错误显形，
-                                // 再把焦点送到第一个出错的字段，省得用户自己找。
                                 submitAttempted = true
                                 if (!errors.isValid) {
-                                    when (errors.firstField) {
-                                        "amount" -> amountFocus.requestFocus()
-                                        "price" -> priceFocus.requestFocus()
-                                    }
+                                    amountFocus.requestFocus()
                                     return@Button
                                 }
                                 submitAdjustPosition(
                                     asset = asset,
                                     action = action,
                                     amount = amount,
-                                    price = price,
                                     isSaving = isSaving,
                                     onConfirm = onConfirm
                                 )
@@ -367,7 +318,7 @@ fun AdjustPositionDialog(
 }
 
 /**
- * 真正落库：算新持仓与新成本价，产出更新后的 Asset。
+ * 真正落库：只按份额调整新持仓（产品方向 B：不询问成交价，不写成本/流水）。
  *
  * 抽成顶层函数是为了让「点确认按钮」和「按键盘 Done 键」走同一条路径，
  * 不至于两种操作算出两个结果。
@@ -378,9 +329,8 @@ private fun submitAdjustPosition(
     asset: Asset,
     action: PositionAction,
     amount: String,
-    price: String,
     isSaving: MutableState<Boolean>,
-    onConfirm: (Asset, Double) -> Unit
+    onConfirm: (Asset) -> Unit
 ) {
     // P3-15（2026-12-31）：重入守卫统一收在入口。键盘 Done 路径原先不检查 isSaving，
     // 保存尚未落库时再按一次回车会重复提交同一笔加仓/减仓（持仓翻倍或重复扣减）。
@@ -388,31 +338,10 @@ private fun submitAdjustPosition(
     val quantity = amount.toDoubleOrNull() ?: return
     val delta = if (action == PositionAction.ADD) quantity else -quantity
     val newBalance = asset.balance + delta
-    // 减到负数 / 归零后再除以 0 会得到 Infinity 参考单价，这里先挡住。
-    //
-    // 但**加密货币允许负余额**（借币 / 组合保证金欠币，见 Asset 的注释）：减仓让数量
-    // 更负是合法操作，不能按「<=0 即非法」拦掉 —— 旧写法会让按钮点了没反应、且无任何提示。
-    // 豁免后若真算出负的 newCost，下面 `newCost.isFinite() && newCost > 0` 的守卫会兜住
-    // （沿用旧参考单价），不会写入负值。
+    // 减到负数 / 非加密归零视为非法；加密货币允许负余额（借币/组合保证金欠币）
     if (newBalance <= 0 && asset.type != AssetType.CRYPTO) return
 
     isSaving.value = true
-    val plan = planPositionChange(
-        currentBalance = asset.balance,
-        currentPurchasePrice = asset.purchasePrice,
-        currentPrice = asset.currentPrice,
-        isAdd = action == PositionAction.ADD,
-        quantity = quantity,
-        inputPrice = price.toDoubleOrNull()
-    )
-
-    val updatedAsset = asset.copy(
-        balance = newBalance,
-        purchasePrice = if (plan.newPurchasePrice.isFinite() && plan.newPurchasePrice > 0) {
-            plan.newPurchasePrice
-        } else {
-            asset.purchasePrice
-        }
-    )
-    onConfirm(updatedAsset, plan.tradePrice)
+    // 只改份额：purchasePrice 等字段保持原值，不再按成交价摊薄成本
+    onConfirm(asset.copy(balance = newBalance))
 }

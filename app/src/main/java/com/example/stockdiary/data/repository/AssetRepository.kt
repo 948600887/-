@@ -14,11 +14,8 @@ import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.database.Dividend
 import com.example.stockdiary.database.StockDatabase
 import com.example.stockdiary.database.SnapshotDao
-import com.example.stockdiary.database.TransactionType
 import com.example.stockdiary.data.contract.PendingPriceWrite
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
-import com.example.stockdiary.data.calculator.computeWeightedPurchasePrice
-import com.example.stockdiary.data.calculator.resolvePositionTradePrice
 import com.example.stockdiary.data.prefs.QuoteAsOfStore
 import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
 import kotlinx.coroutines.flow.Flow
@@ -45,9 +42,6 @@ class AssetRepository private constructor(
         SymbolRepairRunner(context, assetDao, snapshotDao)
     }
 
-    /** 交易流水写入与短时间窗去重（进程内口径，见 [TransactionRecorder]）。 */
-    private val transactionRecorder by lazy { TransactionRecorder(context) }
-    
     fun getAllAssets(): Flow<List<Asset>> = assetDao.getAllAssets()
 
     /** 设置页计数用：只订阅资产代码集合（SQL DISTINCT），不拉整行资产。 */
@@ -645,9 +639,9 @@ class AssetRepository private constructor(
 
     /**
      * 添加或合并股票/基金资产（替代旧 Portfolio 逻辑）
-     * 如果已存在同 symbol 且同 account 的资产，则合并数量并重新计算加权成本价；
+     * 如果已存在同 symbol 且同 account 的资产，则只累加数量，不改写参考单价；
      * 不同账户的持仓独立核算，不跨账户合并。
-     * 资产变更与交易记录写入在同一事务中执行，确保数据一致。
+     * 产品方向 B：只记份额/现价/市值，不再计算加权成本或自动写交易流水。
      */
     suspend fun addOrUpdateStockAsset(
         symbol: String,
@@ -656,18 +650,11 @@ class AssetRepository private constructor(
         price: Double,
         account: String,
         assetType: AssetType = AssetType.STOCK,
-        fee: Double = 0.0,
         currency: String = "CNY",
         dueDate: String? = null,
         notes: String? = null,
         interestRate: Double? = null,
-        currentPrice: Double? = null,
-        /**
-         * 是否同步写入一笔 BUY 交易记录。默认 true（加仓/补仓路径应记交易）。
-         * 手动「添加资产」路径传 false：否则补录一笔历史持仓会被记成「今天按市价买入」，
-         * 误导导出对账单与交易流水（#5）。加密货币走 [upsertCryptoAsset] 本身就不记交易。
-         */
-        recordTransaction: Boolean = true
+        currentPrice: Double? = null
     ): Asset {
         val now = System.currentTimeMillis()
         // 存储边界强制统一代码形态与类型：与新增表单、编辑页共用 SymbolPolicy.resolve。
@@ -683,18 +670,10 @@ class AssetRepository private constructor(
 
             val resultAsset = if (existingAsset != null) {
                 val newBalance = existingAsset.balance + balance
-                // 成本含买入手续费（与券商 App「摊薄成本」口径一致），全项目统一此口径
-                val newPurchasePrice = computeWeightedPurchasePrice(
-                    existingBalance = existingAsset.balance,
-                    existingPurchasePrice = existingAsset.purchasePrice,
-                    addedQuantity = balance,
-                    tradePrice = price,
-                    fee = fee
-                )
-                assetDao.updateBalanceAndPrice(existingAsset.id, newBalance, newPurchasePrice, now)
+                // 只累加份额：参考单价保持原值，不再按「成交价」加权摊薄成本
+                assetDao.updateBalance(existingAsset.id, newBalance, now)
                 existingAsset.copy(
                     balance = newBalance,
-                    purchasePrice = newPurchasePrice,
                     lastUpdateTime = now
                 )
             } else {
@@ -704,14 +683,8 @@ class AssetRepository private constructor(
                     symbol = normalizedSymbol,
                     account = account,
                     balance = balance,
-                    // 新建成仓时同样把手续费摊入成本
-                    purchasePrice = computeWeightedPurchasePrice(
-                        existingBalance = 0.0,
-                        existingPurchasePrice = 0.0,
-                        addedQuantity = balance,
-                        tradePrice = price,
-                        fee = fee
-                    ),
+                    // 新资产只落参考价兜底（无行情时用于市值展示），不再叠加手续费成本
+                    purchasePrice = price,
                     // 新建分支：把表单里的币种/到期日/备注/利率/现价一并落库，
                     // 否则外币（如美股 USD）会被静默重置成 CNY、到期日存了看不到。
                     currency = currency,
@@ -737,14 +710,6 @@ class AssetRepository private constructor(
                 safeNewAsset.copy(id = newId)
             }
 
-            // 在同一事务中写入交易记录，失败时整体回滚。
-            // recordTransaction 默认 true（加仓/补仓记交易）；手动「添加」路径传 false，
-            // 否则补录历史持仓会被记成「今天按市价买入」，误导对账单（#5）。
-            if (recordTransaction) {
-                transactionRecorder.record(
-                    normalizedSymbol, name, TransactionType.BUY.value, balance, price, fee, account = account
-                )
-            }
             resultAsset
         }
         refreshTodaySnapshotAfterAssetChange()
@@ -752,86 +717,12 @@ class AssetRepository private constructor(
     }
 
     /**
-     * 卖出股票/基金资产
-     * 如果数量 >= 持有量，则删除资产；否则减少数量。
-     * 资产变更与交易记录写入在同一事务中执行，确保数据一致。
+     * 更新资产的持仓数量（产品方向 B：只改份额，不写成本价/成交价/流水）。
      */
-    suspend fun sellStockAsset(
-        asset: Asset,
-        quantity: Double,
-        fee: Double = 0.0,
-        price: Double? = null
-    ): Asset? {
+    suspend fun updateAssetPosition(asset: Asset, newBalance: Double) {
         val now = System.currentTimeMillis()
-        // 成交价由调用方显式传入（用户填写的成交价或回退后的参考价）；
-        // 未传时才回退到 currentPrice ?: purchasePrice，避免落库与流水价格不一致。
-        val tradePrice = resolvePositionTradePrice(
-            inputPrice = price,
-            currentPrice = asset.currentPrice,
-            purchasePrice = asset.purchasePrice
-        )
-
-        var deletedSymbol: String? = null
-        val result = StockDatabase.getInstance(context).withTransaction {
-            if (quantity >= asset.balance) {
-                assetDao.deleteAsset(asset)
-                deletedSymbol = asset.symbol
-                transactionRecorder.record(
-                    asset.symbol ?: "",
-                    asset.name,
-                    TransactionType.SELL.value,
-                    asset.balance,
-                    tradePrice,
-                    fee,
-                    account = asset.account
-                )
-                null
-            } else {
-                val newBalance = asset.balance - quantity
-                assetDao.updateBalance(asset.id, newBalance, now)
-                transactionRecorder.record(
-                    asset.symbol ?: "",
-                    asset.name,
-                    TransactionType.SELL.value,
-                    quantity,
-                    tradePrice,
-                    fee,
-                    account = asset.account
-                )
-                asset.copy(balance = newBalance, lastUpdateTime = now)
-            }
-        }
-        if (deletedSymbol != null) {
-            clearSymbolRuntimeCaches(deletedSymbol)
-        }
+        assetDao.updateBalance(asset.id, newBalance, now)
         refreshTodaySnapshotAfterAssetChange()
-        return result
-    }
-
-    /**
-     * 更新资产的基本信息（数量和成本价）
-     */
-    suspend fun updateAssetPosition(asset: Asset, newBalance: Double, newPurchasePrice: Double) {
-        val now = System.currentTimeMillis()
-        assetDao.updateBalanceAndPrice(asset.id, newBalance, newPurchasePrice, now)
-        refreshTodaySnapshotAfterAssetChange()
-    }
-
-    /**
-     * 公开方法：在独立事务中记录交易。
-     * 注意：当与资产变更一起调用时，应优先使用 [TransactionRecorder.record] 以避免事务嵌套。
-     */
-    suspend fun recordTransaction(
-        symbol: String,
-        name: String,
-        type: String,
-        quantity: Double,
-        price: Double,
-        fee: Double = 0.0
-    ) {
-        StockDatabase.getInstance(context).withTransaction {
-            transactionRecorder.record(symbol, name, type, quantity, price, fee)
-        }
     }
 
     companion object {
@@ -882,10 +773,10 @@ class AssetRepository private constructor(
 /**
  * LD 脏符号改名的三表级联（在 [SymbolRepairRunner] 的事务内调用）。
  *
- * 为什么补级联：历史主路径里 CRYPTO 不记交易（`upsertCryptoAsset` 绕过 `recordTransaction`），
- * 但 [recordTransaction] 是 public、`transactions` 表也没有资产类型约束。只要别的入口给
- * CRYPTO 记过一笔流水，只改 `assets.symbol` 就会让那些记录按旧 symbol 失联。分红与流水
- * 都按字符串 symbol 关联，改名要一起改，口径与另 3 个启动修复当时一致：分红走
+ * 为什么补级联：历史数据里 CRYPTO 可能没有对应流水，但 `transactions` 表也没有资产类型约束。
+ * 只要别的入口（如券商交割单导入）给 CRYPTO 记过一笔流水，只改 `assets.symbol` 就会让那些
+ * 记录按旧 symbol 失联。分红与流水都按字符串 symbol 关联，改名要一起改，口径与另 3 个
+ * 启动修复当时一致：分红走
  * [com.example.stockdiary.database.DividendDao.renameSymbolMerging]、流水走
  * [com.example.stockdiary.database.TransactionDao.renameSymbol]。
  *

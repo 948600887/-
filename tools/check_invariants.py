@@ -74,7 +74,7 @@ DASHBOARD_PREFS = (
     "app/src/main/java/com/example/stockdiary/data/prefs/DashboardPreferencesManager.kt"
 )
 DIVIDEND_SERVICE = (
-    "app/src/main/java/com/example/stockdiary/data/dividend/DividendService.kt"
+    "app/src/main/java/com/example/stockdiary/network/DividendService.kt"
 )
 PRICE_LINEAGE = (
     "app/src/main/java/com/example/stockdiary/common/PriceLineage.kt"

@@ -14,11 +14,11 @@ import com.example.stockdiary.data.prefs.DashboardPreferencesManager
 import com.example.stockdiary.data.prefs.SortOrder
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.common.PriceCacheMaintenance
-import com.example.stockdiary.data.sync.AssetSyncFailureStore
+import com.example.stockdiary.data.repository.AssetSyncFailureStore
 import com.example.stockdiary.data.sync.AssetSyncManager
 import com.example.stockdiary.data.sync.DividendAuditScheduler
 import com.example.stockdiary.data.sync.DividendPrefetchScheduler
-import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
+import com.example.stockdiary.data.repository.PriceSyncPreferencesManager
 import com.example.stockdiary.data.sync.PriceSyncScheduler
 import com.example.stockdiary.data.sync.SnapshotScheduler
 import com.example.stockdiary.common.DataMaintenanceGate

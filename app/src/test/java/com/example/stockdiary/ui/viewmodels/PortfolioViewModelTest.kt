@@ -4,11 +4,11 @@ import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.sync.AssetSyncManager
 import com.example.stockdiary.data.prefs.DashboardPreferences
 import com.example.stockdiary.data.prefs.DashboardPreferencesManager
-import com.example.stockdiary.data.dividend.DividendIncomeLoader
-import com.example.stockdiary.data.dividend.DividendIncomeUseCase
+import com.example.stockdiary.data.repository.DividendIncomeLoader
+import com.example.stockdiary.data.repository.DividendIncomeUseCase
 import com.example.stockdiary.data.prefs.SortOrder
 import com.example.stockdiary.data.sync.PriceSyncCoordinator
-import com.example.stockdiary.data.sync.SyncResult
+import com.example.stockdiary.data.price.SyncResult
 import com.example.stockdiary.data.sync.SyncScenario
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType

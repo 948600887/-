@@ -1,5 +1,6 @@
 package com.example.stockdiary.data.sync
 
+import com.example.stockdiary.data.price.SyncResult
 import java.time.LocalDateTime
 
 /**

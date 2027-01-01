@@ -9,6 +9,7 @@ import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.dividend.DividendReconcileDirection
 import com.example.stockdiary.data.dividend.reconcileDividendRecords
 import com.example.stockdiary.data.repository.DividendFetchStateStore
+import com.example.stockdiary.data.repository.PriceSyncPreferencesManager
 import com.example.stockdiary.database.Dividend
 import com.example.stockdiary.database.StockDatabase
 import com.example.stockdiary.network.FundAPI

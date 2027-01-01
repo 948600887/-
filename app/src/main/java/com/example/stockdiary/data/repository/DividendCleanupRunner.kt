@@ -1,10 +1,9 @@
-package com.example.stockdiary.data.dividend
+package com.example.stockdiary.data.repository
 
 import android.content.Context
 import com.example.stockdiary.database.Dividend
 import com.example.stockdiary.database.DividendDao
 import com.example.stockdiary.database.StockDatabase
-import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext

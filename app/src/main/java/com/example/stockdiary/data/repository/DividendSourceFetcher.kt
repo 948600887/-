@@ -2,7 +2,7 @@ package com.example.stockdiary.data.repository
 
 import android.content.Context
 import com.example.stockdiary.data.dividend.DividendRecord
-import com.example.stockdiary.data.dividend.DividendService
+import com.example.stockdiary.network.DividendService
 import com.example.stockdiary.data.dividend.FuyaoCredentialsManager
 import com.example.stockdiary.network.AnnualDividendLookup
 import com.example.stockdiary.network.EastmoneyDividendApiService

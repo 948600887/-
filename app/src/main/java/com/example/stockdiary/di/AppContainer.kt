@@ -10,9 +10,9 @@ import com.example.stockdiary.data.importer.BinanceImportService
 import com.example.stockdiary.data.prefs.DashboardPreferencesManager
 import com.example.stockdiary.data.export.DataExporter
 import com.example.stockdiary.data.importer.BrokerageImportService
-import com.example.stockdiary.data.dividend.DividendIncomeCache
-import com.example.stockdiary.data.dividend.DividendIncomeLoader
-import com.example.stockdiary.data.dividend.DividendIncomeUseCase
+import com.example.stockdiary.data.repository.DividendIncomeCache
+import com.example.stockdiary.data.repository.DividendIncomeLoader
+import com.example.stockdiary.data.repository.DividendIncomeUseCase
 import com.example.stockdiary.data.dividend.FuyaoCredentialsManager
 import com.example.stockdiary.data.price.SkillCredentialsManager
 import com.example.stockdiary.data.price.Sp500ProxySource
@@ -21,8 +21,8 @@ import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.data.repository.TransactionRepository
 import com.example.stockdiary.data.importer.HoldingSnapshotService
 import com.example.stockdiary.data.importer.ImageTextRecognizer
-import com.example.stockdiary.data.sync.AssetSyncFailureStore
-import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
+import com.example.stockdiary.data.repository.AssetSyncFailureStore
+import com.example.stockdiary.data.repository.PriceSyncPreferencesManager
 import com.example.stockdiary.data.fund.FundNavCacheStoreImpl
 import com.example.stockdiary.common.DefaultPriceCacheMaintenance
 import com.example.stockdiary.common.PriceCacheMaintenance

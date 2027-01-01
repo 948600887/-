@@ -1,4 +1,4 @@
-package com.example.stockdiary.data.dividend
+package com.example.stockdiary.data.repository
 
 import com.example.stockdiary.database.Dividend
 import kotlinx.coroutines.runBlocking

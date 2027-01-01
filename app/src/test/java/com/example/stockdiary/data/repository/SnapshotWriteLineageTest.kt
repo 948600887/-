@@ -4,7 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.room.withTransaction
 import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
-import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
+import com.example.stockdiary.data.repository.PriceSyncPreferencesManager
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetDao
 import com.example.stockdiary.database.AssetSnapshot

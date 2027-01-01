@@ -3,7 +3,12 @@ package com.example.stockdiary.data.sync
 import android.content.Context
 import com.example.stockdiary.common.DataMaintenanceGate
 import com.example.stockdiary.common.MarketClock
+import com.example.stockdiary.data.price.SKIP_REASON_FUND_NAV_STALE
 import com.example.stockdiary.common.SyncLimits
+import com.example.stockdiary.data.price.SyncProgress
+import com.example.stockdiary.data.price.SyncResult
+import com.example.stockdiary.data.price.shouldContinueAfterChildCancel
+import com.example.stockdiary.data.price.snapshotSkipReason
 import com.example.stockdiary.data.contract.PendingPriceWrite
 import com.example.stockdiary.data.contract.SyncErrorType
 import com.example.stockdiary.data.contract.SyncStrategy
@@ -13,6 +18,7 @@ import com.example.stockdiary.common.RoundSourceFailureScope
 import com.example.stockdiary.data.price.PriceSourceCatalog
 import com.example.stockdiary.data.price.StockDataManager
 import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.data.repository.AssetSyncFailureStore
 import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType

@@ -2,6 +2,8 @@ package com.example.stockdiary.data.sync
 
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.common.TradingCalendar
+import com.example.stockdiary.common.isSameShanghaiDate
+import com.example.stockdiary.common.nowShanghai
 import com.example.stockdiary.data.contract.SyncStrategy
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetSnapshot
@@ -36,9 +38,6 @@ internal val CLOSE_COMPENSATION_TIME: LocalTime = MarketClock.compensationTime
  */
 internal const val MAX_CLOSE_REFRESH_RETRIES = 2
 
-/** 当前北京时间 */
-fun nowShanghai(): LocalDateTime = MarketClock.now()
-
 /**
  * 把一个**北京时间语义**的 [LocalDateTime] 转成毫秒时间戳（按 [SHANGHAI_ZONE]，不看设备时区）。
  *
@@ -53,10 +52,6 @@ internal fun LocalDateTime.toEpochMillis(): Long =
 /** [now] 是否已过（或恰在）当日 15:00 */
 fun isAfterMarketClose(now: LocalDateTime = nowShanghai()): Boolean =
     MarketClock.isAfterClose(now)
-
-/** 时间戳是否落在北京时间的 [date] 这一天 */
-internal fun isSameShanghaiDate(timestampMillis: Long, date: LocalDate): Boolean =
-    MarketClock.isSameDate(timestampMillis, date)
 
 /** 指定日期 15:00 的时间戳（北京时间），用于比较快照/价格是否落在收盘后 */
 internal fun closeTimeMillis(date: LocalDate): Long = MarketClock.closeTimeMillis(date)

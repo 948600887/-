@@ -2,11 +2,13 @@ package com.example.stockdiary.data.sync
 
 import com.example.stockdiary.common.DataMaintenanceGate
 import com.example.stockdiary.common.MarketClock
+import com.example.stockdiary.common.nowShanghai
 import com.example.stockdiary.data.contract.SyncErrorType
 import com.example.stockdiary.data.contract.SyncStrategy
 
 import com.example.stockdiary.common.DateFormats
 import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.data.repository.PriceSyncPreferencesManager
 import com.example.stockdiary.data.repository.SQL_IN_CHUNK
 import android.content.Context
 import androidx.work.CoroutineWorker

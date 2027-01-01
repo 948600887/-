@@ -83,7 +83,7 @@ internal val EXCHANGE_TRADED_FUND_PREFIXES = setOf("15", "16", "50", "51", "58")
  * ## 候选来源：只有「静态歧义」这一路
  *
  * 设计稿里原本还有「失败驱动」一路（最近一次同步是**符号类**失败才探测）。实测
- * [com.example.stockdiary.data.sync.AssetSyncFailureStore] 只持久化 `Set<Long>` 资产 id，
+ * [com.example.stockdiary.data.repository.AssetSyncFailureStore] 只持久化 `Set<Long>` 资产 id，
  * 不记录失败类别；[com.example.stockdiary.data.contract.SyncStrategy.classifyError]
  * 的 `DATA` 同时覆盖「代码不存在」与「解析失败」，也没有独立的符号类目。
  * 两者都分不出符号类与网络类，所以首版**不**用失败记录决定是否入选 ——

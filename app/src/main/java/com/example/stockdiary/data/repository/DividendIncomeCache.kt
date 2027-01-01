@@ -1,4 +1,4 @@
-package com.example.stockdiary.data.dividend
+package com.example.stockdiary.data.repository
 
 import android.content.Context
 import com.example.stockdiary.utils.AppLogger

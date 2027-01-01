@@ -2,7 +2,9 @@ package com.example.stockdiary.data.sync
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.example.stockdiary.data.price.SyncResult
 import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.data.repository.PriceSyncPreferencesManager
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import io.mockk.coEvery

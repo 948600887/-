@@ -1,9 +1,11 @@
 package com.example.stockdiary.data.sync
 
+import com.example.stockdiary.common.nowShanghai
 import com.example.stockdiary.data.contract.SyncStrategy
 
 import android.content.Context
 import androidx.work.*
+import com.example.stockdiary.data.repository.PriceSyncPreferencesManager
 import com.example.stockdiary.utils.AppLogger
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random

@@ -3,6 +3,9 @@ package com.example.stockdiary.data.sync
 import android.content.Context
 import android.content.SharedPreferences
 import com.example.stockdiary.common.MarketClock
+import com.example.stockdiary.data.price.SyncResult
+import com.example.stockdiary.data.price.isSyncResultCompleteForSnapshot
+import com.example.stockdiary.data.repository.PriceSyncPreferencesManager
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject

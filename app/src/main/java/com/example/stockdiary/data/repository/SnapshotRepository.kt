@@ -7,10 +7,9 @@ import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.data.calculator.SnapshotAmountEditor
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
 import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
-import com.example.stockdiary.data.sync.PriceRoundLineage
-import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
-import com.example.stockdiary.data.sync.isSyncResultCompleteForSnapshot
-import com.example.stockdiary.data.sync.nowShanghai
+import com.example.stockdiary.data.price.PriceRoundLineage
+import com.example.stockdiary.data.price.isSyncResultCompleteForSnapshot
+import com.example.stockdiary.common.nowShanghai
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetSnapshot
 import com.example.stockdiary.database.StockDatabase

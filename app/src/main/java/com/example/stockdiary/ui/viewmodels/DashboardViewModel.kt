@@ -7,12 +7,12 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.lifecycle.viewModelScope
 import com.example.stockdiary.data.sync.SyncScenario
-import com.example.stockdiary.data.dividend.DividendIncomeLoader
+import com.example.stockdiary.data.repository.DividendIncomeLoader
 import com.example.stockdiary.data.dividend.DividendProgressCalculator
 import com.example.stockdiary.data.dividend.daysInCurrentYear
 import com.example.stockdiary.data.dividend.dividendInputFingerprint
-import com.example.stockdiary.data.sync.SyncProgress
-import com.example.stockdiary.data.sync.SyncResult
+import com.example.stockdiary.data.price.SyncProgress
+import com.example.stockdiary.data.price.SyncResult
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetSnapshot
 import com.example.stockdiary.database.AssetType
@@ -245,7 +245,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
      * 时自增。[loadDividendIncome] 记下发起时的版本，写值前若版本已变就丢弃本次结果，
      * 避免「刷新刚开始时发起的进场重算」在同步结束后迟到、覆盖刷新算出的新值。
      *
-     * 版本号放在 VM 层而不是 [com.example.stockdiary.data.dividend.DividendIncomeCache] 的
+     * 版本号放在 VM 层而不是 [com.example.stockdiary.data.repository.DividendIncomeCache] 的
      * SP 序列化里：后者同时被 R4 加锁改造，改 JSON 结构会扩大影响面且与锁冲突
      * （按任务约定「若加锁与 R2 的 revision 机制冲突，以 R2 为准」）。
      */

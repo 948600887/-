@@ -1,5 +1,6 @@
 package com.example.stockdiary.data.sync
 
+import com.example.stockdiary.data.price.SyncResult
 import com.example.stockdiary.data.contract.SyncErrorType
 import com.example.stockdiary.common.PriceLineageRecorder
 import com.example.stockdiary.data.price.SourceStats
@@ -22,7 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * - 成功 / 失败：给汇总与 [SyncResult]；
  * - `skipped` 原因分布：只说「跳过 127」等于没统计，必须拆成币安熔断 / 退市 / 停牌…；
- * - `succeeded` / `failed`：收尾一次性套用到卡片提示（[AssetSyncFailureStore]），
+ * - `succeeded` / `failed`：收尾一次性套用到卡片提示（[com.example.stockdiary.data.repository.AssetSyncFailureStore]），
  *   避免逐标的写磁盘；
  * - `settled` / `budgetSkipped`：取消级联只统计「没走完、又不是我们主动跳过」的标的，
  *   否则「总数 106，成功+失败+跳过只有 50」的缺口会出现在轮次摘要里。

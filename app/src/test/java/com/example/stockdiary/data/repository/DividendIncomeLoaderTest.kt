@@ -1,8 +1,5 @@
-package com.example.stockdiary.data
+package com.example.stockdiary.data.repository
 
-import com.example.stockdiary.data.repository.DividendRepository
-import com.example.stockdiary.data.dividend.DividendIncomeCache
-import com.example.stockdiary.data.dividend.DividendIncomeLoader
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType

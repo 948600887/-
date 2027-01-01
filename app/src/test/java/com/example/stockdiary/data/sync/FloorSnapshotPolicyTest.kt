@@ -3,6 +3,7 @@ package com.example.stockdiary.data.sync
 import android.content.Context
 import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
 import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.data.repository.PriceSyncPreferencesManager
 import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.database.AssetSnapshot
 import io.mockk.coEvery

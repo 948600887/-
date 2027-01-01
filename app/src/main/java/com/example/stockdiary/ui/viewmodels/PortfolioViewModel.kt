@@ -9,11 +9,11 @@ import com.example.stockdiary.data.sync.PriceSyncCoordinator
 import com.example.stockdiary.data.sync.PriceSyncRequest
 import com.example.stockdiary.data.sync.SyncScenario
 import com.example.stockdiary.data.prefs.DashboardPreferences
-import com.example.stockdiary.data.dividend.DividendIncomeLoader
+import com.example.stockdiary.data.repository.DividendIncomeLoader
 import com.example.stockdiary.data.dividend.dividendInputFingerprint
 import com.example.stockdiary.data.prefs.SortOrder
-import com.example.stockdiary.data.sync.SyncProgress
-import com.example.stockdiary.data.sync.SyncResult
+import com.example.stockdiary.data.price.SyncProgress
+import com.example.stockdiary.data.price.SyncResult
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.di.AppContainer

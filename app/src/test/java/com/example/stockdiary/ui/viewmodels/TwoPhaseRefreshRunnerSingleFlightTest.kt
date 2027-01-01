@@ -1,12 +1,12 @@
 package com.example.stockdiary.ui.viewmodels
 
 import android.content.Context
-import com.example.stockdiary.data.dividend.DividendIncomeUseCase
+import com.example.stockdiary.data.repository.DividendIncomeUseCase
 import com.example.stockdiary.data.prefs.DashboardPreferencesManager
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.data.sync.PriceSyncCoordinator
-import com.example.stockdiary.data.sync.SyncResult
+import com.example.stockdiary.data.price.SyncResult
 import com.example.stockdiary.data.sync.SyncScenario
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType

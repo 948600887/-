@@ -1,5 +1,6 @@
 package com.example.stockdiary.data.sync
 
+import com.example.stockdiary.data.price.SyncProgress
 import com.example.stockdiary.database.Asset
 
 /**

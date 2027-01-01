@@ -1,5 +1,6 @@
 package com.example.stockdiary.data.sync
 
+import com.example.stockdiary.data.price.SyncResult
 import com.example.stockdiary.data.price.SourceStats
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue

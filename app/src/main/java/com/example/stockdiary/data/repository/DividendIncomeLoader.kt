@@ -1,7 +1,11 @@
-package com.example.stockdiary.data.dividend
+package com.example.stockdiary.data.repository
 
-import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.data.contract.withHeartbeat
+import com.example.stockdiary.data.dividend.DividendIncomeCalculator
+import com.example.stockdiary.data.dividend.DividendProgressCalculator
+import com.example.stockdiary.data.dividend.DividendRecord
+import com.example.stockdiary.data.dividend.DividendIncomeSignature
+import com.example.stockdiary.data.dividend.DividendYieldCalculator
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.database.Asset

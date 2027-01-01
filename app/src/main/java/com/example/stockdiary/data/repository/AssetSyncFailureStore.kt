@@ -1,4 +1,4 @@
-package com.example.stockdiary.data.sync
+package com.example.stockdiary.data.repository
 
 import android.content.Context
 import android.content.SharedPreferences

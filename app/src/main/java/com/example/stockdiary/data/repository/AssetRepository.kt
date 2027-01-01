@@ -19,7 +19,6 @@ import com.example.stockdiary.data.contract.PendingPriceWrite
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
 import com.example.stockdiary.data.prefs.QuoteAsOfStore
 import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
-import com.example.stockdiary.data.sync.AssetSyncFailureStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CancellationException

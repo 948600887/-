@@ -1,5 +1,7 @@
 package com.example.stockdiary.data.sync
 
+import com.example.stockdiary.data.price.SyncResult
+import com.example.stockdiary.data.price.snapshotSkipReason
 import com.example.stockdiary.utils.buildPriceSyncMessage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

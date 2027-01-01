@@ -8,7 +8,7 @@ import com.example.stockdiary.data.importer.HoldingSnapshotService
 import com.example.stockdiary.data.importer.ImageTextRecognizer
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.sync.PriceSyncCoordinator
-import com.example.stockdiary.data.sync.SyncResult
+import com.example.stockdiary.data.price.SyncResult
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import io.mockk.coEvery

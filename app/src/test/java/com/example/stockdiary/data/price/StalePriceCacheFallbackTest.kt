@@ -249,7 +249,7 @@ class StalePriceCacheFallbackTest {
 
     /**
      * 场外基金旧净值回退：不写库这条契约不变，但**记账 key 自 35bf16c 起是
-     * 「基金净值未更新」**（[com.example.stockdiary.data.sync.SKIP_REASON_FUND_NAV_STALE]），
+     * 「基金净值未更新」**（[com.example.stockdiary.common.SKIP_REASON_FUND_NAV_STALE]），
      * 不再混进普通「缓存过期」。
      *
      * 为什么必须分档：收盘补偿用 `SyncResult.staleFundNavCount` 判断「还有几只基金没拿到
@@ -324,7 +324,7 @@ class StalePriceCacheFallbackTest {
 
     @Test
     fun `skippedHint如实区分过期缓存_不会被说成无需更新`() {
-        val result = com.example.stockdiary.data.sync.SyncResult(
+        val result = com.example.stockdiary.common.SyncResult(
             successCount = 0,
             failedCount = 0,
             skippedByReason = mapOf("缓存过期" to 2, "币安熔断" to 1)

@@ -4,9 +4,9 @@ import android.content.Context
 import androidx.room.withTransaction
 import com.example.stockdiary.data.calculator.SnapshotAnalyzer
 import com.example.stockdiary.common.MarketClock
-import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
-import com.example.stockdiary.data.sync.SKIP_REASON_FUND_NAV_STALE
-import com.example.stockdiary.data.sync.SyncResult
+import com.example.stockdiary.data.repository.PriceSyncPreferencesManager
+import com.example.stockdiary.data.price.SKIP_REASON_FUND_NAV_STALE
+import com.example.stockdiary.data.price.SyncResult
 import com.example.stockdiary.data.sync.saveTodaySnapshotIfEligible
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetDao

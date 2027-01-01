@@ -1,12 +1,13 @@
-package com.example.stockdiary.data.sync
+package com.example.stockdiary.data.price
 
 import com.example.stockdiary.data.contract.SyncErrorType
-import com.example.stockdiary.data.price.SourceStats
 
 /**
- * 同步结果相关的纯数据类型，从 [AssetSyncManager] 抽出独立成文件，
+ * 同步结果相关的纯数据类型，从 [com.example.stockdiary.data.sync.AssetSyncManager] 抽出独立成文件，
  * 避免「对象 + 结果类型」全挤在同一个 1200 行文件里。
- * 仍位于 data.sync 包，调用方 import 路径不变。
+ * 2027-01-01 迁到 data.price：repository 层（SnapshotRepository / PriceSyncPreferencesManager）
+ * 也要用这些类型，留在 data.sync 会造成 repository → sync 的反向依赖；
+ * 中途曾落 common，但其 data.contract/data.price 依赖违反 common 零下游红线，最终归位本包。
  */
 
 /** 场外基金仍在复用上一交易日净值（不是普通行情缓存过期）的跳过原因。 */

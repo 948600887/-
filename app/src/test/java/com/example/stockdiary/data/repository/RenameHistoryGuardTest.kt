@@ -2,8 +2,9 @@ package com.example.stockdiary.data.repository
 
 import android.content.Context
 import com.example.stockdiary.common.MarketClock
-import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
-import com.example.stockdiary.data.sync.SyncResult
+import com.example.stockdiary.data.repository.PriceSyncPreferencesManager
+import com.example.stockdiary.data.price.SyncResult
+import com.example.stockdiary.data.price.isSyncResultCompleteForSnapshot
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetDao
 import com.example.stockdiary.database.AssetType

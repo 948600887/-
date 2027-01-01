@@ -2,7 +2,7 @@ package com.example.stockdiary.ui.viewmodels
 
 import com.example.stockdiary.data.importer.BrokerageImportService
 import com.example.stockdiary.data.repository.AssetRepository
-import com.example.stockdiary.data.sync.SyncResult
+import com.example.stockdiary.data.price.SyncResult
 import com.example.stockdiary.data.sync.refreshTodaySnapshotAfterImport
 import io.mockk.coEvery
 import io.mockk.coVerify

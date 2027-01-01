@@ -1,12 +1,20 @@
-package com.example.stockdiary.data.sync
+package com.example.stockdiary.data.repository
 
 import android.content.Context
 import android.content.SharedPreferences
 import com.example.stockdiary.common.MarketClock
+import com.example.stockdiary.data.price.PriceRoundLineage
+import com.example.stockdiary.data.price.SKIP_REASON_FUND_NAV_STALE
+import com.example.stockdiary.data.price.SnapshotWriteLineage
+import com.example.stockdiary.data.price.SyncResult
+import com.example.stockdiary.common.isSameShanghaiDate
 import java.time.LocalDate
 
 /**
  * 自动价格同步偏好管理
+ *
+ * 2027-01-01 起从 data.sync 搬入 data.repository：它的主要消费方包括
+ * SnapshotRepository（repository 层），留在 sync 包会造成 repository → sync 反向依赖。
  */
 class PriceSyncPreferencesManager(context: Context) {
 

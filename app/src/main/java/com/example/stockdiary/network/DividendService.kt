@@ -1,12 +1,14 @@
-package com.example.stockdiary.data.dividend
+package com.example.stockdiary.network
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.*
 import org.jsoup.Jsoup
 import java.io.IOException
+import com.example.stockdiary.data.dividend.DividendHtmlParser
+import com.example.stockdiary.data.dividend.DividendRecord
+import com.example.stockdiary.data.dividend.DividendDateValidator
 import com.example.stockdiary.utils.AppLogger
-import com.example.stockdiary.network.NetworkClient
 import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.common.Result as AppResult
 import kotlinx.coroutines.CancellationException

@@ -5,7 +5,8 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.example.stockdiary.common.DataMaintenanceGate
 import com.example.stockdiary.database.AssetType
-import com.example.stockdiary.data.dividend.DividendCleanupRunner
+import com.example.stockdiary.data.repository.DividendCleanupRunner
+import com.example.stockdiary.data.repository.PriceSyncPreferencesManager
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.utils.AppLogger

@@ -1,7 +1,10 @@
 package com.example.stockdiary.data.sync
 
 import android.content.Context
+import com.example.stockdiary.data.price.SyncResult
+import com.example.stockdiary.data.price.snapshotSkipReason
 import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.data.repository.PriceSyncPreferencesManager
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 

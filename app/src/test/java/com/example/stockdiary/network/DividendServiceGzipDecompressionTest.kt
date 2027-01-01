@@ -1,4 +1,4 @@
-package com.example.stockdiary.data.dividend
+package com.example.stockdiary.network
 
 import com.example.stockdiary.common.Result as AppResult
 import java.io.ByteArrayOutputStream

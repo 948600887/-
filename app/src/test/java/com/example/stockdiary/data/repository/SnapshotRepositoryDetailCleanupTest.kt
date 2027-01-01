@@ -4,7 +4,7 @@ import android.content.Context
 import com.example.stockdiary.common.DataMaintenanceGate
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
-import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
+import com.example.stockdiary.data.repository.PriceSyncPreferencesManager
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetDao
 import com.example.stockdiary.database.AssetSnapshot

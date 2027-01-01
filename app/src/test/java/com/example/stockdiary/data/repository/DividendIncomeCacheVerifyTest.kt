@@ -1,8 +1,7 @@
-package com.example.stockdiary.data.dividend
+package com.example.stockdiary.data.repository
 
 import android.content.Context
 import android.content.SharedPreferences
-import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import io.mockk.coEvery

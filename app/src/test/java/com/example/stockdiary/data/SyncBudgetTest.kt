@@ -1,7 +1,7 @@
 package com.example.stockdiary.data
 
 import com.example.stockdiary.data.sync.SyncBudget
-import com.example.stockdiary.data.sync.shouldContinueAfterChildCancel
+import com.example.stockdiary.data.price.shouldContinueAfterChildCancel
 import com.example.stockdiary.data.contract.shouldEmitHeartbeat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

@@ -9,7 +9,7 @@ import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.repository.AssetWriteSanitizer
 import com.example.stockdiary.data.prefs.DashboardPreferencesManager
 import com.example.stockdiary.data.prefs.DEFAULT_MONTHLY_EXPENSE
-import com.example.stockdiary.data.dividend.DividendIncomeUseCase
+import com.example.stockdiary.data.repository.DividendIncomeUseCase
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.dividend.cashDateOrNull
 import com.example.stockdiary.data.repository.DividendRepository

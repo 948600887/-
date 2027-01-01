@@ -4,8 +4,8 @@ import android.content.Context
 import androidx.room.withTransaction
 import com.example.stockdiary.data.calculator.SnapshotAnalyzer
 import com.example.stockdiary.common.MarketClock
-import com.example.stockdiary.data.sync.PriceSyncPreferencesManager
-import com.example.stockdiary.data.sync.SyncResult
+import com.example.stockdiary.data.repository.PriceSyncPreferencesManager
+import com.example.stockdiary.data.price.SyncResult
 import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
 import com.example.stockdiary.data.sync.TodaySnapshotReplaceReason
 import com.example.stockdiary.data.sync.saveTodaySnapshotIfEligible

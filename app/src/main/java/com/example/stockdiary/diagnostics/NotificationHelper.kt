@@ -215,7 +215,7 @@ object NotificationHelper {
     /**
      * 一轮价格同步的结果通知。
      *
-     * @param skippedCount 本轮跳过总数（[com.example.stockdiary.common.SyncResult.skippedCount]）。
+     * @param skippedCount 本轮跳过总数（[com.example.stockdiary.data.price.SyncResult.skippedCount]）。
      *   旧文案完全没有这一项：0 成功 / 0 失败 / N 跳过时会写成「成功同步 0 个资产」，
      *   用户以为刷新生效、实际一个价格都没动。
      * @param skippedByReason 跳过原因分布，拼进文案后缀，让用户能判断「该不该管」

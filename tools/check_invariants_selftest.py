@@ -116,8 +116,8 @@ BAD_CASES = [
                     'implementation(platform("androidx.compose:compose-bom:2024.03.00"))')]},
     {"rule": "A3", "label": "在 PortfolioViewModel 里加整块 savePreferences(...) 直接写入",
      "mutations": [(PORTFOLIO_VM,
-                    "    private val repository = container.assetRepository",
-                    "    private val repository = container.assetRepository\n"
+                    ") : ViewModel() {",
+                    ") : ViewModel() {\n"
                     "    private val _invariantProbe = container.dashboardPreferencesManager"
                     ".savePreferences(com.example.stockdiary.data.prefs.DashboardPreferences())")]},
     {"rule": "A1", "label": "QA 实验 D：去掉 const，把并发度字面量 16 复制回 AssetSyncManager",
@@ -138,8 +138,8 @@ BAD_CASES = [
      "add_files": [(SCHEMA_18, SCHEMA_19)]},
     {"rule": "A8", "label": "在 PortfolioViewModel 里直调 AssetSyncManager.syncAllAssets（绕过 Coordinator）",
      "mutations": [(PORTFOLIO_VM,
-                    "    private val repository = container.assetRepository",
-                    "    private val repository = container.assetRepository\n"
+                    ") : ViewModel() {",
+                    ") : ViewModel() {\n"
                     "    private val _a8Probe = AssetSyncManager.syncAllAssets(")]},
     # 2026-12-11 启动编排外提后，A10 的判据载体从 StockDiaryApplication.kt
     # 换成 data/sync/StartupSteps.kt：删掉起第二阶段那个 launch 块里的 join 行，
@@ -158,8 +158,8 @@ BAD_CASES = [
     # 调用点，校验器照样打印 11/11 PASSED，等于没检查。
     {"rule": "A11", "label": "在 PortfolioViewModel 里插入第二个 fillMissingSnapshots( 调用点",
      "mutations": [(PORTFOLIO_VM,
-                    "    private val repository = container.assetRepository",
-                    "    private val repository = container.assetRepository\n"
+                    ") : ViewModel() {",
+                    ") : ViewModel() {\n"
                     "    private suspend fun _a11Probe() = fillMissingSnapshots("
                     "ColdStartRefreshOutcome.Fresh)")]},
 ]

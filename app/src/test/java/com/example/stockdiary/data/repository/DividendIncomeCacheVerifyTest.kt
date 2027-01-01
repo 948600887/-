@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
+import com.example.stockdiary.data.dividend.DividendProgressCalculator
+import com.example.stockdiary.data.dividend.DividendRecord
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every

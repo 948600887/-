@@ -324,7 +324,7 @@ class StalePriceCacheFallbackTest {
 
     @Test
     fun `skippedHint如实区分过期缓存_不会被说成无需更新`() {
-        val result = com.example.stockdiary.common.SyncResult(
+        val result = com.example.stockdiary.data.price.SyncResult(
             successCount = 0,
             failedCount = 0,
             skippedByReason = mapOf("缓存过期" to 2, "币安熔断" to 1)

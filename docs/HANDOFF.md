@@ -12,6 +12,8 @@
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
+- **2027-01-02 01:25** 依据「测试盲区、升级路径与依赖构建审查」结论与用户原话「按结论补测试与升级保障（不改迁移 SQL、不动 Room 版本）：多起点迁移校验、修好 MigrationTest schema assets 接线、补备份容量/堆保护与启动编排/Worker 分支/SymbolAliasStore/TransactionRecorder/DividendBatchPrefetcher 单测、备份格式契约、ImportWizard/SettingsUiState/SettingsViewModelFactory 基础用例；跑完整 bash tools/check_gate.sh，按 C3 三段提交推 origin/main」，用户已授权（2027-01-02）：本机实施上述测试与升级保障。范围：`tools/validate_migration.py`、`tools/validate_migration_selftest.py`、`app/build.gradle.kts`（仅 androidTest assets 接 schemas）、`MigrationTest.kt`（仅注释）、`SettingsViewModel.kt`（仅备份读写辅助抽 internal 纯函数，行为不变）、`PriceSyncWorker.kt`、`SnapshotWorker.kt`、新增 `WorkerBranchPolicy.kt` 及对应测试。**不改** Room 版本（仍 v18）/schema/迁移 SQL/业务口径；不碰 AI-B 单主清单、并发常量、OkHttp 头、出包脚本。
+
 - **2027-01-01 20:35** 依据刚完成的「数据库与后台数据处理审查」结论（M1 备份/恢复内存放大、M2 不改 schema 的计数/分页导出/单笔导入去全表扫、M3 `QuoteAsOfStore.markAll`、M4 读缓存不写盘与价格同步一轮一次 apply、L1 事务内 Flow `.first()`、L2 每日体检门控、L3 删资产清缓存 key/删死方法/明细口径、L4 VACUUM/optimize、L5 `getAssetsBySymbols` 500 分片、L6 死代码清理、L7 `clearFetchState` 移出事务、L8 脏日期扫描短路、启动规模日志与关键写路径耗时日志）与用户原话「按刚完成的审查结论，把除加索引以外的所有项全部落地优化」，用户已授权（2027-01-01）：本机实施全部上述条目，含跨链路文件（`AssetRepository*.kt`、`SnapshotRepository*.kt`、`PriceSync*`、`SettingsViewModel*.kt` 等，以本笔提交列出的文件为准）。红线：不动 Room 版本 v18 与 schema（禁 `MIGRATION_18_19`）、不加索引、不改快照落点与收盘语义、不改穿透与分红口径、不改 verbose 日志不自动清理策略。
 
 - **2027-01-01 15:10** 依据 `docs/reviews/2027-01-01-架构与实现现状全面复审.md` 全部 30 条与用户原话「全部优化，不用管ai-b」，用户已授权（2027-01-01）：本机分批实施全部整改，**含跨 AI-B 单主清单文件**，覆盖范围（反引号列举）：`AddAssetDialog*.kt`、`EditAssetDialog*.kt`、`AssetInputValidation*`、`AssetRepository*.kt`、`SymbolPolicy.kt`、`StockCodeManager.kt`、各 `*SymbolRepair.kt`、`AmbiguousSymbol*.kt` 及其余复审条目涉及的 data/ui/utils/di/gradle/proguard 文件（以各笔提交列出的文件为准）。技术红线不变：Room 版本（v18）与 schema 不动、OkHttp 请求头发送值不动（UA 只做同值字面量归常量）、并发常量与熔断阈值不动、AGP/Gradle 版本与出包脚本不动；proguard 清洗后出 release 对照验证。
@@ -97,6 +99,23 @@
 - **穿透列表保持全铺开、不设最小金额门槛**：不隐藏小额持仓。
 - **保底点不加列表角标**：保底点身份只在详情页说明，不在列表加角标。
 - **明细表只增不减口径**：`asset_snapshot_details` 属快照从属明细，当前**没有保留策略**；正常运行不删历史明细，本次优化也不删除用户任何历史快照/明细/流水/分红行（只删掉无调用方的 `SnapshotDao.insertSnapshots` / `deleteOldSnapshots` 死方法）。若将来要清理旧快照或明细，必须先定出保留期限/容量策略并单独拍板，不得在后台维护里擅自删用户数据。
+
+## 本次交接（2027-01-02 · 测试盲区与升级路径补测：多起点迁移校验 + androidTest schema 接线 + 88 条离线单测/契约，1 笔提交，未出包）
+
+- **依据**：「测试盲区、升级路径与依赖构建审查」结论与用户原话「按结论补测试与升级保障（不改迁移 SQL、不动 Room 版本）」；授权记录见上方 2027-01-02 01:25 条。**未动** Room v18/schema/迁移 SQL/业务口径。
+- **落点**：
+  1. 多起点迁移校验：`tools/validate_migration.py` 新增 `discover_schema_versions` / `extract_all_migration_blocks` / `statements_for_path` / `run_multi_start_validation`，对仓库现存基线 v1/2/3/4/16/17 各自跑到 v18 并双向比对 schema，逐起点打印 PASS/FAIL；断链显式报错防假绿；`tools/validate_migration_selftest.py` 增补多起点与断链自测。**输出固定打印局限**：脚本用正则抓 `execSQL` 字面量顺序执行，不执行 Kotlin 的 `hasColumn` / `sqlite_master` 表存在性守卫，只覆盖「基线列/表尚不存在」主路径，不覆盖守卫跳过分支。
+  2. MigrationTest schema assets 接线：`app/build.gradle.kts` 增加 `androidTest` sourceSet assets 指向 `$projectDir/schemas`；`mergeDebugAndroidTestAssets` 已产出 `com.example.stockdiary.database.StockDatabase/{1,2,3,4,16,17,18}.json`。真机/模拟器执行：`./gradlew.bat connectedDebugAndroidTest`（或加 `--tests "com.example.stockdiary.database.MigrationTest"`）；无 adb 环境只保证编译与资产打包。
+  3. 备份容量/堆保护：`SettingsViewModel.kt` 将 `LimitedBackupOutputStream`、`BackupText`、`readBackupTextFromStream`、`backupOversize` / `backupExportOversize` 抽为 internal 顶层/类（调用与行为不变）；`BackupCapacityProtectionTest` 14 例覆盖 `effectiveBackupLimitBytes` 三档边界、导出流逐字节/批量越界与零长写入、读取 BOM/截断/声明与实际超限/IO 异常；`SettingsViewModelTest` 新增 3 例覆盖 readBackup BOM 接受、截断拒绝、声明大小超限拒绝。
+  4. 启动编排：`StartupOrchestratorTest` 9 例覆盖每日快照/价格同步/分红补抓/9 个修复与探测步骤的异常隔离、CancellationException 原样重抛、`onFirstForeground` 一次守卫与取消后回滚重开。
+  5. Worker 分支：新增 `WorkerBranchPolicy.kt` 纯函数（维护闸让行、空库守卫、夜间重试上限、失败退避/终态计划），`WorkerBranchPolicyTest` 10 例 + `WorkerDoWorkBranchTest` 12 例覆盖两 Worker 的维护期让行/总开关关闭/空库与纯负债守卫/维护期取消 Success 与非维护期重抛/可重试 Retry 与 DATA 终态 Failure/达上限归零。
+  6. Store/记录/预取：`SymbolAliasStoreTest` 9 例（损坏 JSON 清空、归一化键去重与历史键归一、trimToLimit 淘汰、空白拒绝、remove）；`TransactionRecorderTest` 5 例（字段落库、5 秒窗口去重、账户/手续费维度、写库失败与取消撤指纹可立即重试）；`DividendBatchPrefetcherTest` 9 例（空表/缓存命中/forceRefresh/场外跳过/ETF 多格式去重排序/分块部分失败不写伪答案/全失败空表/取消不吞）。
+  7. 备份格式契约：`BackupFormatContractTest` 5 例锚定 `BACKUP_FORMAT_VERSION==1`、顶层 7 张表 + 3 元数据键、每表行字段集合、encodeTo 与 encode 一致、更高版本拒绝恢复；新增表或必填字段会红灯提示必须升版本并保留旧版兼容。
+  8. 零引用类：`ImportWizardViewModelTest` 9 例（基类初始状态/更新、launchIo 异常/取消/代际作废、loadKnownAccounts 过滤与降级、Brokerage 与 HoldingSnapshot 构造状态初始化）；`SettingsUiStateAndFactoryTest` 3 例（SettingsUiState 默认值/isBusy 与 createSettingsViewModelFactory 从容器构建并读取初始快照）。
+- **新增用例**：88 例（85 例新文件 + 3 例追加到 `SettingsViewModelTest`）；仓库无 JaCoCo，覆盖率变化以目标类/分支覆盖汇报：`LimitedBackupOutputStream` / `readBackupText` 容量与 BOM/截断/超限边界、`StartupOrchestrator` 异常隔离与守卫复位、`PriceSyncWorker` / `SnapshotWorker` doWork 主分支、`SymbolAliasStore` / `TransactionRecorder` / `DividendBatchPrefetcher`、`ImportWizardViewModel` / `SettingsUiState` / `SettingsViewModelFactory` 由零引用变为有基础用例；备份格式契约固化。
+- **取舍 / 局限**：不改迁移 SQL、不动 Room v18/schema；`validate_migration.py` 不模拟 Kotlin 守卫（已在输出与文档标注）；Worker 的真实 WorkManager 周期调度与真机迁移测试未在无设备环境执行。
+- **验证**：在仓库工作区完整执行 `bash tools/check_gate.sh`（使用独立 `GRADLE_USER_HOME` 避开并发会话 `--stop`）：`check_invariants.py`、`check_collab.py`、`compileDebugKotlin`、`compileDebugAndroidTestKotlin`、`validate_migration.py`、`validate_migration_selftest.py`、`validate_migration_data.py`、`validate_sql_semantics.py`、`testDebugUnitTest`（**3234 例 / 失败 0 / 错误 0 / 跳过 0 / 303 XML**）全部 PASS。唯一失败项为并发会话未提交的 `StartupSteps.kt` 改动未同步 `check_invariants_selftest.py` 自测样本（非本笔文件）；本笔暂存内容在干净临时快照上 `compileDebugUnitTestKotlin`、`compileDebugAndroidTestKotlin`、`check_invariants.py`（11/11）、`check_invariants_selftest.py`、`validate_migration*`（v1/2/3/4/16/17 全 PASS）及 11 个目标测试类（含 `SettingsViewModelTest` 34 例）全绿，`mergeDebugAndroidTestAssets` 已确认 7 份 schema JSON 进入 androidTest assets。
+- **真机仍需执行**：`./gradlew.bat connectedDebugAndroidTest --tests "com.example.stockdiary.database.MigrationTest"`（验证 assets 接入与 1→18 真机迁移）；设备上验证 `PriceSyncWorker` / `SnapshotWorker` 周期调度、维护闸让行、取消与重试退避（JVM 单测只覆盖分支判定与 doWork 直接调用）。
 
 ## 本次交接（2027-01-01 · 数据库与后台数据处理审查除加索引外全部落地，1 笔提交，未出包）
 

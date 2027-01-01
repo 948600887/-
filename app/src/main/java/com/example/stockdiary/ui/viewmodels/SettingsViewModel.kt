@@ -57,6 +57,7 @@ import java.io.BufferedWriter
 import java.io.File
 import java.io.OutputStream
 import java.io.OutputStreamWriter
+import java.io.InputStream
 import java.io.InputStreamReader
 
 /**
@@ -126,7 +127,7 @@ private fun formatBackupLimit(limitBytes: Long): String =
     if (limitBytes >= 1024L * 1024) "${limitBytes / 1024 / 1024}MB" else "${limitBytes / 1024}KB"
 
 /** 边写边计字节并执行动态上限的 OutputStream（导出备份用）。 */
-private class LimitedBackupOutputStream(
+internal class LimitedBackupOutputStream(
     private val delegate: OutputStream,
     private val limitBytes: Long,
     private val onExceed: (Long) -> Throwable
@@ -151,6 +152,78 @@ private class LimitedBackupOutputStream(
 
     override fun flush() = delegate.flush()
     override fun close() = delegate.close()
+}
+
+/** 读取备份得到的文本与原始字节数（BOM 已剥离，字节数含 BOM 原始字节）。 */
+internal data class BackupText(val text: String, val byteCount: Long)
+
+/**
+ * 从输入流读取备份文本：UTF-8、去掉 BOM、边读边计字节，超过 [limitBytes] 立刻中止。
+ *
+ * 抽成顶层纯函数（只依赖 JDK InputStream）便于 JVM 单测直接钉死 BOM/截断/超限三条边界；
+ * [SettingsViewModel.readBackupText] 只负责打开 SAF 流与读取声明大小。
+ */
+internal fun readBackupTextFromStream(
+    input: InputStream,
+    declaredSize: Long,
+    limitBytes: Long
+): BackupText {
+    if (declaredSize > limitBytes) throw backupOversize(declaredSize, limitBytes)
+
+    var totalBytes = 0L
+    val counting = object : java.io.FilterInputStream(input) {
+        override fun read(): Int {
+            val b = super.read()
+            if (b >= 0) {
+                totalBytes++
+                if (totalBytes > limitBytes) throw backupOversize(totalBytes, limitBytes)
+            }
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val read = super.read(b, off, len)
+            if (read > 0) {
+                totalBytes += read
+                if (totalBytes > limitBytes) throw backupOversize(totalBytes, limitBytes)
+            }
+            return read
+        }
+    }
+    val builder = StringBuilder()
+    InputStreamReader(counting, Charsets.UTF_8).use { reader ->
+        val chunk = CharArray(8 * 1024)
+        while (true) {
+            val read = reader.read(chunk)
+            if (read < 0) break
+            builder.append(chunk, 0, read)
+        }
+    }
+    return BackupText(
+        text = builder.toString().removePrefix("\uFEFF"),
+        byteCount = totalBytes
+    )
+}
+
+internal fun backupOversize(bytes: Long, limitBytes: Long): InvalidBackupException {
+    val mb = bytes / 1024 / 1024
+    return InvalidBackupException(
+        "备份文件过大（约 ${mb}MB），当前可用内存下单次恢复上限 ${formatBackupLimit(limitBytes)}"
+    )
+}
+
+/**
+ * 导出侧的体积超限提示。
+ *
+ * 与 [backupOversize]（恢复侧）共用同一个上限口径，但措辞不同：
+ * 这里要说清「导出去也恢复不回来」这一后果，否则用户会以为是我们不让他备份。
+ */
+internal fun backupExportOversize(bytes: Long, limitBytes: Long): InvalidBackupException {
+    val mb = bytes / 1024 / 1024
+    return InvalidBackupException(
+        "备份数据约 ${mb}MB，超过当前可用内存下单次恢复上限 ${formatBackupLimit(limitBytes)} —— " +
+            "这样的文件导出去也恢复不回来，已放弃保存。可先清理历史快照或旧交易再备份"
+    )
 }
 
 /** 当前堆压统计（给备份/恢复日志用）。 */
@@ -746,8 +819,6 @@ class SettingsViewModel(
         }
     }
 
-    private data class BackupText(val text: String, val byteCount: Long)
-
     /**
      * 读整个备份文件为 UTF-8 文本；去掉可能存在的 BOM。
      *
@@ -762,62 +833,7 @@ class SettingsViewModel(
         val declared = runCatching {
             appContext.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize }
         }.getOrNull() ?: -1L
-        if (declared > limit) throw backupOversize(declared, limit)
-
-        var totalBytes = 0L
-        val counting = object : java.io.FilterInputStream(input) {
-            override fun read(): Int {
-                val b = super.read()
-                if (b >= 0) {
-                    totalBytes++
-                    if (totalBytes > limit) throw backupOversize(totalBytes, limit)
-                }
-                return b
-            }
-
-            override fun read(b: ByteArray, off: Int, len: Int): Int {
-                val read = super.read(b, off, len)
-                if (read > 0) {
-                    totalBytes += read
-                    if (totalBytes > limit) throw backupOversize(totalBytes, limit)
-                }
-                return read
-            }
-        }
-        val builder = StringBuilder()
-        InputStreamReader(counting, Charsets.UTF_8).use { reader ->
-            val chunk = CharArray(8 * 1024)
-            while (true) {
-                val read = reader.read(chunk)
-                if (read < 0) break
-                builder.append(chunk, 0, read)
-            }
-        }
-        return BackupText(
-            text = builder.toString().removePrefix("\uFEFF"),
-            byteCount = totalBytes
-        )
-    }
-
-    private fun backupOversize(bytes: Long, limitBytes: Long): InvalidBackupException {
-        val mb = bytes / 1024 / 1024
-        return InvalidBackupException(
-            "备份文件过大（约 ${mb}MB），当前可用内存下单次恢复上限 ${formatBackupLimit(limitBytes)}"
-        )
-    }
-
-    /**
-     * 导出侧的体积超限提示。
-     *
-     * 与 [backupOversize]（恢复侧）共用同一个上限口径，但措辞不同：
-     * 这里要说清「导出去也恢复不回来」这一后果，否则用户会以为是我们不让他备份。
-     */
-    private fun backupExportOversize(bytes: Long, limitBytes: Long): InvalidBackupException {
-        val mb = bytes / 1024 / 1024
-        return InvalidBackupException(
-            "备份数据约 ${mb}MB，超过当前可用内存下单次恢复上限 ${formatBackupLimit(limitBytes)} —— " +
-                "这样的文件导出去也恢复不回来，已放弃保存。可先清理历史快照或旧交易再备份"
-        )
+        return readBackupTextFromStream(input, declared, limit)
     }
 
     private fun outOfMemoryFailure(prefix: String, e: OutOfMemoryError): Throwable =

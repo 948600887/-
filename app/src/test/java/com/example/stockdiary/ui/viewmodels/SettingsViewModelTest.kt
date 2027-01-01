@@ -691,6 +691,51 @@ class SettingsViewModelTest {
     }
 
     @Test
+    fun `readBackup 带 UTF8 BOM 的合法备份可正常进入确认框`() = runTest {
+        val uri = mockk<Uri>(relaxed = true)
+        stubInputStream(uri) { "\uFEFF" + backupJson(1_700_000_000_001L, assetCount = 2) }
+
+        vm.readBackup(uri)
+
+        assertTrue("BOM 应被剥离而不是让摘要解析失败", waitUntil { vm.uiState.value.pendingRestore != null })
+        assertEquals(2, vm.uiState.value.pendingRestore?.summary?.assetCount)
+    }
+
+    @Test
+    fun `readBackup 截断备份被拒绝且不进确认框`() = runTest {
+        val uri = mockk<Uri>(relaxed = true)
+        val full = backupJson(1_700_000_000_002L, assetCount = 2)
+        stubInputStream(uri) { full.take(full.length / 2) }
+
+        vm.readBackup(uri)
+
+        assertTrue(waitUntil { vm.uiState.value.backupResult?.isError == true })
+        assertNull(vm.uiState.value.pendingRestore)
+        coVerify(exactly = 0) { backupManager.restore(any()) }
+        assertTrue(vm.uiState.value.backupResult?.exceptionOrNull()?.message.orEmpty().contains("备份"))
+    }
+
+    @Test
+    fun `readBackup 声明文件大小超过上限时直接拒绝`() = runTest {
+        val uri = mockk<Uri>(relaxed = true)
+        every { appContext.contentResolver } returns contentResolver
+        every { contentResolver.openInputStream(uri) } returns
+            ByteArrayInputStream(backupJson(1_700_000_000_003L).toByteArray(Charsets.UTF_8))
+        val pfd = mockk<android.os.ParcelFileDescriptor>()
+        every { pfd.statSize } returns Long.MAX_VALUE
+        every { pfd.close() } just Runs
+        every { contentResolver.openFileDescriptor(uri, "r") } returns pfd
+
+        vm.readBackup(uri)
+
+        assertTrue(waitUntil { vm.uiState.value.backupResult?.isError == true })
+        assertNull(vm.uiState.value.pendingRestore)
+        val message = vm.uiState.value.backupResult?.exceptionOrNull()?.message.orEmpty()
+        assertTrue("应提示备份文件过大，实际：$message", message.contains("备份文件过大"))
+        coVerify(exactly = 0) { backupManager.restore(any()) }
+    }
+
+    @Test
     fun `readBackup 坏文件失败并清空pendingRestore且给出可读错误`() = runTest {
 
         val uri = mockk<Uri>(relaxed = true)

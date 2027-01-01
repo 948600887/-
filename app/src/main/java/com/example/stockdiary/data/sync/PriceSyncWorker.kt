@@ -1,6 +1,5 @@
 package com.example.stockdiary.data.sync
 
-import com.example.stockdiary.common.DataMaintenanceGate
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.common.nowShanghai
 import com.example.stockdiary.data.contract.SyncErrorType
@@ -57,7 +56,7 @@ class PriceSyncWorker(
 
         // F-01：清空数据/恢复备份期间不跑同步。周期任务本身仍在队列里，下一周期照常触发，
         // 这里不重排也不写失败计数，直接按成功收尾（避免 WorkManager 退避重试）。
-        if (DataMaintenanceGate.isActive()) {
+        if (shouldSkipWorkerDuringMaintenance()) {
             AppLogger.i("数据维护中，跳过本轮后台价格同步", "PriceSyncWorker")
             return Result.success()
         }
@@ -352,30 +351,28 @@ class PriceSyncWorker(
     }
 
     private fun handleFailure(errorType: SyncErrorType? = null): Result {
-        val effectiveErrorType = errorType ?: SyncErrorType.UNKNOWN
-        val newCount = prefs.getConsecutiveFailureCount() + 1
-        val retryable = SyncStrategy.isRetryable(effectiveErrorType)
+        val plan = planSyncFailure(
+            errorType = errorType,
+            previousConsecutiveFailures = prefs.getConsecutiveFailureCount()
+        )
+        val effectiveErrorType = plan.effectiveErrorType
+        val newCount = plan.newCount
         // 非重试类错误、或达到连续失败上限后，落盘计数归 0（与原先「先写 newCount 再清 0」终态一致）；
         // 计数、错误类型与时间一次 apply 写盘。
-        val persistedCount = when {
-            !retryable -> 0
-            newCount >= MAX_CONSECUTIVE_FAILURES -> 0
-            else -> newCount
-        }
-        prefs.recordSyncFailure(effectiveErrorType.name, System.currentTimeMillis(), persistedCount)
+        prefs.recordSyncFailure(effectiveErrorType.name, System.currentTimeMillis(), plan.persistedCount)
 
         AppLogger.w(
             "自动价格同步失败，类型: ${effectiveErrorType.name}，连续失败: $newCount 次",
             "PriceSyncWorker"
         )
 
-        if (!retryable) {
+        if (!plan.retryable) {
             AppLogger.w("数据类错误不再重试", "PriceSyncWorker")
             // 第 1 次失败就通知，文案会写成「价格同步**多次**失败 / 已连续 **1** 次」，
             // 次数与文案双误导；而且下面把 count 清零、周期续期，非交易时段每 4 小时
             // 就会重推一次 —— 单个资产代码写错/行情源改版就变成连环骚扰。
             // 攒到第二次再提示：一次是意外，两次才说明这个源真的取不到
-            if (newCount >= MIN_FAILURES_TO_NOTIFY) {
+            if (plan.notify) {
                 notifySafely {
                     NotificationHelper.showPriceSyncFailureNotification(applicationContext, newCount)
                 }
@@ -385,7 +382,7 @@ class PriceSyncWorker(
             return Result.failure()
         }
 
-        if (newCount >= MAX_CONSECUTIVE_FAILURES) {
+        if (plan.notify) {
             notifySafely {
                 NotificationHelper.showPriceSyncFailureNotification(applicationContext, newCount)
             }
@@ -474,10 +471,6 @@ class PriceSyncWorker(
 
     companion object {
         const val WORK_NAME = "com.example.stockdiary.PriceSyncWorker"
-        private const val MAX_CONSECUTIVE_FAILURES = 3
-
-        /** 推「同步失败」通知的最低连续失败次数：1 次不发（见 [handleFailure] 的说明） */
-        private const val MIN_FAILURES_TO_NOTIFY = 2
 
         /** 纯成功的「同步完成」通知最小间隔：交易时段每 15 分钟一轮，不必每轮都报平安 */
         private const val SUCCESS_NOTIFY_INTERVAL = 6L * 60 * 60 * 1000

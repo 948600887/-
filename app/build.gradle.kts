@@ -89,6 +89,14 @@ android {
         // 这里改为返回默认值，让日志在单测里退化为空操作。
         unitTests.isReturnDefaultValues = true
     }
+
+    sourceSets {
+        // Room 导出的 schema JSON（app/schemas/<canonicalName>/<version>.json）必须作为
+        // androidTest assets 打进 androidTest APK：MigrationTest 用 MigrationTestHelper
+        // 按 schema 文件建基线库（createDatabase(TEST_DB, 1) 读 1.json），不打进 assets
+        // 时真机/模拟器会直接因找不到 schema 文件失败（JVM 单测看不到，故此前一直未暴露）。
+        getByName("androidTest").assets.srcDir("$projectDir/schemas")
+    }
 }
 
 tasks.withType<Test>().configureEach {

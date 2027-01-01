@@ -21,6 +21,19 @@ Room 导出的 18.json 里 `assets.isEarnLocked` 的 `fields[].defaultValue` 是
 不带就如实跳过、绝不弱化其它断言；另由 [check_17_18_column] 对「从 17.json 建库、只跑
 MIGRATION_17_18」这条路径单独断言 `isEarnLocked` 存在 / INTEGER / NOT NULL / DEFAULT 0。
 
+## 多起点校验（2027-01-02 升级路径保障）
+仓库现存的 schema 基线不止 1.json：2/3/4/16（以及 17）也都曾被真实发布过。
+只验 `1.json -> latest` 会漏掉「从这些中间版本升上来」的路径（例如 16->17 搬表后
+再 17->18 加列）。现在从**每一个现存 schema 版本**作为起点，各自跑从该版本到
+latest 的迁移链并与最新 schema 双向比对，逐起点输出 PASS/FAIL。
+
+## ⚠️ 已知局限：不执行 Kotlin 守卫
+本脚本用正则抓取 `execSQL(...)` 的字符串字面量并按声明顺序依次执行，
+**不模拟 Kotlin 代码里的 `hasColumn` / `sqlite_master` 表存在性等 if 守卫**。
+因此它验证的是「该基线版本里列/表尚不存在」这条主路径的 DDL 结果，
+不覆盖 `hasColumn` 返回 true 时跳过 ALTER 的分支（该分支依赖真机/历史库状态，
+由真机 `connectedDebugAndroidTest` 覆盖）。输出里会固定打印这条局限说明。
+
 ## 与 androidTest 的关系
 `MigrationTest.kt` 用 Room `MigrationTestHelper`，需要真机/模拟器，门禁里只编译不执行。
 本脚本是**无设备环境下唯一**会真正执行迁移 DDL 并断言 schema 的防线，只需 python3。
@@ -51,12 +64,8 @@ COLUMN_CHECK_TYPE = "INTEGER"
 COLUMN_CHECK_DEFAULT = "0"
 
 
-def discover_latest_version(root=ROOT):
-    """扫描 ROOT 下 `*.json`，返回数字文件名最大的版本。
-
-    自动发现取代写死的 TARGET_VERSION：升 DB 版本时只要 Room 导出新 JSON，
-    校验目标就自动跟上，不再依赖「改版本时记得同步」的人工约定。
-    """
+def discover_schema_versions(root=ROOT):
+    """扫描 ROOT 下 `*.json`，返回全部数字版本（升序、去重）。"""
     versions = []
     for path in glob.glob(os.path.join(root, "*.json")):
         stem = os.path.splitext(os.path.basename(path))[0]
@@ -66,7 +75,16 @@ def discover_latest_version(root=ROOT):
         raise RuntimeError(
             f"在 {root} 下找不到任何数字版本的 schema JSON，无法校验迁移"
         )
-    return max(versions)
+    return sorted(set(versions))
+
+
+def discover_latest_version(root=ROOT):
+    """扫描 ROOT 下 `*.json`，返回数字文件名最大的版本。
+
+    自动发现取代写死的 TARGET_VERSION：升 DB 版本时只要 Room 导出新 JSON，
+    校验目标就自动跟上，不再依赖「改版本时记得同步」的人工约定。
+    """
+    return max(discover_schema_versions(root))
 
 
 def parse_db_version(path=DB_SRC):
@@ -216,6 +234,57 @@ def extract_migration_block(path, from_v, to_v):
             end = matches[i + 1].start() if i + 1 < len(matches) else len(src)
             return scan_execsql(src[start:end])
     raise RuntimeError(f"在 {path} 里找不到 MIGRATION_{from_v}_{to_v} 的声明块")
+
+
+def extract_all_migration_blocks(path=DB_SRC):
+    """返回 `{(from_v, to_v): [execSQL 语句...]}`，覆盖文件里全部 Migration 声明块。
+
+    与 [extract_migration_block] 共享同一套声明定位规则（块尾是下一条迁移声明或
+    文件末尾），供多起点校验按起点拼接对应的迁移链。**不执行 Kotlin 守卫**：
+    只收集 `execSQL` 字符串字面量。
+    """
+    src = open(path, encoding="utf-8").read()
+    decl = re.compile(
+        r"(?m)^\s*private val MIGRATION_(\d+)_(\d+)\s*=\s*object\s*:"
+    )
+    matches = list(decl.finditer(src))
+    if not matches:
+        raise RuntimeError(f"在 {path} 里找不到任何 MIGRATION_a_b 声明块")
+    blocks = {}
+    for i, m in enumerate(matches):
+        start = m.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(src)
+        key = (int(m.group(1)), int(m.group(2)))
+        blocks[key] = scan_execsql(src[start:end])
+    return blocks
+
+
+def statements_for_path(blocks, from_v, to_v):
+    """从 [blocks] 里取出 from_v -> to_v 的完整迁移链语句（按版本升序）。
+
+    找不到完整链（缺号/断链）直接抛 RuntimeError：静默少跑一段迁移会变成假绿。
+    """
+    if from_v == to_v:
+        return []
+    chain = []
+    cur = from_v
+    while cur < to_v:
+        # 允许直接跳转的迁移（from == cur）；正常链里只有一个 to，若有多个取最小的
+        # 可达 to（Room 不会出现分叉，这里只是防御）。
+        candidates = sorted(
+            to for (a, to) in blocks.keys() if a == cur and to > cur and to <= to_v
+        )
+        if not candidates:
+            raise RuntimeError(
+                f"迁移链在 v{cur} 断链：找不到 MIGRATION_{cur}_x（目标 v{to_v}）"
+            )
+        nxt = candidates[0]
+        chain.append((cur, nxt))
+        cur = nxt
+    stmts = []
+    for edge in chain:
+        stmts.extend(blocks[edge])
+    return stmts
 
 
 def apply_migrations(conn, stmts):
@@ -424,6 +493,39 @@ def check_17_18_column(conn, statements):
     return errors
 
 
+def validate_from_version(start_version, latest, target, blocks):
+    """从某个 schema 基线版本跑到 latest 并双向比对，返回 (errors, stmt_count)。
+
+    只应用 from >= start_version 的迁移块；不执行 Kotlin 的 hasColumn / 表存在性守卫
+    （见文件头「已知局限」）。
+    """
+    conn = sqlite3.connect(":memory:")
+    try:
+        build_from_schema(conn, load_schema(start_version))
+        stmts = statements_for_path(blocks, start_version, latest)
+        apply_migrations(conn, stmts)
+        return validate(conn, target), len(stmts)
+    except Exception as e:  # noqa: BLE001 - 单个起点失败要汇总成结果，不能让整个脚本崩掉
+        return [f"应用迁移链失败: {type(e).__name__}: {e}"], 0
+    finally:
+        conn.close()
+
+
+def run_multi_start_validation(latest, target, blocks=None):
+    """对仓库里每个现存 schema 版本（< latest）作为起点跑一次迁移校验。
+
+    返回 `[(start_version, errors, stmt_count), ...]`。
+    """
+    if blocks is None:
+        blocks = extract_all_migration_blocks(DB_SRC)
+    starts = [v for v in discover_schema_versions() if v < latest]
+    results = []
+    for start in starts:
+        errs, count = validate_from_version(start, latest, target, blocks)
+        results.append((start, errs, count))
+    return results
+
+
 def run_validation():
     """跑完整校验，返回 (latest, db_version, errors)。供 main 与自测复用。"""
     latest = discover_latest_version()
@@ -437,17 +539,20 @@ def run_validation():
         )
         return latest, db_version, errors
 
-    sch1 = load_schema(1)
     target = load_schema(latest)
-    conn = sqlite3.connect(":memory:")
-    try:
-        build_v1(conn, sch1)
-        stmts = extract_execsql(DB_SRC)
-        print(f"Extracted {len(stmts)} execSQL statements")
-        apply_migrations(conn, stmts)
-        errors.extend(validate(conn, target))
-    finally:
-        conn.close()
+    blocks = extract_all_migration_blocks(DB_SRC)
+    multi_results = run_multi_start_validation(latest, target, blocks)
+    for start, errs, count in multi_results:
+        status = "PASS" if not errs else "FAIL"
+        print(f"[{status}] v{start} -> v{latest}（应用 {count} 条 execSQL）")
+        for e in errs:
+            print(f"    - {e}")
+        errors.extend(f"v{start} -> v{latest}: {e}" for e in errs)
+    print(
+        "LIMITATION: validate_migration.py 用正则抓取 execSQL 字面量顺序执行，"
+        "不执行 Kotlin 的 hasColumn / sqlite_master 表存在性守卫，"
+        "仅覆盖「基线列/表尚不存在」的主路径，不覆盖守卫跳过分支。"
+    )
 
     # 独立路径：v17 库 --只跑 MIGRATION_17_18--> 断言实际列（含 DEFAULT 0）
     conn17 = sqlite3.connect(":memory:")
@@ -475,8 +580,8 @@ def main():
         f"{COLUMN_CHECK_TYPE} NOT NULL DEFAULT {COLUMN_CHECK_DEFAULT} OK"
     )
     print(
-        f"VALIDATION PASSED: v1 -> v{latest} schema matches {latest}.json exactly "
-        f"(dbVersion={db_version})"
+        f"VALIDATION PASSED: v1..v{latest - 1} -> v{latest} schema matches "
+        f"{latest}.json exactly (dbVersion={db_version})"
     )
 
 

@@ -27,6 +27,11 @@ import java.io.IOException
  *   所以这里可以额外断言它是 REAL；在此之前只能刻意回避这条校验。
  * - 18.json 由 Room 在编译主源码集时导出（exportSchema=true），MIGRATION_17_18 升到 v18 后
  *   Room 自带的 schema 校验会比对 18.json；缺失会直接让开库失败，故每次改 schema 都要先编译出 json。
+ * - schema JSON 通过 `app/build.gradle.kts` 的 `sourceSets["androidTest"].assets.srcDir("$projectDir/schemas")`
+ *   打进 androidTest APK；缺这条接线时 `createDatabase(TEST_DB, 1)` 在真机/模拟器上会因
+ *   assets 里找不到 `com.example.stockdiary.database.StockDatabase/1.json` 直接失败。
+ *   真机执行：`./gradlew.bat connectedDebugAndroidTest`（或 `gradlew.bat connectedDebugAndroidTest
+ *   --tests "com.example.stockdiary.database.MigrationTest"`），无 adb 环境只编译不执行。
  */
 @RunWith(AndroidJUnit4::class)
 class MigrationTest {

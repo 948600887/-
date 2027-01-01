@@ -1,6 +1,5 @@
 package com.example.stockdiary.data.sync
 
-import com.example.stockdiary.common.DataMaintenanceGate
 import com.example.stockdiary.common.DateFormats
 import com.example.stockdiary.data.price.isSyncResultCompleteForSnapshot
 import com.example.stockdiary.common.nowShanghai
@@ -42,7 +41,7 @@ class SnapshotWorker(
 
     override suspend fun doWork(): Result {
         // F-01：清空数据/恢复备份期间不补刷、不落快照、不补保底点
-        if (DataMaintenanceGate.isActive()) {
+        if (shouldSkipWorkerDuringMaintenance()) {
             AppLogger.i("数据维护中，跳过本轮兜底快照", "SnapshotWorker")
             return Result.success()
         }
@@ -71,7 +70,7 @@ class SnapshotWorker(
             // 与 createSnapshot 的判空口径完全一致：Asset.isDebt = 负债类型 或 负余额借币。
             // 只看 type.isLiability 会把「只有负余额加密」误判成有持仓，随后 createSnapshot
             // 返回 null，Worker 把它当失败去 Result.retry()，形成无意义的重试循环。
-            if (assets.none { !it.isDebt }) {
+            if (!hasNonDebtHolding(assets)) {
                 AppLogger.i("没有任何非债务持仓，跳过自动快照（不建 0 值快照）", "SnapshotWorker")
                 return Result.success()
             }
@@ -194,14 +193,17 @@ class SnapshotWorker(
 
     /** 夜间补刷失败/不完整：最多重试 [MAX_NIGHT_SNAPSHOT_RETRIES] 次，之后放行到下一天。 */
     private suspend fun retryOrGiveUp(reason: String, floor: suspend () -> Unit): Result =
-        if (runAttemptCount < MAX_NIGHT_SNAPSHOT_RETRIES) {
-            AppLogger.i("$reason，稍后重试（第 ${runAttemptCount + 1} 次）", "SnapshotWorker")
-            Result.retry()
-        } else {
-            AppLogger.w("$reason，已达到夜间重试上限，今日不落点", "SnapshotWorker")
-            // 最后一次机会也没成：当天若完全没有点，补一个保底点（非收盘点口径）。
-            floor()
-            Result.success()
+        when (decideNightSnapshotRetry(runAttemptCount)) {
+            NightSnapshotRetryDecision.RETRY -> {
+                AppLogger.i("$reason，稍后重试（第 ${runAttemptCount + 1} 次）", "SnapshotWorker")
+                Result.retry()
+            }
+            NightSnapshotRetryDecision.GIVE_UP -> {
+                AppLogger.w("$reason，已达到夜间重试上限，今日不落点", "SnapshotWorker")
+                // 最后一次机会也没成：当天若完全没有点，补一个保底点（非收盘点口径）。
+                floor()
+                Result.success()
+            }
         }
 
     companion object {
@@ -209,8 +211,5 @@ class SnapshotWorker(
 
         /** 夜间补刷的时间预算：与 21:30 补偿同量级，避免长组合被看门狗砍断。 */
         private const val NIGHT_SNAPSHOT_SYNC_TIME_LIMIT_MS = 6 * 60 * 1000L
-
-        /** 夜间补刷最多重试 2 次（WorkManager 退避），之后放行到下一天。 */
-        private const val MAX_NIGHT_SNAPSHOT_RETRIES = 2
     }
 }

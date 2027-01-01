@@ -34,9 +34,13 @@ from validate_migration import (  # noqa: E402
     build_from_schema,
     check_17_18_column,
     discover_latest_version,
+    discover_schema_versions,
+    extract_all_migration_blocks,
     extract_migration_block,
     load_schema,
     parse_db_version,
+    run_multi_start_validation,
+    statements_for_path,
     validate,
 )
 
@@ -225,13 +229,56 @@ def main():
         finally:
             conn.close()
 
+    # 7. 多起点校验：仓库现存基线 2/3/4/16 都必须能作为起点跑到 latest
+    schema_versions = discover_schema_versions()
+    starts = [v for v in schema_versions if v < latest]
+    for required in (2, 3, 4, 16):
+        expect(
+            f"schema 版本发现包含必需的中间基线 v{required}",
+            required in starts,
+            f"versions={schema_versions}",
+        )
+    multi = run_multi_start_validation(latest, target)
+    multi_map = {start: (errs, count) for start, errs, count in multi}
+    expect(
+        "多起点校验覆盖所有现存基线版本",
+        set(multi_map.keys()) == set(starts),
+        f"covered={sorted(multi_map.keys())} starts={starts}",
+    )
+    for start in (2, 3, 4, 16):
+        if start in multi_map:
+            errs, count = multi_map[start]
+            expect(
+                f"v{start} -> v{latest} 多起点迁移链校验通过",
+                not errs and count > 0,
+                f"errors={errs!r} stmts={count}",
+            )
+    for start, (errs, _) in multi_map.items():
+        expect(
+            f"全部现存起点 v{start} -> v{latest} 通过",
+            not errs,
+            repr(errs),
+        )
+    # 断链必须显式报错（不能静默少跑一段迁移造成假绿）
+    synthetic_blocks = {(1, 2): ["SELECT 1"], (2, 3): ["SELECT 2"]}
+    missing_detected = False
+    try:
+        statements_for_path(synthetic_blocks, 1, 4)
+    except RuntimeError as e:
+        missing_detected = "断链" in str(e)
+    expect("迁移链缺号时 statements_for_path 必须抛错", missing_detected)
+    expect(
+        "迁移链拼接按版本升序执行",
+        statements_for_path(synthetic_blocks, 1, 3) == ["SELECT 1", "SELECT 2"],
+    )
+
     print("=" * 60)
     if failures:
         print(f"SELFTEST FAILED: {len(failures)} 条断言不成立")
         for f in failures:
             print("  -", f)
         sys.exit(1)
-    print("SELFTEST PASSED: 校验器能抓到缺列/类型错/多余对象/17→18 DDL 写错")
+    print("SELFTEST PASSED: 校验器能抓到缺列/类型错/多余对象/17→18 DDL 写错，多起点 2/3/4/16->latest 全通过")
 
 
 if __name__ == "__main__":

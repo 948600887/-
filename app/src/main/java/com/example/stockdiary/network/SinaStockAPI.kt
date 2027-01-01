@@ -82,7 +82,7 @@ object SinaStockAPI : StockAPI {
     internal fun createSinaHttpClient(): OkHttpClient = NetworkClient.sinaClient.newBuilder()
         .addInterceptor {
             val request = it.request().newBuilder()
-                .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT)
                 .addHeader("Referer", "https://finance.sina.com.cn")
                 // 注意：**绝不能**手动加 Accept-Encoding（如 gzip/deflate）！
                 // OkHttp 的 BridgeInterceptor 规则：请求若已带 Accept-Encoding，它就认为

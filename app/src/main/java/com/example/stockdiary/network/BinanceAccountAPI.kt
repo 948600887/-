@@ -683,7 +683,7 @@ object BinanceAccountAPI {
                 val request = Request.Builder()
                     .url(url)
                     .addHeader("X-MBX-APIKEY", apiKey)
-                    .addHeader("User-Agent", "Mozilla/5.0")
+                    .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
                     .build()
 
                 val response = httpClient.newCall(request).execute()
@@ -944,7 +944,7 @@ object BinanceAccountAPI {
             // 日志只记端点路径，url 里的 signature 由 secret 派生，绝不落盘
             .url("$url?$query&signature=$signature")
             .addHeader("X-MBX-APIKEY", apiKey)
-            .addHeader("User-Agent", "Mozilla/5.0")
+            .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
             .build()
 
         val body = httpClient.newCall(request).execute().use { resp ->
@@ -1198,7 +1198,7 @@ object BinanceAccountAPI {
             // 日志只记端点路径，url 里的 signature 由 secret 派生，绝不落盘
             .url("$url?$query&signature=$signature")
             .addHeader("X-MBX-APIKEY", apiKey)
-            .addHeader("User-Agent", "Mozilla/5.0")
+            .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
             .build()
 
         val response = httpClient.newCall(request).execute()
@@ -1459,7 +1459,7 @@ object BinanceAccountAPI {
 
         val request = Request.Builder()
             .url(url)
-            .addHeader("User-Agent", "Mozilla/5.0")
+            .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
             .build()
 
         val response = httpClient.newCall(request).execute()

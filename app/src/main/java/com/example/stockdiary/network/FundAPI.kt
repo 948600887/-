@@ -1,6 +1,7 @@
 package com.example.stockdiary.network
 
 import com.example.stockdiary.common.Result
+import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.common.ThreeStateCircuitBreaker
 import com.example.stockdiary.common.BoundedTtlCache
 import com.example.stockdiary.common.PriceCacheClearRegistry
@@ -53,8 +54,7 @@ object FundAPI {
     private const val LEGACY_BASE_URL = "https://fund.eastmoney.com/pingzhongdata"
     private const val LIGHTWEIGHT_NAV_URL =
         "https://fundmobapi.eastmoney.com/FundMNewApi/FundMNBasicInformation"
-    /** 轻量源必须带 UA，否则东财回 ErrCode 61136「网络繁忙」。 */
-    private const val USER_AGENT = "Mozilla/5.0"
+    /** 轻量源必须带 UA，否则东财回 ErrCode 61136「网络繁忙」（取值见 APIEndpoints.Headers.USER_AGENT_BARE）。 */
     private const val LEGACY_REFERER = "https://fund.eastmoney.com/"
     private const val CACHE_DURATION_MS = PriceFreshnessPolicy.FUND_NAV_TTL_MS
 
@@ -779,7 +779,7 @@ object FundAPI {
 
                 val request = Request.Builder()
                     .url(url)
-                    .addHeader("User-Agent", USER_AGENT)
+                    .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
                     .build()
 
                 val response = client.newCall(request).awaitTextResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
@@ -909,7 +909,7 @@ object FundAPI {
 
                 val request = Request.Builder()
                     .url(url)
-                    .addHeader("User-Agent", USER_AGENT)
+                    .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
                     .addHeader("Referer", LEGACY_REFERER)
                     .build()
 

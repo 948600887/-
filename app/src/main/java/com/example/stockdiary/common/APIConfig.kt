@@ -120,6 +120,40 @@ object APIEndpoints {
          */
         const val MOBILE_UA =
             "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+
+        /**
+         * 「极简」UA：只有产品名，无平台/浏览器信息。
+         *
+         * 使用源：BinanceAccountAPI、UnifiedPriceService、DataSourceHealthChecker
+         * （健康探活）、EastmoneyDelistedQuoteApi、FundAPI（K 线/净值抓取）、
+         * SinaFundDividendApiService。这些源只要求带 UA，不校验具体取值。
+         */
+        const val USER_AGENT_BARE = "Mozilla/5.0"
+
+        /**
+         * Chrome/120 桌面完整 UA（Windows NT 10.0; Win64; x64）。
+         *
+         * 使用源：EastmoneyDividendApiService（东财分红页）。注意与
+         * [USER_AGENT] 的区别：本值带 `(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36`。
+         */
+        const val USER_AGENT_CHROME_120 =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+        /**
+         * Chrome/123 桌面完整 UA（Windows NT 10.0; Win64; x64）。
+         *
+         * 使用源：TencentStockAPI（腾讯行情）。注意与 [USER_AGENT_CHROME_120]
+         * 仅浏览器版本号不同（123.0.0.0 vs 120.0.0.0），不可互换。
+         */
+        const val USER_AGENT_CHROME_123 =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"
+
+        /**
+         * 桌面短 UA（Windows NT 10.0; Win64; x64，无浏览器后缀）即 [USER_AGENT]。
+         *
+         * 使用源：DividendService、EastmoneyFundDividendAnnualApiService、
+         * FundDividendApiService、FuyaoDividendApiService、SinaStockAPI。
+         */
     }
 }
 

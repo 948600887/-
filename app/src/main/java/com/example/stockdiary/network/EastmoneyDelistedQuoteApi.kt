@@ -1,5 +1,6 @@
 package com.example.stockdiary.network
 
+import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.StockCodeManager
 import kotlinx.coroutines.CancellationException
@@ -59,7 +60,7 @@ object EastmoneyDelistedQuoteApi {
         return try {
             val request = Request.Builder()
                 .url(url)
-                .addHeader("User-Agent", "Mozilla/5.0")
+                .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
                 .build()
             if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_PUSH2HIS)) return null
             HostTrafficGate.acquire(HostTrafficGate.HOST_PUSH2HIS, TrafficPriority.BACKGROUND)

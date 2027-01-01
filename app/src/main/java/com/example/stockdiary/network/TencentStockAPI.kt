@@ -1,5 +1,6 @@
 package com.example.stockdiary.network
 
+import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.common.Result
 import com.example.stockdiary.common.RoundSourceFailureScope
 import com.example.stockdiary.utils.AppLogger
@@ -45,7 +46,7 @@ object TencentStockAPI : StockAPI {
     private val client = NetworkClient.tencentClient.newBuilder()
         .addInterceptor { chain ->
             val request = chain.request().newBuilder()
-                .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36")
+                .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT_CHROME_123)
                 .addHeader("Referer", "https://finance.qq.com")
                 .build()
             chain.proceed(request)

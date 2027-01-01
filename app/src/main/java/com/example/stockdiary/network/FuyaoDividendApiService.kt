@@ -1,5 +1,6 @@
 package com.example.stockdiary.network
 
+import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.data.dividend.DividendDateValidator
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.utils.AppLogger
@@ -124,7 +125,7 @@ class FuyaoDividendApiService(
         private const val TAG = "FuyaoDividend"
         private const val BASE_URL = "https://fuyao.aicubes.cn/api/fund/corporate-actions/dividends"
         private const val USER_AGENT =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+            APIEndpoints.Headers.USER_AGENT
 
         /** 429 / code=4001 后的被动退避时长。响应头不可信，固定窗口、不递增。 */
         internal const val RATE_LIMIT_BACKOFF_MS = 10 * 60_000L

@@ -1,5 +1,6 @@
 package com.example.stockdiary.network
 
+import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.data.dividend.DividendData
 import com.example.stockdiary.data.dividend.DividendDateValidator
 import kotlinx.coroutines.Dispatchers
@@ -133,7 +134,7 @@ class EastmoneyDividendApiService(private val context: Context) {
                     
                     val request = Request.Builder()
                         .url(url)
-                        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                        .header("User-Agent", APIEndpoints.Headers.USER_AGENT_CHROME_120)
                         .header("Accept", "application/json")
                         .header("Referer", "https://emweb.securities.eastmoney.com/PC_HSF10/Dividend/index?type=web&code=$refererCode")
                         .build()
@@ -315,7 +316,7 @@ class EastmoneyDividendApiService(private val context: Context) {
 
                     val request = Request.Builder()
                         .url(url)
-                        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                        .header("User-Agent", APIEndpoints.Headers.USER_AGENT_CHROME_120)
                         .header("Accept", "application/json")
                         .header("Referer", "https://emweb.securities.eastmoney.com/PC_HSF10/Dividend/index?type=web&code=${securityCodes.first()}")
                         .build()

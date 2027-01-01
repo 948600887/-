@@ -1,5 +1,6 @@
 package com.example.stockdiary.network
 
+import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.data.dividend.DividendDateValidator
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.utils.AppLogger
@@ -200,7 +201,7 @@ class EastmoneyFundDividendAnnualApiService {
         private const val TAG = "EastmoneyAnnualDividend"
         private const val BASE_URL = "https://fund.eastmoney.com/Data/funddataIndex_Interface.aspx"
         private const val USER_AGENT =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+            APIEndpoints.Headers.USER_AGENT
     }
 }
 

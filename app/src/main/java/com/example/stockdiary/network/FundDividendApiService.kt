@@ -3,6 +3,7 @@ package com.example.stockdiary.network
 import com.example.stockdiary.data.dividend.DividendHtmlParser
 import com.example.stockdiary.data.dividend.DividendDateValidator
 import com.example.stockdiary.data.dividend.DividendRecord
+import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.common.Timeouts
 import com.example.stockdiary.network.NetworkClient
 import com.example.stockdiary.utils.AppLogger
@@ -47,7 +48,7 @@ internal object JsoupHtmlFetcher : HtmlFetcher {
 
     override suspend fun fetch(url: String): Document? =
         Jsoup.connect(url)
-            .userAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            .userAgent(APIEndpoints.Headers.USER_AGENT)
             .referrer("https://fundf10.eastmoney.com/")
             .timeout(Timeouts.READ_MS)
             .get()
@@ -535,7 +536,7 @@ class FundDividendApiService {
             AppLogger.apiUrl("GET", url, TAG)
             val request = Request.Builder()
                 .url(url)
-                .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT)
                 .addHeader("Referer", "https://fundf10.eastmoney.com/")
                 .addHeader("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 .build()

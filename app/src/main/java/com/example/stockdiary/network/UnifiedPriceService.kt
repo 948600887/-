@@ -958,7 +958,7 @@ object UnifiedPriceService {
             URLEncoder.encode(symbolsJson, "UTF-8")
         val request = Request.Builder()
             .url(url)
-            .addHeader("User-Agent", "Mozilla/5.0")
+            .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
             .build()
         val startTime = System.currentTimeMillis()
         return try {
@@ -1393,7 +1393,7 @@ object UnifiedPriceService {
             try {
                 val request = Request.Builder()
                     .url(url)
-                    .addHeader("User-Agent", "Mozilla/5.0")
+                    .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
                     .build()
 
                 val startTime = System.currentTimeMillis()

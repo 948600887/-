@@ -10,6 +10,7 @@ import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.dividend.DividendDateValidator
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.StockCodeManager
+import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.common.Result as AppResult
 import kotlinx.coroutines.CancellationException
 import okhttp3.OkHttpClient
@@ -45,7 +46,7 @@ class DividendService {
 
         // 请求头
         private val HEADERS = mapOf(
-            "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "User-Agent" to APIEndpoints.Headers.USER_AGENT,
             "Referer" to "https://finance.sina.com.cn",
             "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language" to "zh-CN,zh;q=0.9,en;q=0.8",

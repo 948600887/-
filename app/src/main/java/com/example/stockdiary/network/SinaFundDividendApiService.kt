@@ -1,5 +1,6 @@
 package com.example.stockdiary.network
 
+import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.data.dividend.DividendDateValidator
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.utils.AppLogger
@@ -60,7 +61,7 @@ class SinaFundDividendApiService {
             AppLogger.apiUrl("GET", url, TAG)
             val request = Request.Builder()
                 .url(url)
-                .header("User-Agent", USER_AGENT)
+                .header("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
                 .build()
             val response = client.newCall(request).execute()
             val text = response.use { resp ->
@@ -105,7 +106,7 @@ class SinaFundDividendApiService {
             HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_MOBILE, TrafficPriority.BACKGROUND)
             val request = Request.Builder()
                 .url("$PROFILE_URL?FCODE=$fundCode&deviceid=Wap&plat=Wap&product=EFund&version=2.0.0")
-                .header("User-Agent", USER_AGENT)
+                .header("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
                 .build()
             val response = client.newCall(request).execute()
             val text = response.use { resp ->
@@ -136,7 +137,6 @@ class SinaFundDividendApiService {
             "https://stock.finance.sina.com.cn/fundInfo/api/openapi.php/FdFundService.getJJFHAll"
         private const val PROFILE_URL =
             "https://fundmobapi.eastmoney.com/FundMNewApi/FundMNBasicInformation"
-        private const val USER_AGENT = "Mozilla/5.0"
     }
 }
 

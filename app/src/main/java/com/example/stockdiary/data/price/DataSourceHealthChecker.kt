@@ -5,6 +5,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.Request
+import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.common.ApiManager
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.network.EastmoneySkillApi
@@ -189,7 +190,7 @@ object DataSourceHealthChecker {
         try {
             val request = Request.Builder()
                 .url("https://hq.sinajs.cn/list=sh600519")
-                .addHeader("User-Agent", "Mozilla/5.0")
+                .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
                 .addHeader("Referer", "https://finance.sina.com.cn")
                 .build()
 
@@ -256,7 +257,7 @@ object DataSourceHealthChecker {
                         "&product=EFund&version=2.0.0"
                 )
                 // 与 FundAPI 一致：不带 UA 时该接口回 ErrCode 61136
-                .addHeader("User-Agent", "Mozilla/5.0")
+                .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
                 .build()
 
             client.newCall(request).execute().use { response ->
@@ -305,7 +306,7 @@ object DataSourceHealthChecker {
             // 用它做健康检查会误报「币安不可用」——其实价格是从镜像拿的。健康检查必须对准真实取价主机。
             val request = Request.Builder()
                 .url("https://data-api.binance.vision/api/v3/ping")
-                .addHeader("User-Agent", "Mozilla/5.0")
+                .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
                 .build()
 
             client.newCall(request).execute().use { response ->

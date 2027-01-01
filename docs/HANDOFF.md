@@ -12,6 +12,8 @@
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
+- **2027-01-01 12:50** 依据用户原话「B,但是加起来数据也不对啊，全年3600，每月20多，全年也就两百多」（回应「收息节奏与收息进度对不上」诊断，选方案 B 并要求月柱合计与全年预计对账），用户已授权（2027-01-01）：本机修正 `DividendProgressCalculator` 月柱口径——存款利息按日拆入 12 个月（已过天数进 received、剩余进 scheduled）；未宣告而分母走 TTM 退回的标的按 TTM 窗口内历史记录的除息月份排入今年同月 scheduled（与 `naturalYearAnnualIncome` 同源，不改年度口径）；`DividendYieldCalculator` 抽出 `getTTMRecordsWithDates` 供两处共用；`DividendProgressComponents` 文案/图例同步。范围仅 `DividendProgressCalculator.kt` / `DividendYieldCalculator.kt` / `DividendProgressComponents.kt` 与 `DividendProgressCalculatorTest.kt`；**不碰** Room 版本（v18）、快照语义、并发常量与熔断阈值、OkHttp 头、AI-B 单主清单、出包脚本。
+
 - **2026-12-31 23:55** 依据 `docs/reviews/2026-12-31-全面只读检查.md` 第 P2-01～P2-11、P3-01～P3-18 条与用户原话「全部优化」，用户已授权（2026-12-31）：本机实施上述 29 条修复及同报告存疑项中风险可控的收口。范围：取价缓存/网络数据源、快照落点与收盘补偿调度、导入对齐、分红导出与收入缓存、QDII 穿透守卫、界面/ViewModel 交互与并发守卫，及对应测试。**不碰**：Room 版本（v18）与 schema、OkHttp 请求头、并发常量与熔断阈值、AI-B 单主清单修复段（`StockCodeManager` / `AssetRepository` 修复段 / `*SymbolRepair` / `AddAssetDialog` / `EditAssetDialog` / `AssetInputValidation`）、出包脚本；恢复备份 sanitize 如涉及 `BackupManager` 只在落库前调用既有 sanitizer，不改备份格式。
 
 - **2026-12-31 23:30** 依据用户截图（历史页周期行最右侧空白，要求「修复」），用户已授权（2026-12-31）：本机修复 `HistoryCards.kt` 的 `HistoryPeriodSelector` 布局（去掉 horizontalScroll，7 个 chip 按 weight 铺满整行，3 字 chip 权重 1.35，文字居中、内边距收紧），不改周期逻辑/文案/回调与其它页面；同时顺带修复 `PortfolioLookthroughProxyLoadingTest` 的虚拟时间超时竞态（仅测试等待方式）。**不碰** Room 版本、快照语义、并发常量、OkHttp 头、AI-B 单主清单、出包脚本。
@@ -86,6 +88,20 @@
 - **未知币种继续拒绝落点**：快照落点遇未知币种保持抛异常拒绝，不做 1:1 兜底。
 - **穿透列表保持全铺开、不设最小金额门槛**：不隐藏小额持仓。
 - **保底点不加列表角标**：保底点身份只在详情页说明，不在列表加角标。
+
+## 本次交接（2027-01-01 · 全年收息节奏与年度预计对账：存款按日拆月 + 未宣告按 TTM 历史月份预估，1 笔提交，未出包）
+
+- **依据**：用户现场截图——「今年已除息 ¥2.78 / 今年预计 ¥3716.11」，但「全年收息节奏」1 月已收 ¥0.73 · 待收 ¥21.87、12 根月柱加起来只有两百多；用户选方案 B 并要求月柱合计与年度数字对账。授权记录见上方 2027-01-01 12:50 条。
+- **根因**：① 银行存款利息只按已过天数加进 `yearReceived`，从不写 `monthlyReceived/monthlyScheduled`（1 月 1 日：已除息 ¥2.78 = 货基 1 天估算 ¥0.73 + 存款 1 天利息 ¥2.05，月柱只拿到 0.73）；② `yearProjected` 对今年未宣告的股票/基金走 TTM 退回（该用户约 ¥2702），但月柱只画「今年已宣告记录 + 货基」，12 个月合计远小于 ¥3716.11。
+- **改了什么**：
+  1. `DividendProgressCalculator`：货基与存款共用 `allocateDailyIncome(daily, today, monthlyReceived, monthlyScheduled)`——当月已过天数进 `received`、剩余天数进 `scheduled`；存款从「只加 yearReceived」改为同一函数拆月（`yearReceived` 取函数返回的已过天数合计）。
+  2. 非货基股票/基金若今年没有任何已宣告记录（与 `naturalYearAnnualIncome` 的 thisYear 判据同字面），用 `DividendYieldCalculator.getTTMRecordsWithDates` 取 TTM 窗口 [today-12个月, today] 内每笔历史记录，按「除息月份」把对应当前持仓/汇率的金额排入今年同月的 `monthlyScheduled`（不平均摊平、无记录仍为 0；今年已宣告的由现金循环按实额归月，不重复排布）。
+  3. `DividendYieldCalculator` 新增 `getTTMRecordsWithDates`，`getTTMDividend` 改为在其上求和（窗口与多格式日期解析单一来源，避免分母与月柱过滤漂移）。
+  4. `DividendProgressComponents`：说明文案改为「已宣告的按除息日计入，未宣告的按近 12 个月同期月份预估，存款与货基按日计提；12 个月合计 = 今年预计」；选中月「已收」→「已除息」，图例「已到账/待到账」→「已除息/待收（含预估）」；进度卡 KDoc 修正旧口径描述。
+  5. 恒等式：`Σ monthly.received = yearReceived`、`Σ (monthly.received + monthly.scheduled) = yearProjected`。
+- **取舍**：TTM 预估沿用当前持仓与当前汇率、按历史月份排布，所以是「历史同期预估值」不是已到账；未宣告标的预估全部进 `scheduled`（浅色待收），即便历史月份已过也不进 `received`（没有真实除息记录不算已除息）；年度口径 `naturalYearAnnualIncome` 一字未改，只补齐月柱；存款/货基按日拆月后 12 个月都有数，不再出现月柱只剩货基 22 元的观感。
+- **验证**：`./gradlew.bat :app:testDebugUnitTest --tests "...DividendProgressCalculatorTest" --tests "...NaturalYearIncomeTest" --tests "...DividendYieldCalculatorTest" --tests "...DashboardViewModelTest" --tests "...CalendarViewModelTest"` → BUILD SUCCESSFUL，**117 例全绿**（42 + 6 + 23 + 12 + 34）；新增 3 例（存款按日拆月、TTM 按历史除息月份排入待收、四类混合双恒等式）。变异 1 点：关闭 TTM 月柱排布 → `DividendProgressCalculatorTest` 42 例中恰 2 例红（新 TTM 用例、混合对账 5865→3865），还原后该类重跑全绿。**未出包、未 push**；`releases/` 仍是 12-31 22:50 的 `a4332cd8` 旧包。
+- **只能真机确认的点**：升级后首页「全年收息节奏」1 月「已除息」应等于「今年已除息」（示例 ¥2.78），12 个月柱合计应等于「今年预计」（示例 ¥3716.11、月均约 ¥310）；未宣告标的预估以浅色「待收（含预估）」出现在历史同期月份。
 
 ## 本次交接（2026-12-31 · 全量只读检查 29 条修复 + 存疑 5 条收口，14 笔提交，未出包）
 

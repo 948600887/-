@@ -12,6 +12,8 @@
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
+- **2027-01-01 14:11** 依据本机 14:10 数据库质量评估的「不升版本就能做」4 条建议与用户原话「全部优化」，用户已授权（2027-01-01）：本机实施 ① 备份恢复事务外清洗（快照/分红/流水的日期合法性、明细 `snapshotId` 引用、同日快照保留 `timestamp` 最大）；② 启动只读数据库体检并写日志（接入启动修复序列，不修复不阻断）；③ `findDuplicate` 五字段口径与备份恢复校验差异的测试固化；④ 把 HST-03 的 SQL 语义检查沉淀为 `tools/validate_sql_semantics.py` 并接入门禁。范围：`data/backup/BackupManager.kt`、`data/backup/BackupRestoreSanitizer.kt`（新）、`database/DatabaseIntegrityAudit.kt`（新）、`data/sync/StartupSteps.kt`、`StartupOrchestrator.kt`、`StockDiaryApplication.kt`（仅注释）、`tools/validate_sql_semantics.py`（新）、`tools/check_gate.sh` 及对应测试；**不碰** Room 版本（v18）与 schema、迁移 SQL、`AssetRepository`/`SnapshotRepository` 等 AI-B 单主清单、OkHttp 请求头、并发常量与熔断阈值、出包脚本。
+
 - **2027-01-01 13:49** 依据用户原话「全部修复」（回应 `docs/reviews/2027-01-01-历史页只读检查.md` 的 6 条 P3：HST-01~HST-06），用户已授权（2027-01-01）：本机修复历史页全部 6 条——弹窗/草稿 `rememberSaveable` 防旋屏丢失、管理在途禁关窗且关闭后不串旧回执、脏日期兜底覆盖日历非法值并对 SQL 初筛结果复验、保存入口按加载态禁用且 `saveSnapshot` 防重入、快照管理列表保留前导零资产快照（`normalizeForManager`）、周期 chip 小屏/大字体自适应与无障碍语义。范围：`ui/screens/HistoryScreen.kt`、`ui/screens/history/components/{HistoryCards,SnapshotManagerDialog,SnapshotEditDialog}.kt`、`ui/viewmodels/HistoryViewModel.kt`、`data/calculator/SnapshotAnalyzer.kt`、`database/SnapshotDao.kt` 及对应测试；**不碰** Room 版本（v18）与表结构、快照写入语义、并发常量与熔断阈值、OkHttp 头、AI-B 单主清单、出包脚本。
 
 - **2027-01-01 12:50** 依据用户原话「B,但是加起来数据也不对啊，全年3600，每月20多，全年也就两百多」（回应「收息节奏与收息进度对不上」诊断，选方案 B 并要求月柱合计与全年预计对账），用户已授权（2027-01-01）：本机修正 `DividendProgressCalculator` 月柱口径——存款利息按日拆入 12 个月（已过天数进 received、剩余进 scheduled）；未宣告而分母走 TTM 退回的标的按 TTM 窗口内历史记录的除息月份排入今年同月 scheduled（与 `naturalYearAnnualIncome` 同源，不改年度口径）；`DividendYieldCalculator` 抽出 `getTTMRecordsWithDates` 供两处共用；`DividendProgressComponents` 文案/图例同步。范围仅 `DividendProgressCalculator.kt` / `DividendYieldCalculator.kt` / `DividendProgressComponents.kt` 与 `DividendProgressCalculatorTest.kt`；**不碰** Room 版本（v18）、快照语义、并发常量与熔断阈值、OkHttp 头、AI-B 单主清单、出包脚本。
@@ -90,6 +92,21 @@
 - **未知币种继续拒绝落点**：快照落点遇未知币种保持抛异常拒绝，不做 1:1 兜底。
 - **穿透列表保持全铺开、不设最小金额门槛**：不隐藏小额持仓。
 - **保底点不加列表角标**：保底点身份只在详情页说明，不在列表加角标。
+
+## 本次交接（2027-01-01 · 数据库质量 4 条不升版本优化：备份恢复清洗 + 启动只读体检 + 去重口径测试 + SQL 语义脚本，3 笔提交，未出包）
+
+- **依据**：2027-01-01 14:10 数据库质量只读评估的「不升版本就能做」4 条建议与用户原话「全部优化」；授权记录见上方 2027-01-01 14:11 条。未动 Room 版本（v18）/schema/迁移 SQL/并发常量/OkHttp 头/AI-B 单主清单/出包脚本。
+- **改了什么（3 笔）**：
+  1. `28244806`（`fix(backup)`）：新增 `BackupRestoreSanitizer`（事务外纯内存清洗：严格 ISO 日期——`LocalDate.parse` 非 SMART，`2026-02-30` 不归一成 2/28；快照脏日期丢弃、同 `date` 多行保留 `timestamp` 最大并列取 `id` 最大；明细按 `snapshotId` 引用过滤并分别统计孤儿/随被丢弃快照；分红 `date` 非法整行丢弃、`payDate` 非空非法只置空；流水 `date` 非法丢弃、**不按 `findDuplicate` 五字段去重**）；`BackupManager.restore` 在资产 sanitize 之后调用清洗并按清洗结果写回四张表，有改动打 `WARN`（tag `BackupManager`）；测试新增 `BackupRestoreSanitizerTest` 8 例、`BackupCodecTest` +2（恢复落库列表断言、同五字段两笔流水编解码与恢复都保留）。
+  2. `aebb2cb4`（`feat(db)`）：新增 `DatabaseIntegrityAudit`（7 条只读 SQL：快照/分红/流水脏日期、同日重复快照组数、孤儿明细、同账户同代码重复资产组数；`readableDatabase.query`，不改 schema/DAO）+ `DatabaseAuditReport`；`StartupSteps` 增 `auditDatabase()` 与 `audit_database` 步骤（排在 `repair_duplicate_snapshots` 之后，第 15 步，`STARTUP_PLAN_REVISION` 3→4）；`StartupOrchestrator.auditDatabase()` 在 `Dispatchers.IO` 跑、干净 INFO/有脏行 WARN、自身 try/catch（取消重抛）不阻断后续；`StartupPlanTest` 顺序表/版本/假件同步、新增「异常时 audit_database 不执行」断言；新增 `DatabaseAuditReportTest` 3 例。
+  3. `6e96e857`（`test(tools)`）：新增 `tools/validate_sql_semantics.py`（sqlite3 内存库：从 `DatabaseIntegrityAudit.kt` 抽取 7 条 `SQL_*` 常量实跑断言计数；抽取 `SnapshotDao.getInvalidDateSnapshots` / `getSnapshotByDate` 的 `@Query` 验证脏日期命中集合与同日取最新；钉死 SQLite `date()` 行为；抽取 `TransactionDao.findDuplicate` 验证五字段键不含 name/fee）；`tools/check_gate.sh` 在 `validate_migration_data.py` 之后接入（毫秒级静态）。
+- **取舍**：恢复清洗丢弃/置空个别脏行而不中止恢复（与「孤儿 snapshotId 不强制拒绝」同取舍），只写日志不弹 UI 提示；流水不按 `findDuplicate` 去重以保留真实分批成交；启动体检只读不自动修复、日志只记计数；SQL 语义脚本用「从 Kotlin 源码抽取 SQL 执行」防漂移，代价是依赖 `@Query`/`SQL_` 命名格式（文件头已注明）；明细不按 `assetId` 过滤（快照历史时点）。
+- **验证**：编译通过（`compileDebugKotlin` + `compileDebugUnitTestKotlin`）；`BackupCodecTest` 44、`BackupRestoreSanitizerTest` 8、`BackupManagerRestoreGuardTest` 6、`StartupPlanTest` 6、`DatabaseAuditReportTest` 3 共 67 例全绿（0 失败 0 跳过）；`python tools/validate_sql_semantics.py` 18 项断言全过；`python tools/check_invariants.py` 11/11 PASS；`python tools/validate_migration.py` PASS。变异 1 点：`BackupRestoreSanitizer` 同日去重改回保留第一条 → `BackupRestoreSanitizerTest` 恰 1 例红（expected [2,5] but was [1,4]），还原后该类 8 + `BackupCodecTest` 44 全绿。未跑全量 `tools/check_gate.sh`（出包前再跑）；未出包、未 push（`main` ahead 8）。
+- **真机确认点**：
+  1. 恢复含脏日期的备份后看日志 tag `BackupManager` 出现「恢复备份时清洗无效记录：…」，历史页/分红/流水只保留合法行。
+  2. 冷启动日志 tag `StockDiaryApplication` 出现「数据库体检通过：…」或「数据库体检发现异常：…」。
+  3. 正常恢复一份全合法备份后数据与恢复前一致（清洗对合法数据无操作）。
+- **遗留（需 v19 或单独授权，未做）**：DB 层加唯一约束/索引/CHECK（`asset_snapshots.date` 唯一、`transactions(symbol)`/`(date)` 索引等）受 A7 硬禁 v19 约束；恢复丢弃行不弹 UI 提示；启动体检只读不自动修复；`findDuplicate` 键不含 account/fee（已否决，需 v19）。
 
 ## 本次交接（2027-01-01 · 历史页复查 6 条 P3 全修：HST-01~HST-06，2 笔提交，未出包）
 

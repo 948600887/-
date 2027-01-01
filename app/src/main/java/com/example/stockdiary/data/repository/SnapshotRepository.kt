@@ -163,6 +163,7 @@ class SnapshotRepository private constructor(
      * @return 新建的快照；当天没有任何可计入的持仓时返回 null（主动跳过，不删旧行）
      */
     suspend fun createSnapshot(date: String): AssetSnapshot? = snapshotWriteMutex.withLock {
+        val startedAt = System.nanoTime()
         if (DataMaintenanceGate.isActive()) {
             AppLogger.i("数据维护中，放弃创建快照（不删已有行）: $date", "SnapshotRepository")
             return@withLock null
@@ -174,6 +175,7 @@ class SnapshotRepository private constructor(
         val lastWriteLineage = runCatching { prefs?.getLastSnapshotWriteLineage() }.getOrNull()
             ?.takeIf { it.date.isNotBlank() && it.roundAtMillis > 0L }
         var committed = false
+        var committedAssetCount = 0
         val created = try {
             db.withTransaction {
                 // 事务内再确认一次：锁外检查到真正写库之间维护期可能刚开始。
@@ -187,7 +189,7 @@ class SnapshotRepository private constructor(
                 // return@withTransaction null 只是让 lambda 正常返回、**不会回滚事务**，删除照旧提交
                 // —— 于是清仓后点「保存快照」，当天原本正常的快照被静默抹掉，用户只看到
                 // 「创建快照失败」，历史曲线白白少一个点。
-                val assets = db.assetDao().getAllAssets().first()
+                val assets = db.assetDao().getAllAssetsSync()
                 // 用 isDebt 而不是 type.isLiability：后者只看类型，而「余额为负的加密借币」
                 // 是 CRYPTO 类型 + balance<0，也算负债。只按类型判的话，组合里只剩负余额残行时
                 // 守卫仍认为「有资产」→ 落一条 totalAssets=0 / netAssets<0 的假快照，
@@ -258,6 +260,7 @@ class SnapshotRepository private constructor(
                 snapshotDao.deleteSnapshotsByDate(date)
                 val snapshotId = snapshotDao.insertSnapshot(snapshot)
                 committed = true
+                committedAssetCount = assets.count { !it.isDebt }
                 // 快照写入上下文：只记金额无法回答「这个点是拿哪一轮价格算的、
                 // 有几只只能用旧价」。这些都能从内存态/偏好直接取，不额外查库/发请求：
                 // - priceRound = 真正产出这批价格的同步轮次完成时刻（0 = 还没跑过，属冷启动首落点）
@@ -310,6 +313,11 @@ class SnapshotRepository private constructor(
                         prefs?.recordSnapshotWriteLineage(date, round.roundId, round.completedAtMillis)
                     }
                 }
+                val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
+                AppLogger.i(
+                    "createSnapshot 完成：date=$date 写入快照 1 行，资产 $committedAssetCount 只，耗时 ${elapsedMs}ms",
+                    "SnapshotRepository"
+                )
             }
         }
         created

@@ -13,7 +13,6 @@ interface TransactionDao {
     suspend fun insert(transaction: Transaction): Long
 
     @Insert
-    @androidx.room.Transaction
     suspend fun insertAll(transactions: List<Transaction>)
 
     @Update
@@ -55,6 +54,9 @@ interface TransactionDao {
 
     @Query("SELECT COUNT(*) FROM transactions")
     suspend fun getCount(): Int
+
+    @Query("SELECT symbol, COUNT(*) AS count FROM transactions GROUP BY symbol")
+    fun getCountsBySymbolFlow(): Flow<List<SymbolCount>>
 
     @Query("SELECT SUM(CASE WHEN type = 'BUY' THEN -price * quantity WHEN type = 'SELL' THEN price * quantity ELSE 0 END) FROM transactions WHERE symbol = :symbol")
     suspend fun getNetCostBySymbol(symbol: String): Double?

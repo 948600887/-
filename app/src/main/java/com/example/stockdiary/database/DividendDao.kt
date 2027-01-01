@@ -37,6 +37,9 @@ interface DividendDao {
     @Query("SELECT SUM(amount) FROM dividend WHERE symbol = :symbol")
     suspend fun getTotalDividendBySymbol(symbol: String): Double?
 
+    @Query("SELECT symbol, COUNT(*) AS count FROM dividend GROUP BY symbol")
+    fun getCountsBySymbolFlow(): Flow<List<SymbolCount>>
+
     @Query("SELECT SUM(amount) FROM dividend WHERE date BETWEEN :startDate AND :endDate")
     suspend fun getDividendsBetweenDates(startDate: String, endDate: String): Double?
 

@@ -497,6 +497,7 @@ abstract class StockDatabase : RoomDatabase() {
                     "stock_diary_db"
                 )
                     .addMigrations(*allMigrations())
+                    .addCallback(DatabaseMaintenance.roomCallback())
                     .build()
                     .also { INSTANCE = it }
             }

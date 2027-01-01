@@ -59,6 +59,12 @@ open class ImportBrokerageViewModel(
     /** 逐行的「补填证券代码」校验任务，用于防抖 */
     private val symbolCheckJobs = mutableMapOf<Int, Job>()
 
+    /**
+     * 预览页去重键集合缓存：一次全表读取后复用，避免同名联动/逐行校验每行都全表扫。
+     * 换文件、重解析、重新映射或重置流程时失效。
+     */
+    private var knownDuplicateKeys: Set<String>? = null
+
     companion object {
         /** 输入停顿多久后才做校验与查库，避免每敲一个字符查一次库、也避免半截输入闪错误 */
         const val SYMBOL_CHECK_DEBOUNCE_MS = 450L
@@ -103,6 +109,7 @@ open class ImportBrokerageViewModel(
                 }
             }
         ) {
+            knownDuplicateKeys = null
             updateState { state ->
                 state.copy(
                     uri = uri, step = Step.MAPPING, error = null,
@@ -149,6 +156,7 @@ open class ImportBrokerageViewModel(
                 feeCol = oldMapping?.feeCol?.takeIf { it < headers.size } ?: result.mapping.feeCol,
                 accountCol = oldMapping?.accountCol?.takeIf { it < headers.size } ?: result.mapping.accountCol
             )
+            knownDuplicateKeys = null
             updateState { state ->
                 state.copy(
                     parseResult = result.copy(mapping = clamped),
@@ -192,6 +200,7 @@ open class ImportBrokerageViewModel(
                 updateState { state -> state.copy(error = "转换失败: ${e.message}") }
             }
         ) {
+            knownDuplicateKeys = null
             val mapped = service.autoFillSymbols(service.mapRows(parsed))
             updateState { state ->
                 state.copy(
@@ -341,7 +350,10 @@ open class ImportBrokerageViewModel(
             !SYMBOL_PATTERN.matches(tx.symbol) -> listOf(symbolFormatError(tx.symbol))
             else -> {
                 duplicate = try {
-                    service.isDuplicate(tx)
+                    val keys = knownDuplicateKeys ?: service.loadDuplicateKeys().also {
+                        knownDuplicateKeys = it
+                    }
+                    service.isDuplicate(tx, keys)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -420,6 +432,7 @@ open class ImportBrokerageViewModel(
 
     /** 返回映射步骤重新调整（仅 CSV 流程） */
     fun backToMapping() {
+        knownDuplicateKeys = null
         updateState { state -> state.copy(step = Step.MAPPING, transactions = emptyList()) }
     }
 
@@ -428,6 +441,7 @@ open class ImportBrokerageViewModel(
         cancelActiveJob()
         symbolCheckJobs.values.forEach { it.cancel() }
         symbolCheckJobs.clear()
+        knownDuplicateKeys = null
         updateState { UiState() }
     }
 

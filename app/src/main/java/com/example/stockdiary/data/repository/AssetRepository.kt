@@ -36,6 +36,9 @@ class AssetRepository private constructor(
     /** 行情 as-of 日期（symbol → yyyy-MM-dd），快照准入用；写入口径见 [updatePricesInTransaction] */
     private val quoteAsOfStore by lazy { QuoteAsOfStore.getInstance(context) }
 
+    /** 删资产时同步清掉该 symbol 的分红抓取状态簿记（SharedPreferences，非 Room 数据）。 */
+    private val dividendFetchStateStore by lazy { DividendFetchStateStore(context) }
+
     private val symbolRepairRunner by lazy {
         SymbolRepairRunner(context, assetDao, snapshotDao)
     }
@@ -44,6 +47,9 @@ class AssetRepository private constructor(
     private val transactionRecorder by lazy { TransactionRecorder(context) }
     
     fun getAllAssets(): Flow<List<Asset>> = assetDao.getAllAssets()
+
+    /** 设置页计数用：只订阅资产代码集合（SQL DISTINCT），不拉整行资产。 */
+    fun getAssetSymbolsFlow(): Flow<List<String>> = assetDao.getDistinctSymbolsFlow()
 
     /**
      * 当前各标的的行情 as-of 日期（symbol → yyyy-MM-dd）。
@@ -60,8 +66,16 @@ class AssetRepository private constructor(
     
     suspend fun getAssetBySymbol(symbol: String): Asset? = assetDao.getAssetBySymbol(symbol)
     
-    suspend fun getAssetsBySymbols(symbols: List<String>): List<Asset> = 
-        assetDao.getAssetsBySymbols(symbols)
+    /**
+     * 按 symbol 批量查询资产。按 [SQL_IN_CHUNK]（500）分片，避免 symbol 很多时
+     * 一次 IN 绑定变量超过 SQLite 上限；分片结果顺序拼接、不丢不重。
+     */
+    suspend fun getAssetsBySymbols(symbols: List<String>): List<Asset> {
+        if (symbols.isEmpty()) return emptyList()
+        return symbols.chunked(SQL_IN_CHUNK).flatMap { chunk ->
+            assetDao.getAssetsBySymbols(chunk)
+        }
+    }
     
     suspend fun getAllAccounts(): List<String> = assetDao.getAllAccounts()
     
@@ -117,7 +131,7 @@ class AssetRepository private constructor(
                 assetDao.getAssetBySymbolAndAccount(normalizedSymbol, asset.account)
                     // 兼容升级前的旧数据：当时 CRYPTO 代码未归一（库里可能是 BTC/USDT），
                     // 精确匹配不到，按归一化后的代码在内存里再找一次，否则仍会插出第二条
-                    ?: assetDao.getAllAssets().first().firstOrNull { candidate ->
+                    ?: assetDao.getAllAssetsSync().firstOrNull { candidate ->
                         candidate.type == AssetType.CRYPTO &&
                             candidate.account == asset.account &&
                             AssetWriteSanitizer.normalizeStoredSymbol(
@@ -243,6 +257,11 @@ class AssetRepository private constructor(
      */
     suspend fun updatePricesInTransaction(writes: List<PendingPriceWrite>) {
         if (writes.isEmpty()) return
+        val startedAt = System.nanoTime()
+        // as-of 更新移出 Room 事务：prefs 写失败不该回滚已落库的价格；
+        // 本轮先收集，事务提交成功后合并一次 markAll（一次 apply）。
+        val quoteMarks = LinkedHashMap<String, String>()
+        var writtenCount = 0
         inTransaction {
             writes.forEach { write ->
                 // 与单条版本完全相同的护栏：一次拽回来的 0.0 / NaN 不能把市值清零
@@ -278,13 +297,23 @@ class AssetRepository private constructor(
                     System.currentTimeMillis(),
                     mci
                 )
+                writtenCount++
                 // 只有真的写进库的价格才记 as-of：周末/节假日命中的缓存价也会带
                 // 上一个交易日的报价日，快照准入据此拒绝「拿周五的价给今天造点」。
                 write.asOfDate?.takeIf { it.isNotBlank() }?.let { asOf ->
-                    quoteAsOfStore.mark(write.symbol, asOf)
+                    quoteMarks[write.symbol] = asOf
                 }
             }
         }
+        // 事务外一次性写入本轮全部 as-of 日期（一次 apply）
+        if (quoteMarks.isNotEmpty()) {
+            quoteAsOfStore.markAll(quoteMarks)
+        }
+        val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
+        AppLogger.i(
+            "批量落价事务完成：请求 ${writes.size} 行，实际写入 $writtenCount 行，asOf ${quoteMarks.size} 条，耗时 ${elapsedMs}ms",
+            "AssetRepository"
+        )
     }
 
     suspend fun updatePriceById(id: Long, price: Double) {
@@ -313,21 +342,44 @@ class AssetRepository private constructor(
         assetDao.updateEarnLocked(id, locked, System.currentTimeMillis())
     
     suspend fun deleteAsset(asset: Asset) {
+        val symbol = asset.symbol
         assetDao.deleteAsset(asset)
+        clearSymbolRuntimeCaches(symbol)
         refreshTodaySnapshotAfterAssetChange()
     }
     
     suspend fun deleteAssetById(id: Long) {
+        val symbol = assetDao.getAssetById(id)?.symbol
         assetDao.deleteAssetById(id)
+        clearSymbolRuntimeCaches(symbol)
         refreshTodaySnapshotAfterAssetChange()
     }
 
     suspend fun deleteAllAssets() = assetDao.deleteAllAssets()
 
     suspend fun deleteAssetsByIds(ids: Set<Long>) {
+        val symbols = if (ids.isEmpty()) emptyList() else {
+            assetDao.getAssetsByIds(ids).mapNotNull { it.symbol }
+        }
         assetDao.deleteAssetsByIds(ids)
+        symbols.forEach { clearSymbolRuntimeCaches(it) }
         // 批量删除同样是用户在资产页发起的删除，和单删一样要把今天的快照跟上
         refreshTodaySnapshotAfterAssetChange()
+    }
+
+    /**
+     * 删除资产后清理该 symbol 的进程外缓存键（as-of 日期 / 分红抓取状态）。
+     * 若库里仍有其它资产使用同一 symbol（同标的多账户），保留这些 key。
+     */
+    private suspend fun clearSymbolRuntimeCaches(symbol: String?) {
+        val trimmed = symbol?.trim().orEmpty()
+        if (trimmed.isEmpty()) return
+        val remaining = runCatching { assetDao.countAssetsBySymbol(trimmed) }.getOrNull()
+        if (remaining != null && remaining > 0) return
+        runCatching { quoteAsOfStore.remove(trimmed) }
+            .onFailure { AppLogger.w("清理行情 as-of key 失败: $trimmed (${it.message})", "AssetRepository") }
+        runCatching { dividendFetchStateStore.clearForSymbol(trimmed) }
+            .onFailure { AppLogger.w("清理分红抓取状态 key 失败: $trimmed (${it.message})", "AssetRepository") }
     }
 
     suspend fun updateAccountForAssets(ids: Set<Long>, account: String) =
@@ -351,10 +403,11 @@ class AssetRepository private constructor(
             // 基金名称→代码字典同样属于用户数据（恢复备份时 BackupManager 会清并写回），
             // 清库两路保持对称，避免重录同一标的时仍命中旧库学到的名称。
             db.stockBasicDao().clearAll()
-            // 分红"抓过/没分红"的负缓存同样要清：否则旧标的被认为 7 天内抓过且无分红，
-            // 清完库后最长 7 天不再真正重抓，分红一直空白（见 DividendRepository.clearFetchState）。
-            DividendRepository.getInstance(context).clearFetchState()
         }
+        // 分红"抓过/没分红"的负缓存同样要清：否则旧标的被认为 7 天内抓过且无分红，
+        // 清完库后最长 7 天不再真正重抓，分红一直空白（见 DividendRepository.clearFetchState）。
+        // 这是 SharedPreferences 写入，移出 Room 事务，避免事务内做非数据库 IO。
+        DividendRepository.getInstance(context).clearFetchState()
         // as-of 日期同样指向已不存在的持仓，留着只会在重新录入同代码时误判「今天有收盘价」
         quoteAsOfStore.clearAll()
         // 快照行清空了，保底点身份也必须一起清（M2 清理路径 ②）：否则下次同一天补点时，
@@ -696,9 +749,11 @@ class AssetRepository private constructor(
     suspend fun sellStockAsset(asset: Asset, quantity: Double, fee: Double = 0.0): Asset? {
         val now = System.currentTimeMillis()
 
+        var deletedSymbol: String? = null
         val result = StockDatabase.getInstance(context).withTransaction {
             if (quantity >= asset.balance) {
                 assetDao.deleteAsset(asset)
+                deletedSymbol = asset.symbol
                 transactionRecorder.record(
                     asset.symbol ?: "",
                     asset.name,
@@ -723,6 +778,9 @@ class AssetRepository private constructor(
                 )
                 asset.copy(balance = newBalance, lastUpdateTime = now)
             }
+        }
+        if (deletedSymbol != null) {
+            clearSymbolRuntimeCaches(deletedSymbol)
         }
         refreshTodaySnapshotAfterAssetChange()
         return result

@@ -28,7 +28,10 @@ fun createSettingsViewModelFactory(container: AppContainer): ViewModelProvider.F
             priceCacheMaintenance = container.priceCacheMaintenance,
             backupManager = container.backupManager,
             fuyaoCredentialsManager = container.fuyaoCredentialsManager,
-            skillCredentialsManager = container.skillCredentialsManager
+            skillCredentialsManager = container.skillCredentialsManager,
+            afterMaintenanceVacuum = {
+                com.example.stockdiary.database.DatabaseMaintenance.vacuumIfNeeded(container.database)
+            }
         )
     }
 }

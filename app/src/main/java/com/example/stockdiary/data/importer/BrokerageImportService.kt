@@ -482,16 +482,37 @@ class BrokerageImportService internal constructor(private val context: Context) 
         if (raw.isBlank()) "" else StockCodeManager.normalizeSymbol(raw)
 
     /**
-     * 单行重复检查。供截图导入的预览页在用户补填代码后调用（不需要拉全表）。
+     * 一次全表读取构建库内去重键集合（口径与 [duplicateKeyOf] 完全一致）。
+     * 预览页补填代码 / 联动行校验都复用它，避免逐行触发全表扫描（transactions 无索引）。
      */
-    suspend fun isDuplicate(tx: ParsedTransaction): Boolean = withContext(Dispatchers.IO) {
+    suspend fun loadDuplicateKeys(): Set<String> = withContext(Dispatchers.IO) {
+        transactionDao.getAll().mapTo(HashSet()) {
+            duplicateKeyOf(
+                normalizedSymbol(it.symbol),
+                it.type,
+                it.quantity,
+                it.price,
+                it.date
+            )
+        }
+    }
+
+    /**
+     * 单行重复检查：在调用方缓存的去重键集合上做 O(1) 判断，不再逐行查库。
+     * 供交割单预览页在用户补填代码后调用；调用方应只加载一次 [loadDuplicateKeys] 并复用。
+     */
+    fun isDuplicate(tx: ParsedTransaction, knownDuplicateKeys: Set<String>): Boolean {
         if (tx.date.isBlank() || tx.type.isBlank() || tx.quantity <= 0 || tx.price <= 0) {
-            return@withContext false
+            return false
         }
         val symbol = normalizedSymbol(tx.symbol)
-        if (symbol.isBlank()) return@withContext false
-        transactionDao.findDuplicate(symbol, tx.type, tx.quantity, tx.price, tx.date) != null
+        if (symbol.isBlank()) return false
+        return duplicateKeyOf(symbol, tx.type, tx.quantity, tx.price, tx.date) in knownDuplicateKeys
     }
+
+    /** 兼容单行调用方：内部一次性加载键集合，仍不做逐行 findDuplicate 扫描。 */
+    suspend fun isDuplicate(tx: ParsedTransaction): Boolean =
+        isDuplicate(tx, loadDuplicateKeys())
 
     /**
      * 第三步：按映射把 CSV 行转换成 ParsedTransaction 列表，并标记异常与重复。
@@ -503,9 +524,7 @@ class BrokerageImportService internal constructor(private val context: Context) 
         // 一次性拉取已有交易记录构造去重键集合（避免逐行查库）。
         // 键的口径与 [commit] / [TransactionDao.findDuplicate] 共用 [duplicateKeyOf]，
         // 预览页的「重复」标记与提交时的实际去重不可能各算一套。
-        val existingKeys: Set<String> = transactionDao.getAll().map {
-            duplicateKeyOf(normalizedSymbol(it.symbol), it.type, it.quantity, it.price, it.date)
-        }.toSet()
+        val existingKeys: Set<String> = loadDuplicateKeys()
 
         csv.rows.mapIndexed { idx, row ->
             val rowNo = idx + 2 // 第1行是表头，数据从第2行开始
@@ -654,6 +673,7 @@ class BrokerageImportService internal constructor(private val context: Context) 
      */
     suspend fun commit(transactions: List<ParsedTransaction>): CommitResult = withContext(Dispatchers.IO) {
         val db = StockDatabase.getInstance(context)
+        val startedAt = System.nanoTime()
         var success = 0
         var skippedDup = 0
         var failed = 0
@@ -687,12 +707,7 @@ class BrokerageImportService internal constructor(private val context: Context) 
         // 口径与 [TransactionDao.findDuplicate] 的五字段 SQL 完全一致；本轮 APPLIED 的行
         // 会即时把键加进来，于是「本批次内部重复」与「跨批次重复」仍是同一套判断，
         // 逐行全表扫（transactions 表无索引）被彻底去掉。
-        val knownDuplicateKeys: MutableSet<String> = transactionDao.getAll()
-            .mapTo(HashSet()) {
-                // symbol 先归一化再进键：库里可能存着旧形态（如未带 sh/sz 前缀的裸 6 位数），
-                // 与 [mapRows] 构造预览去重键时的口径保持一致，两边不能各算一套。
-                duplicateKeyOf(normalizedSymbol(it.symbol), it.type, it.quantity, it.price, it.date)
-            }
+        val knownDuplicateKeys: MutableSet<String> = loadDuplicateKeys().toMutableSet()
 
         db.withTransaction {
             // 行级 savepoint 直接打在事务所用的那条连接上（与 withTransaction 同一 session）。
@@ -754,6 +769,11 @@ class BrokerageImportService internal constructor(private val context: Context) 
                 }
             }
         }
+        val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
+        AppLogger.i(
+            "交割单导入提交完成：有效 ${valid.size} 行，成功 $success，跳过重复 $skippedDup，失败 $failed，耗时 ${elapsedMs}ms",
+            "BrokerageImport"
+        )
         // 导入改变了持仓与流水，清空行情/价格缓存，避免界面继续展示导入前的旧数据
         if (success > 0) {
             runCatching { StockDataManager.getInstance(context).clearCache() }
@@ -823,17 +843,18 @@ class BrokerageImportService internal constructor(private val context: Context) 
     internal suspend fun commitTransaction(t: ParsedTransaction): Boolean =
         commitTransactionOutcome(t) == CommitOutcome.APPLIED
 
-    /** 同 [commitTransaction]，但返回三态结局，供 [commit] 区分「重复」与「拒绝」。 */
+    /**
+     * 同 [commitTransaction]，但返回三态结局，供 [commit] 区分「重复」与「拒绝」。
+     * 单笔路径同样一次性加载去重键集合，不再调用 [TransactionDao.findDuplicate] 全表扫。
+     */
     internal suspend fun commitTransactionOutcome(t: ParsedTransaction): CommitOutcome =
-        commitTransactionOutcome(t, knownDuplicateKeys = null)
+        commitTransactionOutcome(t, loadDuplicateKeys().toMutableSet())
 
     /**
-     * 同 [commitTransactionOutcome]，但去重判断可以走**内存键集合**而不是逐行查库。
+     * 同 [commitTransactionOutcome]，去重判断走**内存键集合**而不是逐行查库。
      *
-     * @param knownDuplicateKeys 非 null 时用它做去重判断（[commit] 的批量路径：
-     *        一次全表读建集合，之后每行 O(1)，不再触发 transactions 表的全表扫）；
-     *        传 null 则退回逐行 [TransactionDao.findDuplicate]（单笔路径
-     *        [commitTransaction] / 截图导入的 [isDuplicate] 仍走它）。
+     * @param knownDuplicateKeys 去重键集合（[commit] 批量路径一次全表读建集合，之后每行 O(1)；
+     *        传 null 时本方法自行加载一次，仍不做逐行 `findDuplicate` 全表扫）。
      *
      * 两种判断的**口径必须完全一致**（symbol|type|quantity|price|date 五字段），
      * 否则批量路径会与单笔路径给出不同的去重结论——见 [duplicateKeyOf]。
@@ -845,12 +866,8 @@ class BrokerageImportService internal constructor(private val context: Context) 
         knownDuplicateKeys: MutableSet<String>?
     ): CommitOutcome {
         // 二次确认去重（防止预览后库内新增同记录）。
-        // 批量路径：判断本轮已写入 + 库内原有的键；单笔路径：查库。
-        val isDuplicate = if (knownDuplicateKeys == null) {
-            transactionDao.findDuplicate(t.symbol, t.type, t.quantity, t.price, t.date) != null
-        } else {
-            duplicateKeyOf(t.symbol, t.type, t.quantity, t.price, t.date) in knownDuplicateKeys
-        }
+        val keys = knownDuplicateKeys ?: loadDuplicateKeys().toMutableSet()
+        val isDuplicate = duplicateKeyOf(t.symbol, t.type, t.quantity, t.price, t.date) in keys
         if (isDuplicate) return CommitOutcome.DUPLICATE
         val now = System.currentTimeMillis()
 

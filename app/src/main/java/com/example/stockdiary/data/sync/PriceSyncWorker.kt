@@ -121,10 +121,15 @@ class PriceSyncWorker(
                 if (isCloseRefresh) {
                     val hasSkippedPriceHolding = allAssets.any { !it.isDebt && it.type.isPriceSynced }
                     if (shouldMarkCloseRefreshCompleteWhenNothingSynced(hasSkippedPriceHolding)) {
-                        prefs.setLastCloseRefreshTimeMillis(now.toEpochMillis())
-                        prefs.clearCloseRefreshAttempts()
+                        prefs.applySyncRoundFinish(
+                            closeRefresh = PriceSyncPreferencesManager.CloseRefreshPrefsUpdate.Completed(
+                                now.toEpochMillis()
+                            )
+                        )
                     } else {
-                        prefs.recordCloseRefreshAttempt(todayKey)
+                        prefs.applySyncRoundFinish(
+                            closeRefresh = PriceSyncPreferencesManager.CloseRefreshPrefsUpdate.Attempt(todayKey)
+                        )
                         AppLogger.w(
                             "收盘后无符合偏好的可同步行情资产，今日快照未落点，不记今晚完成" +
                                 "（非债务行情资产=${allAssets.count { !it.isDebt && it.type.isPriceSynced }}）",
@@ -192,8 +197,10 @@ class PriceSyncWorker(
             // 「上次成功通知时间」只由纯策略决定、Worker 只消费：全跳过 / 失败轮次虽然
             // 照常发通知，但不是成功通知，绝不占用纯成功降频窗口（否则会重置窗口、
             // 推迟网络恢复后那次真实成功通知）。
-            if (plan.updateSuccessNotifyTimestamp) {
-                prefs.setLastSuccessNotifyTimeMillis(System.currentTimeMillis())
+            val successNotifyAtMillis = if (plan.updateSuccessNotifyTimestamp) {
+                System.currentTimeMillis()
+            } else {
+                null
             }
 
             // 日志带 skipped 总数；文案与通知共用同一个纯函数，口径不会漂移。
@@ -202,9 +209,7 @@ class PriceSyncWorker(
             // 截断（时间预算跑满）时，在日志如实标注「部分未更新」，避免用户以为整轮都同步完了
             AppLogger.i(buildRoundSyncLog(result, plan.message), "PriceSyncWorker")
 
-            if (plan.refreshLastSyncTime) prefs.setLastSyncTimeMillis(System.currentTimeMillis())
-            if (plan.clearConsecutiveFailures) prefs.setConsecutiveFailureCount(0)
-            if (plan.clearLastErrorType) prefs.setLastErrorType(null)
+            val lastSyncAtMillis = if (plan.refreshLastSyncTime) System.currentTimeMillis() else null
             // 走统一策略：截断（时间预算跑满）/ 全跳过的轮次不写快照——前者会把
             // 「部分新价 + 部分旧价」固化成当日净值，后者只是把旧价再固化一次。
             // 与手动刷新共用 [SyncSnapshotPolicy]，避免两处判定再次漂移。
@@ -225,27 +230,52 @@ class PriceSyncWorker(
             // 用全量资产判分红：assets 已被价格同步开关过滤，拿它判会漏掉当天的派息提醒；
             // 分红是独立提醒，全跳过的轮次也要照常判。
             if (plan.notifyTodayDividends) notifyTodayDividends(applicationContext, allAssets)
-            // 跑完一轮后按「此时是否交易时段」重排下一次间隔（15分钟 ↔ 4小时自适应），
-            // 否则间隔永远是上次 App 启动那一刻算出的值，智能间隔形同虚设。
-            // 补偿轮单独收尾：成功才写「今晚已完成」标记；失败/截断按上限短间隔重试。
+            // 补偿轮收尾判定：成功才写「今晚已完成」标记；失败/截断按上限短间隔重试。
+            var closeRefreshSucceeded = false
+            var closeRefreshUpdate: PriceSyncPreferencesManager.CloseRefreshPrefsUpdate? = null
+            var closeRefreshRetryAttempts: Int? = null
             if (isCloseRefresh) {
                 // 「今晚已完成」= 同步有效 **且** 今日快照真的落了点。
                 // 只判同步会把「1 成 3 败 → FAILURE_RATE 不落快照」误记为完成：
                 // 下一轮已是次日，今日快照就永久停在午间价。未落点时记一次 attempt，
                 // 由 attemptsToday（MAX=2，共 3 轮）继续补偿。
-                val succeeded = shouldMarkCloseRefreshComplete(
+                closeRefreshSucceeded = shouldMarkCloseRefreshComplete(
                     outcome = plan.outcome,
                     truncatedByTimeLimit = result.truncatedByTimeLimit,
                     snapshotSaved = snapshotSaved,
                     staleFundNavCount = result.staleFundNavCount
                 )
-                if (succeeded) {
-                    // P2-05（2026-12-31）：写的是**本轮开始时刻**，不是收尾时刻。
-                    // 23:56 起跑的补偿轮跨午夜 00:02 才收尾时，收尾时刻的日期已是次日 → 次日 21:30
-                    // 被判成「今天已补偿过」整晚跳过，净值停在 T-1。轮次开头那个 now 与
-                    // `shouldAttemptCloseRefresh` 用的是同一个，跨午夜也只会记在轮次所属的那一天。
-                    prefs.setLastCloseRefreshTimeMillis(now.toEpochMillis())
-                    prefs.clearCloseRefreshAttempts()
+                // P2-05（2026-12-31）：完成标记写的是**本轮开始时刻**，不是收尾时刻。
+                // 23:56 起跑的补偿轮跨午夜 00:02 才收尾时，收尾时刻的日期已是次日 → 次日 21:30
+                // 被判成「今天已补偿过」整晚跳过，净值停在 T-1。轮次开头那个 now 与
+                // `shouldAttemptCloseRefresh` 用的是同一个，跨午夜也只会记在轮次所属的那一天。
+                closeRefreshUpdate = if (closeRefreshSucceeded) {
+                    PriceSyncPreferencesManager.CloseRefreshPrefsUpdate.Completed(now.toEpochMillis())
+                } else {
+                    PriceSyncPreferencesManager.CloseRefreshPrefsUpdate.Attempt(todayKey)
+                }
+            }
+            if (closeRefreshUpdate is PriceSyncPreferencesManager.CloseRefreshPrefsUpdate.Attempt) {
+                closeRefreshRetryAttempts = prefs.applySyncRoundFinish(
+                    successNotifyAtMillis = successNotifyAtMillis,
+                    lastSyncAtMillis = lastSyncAtMillis,
+                    clearConsecutiveFailures = plan.clearConsecutiveFailures,
+                    clearLastErrorType = plan.clearLastErrorType,
+                    closeRefresh = closeRefreshUpdate
+                )
+            } else {
+                prefs.applySyncRoundFinish(
+                    successNotifyAtMillis = successNotifyAtMillis,
+                    lastSyncAtMillis = lastSyncAtMillis,
+                    clearConsecutiveFailures = plan.clearConsecutiveFailures,
+                    clearLastErrorType = plan.clearLastErrorType,
+                    closeRefresh = closeRefreshUpdate
+                )
+            }
+            // 跑完一轮后按「此时是否交易时段」重排下一次间隔（15分钟 ↔ 4小时自适应），
+            // 否则间隔永远是上次 App 启动那一刻算出的值，智能间隔形同虚设。
+            if (isCloseRefresh) {
+                if (closeRefreshSucceeded) {
                     AppLogger.i("收盘后补偿同步完成，已按规则刷新当日快照并记录今晚标记", "PriceSyncWorker")
                     rescheduleIfEnabled()
                 } else {
@@ -260,12 +290,7 @@ class PriceSyncWorker(
                             "PriceSyncWorker"
                         )
                     }
-                    prefs.recordCloseRefreshAttempt(todayKey)
-                    val attempts = if (prefs.getCloseRefreshAttemptDate() == todayKey) {
-                        prefs.getCloseRefreshAttemptCount()
-                    } else {
-                        1
-                    }
+                    val attempts = closeRefreshRetryAttempts ?: 1
                     if (attempts > MAX_CLOSE_REFRESH_RETRIES) {
                         // 首次 + 2 次重试都失败：放弃今晚，留 WARN 便于事后定位，
                         // 绝不再密集压天天基金（源限流时越压越慢）。
@@ -329,16 +354,22 @@ class PriceSyncWorker(
     private fun handleFailure(errorType: SyncErrorType? = null): Result {
         val effectiveErrorType = errorType ?: SyncErrorType.UNKNOWN
         val newCount = prefs.getConsecutiveFailureCount() + 1
-        prefs.setConsecutiveFailureCount(newCount)
-        prefs.setLastErrorType(effectiveErrorType.name)
-        prefs.setLastErrorTimeMillis(System.currentTimeMillis())
+        val retryable = SyncStrategy.isRetryable(effectiveErrorType)
+        // 非重试类错误、或达到连续失败上限后，落盘计数归 0（与原先「先写 newCount 再清 0」终态一致）；
+        // 计数、错误类型与时间一次 apply 写盘。
+        val persistedCount = when {
+            !retryable -> 0
+            newCount >= MAX_CONSECUTIVE_FAILURES -> 0
+            else -> newCount
+        }
+        prefs.recordSyncFailure(effectiveErrorType.name, System.currentTimeMillis(), persistedCount)
 
         AppLogger.w(
             "自动价格同步失败，类型: ${effectiveErrorType.name}，连续失败: $newCount 次",
             "PriceSyncWorker"
         )
 
-        if (!SyncStrategy.isRetryable(effectiveErrorType)) {
+        if (!retryable) {
             AppLogger.w("数据类错误不再重试", "PriceSyncWorker")
             // 第 1 次失败就通知，文案会写成「价格同步**多次**失败 / 已连续 **1** 次」，
             // 次数与文案双误导；而且下面把 count 清零、周期续期，非交易时段每 4 小时
@@ -349,14 +380,12 @@ class PriceSyncWorker(
                     NotificationHelper.showPriceSyncFailureNotification(applicationContext, newCount)
                 }
             }
-            prefs.setConsecutiveFailureCount(0)
             // 终态失败也要续期下一轮，否则周期任务就此停摆
             rescheduleIfEnabled()
             return Result.failure()
         }
 
         if (newCount >= MAX_CONSECUTIVE_FAILURES) {
-            prefs.setConsecutiveFailureCount(0)
             notifySafely {
                 NotificationHelper.showPriceSyncFailureNotification(applicationContext, newCount)
             }

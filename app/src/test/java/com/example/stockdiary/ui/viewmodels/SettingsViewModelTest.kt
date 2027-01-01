@@ -111,6 +111,7 @@ class SettingsViewModelTest {
     private lateinit var prefsFlow: MutableStateFlow<DashboardPreferences>
 
     private lateinit var vm: SettingsViewModel
+    private var maintenanceVacuumCalls = 0
 
     // ---- saveDashboardPreferences 护栏用的落盘记账器（每条用例拿到全新的测试实例，天然隔离）----
     /** 模拟「真实落盘」的流水：installFakeUpdateEngine 每次 merge 追加一条 */
@@ -133,10 +134,15 @@ class SettingsViewModelTest {
 
         // init 里的三个 Flow 收集必须给确定性数据源，否则会挂住或落到未初始化实现上抛异常
         every { assetRepository.getAllAssets() } returns flowOf(emptyList())
+        every { assetRepository.getAssetSymbolsFlow() } returns flowOf(emptyList())
         every { snapshotRepository.getAllSnapshots() } returns flowOf(emptyList())
         every { transactionRepository.getAllFlow() } returns flowOf(emptyList())
+        every { transactionRepository.getCountsBySymbolFlow() } returns flowOf(emptyList())
         every { dividendRepository.getAllDividendsFlow() } returns flowOf(emptyList())
+        every { dividendRepository.getCountsBySymbolFlow() } returns flowOf(emptyList())
         coEvery { dividendRepository.getAllDividendsSync() } returns emptyList()
+        coEvery { transactionRepository.getTransactionsPaged(any(), any()) } returns emptyList()
+        coEvery { dividendRepository.getDividendsPaged(any(), any()) } returns emptyList()
 
         prefsFlow = MutableStateFlow(DashboardPreferences())
         every { dashboardPreferencesManager.preferences } returns prefsFlow
@@ -154,7 +160,8 @@ class SettingsViewModelTest {
             priceCacheMaintenance = priceCacheMaintenance,
             backupManager = backupManager,
             fuyaoCredentialsManager = fuyaoCredentialsManager,
-            skillCredentialsManager = skillCredentialsManager
+            skillCredentialsManager = skillCredentialsManager,
+            afterMaintenanceVacuum = { maintenanceVacuumCalls++ }
         )
     }
 
@@ -175,16 +182,21 @@ class SettingsViewModelTest {
     }
 
     @Test
-    fun `导出分红明细走 exportDividendsToCSV 分支`() = runBlocking {
+    fun `导出分红明细走 exportDividendsPagedCSV 分支`() = runBlocking {
         val fakeUri = mockk<android.net.Uri>(relaxed = true)
-        every { dataExporter.exportDividendsToCSV(any(), any()) } returns Result.success(fakeUri)
+        val loaderSlot = slot<suspend (Int, Int) -> List<com.example.stockdiary.database.Dividend>>()
+        coEvery { dataExporter.exportDividendsPagedCSV(any(), capture(loaderSlot)) } returns Result.success(fakeUri)
 
         vm.exportData(mockk(relaxed = true), SettingsViewModel.ExportType.CSV_DIVIDENDS)
         waitUntil { vm.uiState.value.exportResult != null }
 
-        coVerify { dividendRepository.getAllDividendsSync() }
-        verify { dataExporter.exportDividendsToCSV(any(), any()) }
+        coVerify { dataExporter.exportDividendsPagedCSV(any(), any()) }
         assertTrue(vm.uiState.value.exportResult?.isSuccess == true)
+        // 分页 loader 必须接到 getDividendsPaged（由 DataExporter 逐页调用）
+        loaderSlot.captured(0, com.example.stockdiary.data.export.EXPORT_PAGE_SIZE)
+        coVerify {
+            dividendRepository.getDividendsPaged(0, com.example.stockdiary.data.export.EXPORT_PAGE_SIZE)
+        }
     }
 
     @Test
@@ -459,7 +471,8 @@ class SettingsViewModelTest {
             priceCacheMaintenance = priceCacheMaintenance,
             backupManager = backupManager,
             fuyaoCredentialsManager = fuyaoCredentialsManager,
-            skillCredentialsManager = skillCredentialsManager
+            skillCredentialsManager = skillCredentialsManager,
+            afterMaintenanceVacuum = { maintenanceVacuumCalls++ }
         )
     }
 
@@ -718,6 +731,7 @@ class SettingsViewModelTest {
         coVerify(exactly = 1) { backupManager.restore(any()) }
         // A4：恢复后必须清掉一次性修复守卫，否则旧备份里的脏形态下一轮启动会被跳过
         verify(exactly = 1) { assetRepository.resetRepairGuards() }
+        assertEquals("恢复事务提交后应执行一次维护（VACUUM 阈值判断在内部）", 1, maintenanceVacuumCalls)
         assertNull(vm.uiState.value.pendingRestore)
         assertTrue(vm.uiState.value.backupResult?.isSuccess == true)
         assertFalse(vm.uiState.value.isBackingUp)
@@ -988,6 +1002,24 @@ class SettingsViewModelTest {
     }
 
     @Test
+    fun `exportBackup 捕获OutOfMemoryError不闪退并清理残件`() = runTest {
+        val backupUri = mockk<Uri>(relaxed = true)
+        coEvery { backupManager.buildPayload() } throws OutOfMemoryError("test oom")
+        every { appContext.contentResolver } returns contentResolver
+        every { contentResolver.delete(backupUri, null, null) } returns 1
+
+        vm.exportBackup(backupUri)
+        assertTrue(waitUntil { vm.uiState.value.backupResult != null })
+
+        assertTrue(vm.uiState.value.backupResult?.isError == true)
+        val message = vm.uiState.value.backupResult?.exceptionOrNull()?.message.orEmpty()
+        assertTrue("OOM 应转成用户可读中文而不是闪退，实际：$message", message.contains("内存不足"))
+        assertFalse(vm.uiState.value.isBackingUp)
+        assertFalse(vm.uiState.value.isExporting)
+        verify { contentResolver.delete(backupUri, null, null) }
+    }
+
+    @Test
     fun `R01 清空数据后复位同步失败集合与妙想 Key 进程内镜像`() = runBlocking {
         // P2-4b：复位进程内镜像收口到 SkillCredentialsManager.resetApiKeyToRuntime()，
         // VM 不再直接调 EastmoneySkillApi；这里验证门面方法被调用即可。
@@ -996,6 +1028,7 @@ class SettingsViewModelTest {
         every { AssetSyncFailureStore.getInstance(any()) } returns failureStore
         every { failureStore.clear() } just Runs
         coEvery { assetRepository.deleteAllData() } just Runs
+        maintenanceVacuumCalls = 0
 
         vm.deleteAllData()
         assertTrue(waitUntil { vm.uiState.value.deleteResult != null })
@@ -1003,5 +1036,6 @@ class SettingsViewModelTest {
         // 恢复备份路径一直会清的两处进程内状态，清空路径也必须清（R-01）
         verify(exactly = 1) { failureStore.clear() }
         verify(exactly = 1) { skillCredentialsManager.resetApiKeyToRuntime() }
+        assertEquals("清库事务结束后应执行一次维护（VACUUM 阈值判断在内部）", 1, maintenanceVacuumCalls)
     }
 }

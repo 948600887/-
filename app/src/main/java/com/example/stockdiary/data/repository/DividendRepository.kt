@@ -6,6 +6,7 @@ import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.dividend.isFetchedToday
 import com.example.stockdiary.database.Dividend
 import com.example.stockdiary.database.StockDatabase
+import com.example.stockdiary.database.SymbolCount
 import com.example.stockdiary.network.AnnualDividendLookup
 import com.example.stockdiary.network.EastmoneyDividendApiService
 import com.example.stockdiary.network.FundDividendApiService
@@ -72,6 +73,13 @@ class DividendRepository private constructor(
 
     /** 设置页导出用：同步取全部分红（避免 ViewModel 直连 DAO） */
     suspend fun getAllDividendsSync(): List<Dividend> = dividendDao.getAllSync()
+
+    /** 设置页计数用：SQL COUNT/GROUP BY 只发 symbol→行数，不读整行分红。 */
+    fun getCountsBySymbolFlow(): Flow<List<SymbolCount>> = dividendDao.getCountsBySymbolFlow()
+
+    /** 导出分页读取（按 date DESC 逐页取，避免整表进内存）。 */
+    suspend fun getDividendsPaged(offset: Int, limit: Int): List<Dividend> =
+        dividendDao.getDividendsPaged(offset, limit)
 
     /**
      * 本轮 [prefetchDividends] 是否撞过天天基金限流（514/429）。
@@ -228,6 +236,11 @@ class DividendRepository private constructor(
         val normalized = StockCodeManager.normalizeSymbol(symbol)
         memoryCache.remove(normalized)
         fetchStateStore.clearForSymbol(normalized)
+    }
+
+    /** 删资产时清掉该 symbol 的分红抓取状态 key（以及内存缓存），避免下次误复用旧空结果。 */
+    fun clearFetchStateForSymbol(symbol: String) {
+        clearSymbolStateAfterCleanup(symbol)
     }
 
     fun getCacheStats(): Map<String, Any> = memoryCache.stats()

@@ -12,6 +12,7 @@ import com.example.stockdiary.data.backup.BackupManager
 import com.example.stockdiary.data.backup.BackupSummary
 import com.example.stockdiary.data.backup.InvalidBackupException
 import com.example.stockdiary.data.backup.UnsupportedBackupVersionException
+import com.example.stockdiary.database.SymbolCount
 import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
 import com.example.stockdiary.data.prefs.QuoteAsOfStore
 import com.example.stockdiary.data.repository.AssetRepository
@@ -52,7 +53,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
+import java.io.BufferedWriter
 import java.io.File
+import java.io.OutputStream
+import java.io.OutputStreamWriter
+import java.io.InputStreamReader
 
 /**
  * 待恢复备份的**原子**状态：Uri 与只读摘要必须同生共死，一起留在 ViewModel 里。
@@ -70,12 +75,12 @@ data class PendingRestore(val uri: Uri, val summary: BackupSummary)
  *
  * - [scoped]：「我的」页展示口径 —— 只数当前资产 symbol 下的记录（孤儿不计，
  *   见 2026-12-09「换标的不迁移历史」的拍板）。用户看着这个数字去找记录，孤儿永远找不到。
- * - [total]：**导出口径** —— 整张表的行数。导出是全量的（`SettingsViewModel.exportData`
- *   用 `getAllFlow().first()` / `getAllDividendsSync()`，`DataExporter` 直接按 size 写 CSV），
+ * - [total]：**导出口径** —— 整张表的行数。导出是全量的（分页遍历整表写 CSV），
  *   所以对话框的「交易 N 笔」若用 [scoped]，就会出现「显示 N 笔、CSV 却是 N+孤儿 行」；
  *   记录只剩孤儿时 [scoped]==0 还会让对应选项从对话框里**消失**，而数据仍在库里导得出来。
  *
- * 从同一次 Room 发射里算出两个值（不是两次订阅），保证两个数字永远来自同一份快照。
+ * 计数来自 SQL `COUNT(*) GROUP BY symbol` 的计数投影（只发 symbol→行数，不读整行实体）；
+ * 两个口径由同一份计数投影同时算出，保证同一快照。
  */
 internal data class SymbolScopedCounts(val scoped: Int, val total: Int)
 
@@ -86,21 +91,74 @@ internal data class SymbolScopedCounts(val scoped: Int, val total: Int)
  * —— 那正是导出选项会被误隐藏的成因。
  */
 internal fun symbolScopedCounts(
-    symbols: List<String>,
+    countsBySymbol: List<SymbolCount>,
     currentSymbols: Set<String>
 ): SymbolScopedCounts = SymbolScopedCounts(
-    scoped = symbols.count { it in currentSymbols },
-    total = symbols.size
+    scoped = countsBySymbol.sumOf { if (it.symbol in currentSymbols) it.count else 0 },
+    total = countsBySymbol.sumOf { it.count }
 )
 
 /**
- * 备份文件读取上限（字节）。
+ * 备份文件读取/导出的绝对上限（字节）。
  *
- * 恢复链路的峰值大约是文件大小的 3.3 倍（ByteArray + String + `JSONObject` 树 + 实体列表），
- * 32MB 对应峰值约 106MB，给 384MB 堆留足余量。用户从网盘误选一个 200MB 的
- * `.json`/视频时，应当得到一句可理解的中文提示，而不是 OOM 闪退。
+ * 流式解析/编码后不再构造整棵 JSON 树，但实体列表仍驻留堆；32MB 是硬上限，
+ * 实际还会按可用堆动态下调（见 [effectiveBackupLimitBytes]）。
  */
-private const val MAX_BACKUP_BYTES = 32L * 1024 * 1024
+internal const val MAX_BACKUP_BYTES = 32L * 1024 * 1024
+
+/** 当前 JVM 可用堆字节数（max - 已用）。 */
+internal fun availableHeapBytes(runtime: Runtime = Runtime.getRuntime()): Long {
+    val used = runtime.totalMemory() - runtime.freeMemory()
+    return (runtime.maxMemory() - used).coerceAtLeast(0L)
+}
+
+/**
+ * 按可用堆动态下调后的备份字节上限：不超过 32MB，也不超过可用堆的 1/4（至少 1MB）。
+ * 低内存设备上宁可在导出/读取前就明确拒绝，也不要等 OOM（Error，不是 Exception）。
+ */
+internal fun effectiveBackupLimitBytes(availableHeapBytes: Long): Long {
+    val heapBased = (availableHeapBytes / 4).coerceAtLeast(1024L * 1024)
+    return minOf(MAX_BACKUP_BYTES, heapBased)
+}
+
+/** 用户可见的上限文案（32MB / 512KB 等）。 */
+private fun formatBackupLimit(limitBytes: Long): String =
+    if (limitBytes >= 1024L * 1024) "${limitBytes / 1024 / 1024}MB" else "${limitBytes / 1024}KB"
+
+/** 边写边计字节并执行动态上限的 OutputStream（导出备份用）。 */
+private class LimitedBackupOutputStream(
+    private val delegate: OutputStream,
+    private val limitBytes: Long,
+    private val onExceed: (Long) -> Throwable
+) : OutputStream() {
+    var bytesWritten: Long = 0L
+        private set
+
+    override fun write(b: Int) {
+        val next = bytesWritten + 1
+        if (next > limitBytes) throw onExceed(next)
+        delegate.write(b)
+        bytesWritten = next
+    }
+
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        if (len == 0) return
+        val next = bytesWritten + len
+        if (next > limitBytes) throw onExceed(next)
+        delegate.write(b, off, len)
+        bytesWritten = next
+    }
+
+    override fun flush() = delegate.flush()
+    override fun close() = delegate.close()
+}
+
+/** 当前堆压统计（给备份/恢复日志用）。 */
+private fun heapSnapshot(): String {
+    val runtime = Runtime.getRuntime()
+    val used = runtime.totalMemory() - runtime.freeMemory()
+    return "used=${used / 1024}KB/max=${runtime.maxMemory() / 1024}KB"
+}
 
 /**
  * 「清除所有数据」里日志没能确认清掉时的提示文案。
@@ -126,7 +184,12 @@ class SettingsViewModel(
     private val priceCacheMaintenance: PriceCacheMaintenance,
     private val backupManager: BackupManager,
     private val fuyaoCredentialsManager: FuyaoCredentialsManager,
-    private val skillCredentialsManager: SkillCredentialsManager
+    private val skillCredentialsManager: SkillCredentialsManager,
+    /**
+     * 清库 / 恢复在事务外、维护闸内执行的数据库维护（VACUUM 达标才做）。
+     * 默认空操作保持既有单测构造兼容；生产工厂传入 [DatabaseMaintenance.vacuumIfNeeded]。
+     */
+    private val afterMaintenanceVacuum: suspend () -> Unit = {}
 ) : ViewModel() {
 
 
@@ -190,12 +253,12 @@ class SettingsViewModel(
                 // 用全量数字，否则「显示 N 笔、CSV 却是 N+孤儿 行」；极端情况下（记录只剩孤儿）
                 // 过滤后为 0 会让「交易对账单」选项直接消失，而数据还在库里、也导得出来。
                 combine(
-                    assetRepository.getAllAssets(),
-                    transactionRepository.getAllFlow()
-                ) { assets, flows ->
+                    assetRepository.getAssetSymbolsFlow(),
+                    transactionRepository.getCountsBySymbolFlow()
+                ) { currentSymbols, countsBySymbol ->
                     symbolScopedCounts(
-                        symbols = flows.map { it.symbol },
-                        currentSymbols = assets.mapNotNull { it.symbol }.toSet()
+                        countsBySymbol = countsBySymbol,
+                        currentSymbols = currentSymbols.toSet()
                     )
                 }
                     .distinctUntilChanged()
@@ -219,12 +282,12 @@ class SettingsViewModel(
                 // 同交易笔数：分红笔数只统计当前资产 symbol 下的记录，孤儿不计；
                 // totalDividendCount 是全表口径，专供导出对话框（理由见上）。
                 combine(
-                    assetRepository.getAllAssets(),
-                    dividendRepository.getAllDividendsFlow()
-                ) { assets, dividends ->
+                    assetRepository.getAssetSymbolsFlow(),
+                    dividendRepository.getCountsBySymbolFlow()
+                ) { currentSymbols, countsBySymbol ->
                     symbolScopedCounts(
-                        symbols = dividends.map { it.symbol },
-                        currentSymbols = assets.mapNotNull { it.symbol }.toSet()
+                        countsBySymbol = countsBySymbol,
+                        currentSymbols = currentSymbols.toSet()
                     )
                 }
                     .distinctUntilChanged()
@@ -265,20 +328,18 @@ class SettingsViewModel(
                     ExportType.CSV_ASSETS -> dataExporter.exportAssetsToCSV(assetRepository.getAllAssets().first())
                     ExportType.CSV_SNAPSHOTS ->
                         dataExporter.exportSnapshotsToCSV(snapshotRepository.getAllSnapshotsSync())
-                    ExportType.CSV_TRANSACTIONS -> dataExporter.exportTransactionsToCSV(
-                        assetRepository.getAllAssets().first(),
-                        transactionRepository.getAllFlow().first()
-                    )
-                    ExportType.CSV_STATEMENT -> dataExporter.exportStatementCSV(
-                        assetRepository.getAllAssets().first(),
-                        transactionRepository.getAllFlow().first(),
-                        snapshotRepository.getAllSnapshotsSync(),
-                        dividendRepository.getAllDividendsSync()
-                    )
-                    ExportType.CSV_DIVIDENDS -> dataExporter.exportDividendsToCSV(
-                        dividendRepository.getAllDividendsSync(),
+                    ExportType.CSV_TRANSACTIONS -> dataExporter.exportTransactionsPagedCSV(
                         assetRepository.getAllAssets().first()
+                    ) { offset, limit -> transactionRepository.getTransactionsPaged(offset, limit) }
+                    ExportType.CSV_STATEMENT -> dataExporter.exportStatementPagedCSV(
+                        assetRepository.getAllAssets().first(),
+                        snapshotRepository.getAllSnapshotsSync(),
+                        { offset, limit -> transactionRepository.getTransactionsPaged(offset, limit) },
+                        { offset, limit -> dividendRepository.getDividendsPaged(offset, limit) }
                     )
+                    ExportType.CSV_DIVIDENDS -> dataExporter.exportDividendsPagedCSV(
+                        assetRepository.getAllAssets().first()
+                    ) { offset, limit -> dividendRepository.getDividendsPaged(offset, limit) }
                 }
                 result.fold(
                     onSuccess = { uri ->
@@ -304,6 +365,15 @@ class SettingsViewModel(
                 )
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: OutOfMemoryError) {
+                // OOM 是 Error 不是 Exception：不接住会直接闪退
+                AppLogger.e("导出失败（内存不足）: ${e.message}", e, "SettingsVM")
+                _uiState.update {
+                    state -> state.copy(
+                        isExporting = false,
+                        exportResult = Result.failure(outOfMemoryFailure("导出数据", e))
+                    )
+                }
             } catch (e: Exception) {
                 AppLogger.e("导出失败: ${e.message}", e, "SettingsVM")
                 _uiState.update { state -> state.copy(isExporting = false, exportResult = Result.failure(e)) }
@@ -373,22 +443,40 @@ class SettingsViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val payload = backupManager.buildPayload()
-                val json = BackupCodec.encode(payload)
-                // 体积闸：必须和恢复侧（readBackupText，硬限 MAX_BACKUP_BYTES）同口径。
-                // 原先导出完全不看大小，于是备份可能「保存成功」但恢复时永远被拒——
-                // 用户以为手里有一份能救命的备份，真出事才发现它读不回来。
-                // 超限就在**写盘之前**停下，交给下面的 catch 删掉 CreateDocument 建出的空文件。
-                // 用 UTF-8 编码后的字节数而不是 json.length：中文 3 字节/字，
-                // 按字符数判会低估近 3 倍，闸门形同虚设。
-                val bytes = json.toByteArray(Charsets.UTF_8)
-                if (bytes.size > MAX_BACKUP_BYTES) throw backupExportOversize(bytes.size.toLong())
+                // 按当前可用堆动态下调上限，导出与恢复两侧共用同一口径：
+                // 太低的堆即使写出去也读不回来，而且大对象编码本身就可能 OOM。
+                val limit = effectiveBackupLimitBytes(availableHeapBytes())
+                val startedAt = System.nanoTime()
                 val output = appContext.contentResolver.openOutputStream(uri)
                     ?: throw IllegalStateException("无法打开所选保存位置，请重新选择目录")
-                output.use { it.write(bytes) }
+                var writtenBytes = 0L
+                output.use { raw ->
+                    // 流式编码 + 边写边计字节：不再构建整份 JSON 字符串/ByteArray，
+                    // 超过动态上限立刻中断，交给 catch 删掉半截文件。
+                    val limited = LimitedBackupOutputStream(raw, limit) {
+                        backupExportOversize(it, limit)
+                    }
+                    val writer = BufferedWriter(OutputStreamWriter(limited, Charsets.UTF_8), 16 * 1024)
+                    writer.use { w ->
+                        BackupCodec.encodeTo(payload, w)
+                        w.flush()
+                    }
+                    writtenBytes = limited.bytesWritten
+                }
+                val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
+                val totalRows = payload.assets.size + payload.snapshots.size + payload.snapshotDetails.size +
+                    payload.dividends.size + payload.transactions.size + payload.stockBasics.size +
+                    payload.fundNavCaches.size
+                AppLogger.i(
+                    "备份导出 encode+写盘完成：bytes=$writtenBytes, rows=$totalRows " +
+                        "(assets=${payload.assets.size}, snapshots=${payload.snapshots.size}, " +
+                        "transactions=${payload.transactions.size}, dividends=${payload.dividends.size}), " +
+                        "耗时 ${elapsedMs}ms, ${heapSnapshot()}",
+                    "SettingsVM"
+                )
                 val message = "全量备份已保存（资产 ${payload.assets.size} · " +
                     "快照 ${payload.snapshots.size} · 交易 ${payload.transactions.size} · " +
                     "分红 ${payload.dividends.size}）"
-                AppLogger.i("全量备份导出完成：7 张表已写入用户所选位置", "SettingsVM")
                 _uiState.update {
                     it.copy(
                         isExporting = false,
@@ -400,6 +488,20 @@ class SettingsViewModel(
             } catch (e: CancellationException) {
                 _uiState.update { it.copy(isExporting = false, isBackingUp = false, pendingRestore = null) }
                 throw e
+            } catch (e: OutOfMemoryError) {
+                // OOM 是 Error 不是 Exception：必须显式接住，否则直接闪退
+                runCatching { appContext.contentResolver.delete(uri, null, null) }
+                AppLogger.e("全量备份导出失败（内存不足）: ${e.message}", e, "SettingsVM")
+                val failure: Result<String> = Result.failure(outOfMemoryFailure("备份导出", e))
+                _uiState.update {
+                    it.copy(
+                        isExporting = false,
+                        isBackingUp = false,
+                        pendingRestore = null,
+                        exportResult = failure,
+                        backupResult = failure
+                    )
+                }
             } catch (e: Exception) {
                 // 清掉残件：CreateDocument 已经把空文件建出来了
                 runCatching { appContext.contentResolver.delete(uri, null, null) }
@@ -442,9 +544,10 @@ class SettingsViewModel(
         _uiState.update { it.copy(isBackingUp = true, pendingRestore = null, backupResult = null) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val summary = BackupCodec.summary(readBackupText(uri))
+                val file = readBackupText(uri)
+                val summary = BackupCodec.summary(file.text)
                 AppLogger.i(
-                    "已读取备份摘要：格式版本 ${summary.formatVersion}，等待用户二次确认",
+                    "已读取备份摘要：格式版本 ${summary.formatVersion}，bytes=${file.byteCount}，等待用户二次确认",
                     "SettingsVM"
                 )
                 _uiState.update {
@@ -455,6 +558,18 @@ class SettingsViewModel(
                 releaseBackupUri(uri)
                 _uiState.update { it.copy(isBackingUp = false, pendingRestore = null) }
                 throw e
+            } catch (e: OutOfMemoryError) {
+                releaseBackupUri(uri)
+                AppLogger.e("读取备份失败（内存不足）: ${e.message}", e, "SettingsVM")
+                val failure: Result<String> = Result.failure(outOfMemoryFailure("读取备份", e))
+                _uiState.update {
+                    it.copy(
+                        isBackingUp = false,
+                        pendingRestore = null,
+                        exportResult = failure,
+                        backupResult = failure
+                    )
+                }
             } catch (e: Exception) {
                 // L1：读摘要失败，不会进入二次确认，配对释放持久读授权
                 releaseBackupUri(uri)
@@ -503,7 +618,10 @@ class SettingsViewModel(
                 AssetSyncManager.cancelActiveManualSync("恢复备份")
                 AssetSyncManager.awaitManualSyncIdle()
                 try {
-                val payload = BackupCodec.decode(readBackupText(pending.uri))
+                val startedAt = System.nanoTime()
+                val heapBefore = heapSnapshot()
+                val file = readBackupText(pending.uri)
+                val payload = BackupCodec.decode(file.text)
                 // B3：确认期间文件被替换/改写，重算摘要与缓存摘要必须完全一致，否则绝不写库
                 if (!BackupCodec.hasSameIdentity(payload, pending.summary)) {
                     throw InvalidBackupException("备份文件在确认期间发生变化，请重新选择")
@@ -516,12 +634,23 @@ class SettingsViewModel(
                 // 若 restore 失败回滚，旧派生缓存已被清但属可重建数据，账目由事务保证不变。
                 safelyReset("旧库派生行情缓存") { priceCacheMaintenance.clearDerivedCaches() }
                 backupManager.restore(payload)
+                // 事务已提交、仍在维护闸内：按空闲页比例决定是否 VACUUM（事务外执行）
+                runMaintenanceVacuum("恢复备份后")
                 // 事务成功后才复位其余内存态：库回滚时旧缓存仍与旧库一致
                 resetInMemoryStateAfterRestore()
                 val message = "已恢复 ${payload.assets.size} 项资产、" +
                     "${payload.snapshots.size} 条历史快照、${payload.transactions.size} 笔交易、" +
                     "${payload.dividends.size} 笔分红"
-                AppLogger.i("从备份恢复完成：7 张表整表替换，未自动触发行情同步", "SettingsVM")
+                val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
+                AppLogger.i(
+                    "从备份恢复完成：bytes=${file.byteCount}, rows=" +
+                        "assets=${payload.assets.size}, snapshots=${payload.snapshots.size}, " +
+                        "details=${payload.snapshotDetails.size}, dividends=${payload.dividends.size}, " +
+                        "transactions=${payload.transactions.size}, stockBasics=${payload.stockBasics.size}, " +
+                        "fundNavCaches=${payload.fundNavCaches.size}, 耗时 ${elapsedMs}ms, " +
+                        "heapBefore=$heapBefore, heapAfter=${heapSnapshot()}",
+                    "SettingsVM"
+                )
                 // L1：恢复全程（含二次读流）已结束，配对释放持久读授权
                 releaseBackupUri(pending.uri)
                 _uiState.update {
@@ -550,7 +679,19 @@ class SettingsViewModel(
                     )
                 }
                 throw e
-            } catch (e: Exception) {
+            } catch (e: OutOfMemoryError) {
+                releaseBackupUri(pending.uri)
+                AppLogger.e("从备份恢复失败（内存不足）: ${e.message}", e, "SettingsVM")
+                val failure: Result<String> = Result.failure(outOfMemoryFailure("恢复失败", e))
+                _uiState.update {
+                    it.copy(
+                        isBackingUp = false,
+                        pendingRestore = null,
+                        exportResult = failure,
+                        backupResult = failure
+                    )
+                }
+                } catch (e: Exception) {
                 // L1：恢复失败，配对释放持久读授权
                 releaseBackupUri(pending.uri)
                 AppLogger.e("从备份恢复失败: ${e.message}", e, "SettingsVM")
@@ -605,58 +746,95 @@ class SettingsViewModel(
         }
     }
 
-    /** 读整个备份文件为 UTF-8 文本；去掉可能存在的 BOM，避免 JSONObject 解析失败 */
-    private fun readBackupText(uri: Uri): String {
+    private data class BackupText(val text: String, val byteCount: Long)
+
+    /**
+     * 读整个备份文件为 UTF-8 文本；去掉可能存在的 BOM。
+     *
+     * 流式读字符（InputStreamReader → StringBuilder），不再先落一份 ByteArray 再转 String；
+     * 边读边计 UTF-8 字节，超过按可用堆动态下调的上限立刻中止。
+     */
+    private fun readBackupText(uri: Uri): BackupText {
+        val limit = effectiveBackupLimitBytes(availableHeapBytes())
         val input = appContext.contentResolver.openInputStream(uri)
             ?: throw InvalidBackupException("无法打开所选文件，请确认文件仍存在且可被读取")
 
-        // 体积闸：备份文件由用户在 SAF 里任选，可能来自网盘、微信、任何一个 .json/视频。
-        // 从前这里是 `readBytes()` 一把梭：整份进 ByteArray、再转 String（≈2×），
-        // restore 时还要再把 JSONObject 树建起来（≈3.3×/字节）。
-        // 32MB 上限对应峰值约 106MB，留足 384MB 堆的余量；再大就明确告知用户，
-        // 而不是先 OOM —— OOM 是 Error，下面的 catch(Exception) 接不住，会直接闪退。
         val declared = runCatching {
             appContext.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize }
         }.getOrNull() ?: -1L
-        if (declared > MAX_BACKUP_BYTES) throw backupOversize(declared)
+        if (declared > limit) throw backupOversize(declared, limit)
 
-        val bytes = input.use { stream ->
-            // 不信任 statSize（可能 -1 或撒谎）：边读边计数，超限立刻停，
-            // 峰值最多「上限 + 一个 8KB 缓冲块」。
-            val buffer = java.io.ByteArrayOutputStream()
-            val chunk = ByteArray(8 * 1024)
-            var total = 0L
-            while (true) {
-                val read = stream.read(chunk)
-                if (read < 0) break
-                total += read
-                if (total > MAX_BACKUP_BYTES) throw backupOversize(total)
-                buffer.write(chunk, 0, read)
+        var totalBytes = 0L
+        val counting = object : java.io.FilterInputStream(input) {
+            override fun read(): Int {
+                val b = super.read()
+                if (b >= 0) {
+                    totalBytes++
+                    if (totalBytes > limit) throw backupOversize(totalBytes, limit)
+                }
+                return b
             }
-            buffer.toByteArray()
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                val read = super.read(b, off, len)
+                if (read > 0) {
+                    totalBytes += read
+                    if (totalBytes > limit) throw backupOversize(totalBytes, limit)
+                }
+                return read
+            }
         }
-        return bytes.toString(Charsets.UTF_8).removePrefix("\uFEFF")
+        val builder = StringBuilder()
+        InputStreamReader(counting, Charsets.UTF_8).use { reader ->
+            val chunk = CharArray(8 * 1024)
+            while (true) {
+                val read = reader.read(chunk)
+                if (read < 0) break
+                builder.append(chunk, 0, read)
+            }
+        }
+        return BackupText(
+            text = builder.toString().removePrefix("\uFEFF"),
+            byteCount = totalBytes
+        )
     }
 
-    private fun backupOversize(bytes: Long): InvalidBackupException {
+    private fun backupOversize(bytes: Long, limitBytes: Long): InvalidBackupException {
         val mb = bytes / 1024 / 1024
-        val limitMb = MAX_BACKUP_BYTES / 1024 / 1024
-        return InvalidBackupException("备份文件过大（约 ${mb}MB），单次恢复上限 ${limitMb}MB")
+        return InvalidBackupException(
+            "备份文件过大（约 ${mb}MB），当前可用内存下单次恢复上限 ${formatBackupLimit(limitBytes)}"
+        )
     }
 
     /**
      * 导出侧的体积超限提示。
      *
-     * 与 [backupOversize]（恢复侧）共用同一个上限常量，但措辞不同：
+     * 与 [backupOversize]（恢复侧）共用同一个上限口径，但措辞不同：
      * 这里要说清「导出去也恢复不回来」这一后果，否则用户会以为是我们不让他备份。
      */
-    private fun backupExportOversize(bytes: Long): InvalidBackupException {
+    private fun backupExportOversize(bytes: Long, limitBytes: Long): InvalidBackupException {
         val mb = bytes / 1024 / 1024
-        val limitMb = MAX_BACKUP_BYTES / 1024 / 1024
         return InvalidBackupException(
-            "备份数据约 ${mb}MB，超过单次恢复上限 ${limitMb}MB —— " +
+            "备份数据约 ${mb}MB，超过当前可用内存下单次恢复上限 ${formatBackupLimit(limitBytes)} —— " +
                 "这样的文件导出去也恢复不回来，已放弃保存。可先清理历史快照或旧交易再备份"
         )
+    }
+
+    private fun outOfMemoryFailure(prefix: String, e: OutOfMemoryError): Throwable =
+        IllegalStateException("$prefix：内存不足，请关闭其它应用或清理历史数据后重试", e)
+
+    /**
+     * 清库 / 恢复后的数据库维护：调用方保证事务已结束且在维护闸内。
+     * VACUUM 失败不应把「账目已成功恢复/清空」报成失败，只记日志。
+     */
+    private suspend fun runMaintenanceVacuum(label: String) {
+        try {
+            afterMaintenanceVacuum()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.w("$label 维护（VACUUM/optimize）失败: ${e.message}", "SettingsVM")
+        }
     }
 
     /**
@@ -726,6 +904,8 @@ class SettingsViewModel(
                 AssetSyncManager.awaitManualSyncIdle()
                 try {
                 assetRepository.deleteAllData()
+                // 删除事务已提交、仍在维护闸内：按空闲页比例决定是否 VACUUM（事务外执行）
+                runMaintenanceVacuum("清空数据后")
                 clearAllPreferences()
                 // F-03：主题偏好刚被清掉，把进程内 ThemeManager 也复位成默认跟随系统；
                 // 否则当前会话仍沿用清空前的模式（且 SharedPreferences 监听拿不到「文件被删」事件）。
@@ -778,6 +958,14 @@ class SettingsViewModel(
                 }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: OutOfMemoryError) {
+                AppLogger.e("删除数据失败（内存不足）: ${e.message}", e, "SettingsVM")
+                _uiState.update {
+                    state -> state.copy(
+                        isDeleting = false,
+                        deleteResult = Result.failure(outOfMemoryFailure("删除数据", e))
+                    )
+                }
             } catch (e: Exception) {
                 AppLogger.e("删除数据失败: ${e.message}", e, "SettingsVM")
                 _uiState.update { state -> state.copy(isDeleting = false, deleteResult = Result.failure(e)) }
@@ -1146,6 +1334,7 @@ class SettingsViewModel(
                 // refresh() 失败时**返回 false 而不是抛异常**：不能只看异常，
                 // 否则网络不通/汇率源异常时用户点了「刷新」完全没有任何反馈
                 val ok = ExchangeRateManager.refresh(force = true)
+
                 if (ok) {
                     _uiState.update {
                         it.copy(

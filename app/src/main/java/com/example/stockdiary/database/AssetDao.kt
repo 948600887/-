@@ -36,6 +36,17 @@ interface AssetDao {
     @Query("SELECT DISTINCT account FROM assets")
     suspend fun getAllAccounts(): List<String>
 
+    /** 设置页计算「当前持仓范围内」笔数用：只发 symbol 字符串，不读整行资产。 */
+    @Query("SELECT DISTINCT symbol FROM assets WHERE symbol IS NOT NULL AND symbol != ''")
+    fun getDistinctSymbolsFlow(): Flow<List<String>>
+
+    /** 删资产后判断该 symbol 是否还有其它资产在用（用于决定是否清价格/分红缓存 key）。 */
+    @Query("SELECT COUNT(*) FROM assets WHERE symbol = :symbol")
+    suspend fun countAssetsBySymbol(symbol: String): Int
+
+    @Query("SELECT * FROM assets WHERE id IN (:ids)")
+    suspend fun getAssetsByIds(ids: Set<Long>): List<Asset>
+
     /** 资产总数。冷启动用它决定要不要排自动快照（清库后为 0，不排） */
     @Query("SELECT COUNT(*) FROM assets")
     suspend fun getAssetCount(): Int

@@ -157,9 +157,64 @@ class PriceSyncPreferencesLastFullSyncTest {
         assertNotNull(manager.getLastFullSyncResult(MarketClock.today()))
     }
 
+    @Test
+    fun `一轮收尾合并写盘_只 apply 一次并写全所有键`() {
+        manager.setConsecutiveFailureCount(2)
+        manager.setLastErrorType("OLD_ERROR")
+        fakePrefs.applyCount = 0
+
+        val attempts = manager.applySyncRoundFinish(
+            successNotifyAtMillis = 111L,
+            lastSyncAtMillis = 222L,
+            clearConsecutiveFailures = true,
+            clearLastErrorType = true,
+            closeRefresh = PriceSyncPreferencesManager.CloseRefreshPrefsUpdate.Attempt("2026-12-06")
+        )
+
+        assertEquals("一轮收尾只允许一次磁盘 apply", 1, fakePrefs.applyCount)
+        assertEquals("首次补偿尝试计数为 1", 1, attempts)
+        assertEquals(111L, manager.getLastSuccessNotifyTimeMillis())
+        assertEquals(222L, manager.getLastSyncTimeMillis())
+        assertEquals(0, manager.getConsecutiveFailureCount())
+        assertNull(manager.getLastErrorType())
+        assertEquals("2026-12-06", manager.getCloseRefreshAttemptDate())
+        assertEquals(1, manager.getCloseRefreshAttemptCount())
+
+        // 同日再次补偿尝试：计数递增仍只一次 apply
+        fakePrefs.applyCount = 0
+        val secondAttempts = manager.applySyncRoundFinish(
+            closeRefresh = PriceSyncPreferencesManager.CloseRefreshPrefsUpdate.Attempt("2026-12-06")
+        )
+        assertEquals(1, fakePrefs.applyCount)
+        assertEquals(2, secondAttempts)
+        assertEquals(2, manager.getCloseRefreshAttemptCount())
+
+        // 补偿完成：写完成时间 + 清尝试计数/日期，合并在一次 apply
+        fakePrefs.applyCount = 0
+        manager.applySyncRoundFinish(
+            closeRefresh = PriceSyncPreferencesManager.CloseRefreshPrefsUpdate.Completed(999L)
+        )
+        assertEquals(1, fakePrefs.applyCount)
+        assertEquals(999L, manager.getLastCloseRefreshTimeMillis())
+        assertNull(manager.getCloseRefreshAttemptDate())
+        assertEquals(0, manager.getCloseRefreshAttemptCount())
+    }
+
+    @Test
+    fun `失败收尾一次 apply 同时写计数错误类型与时间`() {
+        fakePrefs.applyCount = 0
+        manager.recordSyncFailure("NETWORK", 333L, persistedFailureCount = 2)
+
+        assertEquals(1, fakePrefs.applyCount)
+        assertEquals(2, manager.getConsecutiveFailureCount())
+        assertEquals("NETWORK", manager.getLastErrorType())
+        assertEquals(333L, manager.getLastErrorTimeMillis())
+    }
+
     /** 与 `PriceSyncLineageTest` 同款的内存 SharedPreferences（JVM 可跑，无需 Robolectric）。 */
     private class FakePrefs : SharedPreferences {
         private val values = mutableMapOf<String, Any?>()
+        var applyCount: Int = 0
 
         override fun getString(key: String?, defValue: String?): String? =
             values[key] as? String ?: defValue
@@ -215,6 +270,7 @@ class PriceSyncPreferencesLastFullSyncTest {
             }
 
             override fun apply() {
+                applyCount++
                 if (clearAll) values.clear()
                 removals.forEach { values.remove(it) }
                 values.putAll(pending)

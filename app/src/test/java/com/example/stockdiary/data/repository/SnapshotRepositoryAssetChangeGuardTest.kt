@@ -93,9 +93,9 @@ class SnapshotRepositoryAssetChangeGuardTest {
         every { ExchangeRateManager.isKnownCurrency(any()) } returns true
 
         // 非手动路径要能走到 delete/insert：给一条最小可计入持仓。
-        coEvery { assetDao.getAllAssets() } returns flowOf(
+        coEvery { assetDao.getAllAssetsSync() } returns 
             listOf(Asset(name = "测试持仓", type = AssetType.BANK_DEPOSIT, account = "测试账户"))
-        )
+        
         coEvery { snapshotDao.getLatestSnapshot() } returns null
         coEvery { snapshotDao.insertSnapshot(any()) } returns 1L
     }
@@ -230,7 +230,7 @@ class SnapshotRepositoryAssetChangeGuardTest {
         // 时间戳判据（L3）必须还在：同一次变更引起两次回调时只能落一个点。
         // 「拆掉 timestamp 判据」这一变异点会让 insertCount 变 2，本用例必红。
         val store = InMemorySnapshotStore().also { it.install(snapshotDao) }
-        coEvery { assetDao.getAllAssets() } returns flowOf(listOf(stockAsset(balance = 10.0, price = 100.0)))
+        coEvery { assetDao.getAllAssetsSync() } returns listOf(stockAsset(balance = 10.0, price = 100.0))
         val intraday = LocalDateTime.of(2026, 12, 6, 10, 30)
 
         repository().refreshTodayAfterAssetChange(modifiedAtMillis = 1L, now = intraday)
@@ -249,7 +249,7 @@ class SnapshotRepositoryAssetChangeGuardTest {
         //   B：16:00 同步后价 120 → saveTodaySnapshotIfEligible → 快照 B（netAssets 1200）
         val store = InMemorySnapshotStore().also { it.install(snapshotDao) }
         val assets = MutableStateFlow(listOf(stockAsset(balance = 10.0, price = 100.0)))
-        coEvery { assetDao.getAllAssets() } returns assets
+        coEvery { assetDao.getAllAssetsSync() } answers { assets.value }
 
         // ① 盘中落点
         repository().refreshTodayAfterAssetChange(now = LocalDateTime.of(2026, 12, 6, 10, 30))

@@ -1,5 +1,6 @@
 package com.example.stockdiary.ui.viewmodels
 
+import com.example.stockdiary.database.SymbolCount
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -22,7 +23,11 @@ class SymbolScopedCountsTest {
     @Test
     fun `混合场景_scoped 只数当前资产_total 是整张表`() {
         val counts = symbolScopedCounts(
-            symbols = listOf("sz127110", "fund_110022", "OLD_SYMBOL"),
+            countsBySymbol = listOf(
+                SymbolCount("sz127110", 1),
+                SymbolCount("fund_110022", 1),
+                SymbolCount("OLD_SYMBOL", 1)
+            ),
             currentSymbols = setOf("sz127110", "fund_110022")
         )
         assertEquals("「我的」页口径：孤儿不计", 2, counts.scoped)
@@ -32,7 +37,7 @@ class SymbolScopedCountsTest {
     @Test
     fun `只剩孤儿时_scoped 为0 但 total 必须大于0_否则导出选项会消失`() {
         val counts = symbolScopedCounts(
-            symbols = listOf("OLD_SYMBOL", "OLD_SYMBOL_2"),
+            countsBySymbol = listOf(SymbolCount("OLD_SYMBOL", 1), SymbolCount("OLD_SYMBOL_2", 1)),
             currentSymbols = emptySet()
         )
         assertEquals(0, counts.scoped)
@@ -43,16 +48,16 @@ class SymbolScopedCountsTest {
     @Test
     fun `没有孤儿时两个口径相等_不引入无谓的数字差`() {
         val counts = symbolScopedCounts(
-            symbols = listOf("sh600519", "sz000001"),
+            countsBySymbol = listOf(SymbolCount("sh600519", 2), SymbolCount("sz000001", 3)),
             currentSymbols = setOf("sh600519", "sz000001")
         )
-        assertEquals(2, counts.scoped)
-        assertEquals(2, counts.total)
+        assertEquals(5, counts.scoped)
+        assertEquals(5, counts.total)
     }
 
     @Test
     fun `空表两个口径都是0`() {
-        val counts = symbolScopedCounts(symbols = emptyList(), currentSymbols = setOf("sh600519"))
+        val counts = symbolScopedCounts(countsBySymbol = emptyList(), currentSymbols = setOf("sh600519"))
         assertEquals(0, counts.scoped)
         assertEquals(0, counts.total)
     }

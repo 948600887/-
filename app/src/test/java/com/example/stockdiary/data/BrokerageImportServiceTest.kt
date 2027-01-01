@@ -345,18 +345,19 @@ class BrokerageImportServiceTest {
 
     @Test
     fun `commitTransaction 库内已存在相同记录时去重跳过`() = runBlocking {
-        coEvery { txDao.findDuplicate(any(), any(), any(), any(), any()) } returns duplicateTx()
+        coEvery { txDao.getAll() } returns listOf(duplicateTx())
         val r = service.commitTransaction(tx())
 
         assertFalse("命中重复应返回 false（跳过）", r)
         coVerify(exactly = 0) { assetDao.insertAsset(any()) }
         coVerify(exactly = 0) { assetDao.updateBalanceAndPrice(any(), any(), any(), any()) }
         coVerify(exactly = 0) { txDao.insert(any()) }
+        coVerify(exactly = 0) { txDao.findDuplicate(any(), any(), any(), any(), any()) }
     }
 
     @Test
     fun `commitTransaction 无重复时写持仓与流水`() = runBlocking {
-        coEvery { txDao.findDuplicate(any(), any(), any(), any(), any()) } returns null
+        coEvery { txDao.getAll() } returns emptyList()
         coEvery { txDao.insert(any()) } returns 1L
         coEvery { assetDao.insertAsset(any()) } returns 1L
         coEvery { assetDao.getAssetBySymbolAndAccount(any(), any()) } returns null

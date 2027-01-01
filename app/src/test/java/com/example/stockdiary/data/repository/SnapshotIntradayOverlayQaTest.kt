@@ -94,7 +94,7 @@ class SnapshotIntradayOverlayQaTest {
         mockkObject(ExchangeRateManager)
         every { ExchangeRateManager.isKnownCurrency(any()) } returns true
 
-        coEvery { assetDao.getAllAssets() } returns flowOf(listOf(deposit(1_000.0)))
+        coEvery { assetDao.getAllAssetsSync() } returns listOf(deposit(1_000.0))
         coEvery { snapshotDao.getLatestSnapshot() } returns null
         coEvery { snapshotDao.insertSnapshot(any()) } returns 1L
     }
@@ -109,7 +109,7 @@ class SnapshotIntradayOverlayQaTest {
         // 假 DAO 换成「能装多行」的版本：多出来的行、删错日期的行都会暴露。
         val store = MultiRowSnapshotStore().also { it.install(snapshotDao) }
         val assets = MutableStateFlow(listOf(deposit(1_000.0)))
-        coEvery { assetDao.getAllAssets() } returns assets
+        coEvery { assetDao.getAllAssetsSync() } answers { assets.value }
 
         // ① 10:30 用户在盘中改持仓 → 立即落一个盘中点
         repository().refreshTodayAfterAssetChange(
@@ -157,7 +157,7 @@ class SnapshotIntradayOverlayQaTest {
         // ③ 留下的是最新一轮的价格。
         val store = MultiRowSnapshotStore().also { it.install(snapshotDao) }
         val assets = MutableStateFlow(listOf(stockAsset(10.0, 100.0)))
-        coEvery { assetDao.getAllAssets() } returns assets
+        coEvery { assetDao.getAllAssetsSync() } answers { assets.value }
 
         val first = saveTodaySnapshotIfEligible(
             repository = isolatedAssetRepository(),
@@ -191,7 +191,7 @@ class SnapshotIntradayOverlayQaTest {
         // 15:00 后的自动刷新照常同日覆盖它。
         val store = MultiRowSnapshotStore().also { it.install(snapshotDao) }
         val assets = MutableStateFlow(listOf(stockAsset(10.0, 100.0)))
-        coEvery { assetDao.getAllAssets() } returns assets
+        coEvery { assetDao.getAllAssetsSync() } answers { assets.value }
 
         assertTrue(
             saveTodaySnapshotIfEligible(
@@ -223,7 +223,7 @@ class SnapshotIntradayOverlayQaTest {
     fun `自动链路本轮零成功_不重复写`() = runBlocking {
         // 纯缓存命中 / 全跳过：库里价格一个都没变，不重写同日快照。
         val store = MultiRowSnapshotStore().also { it.install(snapshotDao) }
-        coEvery { assetDao.getAllAssets() } returns flowOf(listOf(stockAsset(10.0, 100.0)))
+        coEvery { assetDao.getAllAssetsSync() } returns listOf(stockAsset(10.0, 100.0))
 
         val saved = saveTodaySnapshotIfEligible(
             repository = isolatedAssetRepository(),
@@ -245,7 +245,7 @@ class SnapshotIntradayOverlayQaTest {
     fun `自动链路空组合_不落点`() = runBlocking {
         // 组合里只有负债：createSnapshot 返回 null，历史页不该多一个 0 值点。
         val store = MultiRowSnapshotStore().also { it.install(snapshotDao) }
-        coEvery { assetDao.getAllAssets() } returns flowOf(emptyList())
+        coEvery { assetDao.getAllAssetsSync() } returns emptyList()
 
         val saved = saveTodaySnapshotIfEligible(
             repository = isolatedAssetRepository(),
@@ -265,7 +265,7 @@ class SnapshotIntradayOverlayQaTest {
         // 跑真实落点，资产 = 10 股 @ 100 → 快照 netAssets 必须是 1_000（当时市值）。
         val store = MultiRowSnapshotStore().also { it.install(snapshotDao) }
         every { prefs.getLastFullSyncResult(any()) } returns null
-        coEvery { assetDao.getAllAssets() } returns flowOf(listOf(stockAsset(10.0, 100.0)))
+        coEvery { assetDao.getAllAssetsSync() } returns listOf(stockAsset(10.0, 100.0))
 
         val saved = saveTodaySnapshotIfEligible(
             repository = isolatedAssetRepository(),
@@ -295,7 +295,7 @@ class SnapshotIntradayOverlayQaTest {
                 netAssets = 900.0
             )
         )
-        coEvery { assetDao.getAllAssets() } returns flowOf(listOf(deposit(1_000.0)))
+        coEvery { assetDao.getAllAssetsSync() } returns listOf(deposit(1_000.0))
 
         repository().refreshTodayAfterAssetChange(
             modifiedAtMillis = 1L,
@@ -316,7 +316,7 @@ class SnapshotIntradayOverlayQaTest {
         val store = MultiRowSnapshotStore().also { it.install(snapshotDao) }
         every { prefs.getLastFullSyncResult(any()) } returns
             SyncResult(successCount = 1, failedCount = 3)
-        coEvery { assetDao.getAllAssets() } returns flowOf(listOf(deposit(1_000.0)))
+        coEvery { assetDao.getAllAssetsSync() } returns listOf(deposit(1_000.0))
 
         repository().refreshTodayAfterAssetChange(
             modifiedAtMillis = 1L,
@@ -329,7 +329,7 @@ class SnapshotIntradayOverlayQaTest {
     @Test
     fun `同一次变更重复触发_只写一个点`() = runBlocking {
         val store = MultiRowSnapshotStore().also { it.install(snapshotDao) }
-        coEvery { assetDao.getAllAssets() } returns flowOf(listOf(deposit(1_000.0)))
+        coEvery { assetDao.getAllAssetsSync() } returns listOf(deposit(1_000.0))
         val intraday = LocalDateTime.of(2026, 12, 6, 10, 30)
 
         repository().refreshTodayAfterAssetChange(modifiedAtMillis = 1L, now = intraday)
@@ -348,7 +348,7 @@ class SnapshotIntradayOverlayQaTest {
         every { MarketClock.todayKey() } returns sunday
         every { MarketClock.now() } returns LocalDateTime.of(2026, 12, 6, 16, 0)
         val store = MultiRowSnapshotStore().also { it.install(snapshotDao) }
-        coEvery { assetDao.getAllAssets() } returns flowOf(listOf(deposit(1_000.0)))
+        coEvery { assetDao.getAllAssetsSync() } returns listOf(deposit(1_000.0))
 
         repository().refreshTodayAfterAssetChange(
             modifiedAtMillis = 1L,
@@ -410,7 +410,7 @@ class SnapshotIntradayOverlayQaTest {
         )
         store.seed(existing)
         every { ExchangeRateManager.isKnownCurrency("XYZ") } returns false
-        coEvery { assetDao.getAllAssets() } returns flowOf(
+        coEvery { assetDao.getAllAssetsSync() } returns 
             listOf(
                 Asset(
                     name = "测试股票",
@@ -422,7 +422,7 @@ class SnapshotIntradayOverlayQaTest {
                     currency = "XYZ"
                 )
             )
-        )
+        
 
         val error = runCatching { repository().createSnapshot(sunday) }.exceptionOrNull()
 

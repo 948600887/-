@@ -191,15 +191,21 @@ class DividendIncomeCache(context: Context) {
                     }
                 }
             }.getOrDefault(mutableListOf())
-            scopes.remove(scopeKey)
-            scopes.add(0, scopeKey)
+            // 已在最前且未超上限：索引无变化，不写盘（读缓存热路径不应产生 SharedPreferences 写入）
+            val newScopes = ArrayList<String>(minOf(MAX_SCOPES, scopes.size + 1))
+            newScopes.add(scopeKey)
+            for (existing in scopes) {
+                if (existing == scopeKey) continue
+                if (newScopes.size >= MAX_SCOPES) break
+                newScopes.add(existing)
+            }
+            if (newScopes == scopes && scopes.size <= MAX_SCOPES) return@runCatching
 
             val editor = prefs.edit()
-            while (scopes.size > MAX_SCOPES) {
-                val evict = scopes.removeAt(scopes.size - 1)
-                editor.remove(cacheKey(evict))
+            for (evicted in scopes) {
+                if (evicted !in newScopes) editor.remove(cacheKey(evicted))
             }
-            val index = org.json.JSONArray().apply { scopes.forEach { put(it) } }
+            val index = org.json.JSONArray().apply { newScopes.forEach { put(it) } }
             editor.putString(KEY_SCOPES, index.toString()).apply()
         }.onFailure { e ->
             // 淘汰失败不影响缓存本身：最坏结果是分片多留几份，下次继续尝试

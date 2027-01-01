@@ -103,6 +103,130 @@ internal object BackupRestoreSanitizer {
         }
     }
 
+    /**
+     * 原地清洗（省掉 `cleaned` 列表与 `payload` 原列表并存的内存放大）。
+     *
+     * `BackupCodec.decode` 返回的四张表都是 [ArrayList]；满足该前提时就地压缩/替换元素，
+     * 不分配第二份列表，也不复制未改动的行对象（仅非法 payDate 行 copy 一次）。
+     * 非 ArrayList（例如单测里 `listOf(...)` 构造的载荷）回退到 [clean] 保持纯函数语义。
+     */
+    fun cleanInPlace(payload: BackupPayload): Cleaned {
+        val snapshots = payload.snapshots
+        val snapshotDetails = payload.snapshotDetails
+        val dividends = payload.dividends
+        val transactions = payload.transactions
+        if (snapshots !is ArrayList<*> ||
+            snapshotDetails !is ArrayList<*> ||
+            dividends !is ArrayList<*> ||
+            transactions !is ArrayList<*>
+        ) {
+            return clean(snapshots, snapshotDetails, dividends, transactions)
+        }
+        @Suppress("UNCHECKED_CAST")
+        val snapshotList = snapshots as ArrayList<AssetSnapshot>
+        @Suppress("UNCHECKED_CAST")
+        val detailList = snapshotDetails as ArrayList<AssetSnapshotDetail>
+        @Suppress("UNCHECKED_CAST")
+        val dividendList = dividends as ArrayList<Dividend>
+        @Suppress("UNCHECKED_CAST")
+        val transactionList = transactions as ArrayList<Transaction>
+
+        val originalSnapshotIds = snapshotList.mapTo(HashSet()) { it.id }
+        // ---- 快照：原地去非法日期 + 同 date 去重 ----
+        var droppedInvalidSnapshotDates = 0
+        val winnerByDate = HashMap<String, AssetSnapshot>()
+        for (snapshot in snapshotList) {
+            if (!isValidIsoDate(snapshot.date)) {
+                droppedInvalidSnapshotDates++
+                continue
+            }
+            val current = winnerByDate[snapshot.date]
+            if (current == null ||
+                snapshot.timestamp > current.timestamp ||
+                (snapshot.timestamp == current.timestamp && snapshot.id > current.id)
+            ) {
+                winnerByDate[snapshot.date] = snapshot
+            }
+        }
+        var droppedDuplicateSnapshots = 0
+        var write = 0
+        for (read in snapshotList.indices) {
+            val snapshot = snapshotList[read]
+            if (!isValidIsoDate(snapshot.date)) continue
+            if (winnerByDate[snapshot.date] === snapshot) {
+                snapshotList[write++] = snapshot
+            } else {
+                droppedDuplicateSnapshots++
+            }
+        }
+        while (snapshotList.size > write) snapshotList.removeAt(snapshotList.size - 1)
+
+        // ---- 明细：原地过滤（保留挂载在保留快照上的行）----
+        val keptSnapshotIds = HashSet<Long>(snapshotList.size)
+        for (i in 0 until snapshotList.size) keptSnapshotIds.add(snapshotList[i].id)
+        var droppedOrphanDetails = 0
+        var droppedDetailsOfDiscardedSnapshots = 0
+        write = 0
+        for (read in detailList.indices) {
+            val detail = detailList[read]
+            if (detail.snapshotId in keptSnapshotIds) {
+                detailList[write++] = detail
+            } else if (detail.snapshotId !in originalSnapshotIds) {
+                droppedOrphanDetails++
+            } else {
+                droppedDetailsOfDiscardedSnapshots++
+            }
+        }
+        while (detailList.size > write) detailList.removeAt(detailList.size - 1)
+
+        // ---- 分红：原地过滤 + payDate 非法置空 ----
+        var droppedInvalidDividendDates = 0
+        var clearedInvalidPayDates = 0
+        write = 0
+        for (read in dividendList.indices) {
+            val dividend = dividendList[read]
+            if (!isValidIsoDate(dividend.date)) {
+                droppedInvalidDividendDates++
+                continue
+            }
+            val payDate = dividend.payDate
+            if (payDate != null && payDate.isNotBlank() && !isValidIsoDate(payDate)) {
+                clearedInvalidPayDates++
+                dividendList[write++] = dividend.copy(payDate = null)
+            } else {
+                dividendList[write++] = dividend
+            }
+        }
+        while (dividendList.size > write) dividendList.removeAt(dividendList.size - 1)
+
+        // ---- 流水：原地过滤（不按 findDuplicate 五字段去重）----
+        var droppedInvalidTransactionDates = 0
+        write = 0
+        for (read in transactionList.indices) {
+            val transaction = transactionList[read]
+            if (isValidIsoDate(transaction.date)) {
+                transactionList[write++] = transaction
+            } else {
+                droppedInvalidTransactionDates++
+            }
+        }
+        while (transactionList.size > write) transactionList.removeAt(transactionList.size - 1)
+
+        return Cleaned(
+            snapshots = snapshotList,
+            snapshotDetails = detailList,
+            dividends = dividendList,
+            transactions = transactionList,
+            droppedInvalidSnapshotDates = droppedInvalidSnapshotDates,
+            droppedDuplicateSnapshots = droppedDuplicateSnapshots,
+            droppedOrphanDetails = droppedOrphanDetails,
+            droppedDetailsOfDiscardedSnapshots = droppedDetailsOfDiscardedSnapshots,
+            droppedInvalidDividendDates = droppedInvalidDividendDates,
+            clearedInvalidPayDates = clearedInvalidPayDates,
+            droppedInvalidTransactionDates = droppedInvalidTransactionDates
+        )
+    }
+
     fun clean(
         snapshots: List<AssetSnapshot>,
         snapshotDetails: List<AssetSnapshotDetail>,

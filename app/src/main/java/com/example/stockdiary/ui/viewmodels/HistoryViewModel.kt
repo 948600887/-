@@ -18,6 +18,7 @@ import com.example.stockdiary.data.sync.shouldWarnIntradaySnapshot
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetSnapshot
+import com.example.stockdiary.database.DatabaseAuditCache
 import com.example.stockdiary.di.AppContainer
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.isDisplayEquivalentTo
@@ -52,7 +53,12 @@ class HistoryViewModel(
     private val assetRepository: AssetRepository,
     /** 快照读写全部走本仓库：不再经 [AssetRepository] 的一行转发（体检第 7 条） */
     private val snapshotRepository: SnapshotRepository,
-    private val dashboardPreferencesManager: DashboardPreferencesManager
+    private val dashboardPreferencesManager: DashboardPreferencesManager,
+    /**
+     * 启动体检缓存的脏日期快照行数；为 0 时历史页跳过 `getInvalidDateSnapshots` 全表扫描。
+     * 默认 null（未知）保持全量扫描，测试与未跑体检的场景行为不变。
+     */
+    private val cachedInvalidSnapshotDates: () -> Int? = { null }
 ) : ViewModel() {
 
     companion object {
@@ -70,7 +76,11 @@ class HistoryViewModel(
                 HistoryViewModel(
                     assetRepository = container.assetRepository,
                     snapshotRepository = container.snapshotRepository,
-                    dashboardPreferencesManager = container.dashboardPreferencesManager
+                    dashboardPreferencesManager = container.dashboardPreferencesManager,
+                    cachedInvalidSnapshotDates = {
+                        DatabaseAuditCache.getInstance(container.applicationContext)
+                            .cachedInvalidSnapshotDates()
+                    }
                 )
             }
         }
@@ -417,7 +427,7 @@ class HistoryViewModel(
         val todayText = today.toString()
         return combine(
             snapshotRepository.getSnapshotsInDateRange(start, todayText),
-            snapshotRepository.getInvalidDateSnapshots(),
+            dirtyDateSnapshotsFlow(),
             snapshotRepository.getSnapshotBeforeDate(start),
             snapshotRepository.getSnapshotCountFlow()
         ) { inRange, invalidDate, baseline, totalCount ->
@@ -435,13 +445,25 @@ class HistoryViewModel(
         }
     }
 
+    /**
+     * 脏日期扫描短路：启动体检缓存明确为 0 行时，库里没有日历非法日期行，
+     * 直接发空列表，不再订阅 `getInvalidDateSnapshots`（每次失效都会全表扫描）。
+     * 缓存缺失（null）或 >0 时保持原全量扫描。
+     */
+    private fun dirtyDateSnapshotsFlow(): Flow<List<AssetSnapshot>> =
+        if (cachedInvalidSnapshotDates() == 0) {
+            flowOf(emptyList())
+        } else {
+            snapshotRepository.getInvalidDateSnapshots()
+        }
+
     /** 自定义区间：按起止日期（含两端）查询，脏日期行按创建时刻兜底纳入 */
     private fun customRangeFlow(range: CustomDateRange): Flow<SnapshotWindow> {
         val startText = range.start.toString()
         val endText = range.end.toString()
         return combine(
             snapshotRepository.getSnapshotsInDateRange(startText, endText),
-            snapshotRepository.getInvalidDateSnapshots(),
+            dirtyDateSnapshotsFlow(),
             snapshotRepository.getSnapshotBeforeDate(startText),
             snapshotRepository.getSnapshotCountFlow()
         ) { inRange, invalidDate, baseline, totalCount ->

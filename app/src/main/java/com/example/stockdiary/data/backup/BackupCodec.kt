@@ -11,6 +11,8 @@ import com.example.stockdiary.database.Transaction
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import org.json.JSONTokener
+import java.io.Writer
 
 /**
  * 备份**格式**版本：只描述本 JSON 结构的字段布局，与 Room 数据库版本（v18）无关。
@@ -136,28 +138,83 @@ object BackupCodec {
     }
 
     /**
+     * 流式编码：逐行写入 [out]，不构造整棵 JSON 树、不生成整份 JSON 字符串。
+     *
+     * 导出大备份时原来的 `encode(payload)` 会在实体列表之外再持有完整树 + 缩进字符串 +
+     * UTF-8 字节数组（峰值约 3 倍 JSON 大小）；本方法每行只构造一个临时 JSONObject 并立即
+     * 写盘，配合调用方的字节上限计数可把峰值降到「实体列表 + 单行 + 写缓冲」。
+     */
+    fun encodeTo(payload: BackupPayload, out: Writer) {
+        requireFinitePayload(payload)
+        out.write("{\n")
+        out.write("  \"$KEY_FORMAT_VERSION\": ${payload.formatVersion},\n")
+        out.write("  \"$KEY_DB_VERSION\": ${payload.dbVersion},\n")
+        out.write("  \"$KEY_EXPORTED_AT\": ${payload.exportedAt},\n")
+        writeTable(out, KEY_ASSETS, payload.assets, ::encodeAsset, hasFollowing = true)
+        writeTable(out, KEY_SNAPSHOTS, payload.snapshots, ::encodeSnapshot, hasFollowing = true)
+        writeTable(out, KEY_SNAPSHOT_DETAILS, payload.snapshotDetails, ::encodeSnapshotDetail, hasFollowing = true)
+        writeTable(out, KEY_DIVIDENDS, payload.dividends, ::encodeDividend, hasFollowing = true)
+        writeTable(out, KEY_TRANSACTIONS, payload.transactions, ::encodeTransaction, hasFollowing = true)
+        writeTable(out, KEY_STOCK_BASICS, payload.stockBasics, ::encodeStockBasic, hasFollowing = true)
+        writeTable(out, KEY_FUND_NAV_CACHES, payload.fundNavCaches, ::encodeFundNavCache, hasFollowing = false)
+        out.write("\n}\n")
+    }
+
+    private fun <T> writeTable(
+        out: Writer,
+        key: String,
+        rows: List<T>,
+        encode: (T) -> JSONObject,
+        hasFollowing: Boolean
+    ) {
+        out.write("  \"$key\": [")
+        if (rows.isNotEmpty()) {
+            out.write("\n")
+            rows.forEachIndexed { index, row ->
+                if (index > 0) out.write(",\n")
+                out.write("    ")
+                // 每行只构造一个临时 JSONObject，写完即可回收（不积累整表树）
+                out.write(encode(row).toString())
+            }
+            out.write("\n  ")
+        }
+        out.write("]")
+        if (hasFollowing) out.write(",")
+        out.write("\n")
+    }
+
+    /**
      * 只读解析摘要：不构造任何实体、不写库（本 object 根本没有数据库引用）。
      *
      * 仍复用 [parseRoot] 做格式版本与 JSON 合法性校验：坏文件在「读取备份」阶段就报错，
      * 不该让用户看到一个看似正常的确认框、点下去才失败。
      */
     fun summary(json: String): BackupSummary {
-        val root = parseRoot(json)
+        // 流式扫描：逐行解析后立即丢弃，不持有整棵 JSONObject 树、不构造实体
+        val scan = scanRootStreaming(json, rowConsumer = null)
+        val header = parseHeaderFromScan(scan)
         // 缺表的备份必须在这一步就拒绝：用户还没点「确认恢复」，不该先看到一个
         // 正常的摘要框。这里报的错与 decode 完全一致，避免两阶段口径不一致。
-        requireAllTables(root)
+        requireAllTables(scan)
         return BackupSummary(
-            formatVersion = root.strictIntField(KEY_FORMAT_VERSION),
-            dbVersion = root.intField(KEY_DB_VERSION, 0),
-            exportedAt = root.longField(KEY_EXPORTED_AT, 0L),
-            assetCount = rowsArray(root, KEY_ASSETS)?.length() ?: 0,
-            snapshotCount = rowsArray(root, KEY_SNAPSHOTS)?.length() ?: 0,
-            snapshotDetailCount = rowsArray(root, KEY_SNAPSHOT_DETAILS)?.length() ?: 0,
-            dividendCount = rowsArray(root, KEY_DIVIDENDS)?.length() ?: 0,
-            transactionCount = rowsArray(root, KEY_TRANSACTIONS)?.length() ?: 0,
-            stockBasicCount = rowsArray(root, KEY_STOCK_BASICS)?.length() ?: 0,
-            fundNavCacheCount = rowsArray(root, KEY_FUND_NAV_CACHES)?.length() ?: 0
+            formatVersion = header.formatVersion,
+            dbVersion = header.dbVersion,
+            exportedAt = header.exportedAt,
+            assetCount = scanCount(scan, KEY_ASSETS),
+            snapshotCount = scanCount(scan, KEY_SNAPSHOTS),
+            snapshotDetailCount = scanCount(scan, KEY_SNAPSHOT_DETAILS),
+            dividendCount = scanCount(scan, KEY_DIVIDENDS),
+            transactionCount = scanCount(scan, KEY_TRANSACTIONS),
+            stockBasicCount = scanCount(scan, KEY_STOCK_BASICS),
+            fundNavCacheCount = scanCount(scan, KEY_FUND_NAV_CACHES)
         )
+    }
+
+    private fun scanCount(scan: RootScan, key: String): Int {
+        scan.tableTypeErrors[key]?.let { actual ->
+            throw InvalidBackupException("备份字段 $key 应为数组，实际 $actual")
+        }
+        return scan.tableCounts[key] ?: 0
     }
 
     /**
@@ -200,24 +257,58 @@ object BackupCodec {
 
     /** 把 JSON 文本完整解码成 [BackupPayload]；任何结构问题都抛可捕获的自定义异常。 */
     fun decode(json: String): BackupPayload {
-        val root = parseRoot(json)
+        // 第 1 遍：流式语法/版本/表结构扫描（不构造整棵 JSON 树）
+        val scan = scanRootStreaming(json, rowConsumer = null)
+        val header = parseHeaderFromScan(scan)
+
+        // 第 2 遍：逐行流式解码到实体列表（每行 JSONObject 解析完即丢弃）
+        val assets = ArrayList<Asset>()
+        val snapshots = ArrayList<AssetSnapshot>()
+        val snapshotDetails = ArrayList<AssetSnapshotDetail>()
+        val dividends = ArrayList<Dividend>()
+        val transactions = ArrayList<Transaction>()
+        val stockBasics = ArrayList<StockBasic>()
+        val fundNavCaches = ArrayList<FundNavCache>()
+        scanRootStreaming(json) { key, index, row ->
+            try {
+                when (key) {
+                    KEY_ASSETS -> assets.add(decodeAsset(row))
+                    KEY_SNAPSHOTS -> snapshots.add(decodeSnapshot(row))
+                    KEY_SNAPSHOT_DETAILS -> snapshotDetails.add(decodeSnapshotDetail(row))
+                    KEY_DIVIDENDS -> dividends.add(decodeDividend(row))
+                    KEY_TRANSACTIONS -> transactions.add(decodeTransaction(row))
+                    KEY_STOCK_BASICS -> stockBasics.add(decodeStockBasic(row))
+                    KEY_FUND_NAV_CACHES -> fundNavCaches.add(decodeFundNavCache(row))
+                }
+            } catch (e: InvalidBackupException) {
+                throw e
+            } catch (e: JSONException) {
+                throw InvalidBackupException("备份字段 $key 第 $index 项解析失败: ${e.message}", e)
+            }
+        }
+        // 表类型错误（非数组）在行级错误之后、主键校验之前抛出（与旧 decode 顺序一致）
+        REQUIRED_TABLES.forEach { (key, _) ->
+            scan.tableTypeErrors[key]?.let { actual ->
+                throw InvalidBackupException("备份字段 $key 应为数组，实际 $actual")
+            }
+        }
         val payload = BackupPayload(
-            formatVersion = root.strictIntField(KEY_FORMAT_VERSION),
-            dbVersion = root.intField(KEY_DB_VERSION, 0),
-            exportedAt = root.longField(KEY_EXPORTED_AT, 0L),
-            assets = decodeRows(root, KEY_ASSETS) { decodeAsset(it) },
-            snapshots = decodeRows(root, KEY_SNAPSHOTS) { decodeSnapshot(it) },
-            snapshotDetails = decodeRows(root, KEY_SNAPSHOT_DETAILS) { decodeSnapshotDetail(it) },
-            dividends = decodeRows(root, KEY_DIVIDENDS) { decodeDividend(it) },
-            transactions = decodeRows(root, KEY_TRANSACTIONS) { decodeTransaction(it) },
-            stockBasics = decodeRows(root, KEY_STOCK_BASICS) { decodeStockBasic(it) },
-            fundNavCaches = decodeRows(root, KEY_FUND_NAV_CACHES) { decodeFundNavCache(it) }
+            formatVersion = header.formatVersion,
+            dbVersion = header.dbVersion,
+            exportedAt = header.exportedAt,
+            assets = assets,
+            snapshots = snapshots,
+            snapshotDetails = snapshotDetails,
+            dividends = dividends,
+            transactions = transactions,
+            stockBasics = stockBasics,
+            fundNavCaches = fundNavCaches
         )
         validatePayload(payload)
         // 放在行级校验之后：字段错误仍优先报字段错误；但缺表一定在返回 payload 前拦掉。
         // 不这样做的后果是 [com.example.stockdiary.data.backup.BackupManager.restore]
         // 会把缺失的表演成空表，先清空再写 0 行，等于静默清库。
-        requireAllTables(root)
+        requireAllTables(scan)
         return payload
     }
 
@@ -450,17 +541,6 @@ object BackupCodec {
         return number.toLong()
     }
 
-    private fun JSONObject.intField(key: String, default: Int = 0): Int {
-        val value = raw(key) ?: return default
-        return strictInt(key, value)
-    }
-
-    /** 必填整数：缺失直接报错，绝不静默回退 0（B8-3）。 */
-    private fun JSONObject.strictIntField(key: String): Int {
-        val value = raw(key) ?: throw InvalidBackupException("备份缺少关键字段 $key")
-        return strictInt(key, value)
-    }
-
     /**
      * 整型严格解析：`1.9` 不能截成 1 放行，`1e400` 不能变成 Infinity 再截断。
      * org.json 把超范围数字解析成 BigDecimal，先转 double 判有限与无小数，再转 Int。
@@ -559,54 +639,142 @@ object BackupCodec {
         }
     }
 
-    /** 表字段必须是数组；类型错必须报错。缺失由 [requireAllTables] 在入口统一拒绝。 */
-    private fun rowsArray(root: JSONObject, key: String): JSONArray? {
-        val value = root.raw(key) ?: return null
-        return value as? JSONArray
-            ?: throw InvalidBackupException("备份字段 $key 应为数组，实际 ${value.javaClass.simpleName}")
+    private data class RootScan(
+        val metadata: Map<String, Any?>,
+        val tableCounts: Map<String, Int>,
+        val tableTypeErrors: Map<String, String>,
+        val presentTables: Set<String>
+    )
+
+    private data class RootHeader(
+        val formatVersion: Int,
+        val dbVersion: Int,
+        val exportedAt: Long
+    )
+
+    private val TABLE_KEYS = setOf(
+        KEY_ASSETS,
+        KEY_SNAPSHOTS,
+        KEY_SNAPSHOT_DETAILS,
+        KEY_DIVIDENDS,
+        KEY_TRANSACTIONS,
+        KEY_STOCK_BASICS,
+        KEY_FUND_NAV_CACHES
+    )
+
+    /**
+     * 流式扫描根对象（替代整树 `JSONObject(json)`）：逐行 `nextValue()` 后立即丢弃，
+     * 峰值内存只与单行大小相关，不随备份体积线性膨胀。
+     *
+     * @param rowConsumer 为 null 时仅校验语法/统计各表行数（summary 路径）；非 null 时逐行回调解码
+     */
+    private fun scanRootStreaming(
+        json: String,
+        rowConsumer: ((String, Int, JSONObject) -> Unit)?
+    ): RootScan {
+        val tokener = JSONTokener(json)
+        try {
+            val first = tokener.nextClean()
+            if (first != '{') {
+                throw InvalidBackupException("备份文件不是合法的 JSON：根节点不是对象")
+            }
+            val metadata = HashMap<String, Any?>()
+            val counts = LinkedHashMap<String, Int>()
+            val typeErrors = HashMap<String, String>()
+            val present = HashSet<String>()
+            while (true) {
+                val c = tokener.nextClean()
+                if (c == '}') break
+                if (c == ',') continue
+                if (c == '\u0000') throw JSONException("Unterminated object")
+                if (c != '"' && c != '\'') throw JSONException("Expected key got '$c'")
+                tokener.back()
+                val key = tokener.nextValue() as? String ?: throw JSONException("Expected key string")
+                if (tokener.nextClean() != ':') throw JSONException("Expected ':' after key")
+                if (key in TABLE_KEYS) {
+                    val start = tokener.nextClean()
+                    if (start == '[') {
+                        present.add(key)
+                        counts[key] = streamArray(tokener, key, rowConsumer)
+                    } else {
+                        tokener.back()
+                        val value = tokener.nextValue()
+                        if (value == null || value == JSONObject.NULL) {
+                            // null 视为缺表（与旧 root.isNull 判定一致，由 requireAllTables 拒绝）
+                        } else {
+                            present.add(key)
+                            typeErrors[key] = value.javaClass.simpleName
+                        }
+                    }
+                } else {
+                    val value = tokener.nextValue()
+                    metadata[key] = if (value == null || value == JSONObject.NULL) null else value
+                }
+            }
+            return RootScan(metadata, counts, typeErrors, present)
+        } catch (e: InvalidBackupException) {
+            throw e
+        } catch (e: JSONException) {
+            throw InvalidBackupException("备份文件不是合法的 JSON：${e.message}", e)
+        } catch (e: Exception) {
+            throw InvalidBackupException("备份文件不是合法的 JSON：${e.message}", e)
+        }
     }
 
-    private fun <T> decodeRows(root: JSONObject, key: String, parse: (JSONObject) -> T): List<T> {
-        val array = rowsArray(root, key) ?: return emptyList()
-        return List(array.length()) { index ->
-            val row = array.optJSONObject(index)
-                ?: throw InvalidBackupException("备份字段 $key 第 $index 项不是 JSON 对象")
-            try {
-                parse(row)
-            } catch (e: InvalidBackupException) {
-                throw e
-            } catch (e: JSONException) {
-                throw InvalidBackupException("备份字段 $key 第 $index 项解析失败: ${e.message}", e)
+    private fun streamArray(
+        tokener: JSONTokener,
+        key: String,
+        rowConsumer: ((String, Int, JSONObject) -> Unit)?
+    ): Int {
+        var count = 0
+        while (true) {
+            val c = tokener.nextClean()
+            if (c == ']') return count
+            if (c == ',') continue
+            if (c == '\u0000') throw JSONException("Unterminated array")
+            tokener.back()
+            val value = tokener.nextValue()
+            if (rowConsumer != null) {
+                val row = value as? JSONObject
+                    ?: throw InvalidBackupException("备份字段 $key 第 $count 项不是 JSON 对象")
+                rowConsumer(key, count, row)
             }
+            count++
         }
     }
 
     /**
-     * 解析根对象并校验格式版本。
+     * 解析扫描到的根元信息并校验格式版本。
      *
      * 版本检查刻意放在最前：高版本备份即使其余字段也坏了，也应报「请升级应用」而不是
      * 一堆看不懂的字段错误。formatVersion 是唯一必填的顶层字段（它是判断「这是不是本 App
      * 的备份文件」的最低门槛）；元信息允许缺失回退，但 7 张表数组**不允许缺失**——
      * 缺失会被 [requireAllTables] 拒绝，绝不能当成空表去覆盖现有数据。
      */
-    private fun parseRoot(json: String): JSONObject {
-        val root = try {
-            JSONObject(json)
-        } catch (e: JSONException) {
-            throw InvalidBackupException("备份文件不是合法的 JSON：${e.message}", e)
-        }
-        if (root.raw(KEY_FORMAT_VERSION) == null) {
-            throw InvalidBackupException("备份缺少关键字段 formatVersion，无法确认格式版本")
-        }
+    private fun parseHeaderFromScan(scan: RootScan): RootHeader {
+        val rawFormatVersion = scan.metadata[KEY_FORMAT_VERSION]
+            ?: throw InvalidBackupException("备份缺少关键字段 formatVersion，无法确认格式版本")
         // 必须严格整型：1.9 不能截成 1 放行，1e400 不能变成 Infinity 再截断
-        val formatVersion = root.strictIntField(KEY_FORMAT_VERSION)
+        val formatVersion = strictInt(KEY_FORMAT_VERSION, rawFormatVersion)
         if (formatVersion > BACKUP_FORMAT_VERSION) {
             throw UnsupportedBackupVersionException(formatVersion, BACKUP_FORMAT_VERSION)
         }
         if (formatVersion < 1) {
             throw InvalidBackupException("备份格式版本非法：$formatVersion")
         }
-        return root
+        val dbVersion = scan.metadata[KEY_DB_VERSION]?.let { strictInt(KEY_DB_VERSION, it) } ?: 0
+        val exportedAt = scan.metadata[KEY_EXPORTED_AT]?.let { longValue(KEY_EXPORTED_AT, it) } ?: 0L
+        return RootHeader(formatVersion = formatVersion, dbVersion = dbVersion, exportedAt = exportedAt)
+    }
+
+    private fun longValue(key: String, value: Any): Long {
+        val number = value as? Number
+            ?: throw InvalidBackupException("备份字段 $key 应为整数，实际 ${value.javaClass.simpleName}")
+        val asDouble = number.toDouble()
+        if (asDouble.isNaN() || asDouble.isInfinite()) {
+            throw InvalidBackupException("备份字段 $key 含非有限数值：$value")
+        }
+        return number.toLong()
     }
 
     /** 7 张表在备份里的键与用户可读名称，用于「缺表」时的明确报错。 */
@@ -630,9 +798,9 @@ object BackupCodec {
      * 兼容性：只约束「表键是否存在」，不要求表有内容——合法的空库备份（7 个空数组）
      * 仍可正常恢复；formatVersion 缺失或 <1 的文件由 [parseRoot] 更早拒绝。
      */
-    private fun requireAllTables(root: JSONObject) {
+    private fun requireAllTables(scan: RootScan) {
         val missing = REQUIRED_TABLES
-            .filter { (key, _) -> root.isNull(key) }
+            .filter { (key, _) -> key !in scan.presentTables }
             .map { (key, name) -> "「$name」($key)" }
         if (missing.isNotEmpty()) {
             throw InvalidBackupException(

@@ -12,6 +12,8 @@
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
+- **2027-01-01 20:35** 依据刚完成的「数据库与后台数据处理审查」结论（M1 备份/恢复内存放大、M2 不改 schema 的计数/分页导出/单笔导入去全表扫、M3 `QuoteAsOfStore.markAll`、M4 读缓存不写盘与价格同步一轮一次 apply、L1 事务内 Flow `.first()`、L2 每日体检门控、L3 删资产清缓存 key/删死方法/明细口径、L4 VACUUM/optimize、L5 `getAssetsBySymbols` 500 分片、L6 死代码清理、L7 `clearFetchState` 移出事务、L8 脏日期扫描短路、启动规模日志与关键写路径耗时日志）与用户原话「按刚完成的审查结论，把除加索引以外的所有项全部落地优化」，用户已授权（2027-01-01）：本机实施全部上述条目，含跨链路文件（`AssetRepository*.kt`、`SnapshotRepository*.kt`、`PriceSync*`、`SettingsViewModel*.kt` 等，以本笔提交列出的文件为准）。红线：不动 Room 版本 v18 与 schema（禁 `MIGRATION_18_19`）、不加索引、不改快照落点与收盘语义、不改穿透与分红口径、不改 verbose 日志不自动清理策略。
+
 - **2027-01-01 15:10** 依据 `docs/reviews/2027-01-01-架构与实现现状全面复审.md` 全部 30 条与用户原话「全部优化，不用管ai-b」，用户已授权（2027-01-01）：本机分批实施全部整改，**含跨 AI-B 单主清单文件**，覆盖范围（反引号列举）：`AddAssetDialog*.kt`、`EditAssetDialog*.kt`、`AssetInputValidation*`、`AssetRepository*.kt`、`SymbolPolicy.kt`、`StockCodeManager.kt`、各 `*SymbolRepair.kt`、`AmbiguousSymbol*.kt` 及其余复审条目涉及的 data/ui/utils/di/gradle/proguard 文件（以各笔提交列出的文件为准）。技术红线不变：Room 版本（v18）与 schema 不动、OkHttp 请求头发送值不动（UA 只做同值字面量归常量）、并发常量与熔断阈值不动、AGP/Gradle 版本与出包脚本不动；proguard 清洗后出 release 对照验证。
 
 - **2027-01-01 14:11** 依据本机 14:10 数据库质量评估的「不升版本就能做」4 条建议与用户原话「全部优化」，用户已授权（2027-01-01）：本机实施 ① 备份恢复事务外清洗（快照/分红/流水的日期合法性、明细 `snapshotId` 引用、同日快照保留 `timestamp` 最大）；② 启动只读数据库体检并写日志（接入启动修复序列，不修复不阻断）；③ `findDuplicate` 五字段口径与备份恢复校验差异的测试固化；④ 把 HST-03 的 SQL 语义检查沉淀为 `tools/validate_sql_semantics.py` 并接入门禁。范围：`data/backup/BackupManager.kt`、`data/backup/BackupRestoreSanitizer.kt`（新）、`database/DatabaseIntegrityAudit.kt`（新）、`data/sync/StartupSteps.kt`、`StartupOrchestrator.kt`、`StockDiaryApplication.kt`（仅注释）、`tools/validate_sql_semantics.py`（新）、`tools/check_gate.sh` 及对应测试；**不碰** Room 版本（v18）与 schema、迁移 SQL、`AssetRepository`/`SnapshotRepository` 等 AI-B 单主清单、OkHttp 请求头、并发常量与熔断阈值、出包脚本。
@@ -94,6 +96,28 @@
 - **未知币种继续拒绝落点**：快照落点遇未知币种保持抛异常拒绝，不做 1:1 兜底。
 - **穿透列表保持全铺开、不设最小金额门槛**：不隐藏小额持仓。
 - **保底点不加列表角标**：保底点身份只在详情页说明，不在列表加角标。
+- **明细表只增不减口径**：`asset_snapshot_details` 属快照从属明细，当前**没有保留策略**；正常运行不删历史明细，本次优化也不删除用户任何历史快照/明细/流水/分红行（只删掉无调用方的 `SnapshotDao.insertSnapshots` / `deleteOldSnapshots` 死方法）。若将来要清理旧快照或明细，必须先定出保留期限/容量策略并单独拍板，不得在后台维护里擅自删用户数据。
+
+## 本次交接（2027-01-01 · 数据库与后台数据处理审查除加索引外全部落地，1 笔提交，未出包）
+
+- **依据**：刚完成的「数据库与后台数据处理审查」M1~M4、L1~L8 与可观测性条目、用户原话「把除加索引以外的所有项全部落地优化」；授权记录见上方 2027-01-01 20:35 条。未动 Room 版本（v18）/schema/迁移/索引、快照落点与收盘语义、穿透与分红口径、verbose 日志策略。
+- **每项落点**：
+  - **M1 备份内存**：`BackupCodec.summary/decode` 改 `JSONTokener` 流式逐行扫描/解码（不再建整棵 `JSONObject` 树，`decode` 两遍流式：先校验版本/缺表/行数，再逐行实体解码；错误文案与旧实现一致）；新增 `encodeTo(payload, Writer)` 流式逐行写盘；`BackupRestoreSanitizer.cleanInPlace` + `BackupManager.sanitizeAssetsInPlace` 对 decode 产生的 ArrayList 原地清洗/替换，避免 `payload/cleaned/sanitizedAssets` 三份并存；`SettingsViewModel` 导出改流式编码 + 边写边计字节的 `LimitedBackupOutputStream`，读取改 `InputStreamReader` 流式读字符（不再 ByteArray→String 双份），并以 `effectiveBackupLimitBytes(availableHeapBytes())` 按可用堆动态下调上限（硬顶 32MB、最低 1MB、可用堆 1/4）；导出/读摘要/恢复/删库/导出数据均显式 `catch (OutOfMemoryError)` 转中文错误并清理残件（OOM 是 Error，不是 Exception）。
+  - **M2 不改 schema**：设置页交易/分红笔数改 `TransactionDao/DividendDao.getCountsBySymbolFlow()`（`SELECT symbol, COUNT(*) … GROUP BY symbol`）+ `AssetDao.getDistinctSymbolsFlow()`，只发计数投影不再拉整行；`symbolScopedCounts` 改吃 `List<SymbolCount>`；CSV 交易/分红/综合对账单导出改新 `DataExporter.export*PagedCSV` + `CsvContent.write*Paged` 走 `TransactionRepository.getTransactionsPaged` / `DividendRepository.getDividendsPaged`（500 行/页），汇总边写边累计；导入预览 `ImportBrokerageViewModel` 缓存一次 `BrokerageImportService.loadDuplicateKeys()`，`isDuplicate(tx, keys)` O(1) 判断，单笔 `commitTransactionOutcome` 也改一次性键集合，不再逐行 `findDuplicate` 全表扫。
+  - **M3**：`QuoteAsOfStore` 新增 `markAll(Map)`（一轮一次 apply）与 `remove(symbol)`；`AssetRepository.updatePricesInTransaction` 事务内只收集 `symbol→asOf`，事务提交后 `markAll`（移出 Room 事务）。
+  - **M4**：`DividendIncomeCache.touchScope` 索引已在最前且未超上限时直接返回不写盘；`PriceSyncPreferencesManager` 新增 `applySyncRoundFinish(...)`（成功通知/上次同步/清失败计数/清错误类型/补偿轮完成或尝试一次 apply，返回尝试次数）与 `recordSyncFailure(...)`；`PriceSyncWorker` 收尾与失败分支合并为一次 apply（补偿轮 `Completed` / `Attempt`）。
+  - **L1**：`SnapshotRepository.createSnapshot` 与 `AssetRepository.upsertCryptoAsset` 事务内 `getAllAssets().first()` 改 `getAllAssetsSync()`。
+  - **L2**：新增 `DatabaseAuditCache`（prefs `database_audit_cache`）：`runIfDue` 当天已成功则跳过，体检抛异常不写日期（下次启动重试）；`StartupOrchestrator.auditDatabase` 接入。
+  - **L3**：删资产（单删/按 id 删/批量删/卖出清仓）在事务提交后 `clearSymbolRuntimeCaches` 清 `QuoteAsOfStore` 与 `DividendFetchStateStore` 对应 symbol key（同 symbol 仍有其它资产则保留）；删除无调用方 `SnapshotDao.insertSnapshots` / `deleteOldSnapshots`；明细表口径写入上方「已定口径」。
+  - **L4**：新增 `DatabaseMaintenance`：`shouldVacuum(freelist/pageCount, 20%)` 纯函数、`vacuumIfNeeded(db)`（事务外、维护闸内，由 `SettingsViewModel` 清库/恢复成功后经注入回调调用，失败只记日志不影响成功结果）；`StockDatabase` 打开回调 `PRAGMA optimize`。
+  - **L5**：`AssetRepository.getAssetsBySymbols` 按 `SQL_IN_CHUNK`（500）分片并顺序合并。
+  - **L6**：删 `StockBasicDao.searchByCode/searchByName`、`CacheManager`（put/get 等无外部调用，唯一 `invalidateAll` 调用一并移除）、`PerformanceMonitor`（仅 Sina 内部计时、无出口读取，删除并移除 Sina 调用）、`TransactionDao.insertAll` 冗余 `@androidx.room.Transaction`；`DividendDao.renameSymbolMerging` 的真事务保留。
+  - **L7**：`AssetRepository.deleteAllData` 的 `DividendRepository.clearFetchState()` 移出 `withTransaction`，在事务提交后执行。
+  - **L8**：`HistoryViewModel` 新增 `cachedInvalidSnapshotDates: () -> Int?`（工厂注入 `DatabaseAuditCache`），缓存为 0 时 `dirtyDateSnapshotsFlow()` 返回 `flowOf(emptyList())`，跳过 `getInvalidDateSnapshots` 全表扫描。
+  - **可观测性**：`StartupOrchestrator.auditDatabase` 成功体检后打一行「数据库规模：dbBytes=page_count×page_size, walBytes, shmBytes, rows: 7 表行数」；`AssetRepository.updatePricesInTransaction`、`SnapshotRepository.createSnapshot`、`BrokerageImportService.commit`、`BackupManager.restore`、`SettingsViewModel` 备份 encode+写盘/恢复均打耗时 INFO（带行数/字节数）；恢复日志记录文件字节数与 `heapBefore/heapAfter`。
+- **保留不动项及理由**：不加索引 / 不升 v18 / 不新增迁移（约束）；`TransactionDao.findDuplicate` SQL 保留给既有测试与 SQL 语义脚本，但生产单笔/预览路径已不再调用；`PriceSyncPreferencesManager` 旧单键 setter 保留（其它调用/测试用），不在本轮删除；`AssetRepository` 修复段、快照落点/收盘语义、穿透与分红口径未动；verbose 日志不自动删未动。
+- **验证**：完整 `bash tools/check_gate.sh` 二次执行 **GATE PASSED**（不变量/selftest/协作/主代码+androidTest 编译/迁移与 SQL 语义全过；`testDebugUnitTest` 3110 例、失败 0、跳过 0；首次跑仅 `ImportWizardCancellationTest` 一条既有时序用例失败、单独与整轮复跑均绿，属既有无改动路径抖动）；新增/更新单测覆盖：`QuoteAsOfStoreTest`（markAll 一次 apply / remove）、`DividendIncomeCacheVerifyTest`（读缓存 scope 未变不写盘）、`PriceSyncPreferencesLastFullSyncTest`（一轮收尾一次 apply / 失败一次 apply）、`AssetRepositoryGetAssetsBySymbolsChunkTest`（1201→500+500+201 分片合并且不丢不重）、`DatabaseMaintenanceTest`（阈值上下 VACUUM/optimize）、`DatabaseAuditCacheTest`（每日一次、失败不置位、缓存脏日期数）、`HistoryViewModelTest`（缓存 0 跳过脏日期扫描）、`SettingsViewModelTest`（恢复/清库调用维护、导出 OOM 不闪退且清残件）、`DataExporterPagedCsvTest`（交易/分红/对账单分页与列表版逐字节一致）、备份编解码/恢复既有 67+ 例、SQL 语义脚本 18 项。
+- **只能真机或大数据量验证的点**：① 真机 SAF 选 20~30MB 备份导出/恢复的内存峰值与低内存设备动态上限提示；② `PRAGMA optimize` 在真实 Room 连接打开时的执行与冷启动日志；③ 真机清库/恢复后 VACUUM 日志及耗时（空库/大库）；④ 行情一轮上百只标的时 `markAll` 前后 prefs 写入/耗时变化；⑤ 大表（交易/分红 >1 万行）分页导出与进度/耗时；⑥ 真机导入预览补填代码的重复判断与一次键集合性能；⑦ 缓存 0 时历史页首帧日志/滑动体感。
 
 ## 本次交接（2027-01-01 · 数据库质量 4 条不升版本优化：备份恢复清洗 + 启动只读体检 + 去重口径测试 + SQL 语义脚本，3 笔提交，未出包）
 

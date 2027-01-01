@@ -15,7 +15,6 @@ import com.example.stockdiary.common.Timeouts
 import com.example.stockdiary.data.price.PriceSourceCatalog
 import com.example.stockdiary.data.price.SourceStats
 import com.example.stockdiary.data.price.StockDataManager
-import com.example.stockdiary.network.cache.CacheManager
 import com.example.stockdiary.network.model.AssetPrice
 import com.example.stockdiary.network.model.CryptoData
 import com.example.stockdiary.network.model.FundData
@@ -1597,7 +1596,6 @@ object UnifiedPriceService {
         val sizeBefore = priceCache.size()
         priceCache.clear()
         pendingRequests.clear()
-        CacheManager.invalidateAll()
         // 基金净值走的是 FundAPI 自己的 5 分钟缓存（本类的 getFundPrice 委托给它）。
         // 只清这里的 60 秒缓存而不清 FundAPI 那份，「清完缓存还是拿到旧净值」。
         FundAPI.clearCache()

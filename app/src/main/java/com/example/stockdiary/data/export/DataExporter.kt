@@ -44,6 +44,9 @@ internal const val DIAGNOSTICS_FILE_PREFIX = "goldvault_diagnostics_"
 /** 原子写的临时文件后缀。启动清理残留时只认这个后缀，避免误删正常导出。 */
 internal const val EXPORT_TEMP_SUFFIX = ".tmp"
 
+/** 分页导出每页行数：与 DAO 分页查询配合，单页实体列表大小有界。 */
+internal const val EXPORT_PAGE_SIZE = 500
+
 /**
  * 导出文件的用途分组。
  *
@@ -380,6 +383,59 @@ class DataExporter(private val context: Context) {
 
     fun exportToText(assets: List<Asset>): Result<Uri> =
         exportFile("asset_report", "txt") { it.append(CsvContent.textReport(assets)) }
+
+    // ---------------------------------------------------------------- 分页导出（大表不进内存）
+    //
+    // 交易 / 分红可能上万行：旧路径 getAllFlow().first()/getAllDividendsSync() 先把整表实体
+    // 读进 List 再拼 CSV。分页版用已有 getTransactionsPaged/getDividendsPaged 每次取 500 行，
+    // 边写边累计汇总，内存峰值只与单页相关。CSV 内容与列表版逐字节一致（同一批行/汇总函数）。
+
+    suspend fun exportTransactionsPagedCSV(
+        assets: List<Asset>,
+        loadPage: suspend (offset: Int, limit: Int) -> List<Transaction>
+    ): Result<Uri> = exportFilePaged("statement", "csv") { writer ->
+        CsvContent.writeTransactionsPaged(writer, assets, loadPage)
+    }
+
+    suspend fun exportDividendsPagedCSV(
+        assets: List<Asset>,
+        loadPage: suspend (offset: Int, limit: Int) -> List<Dividend>
+    ): Result<Uri> = exportFilePaged("dividends", "csv") { writer ->
+        CsvContent.writeDividendsPaged(writer, assets, loadPage)
+    }
+
+    suspend fun exportStatementPagedCSV(
+        assets: List<Asset>,
+        snapshots: List<AssetSnapshot>,
+        loadTransactions: suspend (offset: Int, limit: Int) -> List<Transaction>,
+        loadDividends: suspend (offset: Int, limit: Int) -> List<Dividend>
+    ): Result<Uri> = exportFilePaged("full_statement", "csv") { writer ->
+        CsvContent.writeStatementPaged(writer, assets, snapshots, loadTransactions, loadDividends)
+    }
+
+    private suspend fun exportFilePaged(
+        prefix: String,
+        extension: String,
+        build: suspend (Writer) -> Unit
+    ): Result<Uri> {
+        return try {
+            pruneOldExports()
+            val dir = exportDir
+            val file = File(dir, exportFileName(prefix, extension, System.currentTimeMillis()) { File(dir, it).exists() })
+            val writer = newBomWriter()
+            writer.use { w -> build(w) }
+            writeAtomically(file, writer.toString())
+            Result.success(getUriForFile(file))
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: OutOfMemoryError) {
+            AppLogger.e("导出失败($prefix，内存不足): ${e.message}", e, "DataExporter")
+            Result.failure(Exception("导出失败：内存不足，请关闭其它应用或减少数据后重试"))
+        } catch (e: Exception) {
+            AppLogger.e("导出失败($prefix): ${e.message}", e, "DataExporter")
+            Result.failure(Exception("导出失败：${e.message ?: "未知错误"}"))
+        }
+    }
 
     /**
      * 落盘并返回可分享的 content URI。
@@ -900,24 +956,26 @@ internal object CsvContent {
     }
 
     private class TxTotals(var buy: Double = 0.0, var sell: Double = 0.0, var fee: Double = 0.0, var unconvertible: Int = 0) {
+        fun add(tx: Transaction, lookup: AssetLookup) {
+            val currency = lookup.resolve(tx).currency
+            if (currency == null) {
+                unconvertible++
+                return
+            }
+            val amountCny = ExchangeRateManager.toCny(tx.quantity * tx.price, currency)
+            when (TransactionType.fromValue(tx.type)) {
+                TransactionType.BUY -> buy += amountCny
+                TransactionType.SELL -> sell += amountCny
+                null -> Unit
+            }
+            // 手续费同样是原币：旧实现直接 sum，把 5 美元和 10 元加在一起
+            fee += ExchangeRateManager.toCny(tx.fee, currency)
+        }
+
         companion object {
             fun of(transactions: List<Transaction>, lookup: AssetLookup): TxTotals {
                 val totals = TxTotals()
-                transactions.forEach { tx ->
-                    val currency = lookup.resolve(tx).currency
-                    if (currency == null) {
-                        totals.unconvertible++
-                        return@forEach
-                    }
-                    val amountCny = ExchangeRateManager.toCny(tx.quantity * tx.price, currency)
-                    when (TransactionType.fromValue(tx.type)) {
-                        TransactionType.BUY -> totals.buy += amountCny
-                        TransactionType.SELL -> totals.sell += amountCny
-                        null -> Unit
-                    }
-                    // 手续费同样是原币：旧实现直接 sum，把 5 美元和 10 元加在一起
-                    totals.fee += ExchangeRateManager.toCny(tx.fee, currency)
-                }
+                transactions.forEach { tx -> totals.add(tx, lookup) }
                 return totals
             }
         }
@@ -1070,6 +1128,264 @@ internal object CsvContent {
         sb.appendLine(summaryRow("分红折算合计(人民币)", dividendCnyTotal))
         sb.appendLine(summaryRow("无法折算的分红记录数", unconvertibleDividends.toDouble()))
         return sb.toString()
+    }
+
+    // ---------------------------------------------------------------- 分页版（与列表版输出一致）
+
+    private fun Writer.line(text: String = "") {
+        append(text)
+        append('\n')
+    }
+
+    suspend fun writeTransactionsPaged(
+        out: Writer,
+        assets: List<Asset>,
+        loadPage: suspend (offset: Int, limit: Int) -> List<Transaction>
+    ) {
+        val lookup = AssetLookup(assets)
+        out.line(csvRow(*TRANSACTION_HEADER.toTypedArray()))
+        val totals = TxTotals()
+        var count = 0
+        var offset = 0
+        while (true) {
+            val page = loadPage(offset, EXPORT_PAGE_SIZE)
+            if (page.isEmpty()) break
+            page.forEach { tx ->
+                out.line(transactionRow(tx, lookup))
+                totals.add(tx, lookup)
+                count++
+            }
+            offset += page.size
+            if (page.size < EXPORT_PAGE_SIZE) break
+        }
+        out.line()
+        out.line("汇总信息")
+        out.line("买入总金额(人民币),${csvNumber(totals.buy, MONEY_DIGITS)}")
+        out.line("卖出总金额(人民币),${csvNumber(totals.sell, MONEY_DIGITS)}")
+        out.line("总手续费(人民币),${csvNumber(totals.fee, MONEY_DIGITS)}")
+        out.line("交易笔数,$count")
+        if (totals.unconvertible > 0) {
+            out.line("无法折算的交易(资产已删除或币种不明),${totals.unconvertible}")
+        }
+    }
+
+    suspend fun writeDividendsPaged(
+        out: Writer,
+        assets: List<Asset>,
+        loadPage: suspend (offset: Int, limit: Int) -> List<Dividend>
+    ) {
+        out.line(csvRow(*DIVIDEND_HEADER.toTypedArray()))
+        val lookup = AssetLookup(assets)
+        var perTenTotal = 0.0
+        var cnyTotal = 0.0
+        var unconvertible = 0
+        var count = 0
+        var offset = 0
+        while (true) {
+            val page = loadPage(offset, EXPORT_PAGE_SIZE)
+            if (page.isEmpty()) break
+            page.forEach { d ->
+                val holding = lookup.holdingFor(d.symbol)
+                val amountOriginal = holding?.let { h ->
+                    if (h.currency != null && h.balance > 0.0) {
+                        perTenSharesToAmount(d.amount, h.balance)
+                    } else {
+                        null
+                    }
+                }
+                val amountCny = amountOriginal?.let { amount ->
+                    holding?.currency?.let { currency -> ExchangeRateManager.toCny(amount, currency) }
+                }
+                perTenTotal += d.amount
+                if (amountCny != null) cnyTotal += amountCny else unconvertible++
+                out.line(
+                    csvRow(
+                        d.symbol,
+                        d.name.ifBlank { holding?.asset?.name ?: "" },
+                        csvNumber(d.amount, DIVIDEND_RATE_DIGITS),
+                        holding?.let { h ->
+                            csvNumber(
+                                h.balance,
+                                h.asset?.let { quantityPrecisionFor(it.type, it.symbol) } ?: MONEY_DIGITS
+                            )
+                        } ?: "",
+                        amountOriginal?.let { csvNumber(it, amountDigitsOf(holding?.asset)) } ?: "",
+                        holding?.currency ?: "",
+                        amountCny?.let { csvNumber(it, MONEY_DIGITS) } ?: "",
+                        d.date,
+                        d.payDate ?: "",
+                        if (d.isManual) "是" else "否"
+                    )
+                )
+                count++
+            }
+            offset += page.size
+            if (page.size < EXPORT_PAGE_SIZE) break
+        }
+        if (count == 0) {
+            out.line("(暂无分红记录)")
+            return
+        }
+        out.line()
+        out.line("汇总信息")
+        out.line("每10份派息合计(元),${csvNumber(perTenTotal, DIVIDEND_RATE_DIGITS)}")
+        out.line("折算金额合计(人民币),${csvNumber(cnyTotal, MONEY_DIGITS)}")
+        out.line("无法折算的分红记录数,$unconvertible")
+        out.line("记录数,$count")
+    }
+
+    suspend fun writeStatementPaged(
+        out: Writer,
+        assets: List<Asset>,
+        snapshots: List<AssetSnapshot>,
+        loadTransactions: suspend (offset: Int, limit: Int) -> List<Transaction>,
+        loadDividends: suspend (offset: Int, limit: Int) -> List<Dividend>,
+        generatedAt: LocalDateTime = LocalDateTime.now()
+    ) {
+        val lookup = AssetLookup(assets)
+        out.line(csvRow(*STATEMENT_HEADER.toTypedArray()))
+        out.line(
+            csvRow(
+                "对账单",
+                generatedAt.format(DateFormats.ISO_DATETIME_FORMATTER),
+                "综合对账单",
+                "", "", "", "", "", "", "", "", "", ""
+            )
+        )
+
+        assets.forEach { asset ->
+            val quoted = isQuoted(asset.type)
+            out.line(
+                csvRow(
+                    "资产",
+                    "",
+                    asset.name,
+                    asset.symbol ?: "",
+                    asset.type.displayName,
+                    asset.account,
+                    csvExportNumber(asset.balance, exportQuantityDigits(asset.type, asset.symbol)),
+                    if (quoted) csvExportNumber(
+                        asset.currentPrice ?: asset.purchasePrice,
+                        exportPriceDigits(asset.type, asset.symbol)
+                    ) else "",
+                    csvNumber(asset.totalValue, MONEY_DIGITS),
+                    asset.currency,
+                    csvNumber(ExchangeRateManager.getRate(asset.currency), 4),
+                    csvNumber(asset.totalValueCny, MONEY_DIGITS),
+                    asset.notes ?: ""
+                )
+            )
+        }
+
+        var transactionCount = 0
+        var offset = 0
+        while (true) {
+            val page = loadTransactions(offset, EXPORT_PAGE_SIZE)
+            if (page.isEmpty()) break
+            page.forEach { tx ->
+                val resolved = lookup.resolve(tx)
+                val amount = tx.quantity * tx.price
+                val amountCny = resolved.currency?.let { ExchangeRateManager.toCny(amount, it) }
+                out.line(
+                    csvRow(
+                        "交易",
+                        tx.date,
+                        tx.name,
+                        tx.symbol,
+                        TransactionType.fromValue(tx.type)?.name ?: tx.type,
+                        resolved.account,
+                        csvExportNumber(tx.quantity, quantityDigitsOf(resolved.asset)),
+                        csvExportNumber(tx.price, priceDigitsOf(resolved.asset)),
+                        csvNumber(amount, amountDigitsOf(resolved.asset)),
+                        resolved.currency ?: "",
+                        resolved.currency?.let { csvNumber(ExchangeRateManager.getRate(it), 4) } ?: "",
+                        amountCny?.let { csvNumber(it, MONEY_DIGITS) } ?: "",
+                        resolved.asset?.notes ?: ""
+                    )
+                )
+                transactionCount++
+            }
+            offset += page.size
+            if (page.size < EXPORT_PAGE_SIZE) break
+        }
+
+        SnapshotAnalyzer.normalizeForDisplay(snapshots).forEach { snapshot ->
+            SNAPSHOT_METRICS.forEach { (label, metric) ->
+                out.line(
+                    csvRow(
+                        "快照",
+                        snapshot.date,
+                        label,
+                        "", "", "", "", "", "", "", "",
+                        csvNumber(metric(snapshot), MONEY_DIGITS),
+                        ""
+                    )
+                )
+            }
+        }
+
+        var dividendCnyTotal = 0.0
+        var unconvertibleDividends = 0
+        offset = 0
+        while (true) {
+            val page = loadDividends(offset, EXPORT_PAGE_SIZE)
+            if (page.isEmpty()) break
+            page.forEach { d ->
+                val holding = lookup.holdingFor(d.symbol)
+                val amountOriginal = holding?.let { h ->
+                    if (h.currency != null && h.balance > 0.0) {
+                        perTenSharesToAmount(d.amount, h.balance)
+                    } else {
+                        null
+                    }
+                }
+                val amountCny = amountOriginal?.let { amount ->
+                    holding?.currency?.let { currency -> ExchangeRateManager.toCny(amount, currency) }
+                }
+                if (amountCny != null) dividendCnyTotal += amountCny else unconvertibleDividends++
+                val note = buildString {
+                    append("每10份派息 ${csvNumber(d.amount, DIVIDEND_RATE_DIGITS)}；")
+                    append("到账日: ${d.payDate ?: "—"}")
+                    if (amountCny == null) {
+                        append("；无对应持仓或币种不明，未折算")
+                    }
+                }
+                out.line(
+                    csvRow(
+                        "分红",
+                        d.date,
+                        d.name.ifBlank { holding?.asset?.name ?: "" },
+                        d.symbol,
+                        if (d.isManual) "手动" else "自动",
+                        holding?.accounts?.joinToString("/") ?: "",
+                        holding?.let { h ->
+                            csvNumber(
+                                h.balance,
+                                h.asset?.let { quantityPrecisionFor(it.type, it.symbol) } ?: MONEY_DIGITS
+                            )
+                        } ?: "",
+                        csvNumber(d.amount, DIVIDEND_RATE_DIGITS),
+                        amountOriginal?.let { csvNumber(it, amountDigitsOf(holding?.asset)) } ?: "",
+                        holding?.currency ?: "",
+                        holding?.currency?.let { csvNumber(ExchangeRateManager.getRate(it), 4) } ?: "",
+                        amountCny?.let { csvNumber(it, MONEY_DIGITS) } ?: "",
+                        note
+                    )
+                )
+            }
+            offset += page.size
+            if (page.size < EXPORT_PAGE_SIZE) break
+        }
+
+        val totals = PortfolioTotals.of(assets)
+        out.line(summaryRow("总资产(人民币)", totals.totalAssets))
+        out.line(summaryRow("总负债(人民币)", totals.totalLiabilities))
+        out.line(summaryRow("净资产(人民币)", totals.netAssets))
+        out.line(summaryRow("资产数量", assets.size.toDouble()))
+        out.line(summaryRow("交易笔数", transactionCount.toDouble()))
+        out.line(summaryRow("快照天数", snapshots.map { it.date }.distinct().size.toDouble()))
+        out.line(summaryRow("分红折算合计(人民币)", dividendCnyTotal))
+        out.line(summaryRow("无法折算的分红记录数", unconvertibleDividends.toDouble()))
     }
 
     private fun summaryRow(label: String, value: Double): String =

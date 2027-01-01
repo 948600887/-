@@ -87,16 +87,13 @@ class BackupManager(private val db: StockDatabase) {
         // 参考价归零、异常现价与利率清为无、非加密负数量归零、符号归一）。对合法备份是无操作；
         // 脏资产若原样落库会绕过全部入口清洗，并让 totalValue 溢出、之后备份导出永久失败。
         // 放在事务外：清洗是纯内存映射，不碰 DAO；任何清洗异常也在清表前抛出。
-        val sanitizedAssets = payload.assets.map { AssetWriteSanitizer.sanitize(it) }
+        // 生产路径的 payload 列表是 decode 新建的 ArrayList：原地清洗/替换，避免
+        // payload / cleaned / sanitizedAssets 三份列表同时驻留（内存翻倍）。
+        val sanitizedAssets = sanitizeAssetsInPlace(payload.assets)
         // 2027-01-01：快照/明细/分红/流水与资产同口径在事务外清洗——日期非法、同日多快照、
         // 孤儿明细不写回（数据库层无外键/CHECK 且 v18 不升版本，脏行只能在落库前拦住）。
         // 只丢弃/置空个别行、不中止恢复（与 decode_孤儿snapshotId不强制拒绝 同一取舍）。
-        val cleaned = BackupRestoreSanitizer.clean(
-            snapshots = payload.snapshots,
-            snapshotDetails = payload.snapshotDetails,
-            dividends = payload.dividends,
-            transactions = payload.transactions
-        )
+        val cleaned = BackupRestoreSanitizer.cleanInPlace(payload)
         if (cleaned.changed) {
             AppLogger.w("恢复备份时清洗无效记录：${cleaned.summary()}", "BackupManager")
         }
@@ -108,6 +105,7 @@ class BackupManager(private val db: StockDatabase) {
         val stockBasicDao: StockBasicDao = db.stockBasicDao()
         val fundNavCacheDao: FundNavCacheDao = db.fundNavCacheDao()
 
+        val startedAt = System.nanoTime()
         // ---- 单事务：先清 7 张表，再逐表写回 ----
         db.withTransaction {
             assetDao.deleteAllAssets()
@@ -126,6 +124,31 @@ class BackupManager(private val db: StockDatabase) {
             stockBasicDao.insertAll(payload.stockBasics)
             fundNavCacheDao.upsertAll(payload.fundNavCaches)
         }
+        val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
+        AppLogger.i(
+            "备份恢复写入完成：assets=${sanitizedAssets.size}, snapshots=${cleaned.snapshots.size}, " +
+                "details=${cleaned.snapshotDetails.size}, dividends=${cleaned.dividends.size}, " +
+                "transactions=${cleaned.transactions.size}, stockBasics=${payload.stockBasics.size}, " +
+                "fundNavCaches=${payload.fundNavCaches.size}，耗时 ${elapsedMs}ms",
+            "BackupManager"
+        )
+    }
+
+    /**
+     * 资产清洗尽量原地替换：decode 返回的是 ArrayList，直接按索引替换脏行，
+     * 不新增整表列表；非可变列表（如单测的小载荷）回退到 map。
+     */
+    private fun sanitizeAssetsInPlace(assets: List<com.example.stockdiary.database.Asset>): List<com.example.stockdiary.database.Asset> {
+        if (assets is ArrayList<*>) {
+            @Suppress("UNCHECKED_CAST")
+            val list = assets as ArrayList<com.example.stockdiary.database.Asset>
+            for (i in list.indices) {
+                val sanitized = AssetWriteSanitizer.sanitize(list[i])
+                if (sanitized !== list[i]) list[i] = sanitized
+            }
+            return list
+        }
+        return assets.map { AssetWriteSanitizer.sanitize(it) }
     }
 
     /**

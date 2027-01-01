@@ -82,14 +82,8 @@ interface SnapshotDao {
     @Update
     suspend fun updateSnapshot(snapshot: AssetSnapshot)
     
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertSnapshots(snapshots: List<AssetSnapshot>)
-    
     @Delete
     suspend fun deleteSnapshot(snapshot: AssetSnapshot)
-    
-    @Query("DELETE FROM asset_snapshots WHERE timestamp < :beforeTime")
-    suspend fun deleteOldSnapshots(beforeTime: Long)
     
     @Query("SELECT * FROM asset_snapshots ORDER BY timestamp ASC")
     suspend fun getAllSnapshotsSync(): List<AssetSnapshot>

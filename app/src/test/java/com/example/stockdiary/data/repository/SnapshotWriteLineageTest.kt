@@ -121,7 +121,7 @@ class SnapshotWriteLineageTest {
             stockAsset(id = 1L, balance = 10.0, price = 100.0),
             stockAsset(id = 2L, balance = 20.0, price = 50.0)
         )
-        coEvery { assetDao.getAllAssets() } returns MutableStateFlow(assets)
+        coEvery { assetDao.getAllAssetsSync() } returns assets
 
         repository().createSnapshot(date)
 
@@ -146,7 +146,7 @@ class SnapshotWriteLineageTest {
             stockAsset(id = 2L, balance = 10.0, price = 100.0),
             deposit(id = 3L, balance = 500.0)
         )
-        coEvery { assetDao.getAllAssets() } returns MutableStateFlow(assets)
+        coEvery { assetDao.getAllAssetsSync() } returns assets
 
         repository().createSnapshot(date)
 
@@ -158,7 +158,7 @@ class SnapshotWriteLineageTest {
     @Test
     fun `同日多次写入以最后一次为准_同轮重复写合并_旧轮不覆盖新轮`() = runBlocking {
         val assets = MutableStateFlow(listOf(stockAsset(id = 1L, balance = 10.0, price = 100.0)))
-        coEvery { assetDao.getAllAssets() } returns assets
+        coEvery { assetDao.getAllAssetsSync() } answers { assets.value }
 
         syncPrefs.recordPriceRound(roundId = 1, completedAtMillis = 1000L, successCount = 1, updatedAssetIds = setOf(1L))
         repository().createSnapshot(date)

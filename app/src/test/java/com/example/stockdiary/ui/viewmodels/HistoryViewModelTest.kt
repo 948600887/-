@@ -104,6 +104,26 @@ class HistoryViewModelTest {
     }
 
     @Test
+    fun `体检缓存脏日期为0时_跳过getInvalidDateSnapshots全表扫描`() = runBlocking {
+        stubPreferences()
+        stubEmptySnapshotFlows()
+        every { assetRepository.getAllAssets() } returns flowOf(listOf(asset))
+
+        val vm = HistoryViewModel(
+            assetRepository,
+            snapshotRepository,
+            preferencesManager,
+            cachedInvalidSnapshotDates = { 0 }
+        )
+        val state = withTimeout(5_000) {
+            vm.uiState.first { it.snapshotsFrameReady }
+        }
+
+        verify(exactly = 0) { snapshotRepository.getInvalidDateSnapshots() }
+        assertFalse(state.isLoading)
+    }
+
+    @Test
     fun `保存快照的真实异常不会被误报成当天没有持仓`() = runBlocking {
         stubPreferences()
         every { assetRepository.getAllAssets() } returns flowOf(listOf(asset))

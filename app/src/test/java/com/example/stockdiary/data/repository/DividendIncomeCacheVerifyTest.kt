@@ -43,8 +43,9 @@ class DividendIncomeCacheVerifyTest {
     /** 内存版 SharedPreferences，只实现本缓存用到的 getString / edit 语义 */
     private class FakePrefs : SharedPreferences {
         val values = mutableMapOf<String, String>()
+        var applyCount: Int = 0
         override fun getString(key: String?, defValue: String?): String? = values[key] ?: defValue
-        override fun edit(): SharedPreferences.Editor = FakeEditor(values)
+        override fun edit(): SharedPreferences.Editor = FakeEditor(values) { applyCount++ }
         override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? = defValues
         override fun getInt(key: String?, defValue: Int): Int = defValue
         override fun getLong(key: String?, defValue: Long): Long = defValue
@@ -56,7 +57,10 @@ class DividendIncomeCacheVerifyTest {
         override fun unregisterOnSharedPreferenceChangeListener(l: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
     }
 
-    private class FakeEditor(private val values: MutableMap<String, String>) : SharedPreferences.Editor {
+    private class FakeEditor(
+        private val values: MutableMap<String, String>,
+        private val onApply: () -> Unit = {}
+    ) : SharedPreferences.Editor {
         override fun putString(key: String, value: String?): SharedPreferences.Editor {
             if (value == null) values.remove(key) else values[key] = value
             return this
@@ -69,7 +73,7 @@ class DividendIncomeCacheVerifyTest {
         override fun remove(key: String): SharedPreferences.Editor { values.remove(key); return this }
         override fun clear(): SharedPreferences.Editor { values.clear(); return this }
         override fun commit(): Boolean = true
-        override fun apply() = Unit
+        override fun apply() { onApply() }
     }
 
     private fun cacheWith(prefs: FakePrefs): DividendIncomeCache {
@@ -111,6 +115,18 @@ class DividendIncomeCacheVerifyTest {
             "最旧的分片应被真正删除",
             !prefs.values.containsKey("income_cache_v1_sh600001,sz000001")
         )
+    }
+
+    @Test
+    fun `读缓存_touchScope未变化时不写盘`() {
+        val prefs = FakePrefs()
+        val cache = cacheWith(prefs)
+        cache.save(result(total = 10.0, perSymbol = mapOf("a" to 1.0)), "hash-A", "2026-10-20", "scope-A")
+        assertNotNull(cache.loadCached("scope-A"))
+        // 第一次读取后 scope-A 已在索引最前；再次读取不应再触发任何 edit/apply 写盘
+        prefs.applyCount = 0
+        assertNotNull(cache.loadCached("scope-A"))
+        assertEquals("读缓存命中且 scope 未变化时不应写盘", 0, prefs.applyCount)
     }
 
     @Test

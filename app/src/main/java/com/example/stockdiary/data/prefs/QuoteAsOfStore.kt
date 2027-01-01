@@ -31,8 +31,32 @@ class QuoteAsOfStore private constructor(context: Context) {
     /** 记录 [symbol] 最近一次成功落库行情的 as-of 日期（yyyy-MM-dd） */
     @Synchronized
     fun mark(symbol: String, date: String) {
-        if (symbol.isBlank() || date.isBlank()) return
-        prefs.edit().putString(symbol, date.trim()).apply()
+        markAll(mapOf(symbol to date))
+    }
+
+    /**
+     * 一轮批量落价收尾：把本轮所有 `symbol → asOfDate` 合并进**一次** `apply()`。
+     * 逐个 `mark` 会在一轮上百只标的时触发上百次 SharedPreferences 写盘。
+     */
+    @Synchronized
+    fun markAll(marks: Map<String, String>) {
+        if (marks.isEmpty()) return
+        val editor = prefs.edit()
+        var hasWrite = false
+        for ((symbol, date) in marks) {
+            if (symbol.isBlank() || date.isBlank()) continue
+            editor.putString(symbol, date.trim())
+            hasWrite = true
+        }
+        if (hasWrite) editor.apply()
+    }
+
+    /** 删除单个 symbol 的 as-of 记录（删除资产时调用）。 */
+    @Synchronized
+    fun remove(symbol: String) {
+        if (symbol.isBlank()) return
+        if (!prefs.contains(symbol)) return
+        prefs.edit().remove(symbol).apply()
     }
 
     /** 全量读取 `symbol → as-of 日期`；快照准入一次取完，避免逐资产查 prefs */

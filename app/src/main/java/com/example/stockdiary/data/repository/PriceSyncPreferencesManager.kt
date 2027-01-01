@@ -254,6 +254,78 @@ class PriceSyncPreferencesManager(context: Context) {
             .apply()
     }
 
+    /** 一轮价格同步收尾时补偿轮要写的偏好动作。 */
+    sealed interface CloseRefreshPrefsUpdate {
+        data class Completed(val completedAtMillis: Long) : CloseRefreshPrefsUpdate
+        data class Attempt(val date: String) : CloseRefreshPrefsUpdate
+    }
+
+    /**
+     * 一轮价格同步收尾的所有偏好键合并进**一次** `apply()`：
+     * 成功通知时间、上次同步时间、清零连续失败/错误类型、补偿轮完成或尝试次数。
+     *
+     * 原先 Worker 收尾按条件逐键写入（一轮 4~7 次 apply），后台每 15 分钟一轮就是多次磁盘写。
+     *
+     * @return 若记录了补偿尝试，返回该日期累计尝试次数（供 Worker 判断重试上限）；否则 null
+     */
+    fun applySyncRoundFinish(
+        successNotifyAtMillis: Long? = null,
+        lastSyncAtMillis: Long? = null,
+        clearConsecutiveFailures: Boolean = false,
+        clearLastErrorType: Boolean = false,
+        closeRefresh: CloseRefreshPrefsUpdate? = null
+    ): Int? {
+        val editor = prefs.edit()
+        var dirty = false
+        if (successNotifyAtMillis != null) {
+            editor.putLong(KEY_LAST_SUCCESS_NOTIFY_TIME, successNotifyAtMillis)
+            dirty = true
+        }
+        if (lastSyncAtMillis != null) {
+            editor.putLong(KEY_LAST_SYNC_TIME, lastSyncAtMillis)
+            dirty = true
+        }
+        if (clearConsecutiveFailures) {
+            editor.putInt(KEY_CONSECUTIVE_FAILURES, 0)
+            dirty = true
+        }
+        if (clearLastErrorType) {
+            editor.putString(KEY_LAST_ERROR_TYPE, null)
+            dirty = true
+        }
+        var attempts: Int? = null
+        when (closeRefresh) {
+            is CloseRefreshPrefsUpdate.Completed -> {
+                editor.putLong(KEY_LAST_CLOSE_REFRESH_TIME, closeRefresh.completedAtMillis)
+                editor.remove(KEY_CLOSE_REFRESH_ATTEMPT_DATE)
+                editor.remove(KEY_CLOSE_REFRESH_ATTEMPT_COUNT)
+                dirty = true
+            }
+            is CloseRefreshPrefsUpdate.Attempt -> {
+                val sameDay = prefs.getString(KEY_CLOSE_REFRESH_ATTEMPT_DATE, null) == closeRefresh.date
+                val next = if (sameDay) prefs.getInt(KEY_CLOSE_REFRESH_ATTEMPT_COUNT, 0) + 1 else 1
+                editor.putString(KEY_CLOSE_REFRESH_ATTEMPT_DATE, closeRefresh.date)
+                editor.putInt(KEY_CLOSE_REFRESH_ATTEMPT_COUNT, next)
+                dirty = true
+                attempts = next
+            }
+            null -> Unit
+        }
+        if (dirty) editor.apply()
+        return attempts
+    }
+
+    /**
+     * 失败收尾合并写盘：连续失败计数（可取 0 表示已清零）、错误类型、错误时间一次 apply。
+     */
+    fun recordSyncFailure(errorType: String, atMillis: Long, persistedFailureCount: Int) {
+        prefs.edit()
+            .putInt(KEY_CONSECUTIVE_FAILURES, persistedFailureCount)
+            .putString(KEY_LAST_ERROR_TYPE, errorType)
+            .putLong(KEY_LAST_ERROR_TIME, atMillis)
+            .apply()
+    }
+
     /**
      * 清掉与「上一份数据集」绑定的派生同步状态：恢复备份后下一轮判定不能沿用恢复前的
      * 价格轮次血缘 / 写入血缘 / 2 小时节流时间戳 / 上次全量结果（否则旧轮次会跳过当天首个落点，

@@ -72,9 +72,9 @@ class SnapshotRepositoryDetailCleanupTest {
         mockkObject(ExchangeRateManager)
         every { ExchangeRateManager.isKnownCurrency(any()) } returns true
 
-        coEvery { assetDao.getAllAssets() } returns flowOf(
+        coEvery { assetDao.getAllAssetsSync() } returns 
             listOf(Asset(name = "测试存款", type = AssetType.BANK_DEPOSIT, account = "测试账户"))
-        )
+        
         coEvery { snapshotDao.getSnapshotByDate(any()) } returns null
         coEvery { snapshotDao.getLatestSnapshot() } returns null
         coEvery { snapshotDao.insertSnapshot(any()) } returns 10L

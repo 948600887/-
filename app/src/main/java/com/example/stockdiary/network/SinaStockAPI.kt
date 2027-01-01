@@ -19,7 +19,6 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.common.RequestLimits
-import com.example.stockdiary.utils.PerformanceMonitor
 import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.data.price.PriceCacheManager
 import kotlinx.coroutines.CancellationException
@@ -163,9 +162,6 @@ object SinaStockAPI : StockAPI {
             if (stockCodes.isEmpty()) {
                 return@withContext Result.failure(IllegalArgumentException("股票代码列表不能为空"))
             }
-            // 每次调用独立会话计时：并发扇出共用 "network_request" 会彼此覆盖 startTime、
-            // 先完成者 end 时把 key 删掉导致后完成者耗时丢成 0。
-            val perfSession = PerformanceMonitor.startSession("network_request")
             try {
                 context?.let { PriceCacheManager.init(it) }
                 
@@ -243,12 +239,10 @@ object SinaStockAPI : StockAPI {
                 }
                 
                 AppLogger.d("API调用成功，返回 ${allResults.size} 条数据", TAG)
-                PerformanceMonitor.endSession(perfSession)
                 Result.success(allResults)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                PerformanceMonitor.endSession(perfSession)
                 AppLogger.w("异常: ${e.message}", e, TAG)
                 Result.failure(e)
             }

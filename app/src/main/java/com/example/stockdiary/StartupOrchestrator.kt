@@ -29,7 +29,9 @@ import com.example.stockdiary.data.sync.saveFloorSnapshotIfDayEmpty
 import com.example.stockdiary.data.sync.saveTodaySnapshotIfEligible
 import com.example.stockdiary.data.sync.shouldAdvanceLastSyncTimeAfterColdStart
 import com.example.stockdiary.data.sync.shouldRefreshOnColdStart
+import com.example.stockdiary.database.DatabaseAuditCache
 import com.example.stockdiary.database.DatabaseIntegrityAudit
+import com.example.stockdiary.database.DatabaseMaintenance
 import com.example.stockdiary.di.AppContainer
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.data.price.ExchangeRateManager
@@ -686,8 +688,24 @@ class StartupOrchestrator(
      */
     override suspend fun auditDatabase() {
         try {
-            val report = withContext(Dispatchers.IO) {
-                DatabaseIntegrityAudit.run(container.database)
+            val cache = DatabaseAuditCache.getInstance(appContext)
+            val outcome = withContext(Dispatchers.IO) {
+                val database = container.database
+                val report = cache.runIfDue { DatabaseIntegrityAudit.run(database) }
+                    ?: return@withContext null
+                val dbFile = appContext.getDatabasePath(database.openHelper.databaseName ?: "stock_diary_db")
+                val sizeInfo = runCatching {
+                    DatabaseMaintenance.collectSizeInfo(database.openHelper.readableDatabase, dbFile)
+                }.getOrNull()
+                report to sizeInfo
+            }
+            if (outcome == null) {
+                AppLogger.i("数据库体检今日已执行，跳过", "StockDiaryApplication")
+                return
+            }
+            val (report, sizeInfo) = outcome
+            if (sizeInfo != null) {
+                AppLogger.i("数据库规模：${sizeInfo.summary()}", "StockDiaryApplication")
             }
             if (report.isClean) {
                 AppLogger.i("数据库体检通过：${report.summary()}", "StockDiaryApplication")

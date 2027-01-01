@@ -89,11 +89,11 @@ class RenameHistoryGuardTest {
         // 给一条**真实可计入的持仓**：万一上面的完整性短路失效，createSnapshot 会真的
         // 走到删/插并让 [assertNoSnapshotWrite] 变红；而不是靠 relaxed mock 的
         // `getAllAssets().first()` 抛异常、再被上层 catch 吃掉——那是碰巧绿。
-        coEvery { assetDao.getAllAssets() } returns flowOf(
+        coEvery { assetDao.getAllAssetsSync() } returns 
             listOf(
                 Asset(name = "测试持仓", type = AssetType.BANK_DEPOSIT, account = "测试账户", balance = 1_000.0)
             )
-        )
+        
 
         // 只提供「今天是哪天」；资产变更路径自 2026-12-11 起不再受 15:00 闸门约束，
         // 这里钉 10:00 也不会让它早退，别再把这段注释当成闸门。

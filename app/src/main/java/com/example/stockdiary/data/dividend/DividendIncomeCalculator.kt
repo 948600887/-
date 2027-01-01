@@ -236,7 +236,10 @@ object DividendIncomeCalculator {
 
 /**
  * 持仓股息信息
+ *
+ * 零产品调用，仅测试覆盖。
  */
+@Deprecated(ONLY_TEST_COVERED)
 data class HoldingDividendInfo(
     val asset: Asset,
     val annualDividendPerShare: Double,  // 年度每十股分红

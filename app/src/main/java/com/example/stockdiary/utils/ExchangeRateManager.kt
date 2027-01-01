@@ -212,6 +212,12 @@ object ExchangeRateManager {
 
     fun toCny(amount: Double, currency: String): Double = amount * getRate(currency)
 
+    /**
+     * 人民币折回外币（[toCny] 的逆运算）。
+     *
+     * 零产品调用，仅测试覆盖。
+     */
+    @Deprecated("零产品调用，仅测试覆盖")
     fun fromCny(amountCny: Double, currency: String): Double {
         val rate = getRate(currency.uppercase())
         return if (rate > 0) amountCny / rate else amountCny

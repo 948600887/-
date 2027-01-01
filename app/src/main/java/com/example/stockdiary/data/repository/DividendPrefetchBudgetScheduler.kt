@@ -28,8 +28,12 @@ import kotlinx.coroutines.withTimeoutOrNull
  *
  * 与 [DividendRepository.prefetchDividendsBatch] 并存：这版按调用方传入的预算跳过后续代码、
  * 超时不写缓存（「抓过且没有分红」的结论留空，之后按需抓取再补，不丢数据）。
+ *
+ * 命名说明（2027-01-01）：原类名 DividendPrefetchScheduler 与 data/sync 包下 WorkManager
+ * 周期调度的同名类撞名，本类管的是**进程内预算编排**，故更名 DividendPrefetchBudgetScheduler；
+ * WorkManager 侧的类名不变。
  */
-internal class DividendPrefetchScheduler(
+internal class DividendPrefetchBudgetScheduler(
     private val memoryCache: DividendMemoryCache,
     private val fetchStateStore: DividendFetchStateStore
 ) {

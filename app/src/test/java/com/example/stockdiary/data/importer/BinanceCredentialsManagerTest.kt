@@ -2,6 +2,7 @@ package com.example.stockdiary.data.importer
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.example.stockdiary.common.commitSync
 import io.mockk.every
 import io.mockk.mockk
 import org.junit.Assert.assertEquals

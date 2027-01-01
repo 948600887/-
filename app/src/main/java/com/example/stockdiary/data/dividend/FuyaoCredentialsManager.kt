@@ -3,7 +3,7 @@ package com.example.stockdiary.data.dividend
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
-import com.example.stockdiary.data.importer.commitSync
+import com.example.stockdiary.common.commitSync
 import com.example.stockdiary.utils.AppLogger
 
 /** 扶摇 API Key 在 SharedPreferences 里的键。 */

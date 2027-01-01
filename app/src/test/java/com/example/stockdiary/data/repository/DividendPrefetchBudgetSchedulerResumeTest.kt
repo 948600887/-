@@ -24,14 +24,14 @@ import org.junit.Test
  * 1. 预算到点跳过的标的下一轮必须排在最前（本轮已尝试过的标的靠持久化进度时间让位）；
  * 2. 已有预取在跑时，后续请求并入待续跑队列并在当前轮结束后执行，不再整轮丢弃。
  */
-class DividendPrefetchSchedulerResumeTest {
+class DividendPrefetchBudgetSchedulerResumeTest {
 
     private val prefs = FakeSharedPreferences()
     private val context = mockk<Context>(relaxed = true) {
         every { getSharedPreferences(any(), any()) } returns prefs
     }
 
-    private fun newScheduler(): DividendPrefetchScheduler = DividendPrefetchScheduler(
+    private fun newScheduler(): DividendPrefetchBudgetScheduler = DividendPrefetchBudgetScheduler(
         memoryCache = DividendMemoryCache(),
         fetchStateStore = DividendFetchStateStore(context)
     )

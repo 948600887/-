@@ -178,12 +178,12 @@ class DividendRepository private constructor(
         cacheReader.prime(symbols, forceRefresh)
 
 // ==========================================================================
-// §4 预取轮次编排（委托 DividendPrefetchScheduler）
+// §4 预取轮次编排（委托 DividendPrefetchBudgetScheduler）
 // ==========================================================================
 
-    /** 预取编排：预算 / 互斥 / 限速都在 [DividendPrefetchScheduler]，抓取入口按调用注入。 */
+    /** 预取编排：预算 / 互斥 / 限速都在 [DividendPrefetchBudgetScheduler]，抓取入口按调用注入。 */
     private val prefetchScheduler by lazy {
-        DividendPrefetchScheduler(memoryCache = memoryCache, fetchStateStore = fetchStateStore)
+        DividendPrefetchBudgetScheduler(memoryCache = memoryCache, fetchStateStore = fetchStateStore)
     }
 
 // ==========================================================================
@@ -907,6 +907,11 @@ class DividendRepository private constructor(
 // §8 prefetchDividends（按 SyncBudget 预算的预取编排）
 // 与 §2 的批量预取并存：这版按调用方传入的预算跳过后续代码、超时不写缓存
 // （「抓过且没有分红」的结论留空，之后按需抓取再补，不丢数据）。
+// 互斥分工（2027-01-01 补记）：本节的互斥闸与预算只覆盖经由 DividendPrefetchBudgetScheduler
+// 的预取轮次（前台刷新 / 日历预取 / Worker 补齐共用一把闸）；§2 的批量预取**不经这把闸**——
+// 它既是本节每轮的第一步（结果按次返回、无共享字段，见 §2 KDoc），也被收入计算路径
+// （DividendIncomeLoader）直接调用。分工上 §2 只管「少量请求问完整批」，
+// 本节管轮次编排（互斥、预算、重排、限流汇总）。
 // ==========================================================================
 
     /**

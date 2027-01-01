@@ -98,7 +98,7 @@ internal class AnnualDividendPageCache(val createdAt: Long) {
  *
  * ### 为什么用 ConcurrentHashMap 而不是给 cache 加 Mutex
  *
- * 预取并发是 2（`DividendPrefetchScheduler.maxConcurrentFetch`，本类不改它），
+ * 预取并发是 2（`DividendPrefetchBudgetScheduler.maxConcurrentFetch`，本类不改它），
  * 两个协程会同时查不同标的、也可能同时查同一页：
  * - Mutex 包住 HTTP → 把 2 并发压成 1，等于废掉并发常量，不可接受；
  * - Mutex 只包缓存读写（「先查、再锁着写」）→ 两个协程都会 miss、都会发请求，

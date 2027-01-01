@@ -3,6 +3,7 @@ package com.example.stockdiary.data.importer
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
+import com.example.stockdiary.common.commitSync
 import com.example.stockdiary.utils.AppLogger
 
 /** 迁移结果：无旧数据 / 迁移成功 / 加密写入校验失败（保留明文） */
@@ -47,16 +48,6 @@ private fun createEncryptedPrefs(context: Context): SharedPreferences =
         EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
         EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
     )
-
-/**
- * 同步落盘 SharedPreferences 编辑（commit）。
- *
- * 抽出来是为了让 save/clear/迁移共用同一落盘口径，也便于单测用一个
- * 记录 commit 调用的内存版 Editor 验证「确实走同步落盘而非 apply」。
- * 返回值表示**是否真正写盘成功**；SharedPreferences 先在内存生效、写盘失败也读得回，
- * 所以调用方必须看这个返回值，不能靠读回判断。
- */
-internal fun commitSync(editor: SharedPreferences.Editor): Boolean = editor.commit()
 
 /** 保存密钥到给定 prefs（commit 同步落盘）。返回是否落盘成功。 */
 internal fun saveCredentials(

@@ -3,7 +3,8 @@ package com.example.stockdiary.data.price
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
-import com.example.stockdiary.data.importer.commitSync
+import com.example.stockdiary.common.commitSync
+import com.example.stockdiary.network.EastmoneySkillApi
 import com.example.stockdiary.utils.AppLogger
 
 /** 妙想 Skill 用户覆盖 Key 在 SharedPreferences 里的键。 */
@@ -68,6 +69,25 @@ class SkillCredentialsManager private constructor(
 
     /** 清除用户覆盖 Key（随后回落到 BuildConfig）。返回是否真的写盘成功。 */
     fun clearApiKey(): Boolean = commitSync(prefs.edit().remove(KEY_SKILL_USER_API_KEY))
+
+    /**
+     * 把磁盘上的用户 Key 同步到 `EastmoneySkillApi` 的进程内镜像
+     * （审计 P2-4b：保存/清除 Key 后由设置页调用）。用户优先，未配置回落 BuildConfig。
+     */
+    fun syncApiKeyToRuntime() {
+        EastmoneySkillApi.applyUserApiKey(loadApiKey())
+    }
+
+    /**
+     * 复位进程内镜像为「未配置」状态（审计 P2-4b）：磁盘 Key 已随「清除所有数据」
+     * 一并清掉时调用，回落到 BuildConfig 注入值。
+     */
+    fun resetApiKeyToRuntime() {
+        EastmoneySkillApi.applyUserApiKey(null)
+    }
+
+    /** 内置 Key（BuildConfig 注入值）是否已配置；只用于设置页展示，完整 Key 永不外泄。 */
+    fun hasBuiltInApiKey(): Boolean = EastmoneySkillApi.apiKey.isNotEmpty()
 
     companion object {
         @Volatile

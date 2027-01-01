@@ -6,6 +6,19 @@ import java.time.LocalDate
 import kotlinx.coroutines.CancellationException
 
 /**
+ * `@Deprecated` 的统一说明：**产品代码零调用，只有单测覆盖**。
+ *
+ * 与 DividendIncomeCalculator.kt 的同名常量同款：这几个方法是「收息佬」FIRE 指标体系
+ * 剩下的部分，界面从未接入，但单测拿它们钉住了 TTM 窗口与按年聚合的口径
+ * （`DividendYieldCalculatorTest`）。直接删等于顺手削掉覆盖，所以保留方法本体、
+ * 只让 IDE 把误接线的地方划掉。
+ *
+ * 为什么需要这个常量而不是每处写一遍字符串：`@Deprecated` 的参数必须是编译期常量，
+ * 且这几个方法将来一起下线时，改一处即可让所有调用点的提示同步更新。
+ */
+private const val ONLY_TEST_COVERED = "零产品调用，仅测试覆盖；误接线请改用 DividendIncomeLoader"
+
+/**
  * 股息率计算器
  * 用于计算股票的TTM股息率和静态股息率
  */
@@ -16,7 +29,10 @@ object DividendYieldCalculator {
      * @param dividends 分红历史记录列表
      * @param currentPrice 当前股价
      * @return TTM股息率百分比
+     *
+     * 零产品调用，仅测试覆盖。
      */
+    @Deprecated(ONLY_TEST_COVERED)
     fun calculateTTMDividendYield(
         dividends: List<DividendRecord>,
         currentPrice: Double,
@@ -53,7 +69,10 @@ object DividendYieldCalculator {
      * @param lastYearDividend 上一年度每十股分红
      * @param currentPrice 当前股价
      * @return 静态股息率百分比
+     *
+     * 零产品调用，仅测试覆盖。
      */
+    @Deprecated(ONLY_TEST_COVERED)
     fun calculateStaticDividendYield(
         lastYearDividend: Double,
         currentPrice: Double
@@ -142,7 +161,10 @@ object DividendYieldCalculator {
      * 获取上一年度分红
      * @param dividends 分红历史记录列表
      * @return 上一年度每股分红，如无则取最近一年的分红
+     *
+     * 零产品调用，仅测试覆盖。
      */
+    @Deprecated(ONLY_TEST_COVERED)
     fun getLastYearDividend(dividends: List<DividendRecord>): Double {
         if (dividends.isEmpty()) return 0.0
         
@@ -191,7 +213,10 @@ object DividendYieldCalculator {
      * @param dividends 分红历史记录列表
      * @param currentPrice 当前股价
      * @return 平均年化股息率百分比
+     *
+     * 零产品调用，仅测试覆盖。
      */
+    @Deprecated(ONLY_TEST_COVERED)
     fun calculateAvgDividendYield(
         dividends: List<DividendRecord>,
         currentPrice: Double

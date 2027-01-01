@@ -4,6 +4,7 @@ import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.data.repository.AssetWriteSanitizer
 import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.utils.SymbolPolicy
+import com.example.stockdiary.utils.requiresWholeQuantity
 
 /**
  * 「添加资产」表单的纯校验逻辑。
@@ -243,6 +244,7 @@ fun validateAssetInput(
         selectedType == AssetType.CRYPTO
     // 利率:存款(必填)与贷款(可选)都可能有
     val rateApplies = isDeposit || selectedType == AssetType.LOAN
+    val wholeQuantityOnly = requiresWholeQuantity(selectedType, symbol)
     val balanceValue = balance.toDoubleOrNull()
     val priceValue = purchasePrice.toDoubleOrNull()
     val rateValue = interestRate.toDoubleOrNull()
@@ -274,6 +276,9 @@ fun validateAssetInput(
             // Asset 的 init 里有 require(balance >= 0)，这里必须同口径挡在前面。
             // 但加密货币允许负余额（币安借币/欠币，Asset.kt 已放开），故仅对其它类型拦负数。
             balanceValue < 0 && selectedType != AssetType.CRYPTO -> FieldError(qty, "不能为负数")
+            // 场内基金份额只能整数；存量小数份额不改写，仅在录入/编辑输入时拦截并给出明确提示。
+            wholeQuantityOnly && balanceValue % 1.0 != 0.0 ->
+                FieldError(qty, "场内基金份额必须为整数")
             else -> null
         },
 

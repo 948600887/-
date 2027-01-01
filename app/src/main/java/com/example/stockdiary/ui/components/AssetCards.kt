@@ -24,10 +24,9 @@ import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.utils.format
 import com.example.stockdiary.utils.formatMoney
 import com.example.stockdiary.utils.CRYPTO_DECIMALS
-import com.example.stockdiary.utils.formatCryptoQuantity
+import com.example.stockdiary.utils.formatQuantityFor
 import com.example.stockdiary.utils.formatTrim
 import com.example.stockdiary.utils.pricePrecisionFor
-import com.example.stockdiary.utils.quantityPrecisionFor
 import com.example.stockdiary.utils.totalValueCny
 
 /** 参与行情同步、因而可能带上「上次更新未成功」提示的资产类型。 */
@@ -282,8 +281,8 @@ fun StockAssetItem(
     val observedRateRevision = rateRevision
     val isLiability = asset.type.isLiability
     val currentPrice = asset.currentPrice
-    // 精度口径单点定义（utils/Extensions.pricePrecisionFor）：基金 4 位、ETF 3 位、股票 2 位，
-    // 列表、详情页、加减仓弹窗三处共用同一套判定
+    // 精度口径单点定义（utils/Extensions.pricePrecisionFor）：场内基金 3 位、场外基金 4 位、
+    // 股票 2 位；列表、详情页、加减仓弹窗共用同一套判定
     val pricePrecision = pricePrecisionFor(asset.type, asset.symbol)
     val unitLabel = if (asset.type == AssetType.STOCK) "股" else "份"
 
@@ -334,13 +333,12 @@ fun StockAssetItem(
                     // 0.0006068（7 位）与 127.13507288（8 位）看着像精度不一致——
                     // 用户报的「为什么有些显示到 8 位、有些没有」就是它。价格不走这里
                     // （价格仍 trim，67000.12000000 更难读）。
-                    // 其余类型统一走 quantityPrecisionFor（股票 0 位、基金/其它 2 位）：
-                    // 旧写法对非加密一律 format(0)，基金份额 100.5 会被显示成 100/101，
-                    // 与详情页 format(2) 的口径不一致，用户据此加减仓会判断错。
+                    // 其余类型统一走 formatQuantityFor：场内基金整数份额不带小数、场外基金 2 位、
+                    // 股票整数；旧写法对非加密一律 format(0)，基金份额 100.5 会被显示成 100/101，
+                    // 与详情页口径不一致，用户据此加减仓会判断错。
                     Text(
                         if (isLiability) "负债"
-                        else if (asset.type == AssetType.CRYPTO) "${asset.balance.formatCryptoQuantity()}$unitLabel"
-                        else "${asset.balance.format(quantityPrecisionFor(asset.type, asset.symbol))}$unitLabel",
+                        else "${asset.balance.formatQuantityFor(asset.type, asset.symbol)}$unitLabel",
                         style = MaterialTheme.typography.bodySmall, color = AppTheme.colors.onSurfaceVariant
                     )
                     // 理财/锁仓不再单独打标签：活期与现货本就是同一底层资产、已合并成一行，

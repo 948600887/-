@@ -25,13 +25,12 @@ import com.example.stockdiary.ui.components.DialogSectionHeader
 import com.example.stockdiary.ui.components.rememberExchangeRateRevision
 import com.example.stockdiary.data.price.ExchangeRateManager
 import com.example.stockdiary.utils.currencySymbol
-import com.example.stockdiary.utils.format
 import com.example.stockdiary.utils.formatMoney
 import com.example.stockdiary.utils.CRYPTO_DECIMALS
-import com.example.stockdiary.utils.formatCryptoQuantity
+import com.example.stockdiary.utils.formatQuantityFor
 import com.example.stockdiary.utils.formatTrim
 import com.example.stockdiary.utils.pricePrecisionFor
-import com.example.stockdiary.utils.quantityPrecisionFor
+import com.example.stockdiary.utils.requiresWholeQuantity
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -52,8 +51,17 @@ fun AdjustPositionDialog(
     var submitAttempted by remember { mutableStateOf(false) }
 
     val label = quantityLabel(asset.type)
-    val errors by remember(action, amount, asset.balance) {
-        derivedStateOf { validatePositionInput(action, amount, asset.balance, label) }
+    val wholeQuantityOnly = requiresWholeQuantity(asset.type, asset.symbol)
+    val errors by remember(action, amount, asset.balance, wholeQuantityOnly) {
+        derivedStateOf {
+            validatePositionInput(
+                action = action,
+                amount = amount,
+                currentBalance = asset.balance,
+                label = label,
+                requireWholeQuantity = wholeQuantityOnly
+            )
+        }
     }
     val amountError = if (amountTouched || submitAttempted) errors.amount?.message else null
 
@@ -130,9 +138,7 @@ fun AdjustPositionDialog(
                                 // 非加密不再一律 format(0)：基金份额/其它数量可能带小数
                                 // （100.5 份会被四舍五入成 100/101），与持仓页/详情页口径不一致。
                                 // 加密货币数量固定 8 位（formatCryptoQuantity），与持仓页同口径
-                                val holdingText = if (asset.type == AssetType.CRYPTO)
-                                    asset.balance.formatCryptoQuantity()
-                                else asset.balance.format(quantityPrecisionFor(asset.type, asset.symbol))
+                                val holdingText = asset.balance.formatQuantityFor(asset.type, asset.symbol)
                                 DialogInfoItem("持有", holdingText)
                                 // 现价两处修正：
                                 // 1. 精度原来恒写 3 位，而持仓页是「基金 4 位、ETF 3 位、其余 2 位」——
@@ -251,8 +257,7 @@ fun AdjustPositionDialog(
                                 ) {
                                     DialogInfoItem(
                                         "新持仓",
-                                        if (asset.type == AssetType.CRYPTO) newBalance.formatCryptoQuantity()
-                                        else newBalance.format(quantityPrecisionFor(asset.type, asset.symbol))
+                                        newBalance.formatQuantityFor(asset.type, asset.symbol)
                                     )
                                     DialogInfoItem(
                                         "新市值",

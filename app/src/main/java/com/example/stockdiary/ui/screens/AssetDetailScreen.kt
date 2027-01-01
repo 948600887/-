@@ -34,7 +34,7 @@ import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.utils.format
 import com.example.stockdiary.utils.formatMoney
 import com.example.stockdiary.utils.CRYPTO_DECIMALS
-import com.example.stockdiary.utils.formatCryptoQuantity
+import com.example.stockdiary.utils.formatQuantityFor
 import com.example.stockdiary.utils.formatTrim
 import com.example.stockdiary.utils.currencySymbol
 import com.example.stockdiary.common.isPriceStale
@@ -242,13 +242,9 @@ fun AssetDetailScreen(
                                     // 负号本身就是「这行数据有问题」的信号，藏起来只会更难排查。
                                     a.balance.formatMoney()
                                 } else {
-                                    val quantityText = when (a.type) {
-                                        AssetType.STOCK -> a.balance.format(0)
-                                        // 加密货币数量固定 8 位（保留尾随 0）：与持仓页
-                                        // formatCryptoQuantity 同口径，否则同一笔资产在两页位数不一样
-                                        AssetType.CRYPTO -> a.balance.formatCryptoQuantity()
-                                        else -> a.balance.format(2)
-                                    }
+                                    // 数量格式统一走 formatQuantityFor：股票整数、场内基金整数份
+                                    // （存量小数份额按实显示）、场外基金 2 位、加密货币固定 8 位。
+                                    val quantityText = a.balance.formatQuantityFor(a.type, a.symbol)
                                     "$quantityText${if (a.type == AssetType.STOCK) "股" else "份"}"
                                 }
                             )

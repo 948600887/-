@@ -206,6 +206,27 @@ object StockCodeManager {
     }
 
     /**
+     * 是否为**场内基金**（交易所上市交易的 ETF / LOF / 场内基金）。
+     *
+     * 判定依据不是单看 `sh`/`sz` 交易所前缀，而是「代码形态 + 排除场外显式标记」：
+     * - `fund_` 前缀是场外份额的显式标记（同一代码可以既有 `sz163415` 场内 LOF、
+     *   又有 `fund_163415` 场外份额），带此前缀一律不是场内；
+     * - 其余按 [classifyCode] 的代码段分类，落在 [CodeCategory.ETF]（如 510/515/588/159）、
+     *   [CodeCategory.LOF]（如 16/18 开头）、[CodeCategory.EXCHANGE_FUND]（如 5xxxxx/1xxxxx）
+     *   的就是场内基金；场外基金号段（01/02/00 中 004-009/10/11/12 等）归 OTC_FUND。
+     * - 纯数字裸码（如 `515080`）与带市场前缀形态（`sh515080`）同样识别，因为 [classifyCode]
+     *   会先提取数字再按号段分类。
+     */
+    fun isOnExchangeFund(symbol: String?): Boolean {
+        if (symbol.isNullOrBlank()) return false
+        if (hasFundPrefix(symbol)) return false
+        return when (classifyCode(symbol)) {
+            CodeCategory.ETF, CodeCategory.LOF, CodeCategory.EXCHANGE_FUND -> true
+            else -> false
+        }
+    }
+
+    /**
      * 判断是否为股票（非 ETF/LOF/场内基金/场外基金）
      *
      * 带 [FUND_PREFIX] 的一律不是股票：它是场外份额的显式标记。

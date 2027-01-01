@@ -40,12 +40,15 @@ internal fun quantityLabel(type: AssetType): String = when (type) {
  *
  * @param currentBalance 当前持仓数量，减仓时用于判断有没有减超
  * @param label 数量字段的叫法，见 [quantityLabel]
+ * @param requireWholeQuantity 场内基金份额只能整数（由 [com.example.stockdiary.utils.requiresWholeQuantity]
+ *   判定），填小数要拦下并给出明确提示；场外基金/股票不受影响
  */
 fun validatePositionInput(
     action: PositionAction,
     amount: String,
     currentBalance: Double,
-    label: String = "数量"
+    label: String = "数量",
+    requireWholeQuantity: Boolean = false
 ): PositionInputErrors {
     val quantity = amount.toDoubleOrNull()
 
@@ -54,6 +57,10 @@ fun validatePositionInput(
             // 刚打开时输入框是空的，先不报错，等用户动过或点了确认再说
             quantity == null -> FieldError(label, "请输入有效数字")
             quantity <= 0 -> FieldError(label, "必须大于 0")
+            // 场内基金份额只能整数：小数份额无法在交易所成交，也避免加减仓后被显示成整数
+            // 掩盖真实持仓。存量已是小数的记录不改写，只在编辑输入时拦截。
+            requireWholeQuantity && quantity % 1.0 != 0.0 ->
+                FieldError(label, "场内基金份额必须为整数")
             // 减仓减到等于持仓会把这条资产整条删掉（仓储层 quantity >= balance 即删除），
             // 那不是「减仓」，应该走「删除资产」。这里直接判为不合法。
             action == PositionAction.REDUCE && quantity > currentBalance ->

@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.stockdiary.data.importer.HoldingSnapshotService
+import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.di.AppContainer
 import com.example.stockdiary.ui.components.import.ImportAccountField
 import com.example.stockdiary.ui.components.import.ImportCommitSummary
@@ -40,6 +41,7 @@ import com.example.stockdiary.ui.viewmodels.HoldingSnapshotViewModel
 import com.example.stockdiary.data.price.ExchangeRateManager
 import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.utils.format
+import com.example.stockdiary.utils.pricePrecisionFor
 
 /**
  * 持仓导入全屏 Dialog：选图/选文件 → 预览核对 → 完成。
@@ -574,9 +576,9 @@ private fun SnapshotItemRow(
                             if (stale) {
                                 // 净值日期比数据日期旧：实测 QDII 就会这样（基金账户 T-3，
                                 // QDII 的净值还要再滞后）。不标出来用户会以为全是同一天的数
-                                "净值 ${formatNav(nav)}（${item.navDate}，滞后）"
+                                "净值 ${formatNav(nav, item.symbol)}（${item.navDate}，滞后）"
                             } else {
-                                "净值 ${formatNav(nav)}"
+                                "净值 ${formatNav(nav, item.symbol)}"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = if (stale) AppTheme.colors.lossRed else MaterialTheme.colorScheme.onSurfaceVariant
@@ -632,11 +634,12 @@ private fun formatQuantity(value: Double): String =
     value.format(if (value % 1.0 == 0.0) 0 else 2)
 
 /**
- * 净值的显示口径：**四位小数**。
- * 基金的净值精度是 4 位（如 1.1663），按 2 位显示会看不出差别，
- * 而「净值一模一样」恰恰是判断有没有读错列的最直接依据。
+ * 净值的显示口径：与全 App 价格精度同源（[pricePrecisionFor]）——场外基金净值 4 位
+ * （如 1.1663，按 2 位显示会看不出差别）、场内基金 3 位、股票 2 位。
+ * 仅调整小数位，快照导入预览的其余展示逻辑不动。
  */
-private fun formatNav(value: Double): String = value.format(4)
+private fun formatNav(value: Double, symbol: String?): String =
+    value.format(pricePrecisionFor(AssetType.FUND, symbol))
 
 // ---------------- 第三 / 四步 ----------------
 

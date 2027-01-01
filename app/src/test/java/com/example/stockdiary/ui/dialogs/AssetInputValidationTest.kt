@@ -213,6 +213,37 @@ class AssetInputValidationTest {
         assertEquals("贷款余额", errors(type = AssetType.LOAN, symbol = "", balance = "x").balance?.label)
     }
 
+    // ---------- 场内基金份额只能整数（场外/股票不受影响） ----------
+
+    @Test
+    fun 场内基金整数份额通过() {
+        val e = errors(type = AssetType.FUND, symbol = "sh515080", balance = "20100")
+        assertNull(e.balance)
+        assertTrue(e.isValid)
+    }
+
+    @Test
+    fun 场内基金小数份额被拒并给出明确提示() {
+        val e = errors(type = AssetType.FUND, symbol = "sh515080", balance = "20100.5")
+        assertEquals("持有份额", e.balance?.label)
+        assertEquals("场内基金份额必须为整数", e.balance?.message)
+        assertFalse(e.isValid)
+    }
+
+    @Test
+    fun 场外基金两位小数份额通过() {
+        val e = errors(type = AssetType.FUND, symbol = "fund_004502", balance = "7949.17")
+        assertNull(e.balance)
+        assertTrue(e.isValid)
+    }
+
+    @Test
+    fun 股票整数通过_不受场内基金整数限制影响() {
+        val e = errors(type = AssetType.STOCK, symbol = "sh601988", balance = "100")
+        assertNull(e.balance)
+        assertTrue(e.isValid)
+    }
+
     // ---------- 参考单价：可选，但填了就得合法 ----------
 
     @Test

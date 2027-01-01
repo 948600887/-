@@ -179,30 +179,71 @@ const val CRYPTO_DECIMALS = 10
  */
 const val CRYPTO_QUANTITY_DISPLAY_DIGITS = 8
 
-/** 报价精度：加密货币给足 [CRYPTO_DECIMALS] 位（低价山寨币可能是 0.0000000001 量级，按 2 位会显示成 ¥0.00），
- * 场外基金净值显示 4 位（与基金公司口径一致），ETF 显示到厘（3 位），其余显示到分（2 位）。
+/**
+ * 报价精度（全 App 唯一定义）：加密货币给足 [CRYPTO_DECIMALS] 位（低价山寨币可能是
+ * 0.0000000001 量级，按 2 位会显示成 ¥0.00）；
+ * 场内基金（ETF/LOF/场内基金，按 [StockCodeManager.isOnExchangeFund] 判定——排除 `fund_`
+ * 场外显式标记后按代码段归类，如 `sh515080`/`sh510210`/`sh588000`）显示到厘（3 位）；
+ * 场外基金（`fund_004502` 等）净值保持 4 位（与基金公司口径一致）；
+ * 股票显示到分（2 位）。
  *
- * 原先 AssetCards / PortfolioSearch 各写了一遍同样的判定，AdjustPositionDialog 又硬编成
- * 恒 3 位——同一只股票在列表显示 12.34、在加减仓弹窗显示 12.340。这里单点定义，三处共用。
+ * 原先 AssetCards / PortfolioSearch / AssetInfoCards 各写一遍判定、AdjustPositionDialog
+ * 又硬编恒 3 位——同一只股票在列表显示 12.34、在加减仓弹窗显示 12.340。这里单点定义。
  */
 fun pricePrecisionFor(type: AssetType, symbol: String?): Int =
     when {
         type == AssetType.CRYPTO -> CRYPTO_DECIMALS
-        type == AssetType.FUND -> 4
-        StockCodeManager.isETF(symbol) -> 3
+        type == AssetType.FUND ->
+            if (StockCodeManager.isOnExchangeFund(symbol)) 3 else 4
+        StockCodeManager.isOnExchangeFund(symbol) -> 3
+        else -> 2
+    }
+
+/**
+ * 报价精度（按代码分类的覆盖重载）：供行情查询卡片这类只知道 [StockCodeManager.CodeCategory]
+ * 的调用方使用，口径与 [pricePrecisionFor] 保持同源（ETF/LOF/场内基金 3 位、场外 4 位、其余 2 位）。
+ */
+fun pricePrecisionFor(category: StockCodeManager.CodeCategory?): Int =
+    when (category) {
+        StockCodeManager.CodeCategory.ETF,
+        StockCodeManager.CodeCategory.LOF,
+        StockCodeManager.CodeCategory.EXCHANGE_FUND -> 3
+        StockCodeManager.CodeCategory.OTC_FUND -> 4
         else -> 2
     }
 
 /**
  * 持仓数量（份额）小数位：加密货币按 [CRYPTO_DECIMALS]（交易所现货数量常见 6~10 位小数），
- * 股票整数（股），其余 2 位（基金/ETF 等）。与 [pricePrecisionFor] 同理，单点定义避免各页漂移。
+ * 股票整数（股），场内基金份额必须是整数（0 位），场外基金及其它 2 位。
+ * 与 [pricePrecisionFor] 同理，单点定义避免各页漂移。
  */
 fun quantityPrecisionFor(type: AssetType, symbol: String?): Int =
     when {
         type == AssetType.CRYPTO -> CRYPTO_DECIMALS
         type == AssetType.STOCK -> 0
+        type == AssetType.FUND && StockCodeManager.isOnExchangeFund(symbol) -> 0
         else -> 2
     }
+
+/** 该资产的数量是否必须是整数：场内基金份额只能整数，其余类型沿用既有规则。 */
+fun requiresWholeQuantity(type: AssetType, symbol: String?): Boolean =
+    type == AssetType.FUND && StockCodeManager.isOnExchangeFund(symbol)
+
+/**
+ * 数量的统一展示格式（持仓列表 / 资产卡片 / 详情页 / 加减仓弹窗共用）。
+ *
+ * 场内基金整数份额显示不带小数（20100 → "20100"）；存量数据里若已有小数份额
+ * （如券商导入带来的 20100.5），不改写数值、按实际位数去掉尾随 0 显示（"20100.5"），
+ * 避免用 0 位四舍五入把存量份额伪装成另一个数。其余类型沿用 [quantityPrecisionFor]：
+ * 场外基金 2 位（7949.17）、股票整数、加密货币固定 8 位。
+ */
+fun Double.formatQuantityFor(type: AssetType, symbol: String?): String = when {
+    type == AssetType.CRYPTO -> formatCryptoQuantity()
+    type == AssetType.STOCK -> format(0)
+    type == AssetType.FUND && StockCodeManager.isOnExchangeFund(symbol) ->
+        if (this % 1.0 == 0.0) format(0) else formatTrim(CRYPTO_DECIMALS)
+    else -> format(quantityPrecisionFor(type, symbol))
+}
 
 /**
  * 最多保留 [digits] 位小数、去掉末尾多余的 0（和小数点）。

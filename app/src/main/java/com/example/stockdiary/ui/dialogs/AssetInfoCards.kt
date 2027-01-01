@@ -8,10 +8,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.stockdiary.data.repository.FundQuote
 import com.example.stockdiary.data.repository.StockQuote
+import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.ui.components.DialogInfoItem
 import com.example.stockdiary.ui.theme.AppTheme
 import com.example.stockdiary.utils.StockCodeManager.CodeCategory
 import com.example.stockdiary.utils.format
+import com.example.stockdiary.utils.pricePrecisionFor
 
 /**
  * 添加/编辑资产弹窗共用的行情结果卡片，集中放在这里避免 AddAssetDialog 体积膨胀。
@@ -39,7 +41,7 @@ internal fun FundInfoCard(info: FundQuote) {
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                DialogInfoItem("净值", "${info.price.format(4)}")
+                DialogInfoItem("净值", "${info.price.format(pricePrecisionFor(AssetType.FUND, info.code))}")
                 if (info.changePercent != null) {
                     DialogInfoItem(
                         label = "涨跌",
@@ -54,8 +56,8 @@ internal fun FundInfoCard(info: FundQuote) {
 
 @Composable
 internal fun StockInfoCard(info: StockQuote, category: CodeCategory? = null) {
-    // ETF/LOF/场内基金价格显示到厘（3位小数），股票显示到分（2位小数）
-    val priceDigits = if (category == CodeCategory.ETF || category == CodeCategory.LOF || category == CodeCategory.EXCHANGE_FUND) 3 else 2
+    // 价格精度统一走 pricePrecisionFor：ETF/LOF/场内基金 3 位、场外基金 4 位、股票 2 位
+    val priceDigits = pricePrecisionFor(category)
     // 统一行情模型的涨跌可空（停牌/无昨收），展示层按 0 处理
     val changePercent = info.changePercent ?: 0.0
     Card(

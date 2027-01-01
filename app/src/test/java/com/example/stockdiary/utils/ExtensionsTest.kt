@@ -19,6 +19,9 @@ class ExtensionsTest {
         // 其余类型口径不变，别顺手统一
         assertEquals(0, quantityPrecisionFor(AssetType.STOCK, "sh600000"))
         assertEquals(2, quantityPrecisionFor(AssetType.FUND, "fund_000001"))
+        // 场内基金份额只能整数；场外基金仍两位
+        assertEquals(0, quantityPrecisionFor(AssetType.FUND, "sh515080"))
+        assertEquals(2, quantityPrecisionFor(AssetType.FUND, "fund_004502"))
     }
 
     @Test
@@ -27,6 +30,36 @@ class ExtensionsTest {
         assertEquals(4, pricePrecisionFor(AssetType.FUND, "fund_000001"))
         assertEquals(3, pricePrecisionFor(AssetType.STOCK, "sh510300"))
         assertEquals(2, pricePrecisionFor(AssetType.STOCK, "sh600000"))
+    }
+
+    @Test
+    fun 价格精度_场内基金3位_场外基金4位_股票2位() {
+        // 场内基金：交易所代码段（sh515080/sh510210/sh588000）按场内口径 3 位
+        assertEquals(3, pricePrecisionFor(AssetType.FUND, "sh515080"))
+        assertEquals(3, pricePrecisionFor(AssetType.FUND, "sh510210"))
+        assertEquals(3, pricePrecisionFor(AssetType.FUND, "sh588000"))
+        assertEquals(3, pricePrecisionFor(AssetType.FUND, "sz159915"))
+        assertEquals(3, pricePrecisionFor(AssetType.FUND, "sz163415"))
+        // 场外基金：fund_ 显式标记或场外号段，净值保持 4 位
+        assertEquals(4, pricePrecisionFor(AssetType.FUND, "fund_004502"))
+        assertEquals(4, pricePrecisionFor(AssetType.FUND, "fund_007014"))
+        assertEquals(4, pricePrecisionFor(AssetType.FUND, "007467"))
+        // 股票仍 2 位
+        assertEquals(2, pricePrecisionFor(AssetType.STOCK, "sh601988"))
+        assertEquals(2, pricePrecisionFor(AssetType.STOCK, "sz000001"))
+    }
+
+    @Test
+    fun 数量展示_场内基金整数不带小数_存量小数照实_场外两位() {
+        // 场内基金整数份额：20100.00 → "20100"
+        assertEquals("20100", 20100.0.formatQuantityFor(AssetType.FUND, "sh515080"))
+        // 存量已有小数份额（券商导入等）不改写、按实显示，不四舍五入伪装成整数
+        assertEquals("20100.5", 20100.5.formatQuantityFor(AssetType.FUND, "sh515080"))
+        assertEquals("20100.55", 20100.55.formatQuantityFor(AssetType.FUND, "sh515080"))
+        // 场外基金保持两位小数
+        assertEquals("7949.17", 7949.17.formatQuantityFor(AssetType.FUND, "fund_004502"))
+        // 股票仍整数股
+        assertEquals("100", 100.0.formatQuantityFor(AssetType.STOCK, "sh601988"))
     }
 
     @Test

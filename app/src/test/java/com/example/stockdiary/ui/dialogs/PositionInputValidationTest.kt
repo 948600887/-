@@ -12,8 +12,9 @@ class PositionInputValidationTest {
         action: PositionAction = PositionAction.ADD,
         amount: String = "100",
         currentBalance: Double = 1000.0,
-        label: String = "买卖数量"
-    ) = validatePositionInput(action, amount, currentBalance, label)
+        label: String = "买卖数量",
+        requireWholeQuantity: Boolean = false
+    ) = validatePositionInput(action, amount, currentBalance, label, requireWholeQuantity)
 
     // ---------- 合法输入 ----------
 
@@ -79,5 +80,49 @@ class PositionInputValidationTest {
     @Test
     fun 提示里的数量叫法跟随资产类型() {
         assertEquals("买卖份额", errors(label = "买卖份额", amount = "x").amount?.label)
+    }
+
+    // ---------- 场内基金份额只能整数（场外/股票不受影响） ----------
+
+    @Test
+    fun 场内基金整数份额通过() {
+        val e = errors(
+            amount = "20100",
+            label = "买卖份额",
+            requireWholeQuantity = true
+        )
+        assertTrue(e.isValid)
+    }
+
+    @Test
+    fun 场内基金小数份额被拒并给出明确提示() {
+        val e = errors(
+            amount = "100.5",
+            label = "买卖份额",
+            requireWholeQuantity = true
+        )
+        assertFalse(e.isValid)
+        assertEquals("买卖份额", e.amount?.label)
+        assertEquals("场内基金份额必须为整数", e.amount?.message)
+    }
+
+    @Test
+    fun 场外基金两位小数份额通过() {
+        val e = errors(
+            amount = "7949.17",
+            label = "买卖份额",
+            requireWholeQuantity = false
+        )
+        assertTrue(e.isValid)
+    }
+
+    @Test
+    fun 股票整数通过_不受场内基金整数限制影响() {
+        val e = errors(
+            amount = "100",
+            label = "买卖数量",
+            requireWholeQuantity = false
+        )
+        assertTrue(e.isValid)
     }
 }

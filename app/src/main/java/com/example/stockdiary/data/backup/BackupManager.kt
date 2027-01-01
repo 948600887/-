@@ -2,6 +2,7 @@ package com.example.stockdiary.data.backup
 
 import androidx.room.withTransaction
 import com.example.stockdiary.data.repository.AssetWriteSanitizer
+import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.database.AssetDao
 import com.example.stockdiary.database.DividendDao
 import com.example.stockdiary.database.FundNavCacheDao
@@ -87,6 +88,18 @@ class BackupManager(private val db: StockDatabase) {
         // 脏资产若原样落库会绕过全部入口清洗，并让 totalValue 溢出、之后备份导出永久失败。
         // 放在事务外：清洗是纯内存映射，不碰 DAO；任何清洗异常也在清表前抛出。
         val sanitizedAssets = payload.assets.map { AssetWriteSanitizer.sanitize(it) }
+        // 2027-01-01：快照/明细/分红/流水与资产同口径在事务外清洗——日期非法、同日多快照、
+        // 孤儿明细不写回（数据库层无外键/CHECK 且 v18 不升版本，脏行只能在落库前拦住）。
+        // 只丢弃/置空个别行、不中止恢复（与 decode_孤儿snapshotId不强制拒绝 同一取舍）。
+        val cleaned = BackupRestoreSanitizer.clean(
+            snapshots = payload.snapshots,
+            snapshotDetails = payload.snapshotDetails,
+            dividends = payload.dividends,
+            transactions = payload.transactions
+        )
+        if (cleaned.changed) {
+            AppLogger.w("恢复备份时清洗无效记录：${cleaned.summary()}", "BackupManager")
+        }
 
         val assetDao: AssetDao = db.assetDao()
         val snapshotDao: SnapshotDao = db.snapshotDao()
@@ -106,10 +119,10 @@ class BackupManager(private val db: StockDatabase) {
             fundNavCacheDao.clear()
 
             assetDao.insertAssets(sanitizedAssets)
-            snapshotDao.insertAllSnapshots(payload.snapshots)
-            snapshotDao.insertAllSnapshotDetails(payload.snapshotDetails)
-            dividendDao.insertAll(payload.dividends)
-            transactionDao.insertAll(payload.transactions)
+            snapshotDao.insertAllSnapshots(cleaned.snapshots)
+            snapshotDao.insertAllSnapshotDetails(cleaned.snapshotDetails)
+            dividendDao.insertAll(cleaned.dividends)
+            transactionDao.insertAll(cleaned.transactions)
             stockBasicDao.insertAll(payload.stockBasics)
             fundNavCacheDao.upsertAll(payload.fundNavCaches)
         }

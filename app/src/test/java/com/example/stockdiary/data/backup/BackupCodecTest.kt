@@ -15,10 +15,14 @@ import com.example.stockdiary.database.StockBasicDao
 import com.example.stockdiary.database.StockDatabase
 import com.example.stockdiary.database.Transaction
 import com.example.stockdiary.database.TransactionDao
+import com.example.stockdiary.utils.AppLogger
+import io.mockk.Runs
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
+import io.mockk.just
 import io.mockk.mockk
+import io.mockk.mockkObject
 import io.mockk.slot
 import io.mockk.unmockkAll
 import io.mockk.verify
@@ -657,6 +661,82 @@ class BackupCodecTest {
         assertEquals(expectedOneRound + expectedOneRound, calls)
         coVerify(exactly = 2) { assetDao.insertAssets(payload.assets) }
         coVerify(exactly = 2) { fundNavCacheDao.upsertAll(payload.fundNavCaches) }
+    }
+
+    @Test
+    fun `恢复前快照明细分红流水过BackupRestoreSanitizer_脏行不落库`() = runBlocking {
+        // 2027-01-01 数据库质量优化 ①：BackupCodec 只校验主键/业务键与有限值，不管日期合法性、
+        // 明细引用与同日多快照。restore 必须在事务外清洗，脏行不能写回（DB 层无外键/CHECK）。
+        mockkObject(AppLogger)
+        every { AppLogger.w(any<String>(), any<String>()) } just Runs
+
+        fun detail(id: Long, snapshotId: Long) = AssetSnapshotDetail(
+            id = id, snapshotId = snapshotId, assetId = 1L, assetName = "贵州茅台",
+            assetType = AssetType.STOCK, balance = 1.0, price = 10.0, totalValue = 10.0,
+            cost = 0.0, profit = 0.0, yieldRate = 0.0
+        )
+
+        val payload = samplePayload().copy(
+            snapshots = listOf(
+                AssetSnapshot(id = 1L, timestamp = 100L, date = "2025-11-14", totalAssets = 1.0, totalLiabilities = 0.0, netAssets = 1.0),
+                AssetSnapshot(id = 2L, timestamp = 200L, date = "2025-11-14", totalAssets = 2.0, totalLiabilities = 0.0, netAssets = 2.0),
+                AssetSnapshot(id = 3L, timestamp = 300L, date = "2026-13-01", totalAssets = 3.0, totalLiabilities = 0.0, netAssets = 3.0)
+            ),
+            snapshotDetails = listOf(
+                detail(10L, 2L),  // 挂在保留快照上：留下
+                detail(11L, 1L),  // 挂在同日被去重快照上：丢弃
+                detail(12L, 3L),  // 挂在日期非法快照上：丢弃
+                detail(13L, 99L)  // 孤儿明细：丢弃
+            ),
+            dividends = listOf(
+                Dividend(id = 1, symbol = "sh600519", name = "贵州茅台", amount = 1.0, date = "2026-13-01"),
+                Dividend(id = 2, symbol = "sh600519", name = "贵州茅台", amount = 2.0, date = "2025-06-01", payDate = "2026-99-01")
+            ),
+            transactions = listOf(
+                Transaction(id = 3L, symbol = "sh600519", name = "贵州茅台", type = "BUY", quantity = 100.0, price = 1688.88, date = "2026-02-30", fee = 5.0),
+                Transaction(id = 4L, symbol = "sh600519", name = "贵州茅台", type = "BUY", quantity = 50.0, price = 1600.0, date = "2025-05-01", fee = 8.0)
+            )
+        )
+
+        val snapSlot = slot<List<AssetSnapshot>>()
+        val detailSlot = slot<List<AssetSnapshotDetail>>()
+        val dividendSlot = slot<List<Dividend>>()
+        val transactionSlot = slot<List<Transaction>>()
+        coEvery { snapshotDao.insertAllSnapshots(capture(snapSlot)) } answers { calls.add("insert.snapshots") }
+        coEvery { snapshotDao.insertAllSnapshotDetails(capture(detailSlot)) } answers { calls.add("insert.snapshotDetails") }
+        coEvery { dividendDao.insertAll(capture(dividendSlot)) } answers { calls.add("insert.dividends") }
+        coEvery { transactionDao.insertAll(capture(transactionSlot)) } answers { calls.add("insert.transactions") }
+
+        manager.restore(payload)
+
+        // 事务步骤不变：该清的照清、该写的照写（只是写入的是清洗后的数据）
+        assertEquals(expectedOneRound, calls)
+        assertEquals("同日重复快照只留 timestamp 最大的 id=2，脏日期 id=3 丢弃", listOf(2L), snapSlot.captured.map { it.id })
+        assertEquals("只留挂在保留快照上的明细", listOf(10L), detailSlot.captured.map { it.id })
+        assertEquals("分红脏日期整行丢弃，发放日非法只置空", listOf(2), dividendSlot.captured.map { it.id })
+        assertNull("发放日非法的 id=2 必须置空", dividendSlot.captured.single().payDate)
+        assertEquals("流水脏日期丢弃", listOf(4L), transactionSlot.captured.map { it.id })
+    }
+
+    @Test
+    fun `备份校验与findDuplicate口径不同_同五字段两笔流水不被拒收也不被去重`() = runBlocking {
+        // findDuplicate 是导入期的「五字段等值」去重（symbol|type|quantity|price|date，不含 name/fee）。
+        // 备份恢复不采用该键：同一天同价同量的两笔真实分批成交是合法的，按它去重会误删。
+        // BackupCodec 只拦主键重复 / dividend.(symbol,date) 重复；恢复清洗也不按五字段去重。
+        val first = Transaction(
+            id = 3L, symbol = "sh600519", name = "贵州茅台", type = "BUY",
+            quantity = 100.0, price = 1688.88, date = "2025-05-01", fee = 5.0
+        )
+        val second = first.copy(id = 4L, fee = 8.0) // 五字段完全相同，仅 id 与 fee 不同
+        val payload = samplePayload().copy(transactions = listOf(first, second))
+
+        val decoded = BackupCodec.decode(BackupCodec.encode(payload))
+        assertEquals("备份校验不得按 findDuplicate 五字段键判重", 2, decoded.transactions.size)
+
+        val captured = slot<List<Transaction>>()
+        coEvery { transactionDao.insertAll(capture(captured)) } answers { calls.add("insert.transactions") }
+        manager.restore(decoded)
+        assertEquals("恢复清洗也不得按五字段去重", listOf(3L, 4L), captured.captured.map { it.id })
     }
 
     @Test

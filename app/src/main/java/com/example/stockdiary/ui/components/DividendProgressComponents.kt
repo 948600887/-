@@ -66,7 +66,8 @@ internal fun dividendProgressFooterText(progress: DividendProgressCalculator.Pro
  *
  * 这是同类股息 App 的头号卖点 —— 用户打开 App 第一个想知道的就是
  * 「今年已经到手多少、今年大概能有多少」。进度条给出「还差多少」的直观感受。
- * 分子（今年已收，按到账日）与分母（今年预计，按除息日宣告）同为自然年口径，
+ * 分子（今年已收，按除息日累计，另含货基按日估算与存款按已过天数计提）与
+ * 分母（今年预计，按除息日宣告/自然年口径）同为自然年口径，
  * 不会出现「永远填不满」或「已收大于预计」的错位。
  */
 @Composable
@@ -244,8 +245,11 @@ fun MonthlyCashFlowCard(
         Column(modifier = Modifier.padding(16.dp)) {
             Text("全年收息节奏", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
             Spacer(modifier = Modifier.height(4.dp))
+            // 2027-01-01：月柱不再只画已宣告记录——未宣告的标的按近 12 个月同期月份预估、
+            // 存款与货基按日计提也拆进各月，12 个月合计与「今年预计」对账；文案要跟上口径，
+            // 否则用户会以为「已收/已到账」全是真金白银。
             Text(
-                "按今年已排定的派息记录统计，没有记录的月份留空",
+                "已宣告的按除息日计入，未宣告的按近 12 个月同期月份预估，存款与货基按日计提；12 个月合计 = 今年预计",
                 style = MaterialTheme.typography.labelSmall,
                 color = AppTheme.colors.onSurfaceVariant
             )
@@ -269,7 +273,7 @@ fun MonthlyCashFlowCard(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         buildString {
-                            append("已收 ¥${monthData.received.format(2)}")
+                            append("已除息 ¥${monthData.received.format(2)}")
                             if (monthData.scheduled > 0) append(" · 待收 ¥${monthData.scheduled.format(2)}")
                         },
                         style = MaterialTheme.typography.titleMedium,
@@ -293,8 +297,8 @@ fun MonthlyCashFlowCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                LegendItem(color = AppTheme.colors.primary, label = "已到账")
-                LegendItem(color = AppTheme.colors.primary.copy(alpha = 0.35f), label = "待到账")
+                LegendItem(color = AppTheme.colors.primary, label = "已除息")
+                LegendItem(color = AppTheme.colors.primary.copy(alpha = 0.35f), label = "待收（含预估）")
             }
         }
     }

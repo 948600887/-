@@ -838,4 +838,104 @@ class DividendProgressCalculatorTest {
         assertEquals(0.0, progress.monthly[11].received, 0.001)
         assertEquals(200.0, progress.monthly[11].scheduled, 0.001)
     }
+
+    // ===== 2027-01-01：月柱与年度数字对账 =====
+    // 用户现场：今天 2027-01-01，收息进度「今年已除息 ¥2.78」，收息节奏「1 月已收 ¥0.73 ·
+    // 待收 ¥21.87」，全年预计 ¥3716.11 而 12 根月柱加起来只有两百多。根因两条：
+    // ① 银行存款利息只加进 yearReceived，不写月度柱（差额 2.05 就是 1 天的存款计提）；
+    // ② 未宣告标的走 TTM 退回进 yearProjected，但月柱只画「今年已宣告记录」+ 货基。
+    // 下面把两条都钉死，并断言两个恒等式：Σ received = yearReceived、Σ(received+scheduled) = yearProjected。
+
+    @Test
+    fun `银行存款利息按月按日拆入月柱_1月已收与已除息口径一致`() {
+        // 2026-06-15 是当年第 166 天（平年 365 天）；10 万 × 3% = 3000/年 → 日均 3000/365
+        val deposit = Asset(
+            name = "定期存款",
+            type = AssetType.BANK_DEPOSIT,
+            symbol = null,
+            account = "银行",
+            balance = 100_000.0,
+            interestRate = 3.0
+        )
+        val progress = DividendProgressCalculator.calculate(listOf(deposit), emptyMap(), today)
+        val daily = 3000.0 / 365.0
+
+        assertEquals(3000.0, progress.yearProjected, 1e-6)
+        assertEquals(daily * 166, progress.yearReceived, 1e-6)
+        // 每月按「当月已过天数 → received、剩余天数 → scheduled」拆
+        assertEquals(daily * 31, progress.monthly[0].received, 1e-6)    // 1 月整月已过
+        assertEquals(0.0, progress.monthly[0].scheduled, 1e-6)
+        assertEquals(daily * 15, progress.monthly[5].received, 1e-6)    // 6 月过了 15 天
+        assertEquals(daily * 15, progress.monthly[5].scheduled, 1e-6)   // 6 月剩 15 天
+        assertEquals(daily * 31, progress.monthly[11].scheduled, 1e-6)  // 12 月整月未到
+        // 存款不产生派息笔数、不产生下一笔
+        assertEquals(0, progress.receivedCount)
+        assertNull(progress.nextPayout)
+
+        val monthly = progress.monthly
+        assertEquals(progress.yearReceived, monthly.sumOf { it.received }, 1e-6)
+        assertEquals(progress.yearProjected, monthly.sumOf { it.received + it.scheduled }, 1e-6)
+    }
+
+    @Test
+    fun `未宣告标的按TTM历史除息月份排入待收_月柱合计等于今年预计`() {
+        // 2026-06-15 的 TTM 窗口是 [2025-06-15, 2026-06-15]
+        val assets = listOf(plainFund("某红利ETF", "000001", 2000.0))
+        val records = mapOf(
+            "000001" to listOf(
+                record("2025-05-01", 99.0),  // 窗口外：不参与 TTM，也不该进月柱
+                record("2025-07-10", 4.0),   // 窗口内 → 预估今年 7 月：4/10×2000 = 800
+                record("2025-12-20", 6.0)    // 窗口内 → 预估今年 12 月：6/10×2000 = 1200
+            )
+        )
+
+        val progress = DividendProgressCalculator.calculate(assets, records, today)
+
+        // 今年未宣告 → 预计退回 TTM = (4+6)/10×2000 = 2000
+        assertEquals(2000.0, progress.yearProjected, 1e-6)
+        // 预估部分不是平均摊平，而是按历史除息月份排进 7 月与 12 月的待收（light 柱）
+        assertEquals(800.0, progress.monthly[6].scheduled, 1e-6)
+        assertEquals(1200.0, progress.monthly[11].scheduled, 1e-6)
+        assertTrue(progress.monthly.all { it.received == 0.0 })
+        assertEquals(progress.yearProjected, progress.monthly.sumOf { it.received + it.scheduled }, 1e-6)
+    }
+
+    @Test
+    fun `混合持仓_存款货基已宣告TTM四类月柱合计与已收预计双双对账`() {
+        val assets = listOf(
+            asset("长江电力", "600900", 1000.0),
+            plainFund("某红利ETF", "000001", 2000.0),
+            moneyFundAsset("汇添富货币A", "519518", 10_000.0, 1.0),
+            Asset(
+                name = "定期存款",
+                type = AssetType.BANK_DEPOSIT,
+                symbol = null,
+                account = "银行",
+                balance = 100_000.0,
+                interestRate = 3.0
+            )
+        )
+        val records = mapOf(
+            // 今年已宣告：3/10 已除息 300、9/15 未到 200（预计 500）
+            "600900" to listOf(record(dateIn(3, 10), 3.0), record(dateIn(9, 15), 2.0)),
+            // 今年未宣告 → TTM (4+6)/10×2000 = 2000，排进 7 月 800 / 12 月 1200
+            "000001" to listOf(record("2025-07-10", 4.0), record("2025-12-20", 6.0))
+        )
+
+        val progress = DividendProgressCalculator.calculate(assets, records, today)
+
+        // 全年预计 = 500 + 2000 + 货基 365 + 存款 3000 = 5865
+        assertEquals(5865.0, progress.yearProjected, 1e-6)
+        // 今年已收 = 股票 300 + 货基 166 + 存款 3000×166/365
+        assertEquals(300.0 + 166.0 + 3000.0 * 166 / 365, progress.yearReceived, 1e-6)
+
+        val monthly = progress.monthly
+        assertEquals("月柱已除息合计必须等于今年已除息", progress.yearReceived, monthly.sumOf { it.received }, 1e-6)
+        assertEquals("月柱合计必须等于今年预计", progress.yearProjected, monthly.sumOf { it.received + it.scheduled }, 1e-6)
+        // 各月都应有数字（存款与货基按日铺满全年，不再出现只剩两百多的现象）
+        assertTrue(monthly.all { it.received + it.scheduled > 0.0 })
+        // 7 月为未来月：TTM 预估 800 + 货基 7 月 31 天 + 存款 7 月 31 天，全部进待收
+        assertTrue("7 月待收应含 TTM 预估 800：${monthly[6]}", monthly[6].scheduled >= 800.0)
+        assertEquals("7 月尚未到，不应计入已除息", 0.0, monthly[6].received, 1e-6)
+    }
 }

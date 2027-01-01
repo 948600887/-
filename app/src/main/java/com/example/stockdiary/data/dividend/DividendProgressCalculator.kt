@@ -25,15 +25,23 @@ import java.time.temporal.ChronoUnit
  *   否则年初分母会是 0，进度条显得空。
  *   从前这里是纯 TTM，与按日历年统计的今年已收不同口径：
  *   进度条可能永远填不满，TTM 窗口横跨两年时还会算出「已收 > 预计」。
- * - 今年已收 = **除息日**落在「今年 1 月 1 日 ~ 今天」之间的记录 × 持仓数量 ÷ 10。
+ * - 今年已收 = **除息日**落在「今年 1 月 1 日 ~ 今天」之间的记录 × 持仓数量 ÷ 10；
+ *   另按日计提两类非现金收益：货币基金按「最新万份收益 × 已过天数」估算、银行存款按
+ *   「年化利息 × 已过天数 ÷ 当年天数」计提（与分母都含存款/货基同源）。
  *   从前按**到账日/发放日**（缺失才退回除息日），与分母的除息日不是同一把尺子：
  *   「去年 12 月除息、今年 1 月发放」的跨年分红只进分子不进分母，
  *   于是算出「今年已收 > 今年预计」并弹出「请检查分红数据」的提示。
  *   现在分子分母同源：已收集合恒为预计集合的子集，已收不可能反超预计。
- * - 月度柱图只认**今年**的记录：已过的是实收，未来的已排定派息是预计。
- *   归月同样按**除息日**（与今年预计同源），不再按到账日——
- *   按到账日归月会把跨年发放的那笔画进「今年某月」，与按除息日统计的分母错位。
- *   （日历页仍按到账日显示，那是另一处有意保留的口径，见 `DividendData.cashDateOrNull`，勿混）
+ * - 月度柱图**把全年预计完整拆进 12 个月**，与年度数字对账：
+ *   - 今年已宣告的现金分红：按**除息日**归月（已过当月进 received，未来进 scheduled）；
+ *   - 今年未宣告、分母走 TTM 退回的标的：把 TTM 窗口内每笔历史记录按「除息月份」
+ *     排入今年同月的 scheduled（价格/份额用当前持仓，与分母同一算法）；
+ *   - 货基与存款：按日收益/年化利息 × 当月已过天数进 received、剩余天数进 scheduled；
+ *   - 完全没有分红记录/万份收益/利率的标的仍贡献 0，不留空月份。
+ *   恒等式：Σ monthly.received = yearReceived，Σ (received + scheduled) = yearProjected。
+ *   归月不再按到账日——按到账日归月会把跨年发放的那笔画进「今年某月」，与按除息日
+ *   统计的分母错位。（日历页仍按到账日显示，那是另一处有意保留的口径，见
+ *   `DividendData.cashDateOrNull`，勿混）
  * - 下一笔：优先数据源已排定的未来除息（**不限年份**，下一次除息就该显示）；
  *   没有才按历史同期推算，且**最后一次派息距今超过 12 个月就不再推算**（见 [STALE_MONTHS]）。
  *   倒计时也按除息日算，不再推算发放日（[NextPayout.payDate] 恒为 null，界面显示除息日）。
@@ -86,9 +94,9 @@ object DividendProgressCalculator {
 
     data class MonthCash(
         val month: Int,
-        /** 该月已到账金额 */
+        /** 该月已除息/已计提金额：除息日已过的现金分红 + 货基/存款当月已过天数部分 */
         val received: Double,
-        /** 该月已排定但尚未到账的金额 */
+        /** 该月待收金额：已排定未到除息日 + TTM 预估排布 + 货基/存款当月剩余天数部分 */
         val scheduled: Double
     )
 
@@ -127,6 +135,7 @@ object DividendProgressCalculator {
     ): Progress {
         val year = today.year
         val yearStart = "$year-01-01"
+        val yearEnd = "$year-12-31"
         val todayStr = today.toString()
 
         var yearReceived = 0.0
@@ -161,6 +170,25 @@ object DividendProgressCalculator {
             if (records.isEmpty()) return@assetLoop
 
             val balance = asset.balance
+
+            // 今年未宣告 → 分母（naturalYearAnnualIncome）退回 TTM 预估；月柱必须把这部分
+            // 也排进月份，否则「今年预计 3716、12 根月柱加起来只有 200 多」对不上账。
+            // 排布依据不是平均摊平，而是 TTM 窗口内每笔历史记录各自的除息月份：去年几月派、
+            // 就预估今年几月还有一笔（金额用当前持仓与当前汇率，与分母同一算法），计入
+            // scheduled（预估/待收）。今年已宣告的标的由下方现金循环按实额归月，不重复排布。
+            val declaredThisYear = records.any { record ->
+                val exDate = record.exDividendDate.take(10)
+                exDate.length == 10 && exDate >= yearStart && exDate <= yearEnd
+            }
+            if (!declaredThisYear) {
+                DividendYieldCalculator.getTTMRecordsWithDates(records, today).forEach { (exDate, perTenShares) ->
+                    val amount = ExchangeRateManager.toCny(
+                        perTenSharesToAmount(perTenShares, balance),
+                        asset.currency
+                    )
+                    if (amount > 0.0) monthlyScheduled[exDate.monthValue] += amount
+                }
+            }
 
             // 「今年预计」的现金部分不再在这里累加：统一由循环外的 naturalYearAnnualIncome 负责，
             // 保证与 Dashboard/组合/日历/FIRE 的「年度收入」头条数字严格同源一致。
@@ -247,18 +275,23 @@ object DividendProgressCalculator {
         // 进度条永远到不了 100%，与上面「分子分母同源」的注释自相矛盾。
         // 走 dayOfYear（含今天）而不是 Instancee 差值，避免跨年与时区口径又冒出来一套。
         //
+        // 2027-01-01：与货基共用 allocateDailyIncome，把全年利息按「当月已过天数 → received、
+        // 剩余天数 → scheduled」拆进 12 个月柱，月柱合计才等于全年存款利息（此前只加进
+        // yearReceived、月柱一分不记，导致「已除息 2.78 vs 1 月已收 0.73」与全年月柱偏少）。
+        //
         // **不进 receivedCount**：那是「派息笔数」，按日计提计入会把笔数冲到几百——
         // 与货基同处理（见 moneyFundIncome 的 KDoc：笔数只数真金到账的派息）。
-        val daysInYear = Year.of(year).length()
-        val elapsedDays = today.dayOfYear.coerceAtMost(daysInYear)
-        val depositAccruedInterest = assets
+        val depositAnnualInterest = assets
             .filter { it.type == AssetType.BANK_DEPOSIT }
             .sumOf { asset ->
                 val rate = asset.interestRate ?: 0.0
-                asset.totalValueCny * (rate / 100.0) *
-                    (elapsedDays.toDouble() / daysInYear)
+                asset.totalValueCny * (rate / 100.0)
             }
-        yearReceived += depositAccruedInterest
+        if (depositAnnualInterest != 0.0) {
+            val daysInYear = Year.of(year).length()
+            val depositDaily = depositAnnualInterest / daysInYear
+            yearReceived += allocateDailyIncome(depositDaily, today, monthlyReceived, monthlyScheduled)
+        }
 
         // 循环里只算过 yearReceived / 月度柱图 / nextPayout，yearProjected 在此一次性算出。
         // 分子已含上面按天数计提的存款利息，分母同龄含全年存款利息 → 两边同源，
@@ -389,15 +422,37 @@ object DividendProgressCalculator {
 
         val daily = ExchangeRateManager.toCny(balance * mci / COPIES_PER_UNIT, asset.currency)
         val daysInYear = Year.of(today.year).length()
-        val elapsed = today.dayOfYear.coerceIn(0, daysInYear)
+        val received = allocateDailyIncome(daily, today, monthlyReceived, monthlyScheduled)
+        return MoneyFundIncome(projected = daily * daysInYear, received = received)
+    }
 
-        // 已过天数填进各月 received，当年剩余天数填进 scheduled
+    /**
+     * 把「按日计提」的年化收益（货基日收益 / 存款日均利息）拆进 12 个月柱：
+     * - 当月已过天数 → [monthlyReceived]（已除息 / 已计提）；
+     * - 当月剩余天数 → [monthlyScheduled]（待收）；
+     * 12 个月合计 = daily × 当年天数（闰年 366、平年 365）。
+     *
+     * 货基与存款共用这一份排布，保证「月柱合计 == 全年预计」对两类非现金收益同样成立。
+     *
+     * @return 已过天数对应的 received 合计（即今年已计提额）
+     */
+    private fun allocateDailyIncome(
+        daily: Double,
+        today: LocalDate,
+        monthlyReceived: DoubleArray,
+        monthlyScheduled: DoubleArray
+    ): Double {
+        val daysInYear = Year.of(today.year).length()
+        val elapsed = today.dayOfYear.coerceIn(0, daysInYear)
         var remaining = elapsed
+        var received = 0.0
         for (month in 1..12) {
             val dim = YearMonth.of(today.year, month).lengthOfMonth()
             val days = remaining.coerceAtMost(dim)
             if (days > 0) {
-                monthlyReceived[month] += daily * days
+                val amount = daily * days
+                monthlyReceived[month] += amount
+                received += amount
                 remaining -= days
                 // 当月只过了一部分时，该月剩下的天数属未来 → 计入 scheduled
                 val rest = dim - days
@@ -406,8 +461,7 @@ object DividendProgressCalculator {
                 monthlyScheduled[month] += daily * dim
             }
         }
-
-        return MoneyFundIncome(projected = daily * daysInYear, received = daily * elapsed)
+        return received
     }
 
     /**

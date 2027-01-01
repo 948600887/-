@@ -63,6 +63,38 @@ object DividendYieldCalculator {
     }
     
     /**
+     * 最近 12 个月（TTM）窗口内的分红记录及其解析后的除息日与每十股金额。
+     *
+     * 窗口是 **[今天-12个月, 今天]** 闭区间（含边界、不含未来），日期解析沿用
+     * [parseDate] 的多格式口径。抽取成独立函数是为了让 [getTTMDividend] 与首页
+     * 「全年收息节奏」的预估排布共用**同一份筛选结果**——两处各写一遍过滤条件，
+     * 一旦漂移就会出现「预计 3716、月柱加起来只有 200 多」的对不上账。
+     *
+     * @return `(除息日, 每十股分红)`；无法解析日期或不在窗口内的记录被跳过
+     */
+    fun getTTMRecordsWithDates(
+        dividends: List<DividendRecord>,
+        today: LocalDate = MarketClock.today()
+    ): List<Pair<LocalDate, Double>> {
+        if (dividends.isEmpty()) return emptyList()
+        val twelveMonthsAgo = today.minusMonths(12)
+        return dividends.mapNotNull { dividend ->
+            try {
+                val date = parseDate(dividend.exDividendDate)
+                if (date != null && !date.isBefore(twelveMonthsAgo) && !date.isAfter(today)) {
+                    date to (dividend.dividendPerShare.toDoubleOrNull() ?: 0.0)
+                } else {
+                    null
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+        }
+    }
+
+    /**
      * 获取最近12个月（TTM）的年度分红总额（每十股）
      * 正确处理一年内多次分红的情况，将所有 TTM 内的分红累加
      *
@@ -70,21 +102,7 @@ object DividendYieldCalculator {
      * 用 isAfter 严格大于会把那天漏掉一天。
      */
     fun getTTMDividend(dividends: List<DividendRecord>, today: LocalDate = MarketClock.today()): Double {
-        if (dividends.isEmpty()) return 0.0
-
-        val twelveMonthsAgo = today.minusMonths(12)
-        return dividends
-            .filter { dividend ->
-                try {
-                    val date = parseDate(dividend.exDividendDate)
-                    date != null && !date.isBefore(twelveMonthsAgo) && !date.isAfter(today)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    false
-                }
-            }
-            .sumOf { it.dividendPerShare.toDoubleOrNull() ?: 0.0 }
+        return getTTMRecordsWithDates(dividends, today).sumOf { it.second }
     }
 
     /**

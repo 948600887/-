@@ -223,7 +223,13 @@ class SnapshotRepository private constructor(
                 }
                 val existingToday = snapshotDao.getSnapshotByDate(date)
                 val previousSnapshot = snapshotDao.getLatestSnapshot()
-                val snapshot = AssetSnapshot.fromAssets(assets, date, previousSnapshot)
+                // v19 新增：把写入快照时生效的 USD/CNY 汇率冻结进快照（历史快照保持 null）。
+                val snapshot = AssetSnapshot.fromAssets(
+                    assets,
+                    date,
+                    previousSnapshot,
+                    exchangeRate = ExchangeRateManager.getRate("USD")
+                )
                 val existingIsFloorPoint = runCatching {
                     SnapshotFloorPointStore.getInstance(context).isFloorPoint(date)
                 }.getOrDefault(false)

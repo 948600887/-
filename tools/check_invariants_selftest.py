@@ -50,8 +50,8 @@ BUILD_GRADLE = "app/build.gradle.kts"
 PORTFOLIO_VM = "app/src/main/java/com/example/stockdiary/ui/viewmodels/PortfolioViewModel.kt"
 PRICE_CACHE_MANAGER = "app/src/main/java/com/example/stockdiary/data/price/PriceCacheManager.kt"
 STARTUP_PLAN = "app/src/main/java/com/example/stockdiary/data/sync/StartupSteps.kt"
-SCHEMA_18 = "app/schemas/com.example.stockdiary.database.StockDatabase/18.json"
 SCHEMA_19 = "app/schemas/com.example.stockdiary.database.StockDatabase/19.json"
+SCHEMA_20 = "app/schemas/com.example.stockdiary.database.StockDatabase/20.json"
 
 RULES = ("A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10", "A11")
 
@@ -96,13 +96,13 @@ def mutate(root: str, rel: str, old: str, new: str) -> None:
 
 
 # 每个坏样本：rule 为期望 FAIL 的规则；mutations 为（文件, 原文, 写坏后）列表；
-# add_files 为（源相对路径, 目标相对路径）列表（在副本内复制，用于构造「完美一致却危险」的 v19）。
+# add_files 为（源相对路径, 目标相对路径）列表（在副本内复制，用于构造「完美一致却危险」的 v20）。
 # 目录名带序号：同名规则有多个用例时（A1/A2）不带序号会撞目录。
 BAD_CASES = [
     {"rule": "A1", "label": "阈值改 5（≤ 并发度 6，单波抖动即误熔）",
      "mutations": [(SYNC_LIMITS, "const val FAIL_THRESHOLD = 8", "const val FAIL_THRESHOLD = 5")]},
-    {"rule": "A2", "label": "@Database(version) 改成 19（与 18.json 脱节）",
-     "mutations": [(STOCK_DATABASE, "    version = 18,", "    version = 19,")]},
+    {"rule": "A2", "label": "@Database(version) 改成 20（与 19.json 脱节）",
+     "mutations": [(STOCK_DATABASE, "    version = 19,", "    version = 20,")]},
     {"rule": "A5", "label": "插入一行真实 addHeader(\"Accept-Encoding\", ...) 手动头",
      "mutations": [(SINA_STOCK_API,
                     '                .addHeader("Referer", "https://finance.sina.com.cn")',
@@ -129,13 +129,13 @@ BAD_CASES = [
                     "            MIGRATION_2_3,\n            MIGRATION_3_4,",
                     "            MIGRATION_1_2,\n            MIGRATION_3_4,")]},
     # 以下三条为 G6 新增（A7/A8/A9）
-    {"rule": "A7", "label": "完美一致的 v19：version=19 + MIGRATION_18_19 + 19.json（A2 仍放行，A7 必须拦）",
+    {"rule": "A7", "label": "完美一致的 v20：version=20 + MIGRATION_19_20 + 20.json（A2 仍放行，A7 必须拦）",
      "mutations": [
-         (STOCK_DATABASE, "    version = 18,", "    version = 19,"),
-         (STOCK_DATABASE, "            MIGRATION_17_18\n        )",
-          "            MIGRATION_17_18,\n            MIGRATION_18_19\n        )"),
+         (STOCK_DATABASE, "    version = 19,", "    version = 20,"),
+         (STOCK_DATABASE, "            MIGRATION_18_19\n        )",
+          "            MIGRATION_18_19,\n            MIGRATION_19_20\n        )"),
      ],
-     "add_files": [(SCHEMA_18, SCHEMA_19)]},
+     "add_files": [(SCHEMA_19, SCHEMA_20)]},
     {"rule": "A8", "label": "在 PortfolioViewModel 里直调 AssetSyncManager.syncAllAssets（绕过 Coordinator）",
      "mutations": [(PORTFOLIO_VM,
                     ") : ViewModel() {",

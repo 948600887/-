@@ -26,7 +26,7 @@ import org.junit.Test
  */
 class BackupFormatContractTest {
 
-    private val expectedVersion = 1
+    private val expectedVersion = 2
 
     private val expectedRootKeys = setOf(
         "formatVersion",
@@ -51,7 +51,7 @@ class BackupFormatContractTest {
             "id", "timestamp", "date", "totalAssets", "totalLiabilities", "netAssets",
             "totalCost", "totalProfit", "yieldRate", "stockValue", "fundValue",
             "cryptoValue", "bankDepositValue", "stockCost", "fundCost", "cryptoCost",
-            "bankDepositCost"
+            "bankDepositCost", "exchangeRate"
         ),
         "snapshotDetails" to setOf(
             "id", "snapshotId", "assetId", "assetName", "assetType", "balance",
@@ -74,7 +74,7 @@ class BackupFormatContractTest {
 
     private fun oneRowPayload(): BackupPayload = BackupPayload(
         formatVersion = BACKUP_FORMAT_VERSION,
-        dbVersion = 18,
+        dbVersion = 19,
         exportedAt = 1_700_000_000_000L,
         assets = listOf(
             Asset(
@@ -114,7 +114,8 @@ class BackupFormatContractTest {
                 stockCost = 150.0,
                 fundCost = 0.0,
                 cryptoCost = 0.0,
-                bankDepositCost = 0.0
+                bankDepositCost = 0.0,
+                exchangeRate = 7.25
             )
         ),
         snapshotDetails = listOf(
@@ -178,7 +179,7 @@ class BackupFormatContractTest {
     )
 
     @Test
-    fun `BACKUP_FORMAT_VERSION 锚定为 1_改动需同步更新契约与兼容逻辑`() {
+    fun `BACKUP_FORMAT_VERSION 锚定为 2_改动需同步更新契约与兼容逻辑`() {
         assertEquals(
             "备份布局变更必须显式升 BACKUP_FORMAT_VERSION 并更新本契约测试",
             expectedVersion,

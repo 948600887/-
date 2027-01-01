@@ -19,13 +19,13 @@ import com.example.stockdiary.utils.AppLogger
         StockBasic::class,
         FundNavCache::class
     ],
-    version = 18,
+    version = 19,
     // 必须开着：项目铁律是「迁移 SQL 取自 Room 自己导出的 JSON，不手敲」。
-    // 当前导出的 schema JSON 只有 1/2/3/4/16/17 —— **5~15.json 永久缺失**：
+    // 当前导出的 schema JSON 为 1/2/3/4/16/17/18/19 —— **5~15.json 永久缺失**：
     // 那段时间 exportSchema 是关的，kapt 一次都没生成过，git 历史里也查无此文件
     // （`git log --all` 确认 5~15.json 从未被提交过），因此无法从仓库恢复。
     // 缺失不会让 App 崩溃——本库**不**靠 schema JSON 做运行时校验，而是靠手写、逐列对齐的
-    // 代码迁移（MIGRATION_1_2 … MIGRATION_16_17 全部存在，且无 fallbackToDestructiveMigration，
+    // 代码迁移（MIGRATION_1_2 … MIGRATION_18_19 全部存在，且无 fallbackToDestructiveMigration，
     // 漏一条老用户升级就会崩）。真正的坑在**测试侧**：若引入 Room 的 MigrationTestHelper
     // 做区间 schema 一致性校验，校验 4→17 会因为没有 5~15.json 基准而失败，届时须先 reconstruct
     // 那些版本（checkout 对应 tag 跑 kapt）或显式跳过该区间。
@@ -463,6 +463,82 @@ abstract class StockDatabase : RoomDatabase() {
             }
         }
 
+        /** 索引是否已存在（sqlite_master 守卫，供 18→19 幂等重试）。 */
+        private fun SupportSQLiteDatabase.hasIndex(indexName: String): Boolean =
+            query(
+                "SELECT name FROM sqlite_master WHERE type='index' AND name='$indexName'"
+            ).use { cursor -> cursor.moveToFirst() }
+
+        /**
+         * v18 -> v19：查询索引 + 快照汇率列 + 分红唯一键扩容。
+         *
+         * 全部变更包在同一事务里（Room 的 onUpgrade 本身也有事务，这里显式再包一层，
+         * 保证直接调用 migrate 时同样原子）：任何一步异常都回滚到 v18 原样。
+         * 幂等性：索引用 `CREATE INDEX IF NOT EXISTS`、加列前查 [hasColumn]、
+         * 分红重建前查旧唯一索引是否存在；重复执行不会重复建表/重复加列。
+         *
+         * 分红表重建采用「建新表 → INSERT…SELECT → 删旧表 → 改名」：旧唯一索引
+         * `(symbol, date)` 会把同一天同一标的的多笔分红挤掉，扩容为
+         * `(symbol, date, amount, payDate, isManual)`；搬运用默认 ABORT（不用 OR IGNORE），
+         * 宁可升级失败回滚也不能静默丢行。
+         */
+        private val MIGRATION_18_19 = object : Migration(18, 19) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.beginTransaction()
+                try {
+                    db.execSQL(
+                        "CREATE INDEX IF NOT EXISTS `index_transactions_symbol` ON `transactions` (`symbol`)"
+                    )
+                    db.execSQL(
+                        "CREATE INDEX IF NOT EXISTS `index_transactions_date` ON `transactions` (`date`)"
+                    )
+                    db.execSQL(
+                        "CREATE INDEX IF NOT EXISTS `index_dividend_date` ON `dividend` (`date`)"
+                    )
+                    if (!db.hasColumn("asset_snapshots", "exchangeRate")) {
+                        db.execSQL(
+                            "ALTER TABLE `asset_snapshots` ADD COLUMN `exchangeRate` REAL"
+                        )
+                    }
+                    if (db.hasIndex("index_dividend_symbol_date")) {
+                        db.execSQL("DROP TABLE IF EXISTS `dividend_new`")
+                        db.execSQL(
+                            "CREATE TABLE IF NOT EXISTS `dividend_new` (" +
+                                "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                                "`symbol` TEXT NOT NULL, " +
+                                "`name` TEXT NOT NULL, " +
+                                "`amount` REAL NOT NULL, " +
+                                "`date` TEXT NOT NULL, " +
+                                "`payDate` TEXT, " +
+                                "`isManual` INTEGER NOT NULL)"
+                        )
+                        db.execSQL(
+                            "INSERT INTO `dividend_new` " +
+                                "(`id`, `symbol`, `name`, `amount`, `date`, `payDate`, `isManual`) " +
+                                "SELECT `id`, `symbol`, `name`, `amount`, `date`, `payDate`, `isManual` " +
+                                "FROM `dividend`"
+                        )
+                        db.execSQL("DROP TABLE `dividend`")
+                        db.execSQL("ALTER TABLE `dividend_new` RENAME TO `dividend`")
+                    }
+                    db.execSQL(
+                        "CREATE INDEX IF NOT EXISTS `index_dividend_symbol` ON `dividend` (`symbol`)"
+                    )
+                    db.execSQL(
+                        "CREATE INDEX IF NOT EXISTS `index_dividend_date` ON `dividend` (`date`)"
+                    )
+                    db.execSQL(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS `index_dividend_symbol_date_amount_payDate_isManual` " +
+                            "ON `dividend` (`symbol`, `date`, `amount`, `payDate`, `isManual`)"
+                    )
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+                AppLogger.d("v18→v19 迁移完成（索引/快照汇率列/分红唯一键扩容）", "StockDatabase")
+            }
+        }
+
         /**
          * 全部手写迁移，按版本升序。抽成方法既给 `getInstance` 用（避免重复罗列），
          * 也让 Room 的 `MigrationTestHelper` 测试能直接拿到同一份迁移数组做端到端校验。
@@ -485,21 +561,34 @@ abstract class StockDatabase : RoomDatabase() {
             MIGRATION_14_15,
             MIGRATION_15_16,
             MIGRATION_16_17,
-            MIGRATION_17_18
+            MIGRATION_17_18,
+            MIGRATION_18_19
         )
 
         @JvmStatic
         fun getInstance(context: Context): StockDatabase {
             return INSTANCE ?: synchronized(this) {
-                INSTANCE ?: Room.databaseBuilder(
-                    context.applicationContext,
-                    StockDatabase::class.java,
-                    "stock_diary_db"
-                )
-                    .addMigrations(*allMigrations())
-                    .addCallback(DatabaseMaintenance.roomCallback())
-                    .build()
-                    .also { INSTANCE = it }
+                INSTANCE ?: run {
+                    val appContext = context.applicationContext
+                    // 必须在 Room 打开数据库之前：升级前备份 + 高版本检测。
+                    val canOpenDisk = DatabaseVersionGuard.prepareBeforeOpen(appContext, 19)
+                    val builder = if (canOpenDisk) {
+                        Room.databaseBuilder(
+                            appContext,
+                            StockDatabase::class.java,
+                            DatabaseVersionGuard.DATABASE_NAME
+                        )
+                    } else {
+                        // 磁盘库版本高于当前代码：不打开、不迁移、不覆盖，退回内存库保证不崩，
+                        // 用户已通过 Toast + 错误日志得到「请恢复升级前的备份」提示。
+                        Room.inMemoryDatabaseBuilder(appContext, StockDatabase::class.java)
+                    }
+                    builder
+                        .addMigrations(*allMigrations())
+                        .addCallback(DatabaseMaintenance.roomCallback())
+                        .build()
+                        .also { INSTANCE = it }
+                }
             }
         }
     }

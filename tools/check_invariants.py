@@ -18,7 +18,7 @@
   A5 禁手动 Accept-Encoding：先剔除 // 行注释、/* */ 块注释与 KDoc，再匹配真实 header 构造；
      SinaStockAPI.kt / DividendService.kt 注释里出现该词**不得误报**。
   A6 超时下限：Timeouts.CALL_MS 不得 < 20000。
-  A7 锁Room版本v18：不得出现 MIGRATION_18_19（本机无 adb，v19 迁移无法真机端到端验证，写错即老用户开库崩溃且不可自愈）。
+  A7 锁Room版本v19：不得出现 MIGRATION_19_20（本机无 adb，v20 迁移无法真机端到端验证，写错即老用户开库崩溃且不可自愈）。
   A8 同步入口收口：AssetSyncManager.syncAllAssets 的全部调用点必须位于 PriceSyncCoordinator.kt（统一同步入口），禁止其它文件直调绕过。
   A9 血缘零持久化 + 源标识唯一：PriceLineageRecorder 不得接任何持久化；价/源交汇文件（PriceCacheManager / UnifiedPriceService）的 source 字段不得硬编码源ID字面量，必须走 SourceIds。
   A10 启动探测晚于修复任务：data/sync/StartupSteps.kt 里，探测步骤只允许出现在
@@ -614,25 +614,26 @@ def check_a6(root: str, result: RuleResult) -> None:
 
 
 def check_a7(root: str, result: RuleResult) -> None:
-    """A7 锁定 Room 版本在 v18：不得出现 MIGRATION_18_19。
+    """A7 锁定 Room 版本在 v19：不得出现 MIGRATION_19_20。
 
-    本机无 adb，写错 v19 迁移无法真机端到端验证，老用户升级开库即崩且不可自愈。
-    A2 已保证「version == 最新 schema json == N-1 条迁移」一致；但有人若把 v19 写得
-    **完全一致**（补 19.json + MIGRATION_18_19 + version=19），A2 会放行——这正是
-    本机无法验证、却最危险的情形。A7 直接钉死「不得出现 MIGRATION_18_19」。
+    本机无 adb，写错 v20 迁移无法真机端到端验证，老用户升级开库即崩且不可自愈。
+    A2 已保证「version == 最新 schema json == N-1 条迁移」一致；但有人若把 v20 写得
+    **完全一致**（补 20.json + MIGRATION_19_20 + version=20），A2 会放行——这正是
+    本机无法验证、却最危险的情形。A7 直接钉死「不得出现 MIGRATION_19_20」。
+    （2027-01-02：用户批准升 Room v19，v18/禁 MIGRATION_18_19 的旧断言同步改为 v19。）
     """
     clean = strip_comments(read_source(root, STOCK_DATABASE))
-    match = re.search(r"\bMIGRATION_18_19\b", clean)
+    match = re.search(r"\bMIGRATION_19_20\b", clean)
     if match:
         result.bad(
             STOCK_DATABASE, line_no(clean, match.start()),
-            "不得出现 MIGRATION_18_19（Room 版本锁定 v18；v19 迁移必须先有真机端到端验证再写）",
-            "源码含 MIGRATION_18_19",
+            "不得出现 MIGRATION_19_20（Room 版本锁定 v19；v20 迁移必须先有真机端到端验证再写）",
+            "源码含 MIGRATION_19_20",
         )
     else:
         result.ok(
             STOCK_DATABASE, 22,
-            "Room 版本锁定 v18：无 MIGRATION_18_19",
+            "Room 版本锁定 v19：无 MIGRATION_19_20",
             "未出现该迁移常量",
         )
 
@@ -928,7 +929,7 @@ CHECKS = (
     ("A4 Compose版本组合白名单", check_a4),
     ("A5 禁手动Accept-Encoding", check_a5),
     ("A6 超时下限", check_a6),
-    ("A7 锁Room版本v18", check_a7),
+    ("A7 锁Room版本v19", check_a7),
     ("A8 同步入口收口Coordinator", check_a8),
     ("A9 血缘零持久化+源标识唯一", check_a9),
     ("A10 启动探测必须晚于修复任务", check_a10),

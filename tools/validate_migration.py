@@ -63,6 +63,16 @@ COLUMN_CHECK_COLUMN = "isEarnLocked"
 COLUMN_CHECK_TYPE = "INTEGER"
 COLUMN_CHECK_DEFAULT = "0"
 
+# 18→19（2027-01-02）：索引 / 快照 exchangeRate 可空列 / 分红唯一键扩容。
+V18_19_FROM = 18
+V18_19_TO = 19
+V18_19_DIVIDEND_UNIQUE = "index_dividend_symbol_date_amount_payDate_isManual"
+V18_19_REQUIRED_INDEXES = (
+    "index_transactions_symbol",
+    "index_transactions_date",
+    "index_dividend_date",
+)
+
 
 def discover_schema_versions(root=ROOT):
     """扫描 ROOT 下 `*.json`，返回全部数字版本（升序、去重）。"""
@@ -493,6 +503,92 @@ def check_17_18_column(conn, statements):
     return errors
 
 
+def check_18_19_contract(conn, statements):
+    """从 v18 库出发，只应用 18→19 语句，断言索引 / exchangeRate / 分红唯一键扩容。
+
+    与 check_17_18_column 一样，是 Room MigrationTestHelper 的无设备替代验证：
+    静态脚本不执行 Kotlin 守卫，但 18.json 基线里旧列/旧索引都不存在，正好覆盖主路径。
+    """
+    cur = conn.cursor()
+    errors = []
+    cur.execute("PRAGMA table_info(`asset_snapshots`)")
+    snap_cols = {r[1] for r in cur.fetchall()}
+    if "exchangeRate" in snap_cols:
+        errors.append("v18 基线库不应已有 asset_snapshots.exchangeRate（18.json 与迁移链脱节）")
+    if not statements:
+        errors.append("未提取到 MIGRATION_18_19 的 execSQL，无法校验 18→19")
+
+    # 种一行历史快照与一行分红，验证搬表保留与历史快照 exchangeRate 保持 NULL
+    cur.execute(
+        "INSERT INTO asset_snapshots "
+        "(id, timestamp, date, totalAssets, totalLiabilities, netAssets, totalCost, "
+        "totalProfit, yieldRate, stockValue, fundValue, cryptoValue, bankDepositValue, "
+        "stockCost, fundCost, cryptoCost, bankDepositCost) "
+        "VALUES (1, 1000, '2026-01-02', 100.0, 0.0, 100.0, 0.0, 0.0, 0.0, "
+        "100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)"
+    )
+    cur.execute(
+        "INSERT INTO dividend (id, symbol, name, amount, date, payDate, isManual) "
+        "VALUES (1, 'sh600519', '贵州茅台', 10.0, '2025-06-01', NULL, 0)"
+    )
+    conn.commit()
+
+    apply_migrations(conn, statements)
+
+    cur.execute("PRAGMA table_info(`asset_snapshots`)")
+    snap_rows = {r[1]: r for r in cur.fetchall()}
+    col = snap_rows.get("exchangeRate")
+    if col is None:
+        errors.append("MIGRATION_18_19 未添加 asset_snapshots.exchangeRate")
+    else:
+        if (col[2] or "").upper() not in ("REAL", "FLOA", "DOUB"):
+            errors.append(f"asset_snapshots.exchangeRate type {col[2]!r} != REAL")
+        if bool(col[3]):
+            errors.append("asset_snapshots.exchangeRate 必须可空（历史快照留 null）")
+    cur.execute("SELECT exchangeRate FROM asset_snapshots WHERE id = 1")
+    row = cur.fetchone()
+    if row is None or row[0] is not None:
+        errors.append("历史快照 exchangeRate 必须保持 NULL（不得回填）")
+
+    cur.execute("SELECT name, sql FROM sqlite_master WHERE type='index'")
+    indexes = {r[0]: (r[1] or "") for r in cur.fetchall()}
+    for idx in V18_19_REQUIRED_INDEXES:
+        if idx not in indexes:
+            errors.append(f"MIGRATION_18_19 缺少索引 {idx}")
+    if "index_dividend_symbol_date" in indexes:
+        errors.append("旧唯一索引 index_dividend_symbol_date 应已被重建移除")
+    if V18_19_DIVIDEND_UNIQUE not in indexes:
+        errors.append(f"MIGRATION_18_19 缺少扩容后的唯一索引 {V18_19_DIVIDEND_UNIQUE}")
+    else:
+        cur.execute(f"PRAGMA index_info(`{V18_19_DIVIDEND_UNIQUE}`)")
+        cols = [r[2] for r in cur.fetchall()]
+        if cols != ["symbol", "date", "amount", "payDate", "isManual"]:
+            errors.append(f"{V18_19_DIVIDEND_UNIQUE} 列序不符: {cols}")
+        cur.execute(f"PRAGMA index_list(`dividend`)")
+        unique_map = {r[1]: bool(r[2]) for r in cur.fetchall()}
+        if not unique_map.get(V18_19_DIVIDEND_UNIQUE):
+            errors.append(f"{V18_19_DIVIDEND_UNIQUE} 必须是 UNIQUE 索引")
+
+    cur.execute("SELECT COUNT(*) FROM dividend WHERE id = 1")
+    if cur.fetchone()[0] != 1:
+        errors.append("18→19 搬表后原分红行丢失")
+    # 同一天同一标的、金额不同的第二笔分红必须能同时存下
+    try:
+        cur.execute(
+            "INSERT INTO dividend (symbol, name, amount, date, payDate, isManual) "
+            "VALUES ('sh600519', '贵州茅台', 2.5, '2025-06-01', NULL, 0)"
+        )
+        conn.commit()
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"扩容后同一天同一标的多笔分红仍写不进去: {e}")
+    cur.execute(
+        "SELECT COUNT(*) FROM dividend WHERE symbol='sh600519' AND date='2025-06-01'"
+    )
+    if cur.fetchone()[0] != 2:
+        errors.append("同一天同一标的多笔分红应能同时存下 2 条")
+    return errors
+
+
 def validate_from_version(start_version, latest, target, blocks):
     """从某个 schema 基线版本跑到 latest 并双向比对，返回 (errors, stmt_count)。
 
@@ -564,6 +660,16 @@ def run_validation():
         errors.extend(check_17_18_column(conn17, stmts_17_18))
     finally:
         conn17.close()
+
+    # 独立路径：v18 库 --只跑 MIGRATION_18_19--> 断言索引 / exchangeRate / 分红唯一键
+    if V18_19_TO <= latest:
+        conn18 = sqlite3.connect(":memory:")
+        try:
+            build_from_schema(conn18, load_schema(V18_19_FROM))
+            stmts_18_19 = extract_migration_block(DB_SRC, V18_19_FROM, V18_19_TO)
+            errors.extend(check_18_19_contract(conn18, stmts_18_19))
+        finally:
+            conn18.close()
     return latest, db_version, errors
 
 
@@ -578,6 +684,10 @@ def main():
         f"MIGRATION_{COLUMN_CHECK_FROM_VERSION}_{COLUMN_CHECK_TO_VERSION} column check: "
         f"{COLUMN_CHECK_TABLE}.{COLUMN_CHECK_COLUMN} "
         f"{COLUMN_CHECK_TYPE} NOT NULL DEFAULT {COLUMN_CHECK_DEFAULT} OK"
+    )
+    print(
+        f"MIGRATION_{V18_19_FROM}_{V18_19_TO} contract check: "
+        f"indexes + asset_snapshots.exchangeRate nullable + dividend unique key OK"
     )
     print(
         f"VALIDATION PASSED: v1..v{latest - 1} -> v{latest} schema matches "

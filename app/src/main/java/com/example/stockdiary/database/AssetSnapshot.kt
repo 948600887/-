@@ -33,10 +33,20 @@ data class AssetSnapshot(
     val stockCost: Double = 0.0,
     val fundCost: Double = 0.0,
     val cryptoCost: Double = 0.0,
-    val bankDepositCost: Double = 0.0
+    val bankDepositCost: Double = 0.0,
+    /**
+     * 快照写入时冻结的美元兑人民币汇率（1 USD = ? CNY）。
+     * v19 新增列：历史快照没有这个信息，保持 null 且不得回填；UI 读取时必须按可空处理。
+     */
+    val exchangeRate: Double? = null
 ) {
     companion object {
-        fun fromAssets(assets: List<Asset>, date: String, @Suppress("UNUSED_PARAMETER") previousSnapshot: AssetSnapshot? = null): AssetSnapshot {
+        fun fromAssets(
+            assets: List<Asset>,
+            date: String,
+            @Suppress("UNUSED_PARAMETER") previousSnapshot: AssetSnapshot? = null,
+            exchangeRate: Double? = null
+        ): AssetSnapshot {
             val assetsOnly = assets.excludingDebts()
 
             val stocks = assetsOnly.filter { it.type == AssetType.STOCK }
@@ -71,7 +81,8 @@ data class AssetSnapshot(
                 stockCost = stockCost,
                 fundCost = fundCost,
                 cryptoCost = cryptoCost,
-                bankDepositCost = bankDepositCost
+                bankDepositCost = bankDepositCost,
+                exchangeRate = exchangeRate
             )
         }
     }

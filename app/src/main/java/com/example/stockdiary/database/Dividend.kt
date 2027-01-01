@@ -7,7 +7,12 @@ import androidx.room.PrimaryKey
     tableName = "dividend",
     indices = [
         androidx.room.Index(value = ["symbol"]),
-        androidx.room.Index(value = ["symbol", "date"], unique = true)
+        androidx.room.Index(value = ["date"]),
+        // 唯一键从 (symbol,date) 扩容：同一天同一标的允许存在多笔分红（金额/发放日/来源不同）。
+        androidx.room.Index(
+            value = ["symbol", "date", "amount", "payDate", "isManual"],
+            unique = true
+        )
     ]
 )
 data class Dividend(

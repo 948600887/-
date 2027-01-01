@@ -15,13 +15,17 @@ import org.json.JSONTokener
 import java.io.Writer
 
 /**
- * 备份**格式**版本：只描述本 JSON 结构的字段布局，与 Room 数据库版本（v18）无关。
+ * 备份**格式**版本：只描述本 JSON 结构的字段布局，与 Room 数据库版本（v19）无关。
  *
  * 之所以和 DB 版本解耦：备份文件是「7 张表的行快照」，不是数据库文件，不涉及
  * schema 迁移链。DB 版本只作为元信息写进 [BackupPayload.dbVersion] 供排查用，
  * 恢复时不参与任何建表/迁移决策。
+ *
+ * v2（DB v19）：snapshots 新增可空字段 `exchangeRate`。旧版 App 解码未知字段会静默忽略，
+ * 因此升到 2 让旧版明确拒绝并提示升级，而不是无声丢掉汇率；新版仍接受 formatVersion=1，
+ * 缺该字段按 null 处理（历史快照本来就没有汇率）。
  */
-const val BACKUP_FORMAT_VERSION = 1
+const val BACKUP_FORMAT_VERSION = 2
 
 /**
  * 备份文件损坏、缺关键结构、字段类型错或含非法枚举值。
@@ -332,13 +336,15 @@ object BackupCodec {
         assertUniqueKeys("transactions.id", payload.transactions.map { it.id })
         assertUniqueKeys("stock_basic.code", payload.stockBasics.map { it.code })
         assertUniqueKeys("fund_nav_cache.code", payload.fundNavCaches.map { it.code })
-        // dividend 除了主键，还有一条**业务唯一键**（实体上的 UNIQUE(symbol,date)）。
-        // 主键不重复不代表业务键不重复，而 DividendDao.insertAll 是 REPLACE ——
-        // 同标的同除息日的两行会被静默吃掉一行，界面仍显示「恢复成功」，用户少了一条分红。
-        // 与「主键重复必须拒绝」同口径：在事务外拦掉，绝不写库。
+        // dividend 除了主键，还有一条**业务唯一键**（v19 起扩容为
+        // UNIQUE(symbol,date,amount,payDate,isManual)）：同一天同一标的允许存在多笔
+        // 金额/发放日/来源不同的分红，但完全相同的行仍会被 DividendDao.insertAll 的 REPLACE
+        // 静默吃掉一行。与「主键重复必须拒绝」同口径：在事务外拦掉，绝不写库。
         assertUniqueKeys(
-            "dividend.(symbol,date)",
-            payload.dividends.map { it.symbol to it.date }
+            "dividend.(symbol,date,amount,payDate,isManual)",
+            payload.dividends.map {
+                listOf(it.symbol, it.date, it.amount, it.payDate, it.isManual)
+            }
         )
     }
 
@@ -372,6 +378,7 @@ object BackupCodec {
             requireFinite("snapshots.fundCost", it.fundCost)
             requireFinite("snapshots.cryptoCost", it.cryptoCost)
             requireFinite("snapshots.bankDepositCost", it.bankDepositCost)
+            requireFinite("snapshots.exchangeRate", it.exchangeRate)
         }
         payload.snapshotDetails.forEach {
             requireFinite("snapshotDetails.balance", it.balance)
@@ -441,6 +448,7 @@ object BackupCodec {
         put("fundCost", s.fundCost)
         put("cryptoCost", s.cryptoCost)
         put("bankDepositCost", s.bankDepositCost)
+        putDoubleOrNull("exchangeRate", s.exchangeRate)
     }
 
     private fun encodeSnapshotDetail(d: AssetSnapshotDetail): JSONObject = JSONObject().apply {
@@ -896,7 +904,9 @@ object BackupCodec {
         stockCost = o.doubleField("stockCost"),
         fundCost = o.doubleField("fundCost"),
         cryptoCost = o.doubleField("cryptoCost"),
-        bankDepositCost = o.doubleField("bankDepositCost")
+        bankDepositCost = o.doubleField("bankDepositCost"),
+        // v19 新增字段：旧备份（formatVersion=1）没有该键 → null，不得按 0 回填。
+        exchangeRate = o.optionalDouble("exchangeRate")
     )
 
     /**

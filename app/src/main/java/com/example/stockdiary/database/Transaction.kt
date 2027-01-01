@@ -1,9 +1,13 @@
 package com.example.stockdiary.database
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "transactions")
+@Entity(
+    tableName = "transactions",
+    indices = [Index(value = ["symbol"]), Index(value = ["date"])]
+)
 data class Transaction(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0L,

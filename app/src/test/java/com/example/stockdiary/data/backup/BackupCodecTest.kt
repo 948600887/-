@@ -1057,6 +1057,106 @@ class BackupCodecTest {
     }
 
     // ------------------------------------------------------------------
+    // v19 新增：快照 exchangeRate 导出/导入兼容
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `encode_快照exchangeRate写入JSON_有值与null都保留`() {
+        val withRate = samplePayload().copy(
+            snapshots = listOf(samplePayload().snapshots.single().copy(exchangeRate = 7.31))
+        )
+        val root = JSONObject(BackupCodec.encode(withRate))
+        val row = root.getJSONArray("snapshots").getJSONObject(0)
+        assertTrue("导出必须包含 exchangeRate 键", row.has("exchangeRate"))
+        assertEquals(7.31, row.getDouble("exchangeRate"), 1e-9)
+
+        val withoutRate = samplePayload().copy(
+            snapshots = listOf(samplePayload().snapshots.single().copy(exchangeRate = null))
+        )
+        val nullRow = JSONObject(BackupCodec.encode(withoutRate))
+            .getJSONArray("snapshots").getJSONObject(0)
+        assertTrue("null 值也必须显式写为 null 键", nullRow.has("exchangeRate"))
+        assertTrue(nullRow.isNull("exchangeRate"))
+    }
+
+    @Test
+    fun `decode_新备份exchangeRate_正确还原数值与null`() {
+        val payload = samplePayload().copy(
+            snapshots = listOf(
+                samplePayload().snapshots.single().copy(id = 1L, exchangeRate = 7.31),
+                samplePayload().snapshots.single().copy(id = 2L, exchangeRate = null)
+            )
+        )
+        val decoded = BackupCodec.decode(BackupCodec.encode(payload))
+        assertEquals(7.31, decoded.snapshots.first { it.id == 1L }.exchangeRate!!, 1e-9)
+        assertNull(decoded.snapshots.first { it.id == 2L }.exchangeRate)
+    }
+
+    @Test
+    fun `decode_旧v1备份缺exchangeRate_仍可恢复且按null处理`() {
+        // 旧版 App 导出的 v1 备份：snapshots 行里没有 exchangeRate 字段。
+        val json = JSONObject().apply {
+            put("formatVersion", 1)
+            put("dbVersion", 18)
+            put("exportedAt", 1L)
+            put("assets", JSONArray())
+            put("snapshots", JSONArray().put(JSONObject().apply {
+                put("id", 1L)
+                put("timestamp", 1L)
+                put("date", "2025-01-01")
+                put("totalAssets", 100.0)
+                put("totalLiabilities", 0.0)
+                put("netAssets", 100.0)
+            }))
+            put("snapshotDetails", JSONArray())
+            put("dividends", JSONArray())
+            put("transactions", JSONArray())
+            put("stockBasics", JSONArray())
+            put("fundNavCaches", JSONArray())
+        }.toString()
+        val decoded = BackupCodec.decode(json)
+        assertEquals(1, decoded.formatVersion)
+        assertEquals(100.0, decoded.snapshots.single().netAssets, 1e-9)
+        assertNull("旧备份缺 exchangeRate 必须按 null 恢复，不得回填为 0", decoded.snapshots.single().exchangeRate)
+    }
+
+    // ------------------------------------------------------------------
+    // v19：分红唯一键扩容（同一天同一标的多笔分红）
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `同一天同一标的多笔分红_备份导出导入均可保留`() {
+        val base = samplePayload().dividends.first().copy(
+            id = 1, symbol = "sh600519", date = "2025-06-01",
+            amount = 10.0, payDate = null, isManual = false
+        )
+        val payload = samplePayload().copy(
+            dividends = listOf(
+                base,
+                base.copy(id = 2, amount = 2.5),
+                base.copy(id = 3, amount = 10.0, payDate = "2025-06-20")
+            )
+        )
+        val decoded = BackupCodec.decode(BackupCodec.encode(payload))
+        assertEquals("同一天同一标的的多笔分红不得被备份校验拒收", 3, decoded.dividends.size)
+    }
+
+    @Test
+    fun `同一天同一标的多笔分红_完全相同的行仍被业务键拒绝`() {
+        val base = samplePayload().dividends.first().copy(
+            id = 1, symbol = "sh600519", date = "2025-06-01",
+            amount = 10.0, payDate = null, isManual = false
+        )
+        val payload = samplePayload().copy(
+            dividends = listOf(base, base.copy(id = 2))
+        )
+        val e = assertThrows(InvalidBackupException::class.java) {
+            BackupCodec.decode(BackupCodec.encode(payload))
+        }
+        assertTrue(e.message?.contains("重复主键") == true)
+    }
+
+    // ------------------------------------------------------------------
     // 分红 / 流水 / 基金净值缓存的必填边界
     // （QA 点出的 4 个「会让用户钱数错」的字段）
     // ------------------------------------------------------------------

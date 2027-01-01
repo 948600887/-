@@ -49,7 +49,7 @@ class MigrationTest {
 
     @Test
     @Throws(IOException::class)
-    fun migrate1To18_createsMissingTablesPreservesData() {
+    fun migrate1To19_createsMissingTablesPreservesData() {
         // 1) 建一个 v1 库并写入两条记录：dividend 在 v1 已存在（验证数据随迁移保留），
         //    transactions 也在 v1 存在（验证 16_17 的改表没把数据弄丢）
         helper.createDatabase(TEST_DB, 1).apply {
@@ -64,7 +64,7 @@ class MigrationTest {
             close()
         }
 
-        // 2) 用真实迁移链从 v1 升到 v17
+        // 2) 用真实迁移链从 v1 升到 v19
         val db: SupportSQLiteDatabase = Room
             .databaseBuilder(
                 ApplicationProvider.getApplicationContext(),
@@ -107,6 +107,15 @@ class MigrationTest {
         // 5.1) 17→18 新增的「是否定期/锁仓理财」标记列必须存在（布尔存为 INTEGER）
         assertColumnExists(db, "assets", "isEarnLocked")
 
+        // 5.2) 18→19 新增的快照汇率列必须存在（可空，历史行为 null）
+        assertColumnExists(db, "asset_snapshots", "exchangeRate")
+        val migratedRate = db.query(
+            "SELECT exchangeRate FROM asset_snapshots LIMIT 1"
+        ).use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+        assertTrue("历史快照 exchangeRate 应为 null（不得回填）", migratedRate == null)
+
         // 6) 新表 fund_nav_cache 已按 15_16 建好
         assertColumnExists(db, "fund_nav_cache", "nav")
 
@@ -131,6 +140,75 @@ class MigrationTest {
         }
         assertEquals(100.0, quantity, 0.0)
 
+        db.close()
+    }
+
+    @Test
+    @Throws(IOException::class)
+    fun migrate18To19_indexesExchangeRateAndWidenedDividendUniqueKey() {
+        // 1) 用 18.json 建 v18 基线库并写入一条历史快照、一条分红
+        helper.createDatabase(TEST_DB, 18).apply {
+            execSQL(
+                "INSERT INTO asset_snapshots " +
+                    "(id, timestamp, date, totalAssets, totalLiabilities, netAssets, totalCost, " +
+                    "totalProfit, yieldRate, stockValue, fundValue, cryptoValue, bankDepositValue, " +
+                    "stockCost, fundCost, cryptoCost, bankDepositCost) " +
+                    "VALUES (1, 1000, '2026-01-02', 100.0, 0.0, 100.0, 0.0, 0.0, 0.0, " +
+                    "100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)"
+            )
+            execSQL(
+                "INSERT INTO dividend (id, symbol, name, amount, date, payDate, isManual) " +
+                    "VALUES (1, 'sh600519', '贵州茅台', 10.0, '2025-06-01', NULL, 0)"
+            )
+            close()
+        }
+
+        // 2) 只跑 18→19 迁移，并用 19.json 做 Room schema 校验
+        val db = helper.runMigrationsAndValidate(
+            TEST_DB,
+            19,
+            true,
+            *StockDatabase.allMigrations()
+        )
+
+        // 3) 新索引存在
+        val indexes = db.query("SELECT name FROM sqlite_master WHERE type='index'").use { c ->
+            val list = mutableListOf<String>()
+            while (c.moveToNext()) list.add(c.getString(0))
+            list
+        }
+        for (idx in listOf(
+            "index_transactions_symbol",
+            "index_transactions_date",
+            "index_dividend_date",
+            "index_dividend_symbol_date_amount_payDate_isManual"
+        )) {
+            assertTrue("18→19 缺少索引 $idx", idx in indexes)
+        }
+        assertFalse("旧 (symbol,date) 唯一索引应被移除", "index_dividend_symbol_date" in indexes)
+
+        // 4) exchangeRate 可空且历史快照保持 null
+        assertColumnExists(db, "asset_snapshots", "exchangeRate")
+        db.query("SELECT exchangeRate FROM asset_snapshots WHERE id=1").use { c ->
+            assertTrue(c.moveToFirst())
+            assertTrue("历史快照 exchangeRate 必须为 null", c.isNull(0))
+        }
+
+        // 5) 分红数据保留，且同一天同一标的可再存一笔不同金额的分红
+        db.query("SELECT COUNT(*) FROM dividend WHERE id=1").use { c ->
+            assertTrue(c.moveToFirst())
+            assertEquals(1, c.getInt(0))
+        }
+        db.execSQL(
+            "INSERT INTO dividend (symbol, name, amount, date, payDate, isManual) " +
+                "VALUES ('sh600519', '贵州茅台', 2.5, '2025-06-01', NULL, 0)"
+        )
+        db.query(
+            "SELECT COUNT(*) FROM dividend WHERE symbol='sh600519' AND date='2025-06-01'"
+        ).use { c ->
+            assertTrue(c.moveToFirst())
+            assertEquals(2, c.getInt(0))
+        }
         db.close()
     }
 

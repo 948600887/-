@@ -63,11 +63,13 @@ class FundNavParserTest {
     fun setUp() {
         // 熔断状态与注入源是进程级全局的，每个用例都从出厂状态开始
         FundAPI.resetNavSourcesForTest()
+        FundMobileGuard.resetForTesting()
     }
 
     @After
     fun tearDown() {
         FundAPI.resetNavSourcesForTest()
+        FundMobileGuard.resetForTesting()
     }
 
     // ==================== 普通基金 / QDII ====================
@@ -436,7 +438,7 @@ class FundNavParserTest {
             "FTYPE":"指数型-海外股票","INDEXCODE":"NDX100","INDEXNAME":"纳斯达克100指数",
             "FSRQ":"2026-12-17","DWJZ":"1.8951"}}
         """.trimIndent()
-        val meta = FundNavParser.parseMeta(indexFund)
+        val meta = FundNavParser.parseMeta(indexFund, "015299")
         assertNotNull(meta)
         assertEquals("指数型-海外股票", meta!!.fundType)
         assertEquals("NDX100", meta.indexCode)
@@ -447,12 +449,12 @@ class FundNavParserTest {
             "FTYPE":"QDII-普通股票","INDEXCODE":"--","INDEXNAME":"--",
             "FSRQ":"2026-12-17","DWJZ":"2.1473"}}
         """.trimIndent()
-        val active = FundNavParser.parseMeta(activeQdii)
+        val active = FundNavParser.parseMeta(activeQdii, "501312")
         assertNotNull(active)
         assertEquals("QDII-普通股票", active!!.fundType)
         assertEquals("", active.indexCode)
 
-        val money = FundNavParser.parseMeta(moneyFundJson)
+        val money = FundNavParser.parseMeta(moneyFundJson, "004972")
         assertNotNull(money)
         assertEquals("货币型-普通货币", money!!.fundType)
         assertEquals("005", money.fundTypeCode)
@@ -460,14 +462,34 @@ class FundNavParserTest {
 
     @Test
     fun `基金画像缺字段或业务报错返回null`() {
-        assertNull(FundNavParser.parseMeta(""))
-        assertNull(FundNavParser.parseMeta("{\"Datas\":null,\"ErrCode\":0}"))
-        assertNull(FundNavParser.parseMeta("{\"Datas\":{\"FTYPE\":\"--\",\"INDEXCODE\":\"--\"}}"))
+        assertNull(FundNavParser.parseMeta("", "110022"))
+        assertNull(FundNavParser.parseMeta("{\"Datas\":null,\"ErrCode\":0}", "110022"))
         assertNull(
             FundNavParser.parseMeta(
-                "{\"Datas\":{\"FTYPE\":\"股票型\"},\"ErrCode\":61136403}"
+                "{\"Datas\":{\"FTYPE\":\"--\",\"INDEXCODE\":\"--\"}}", "110022"
             )
         )
+        assertNull(
+            FundNavParser.parseMeta(
+                "{\"Datas\":{\"FTYPE\":\"股票型\"},\"ErrCode\":61136403}", "110022"
+            )
+        )
+    }
+
+    @Test
+    fun `基金画像FCODE属于其他基金返回null_不把串号画像当成本基金的`() {
+        // 2027-01-01 真机：东财移动端配额限流后任意 FCODE 的画像都变成 161226
+        val poisoned = """
+            {"Datas":{"FCODE":"161226","SHORTNAME":"国投瑞银白银期货(LOF)A",
+            "FTYPE":"商品型","INDEXCODE":"--","FUNDTYPE":"006"}}
+        """.trimIndent()
+        assertNull(FundNavParser.parseMeta(poisoned, "015299"))
+        assertTrue(FundMobileGuard.isQuarantined())
+        // 缺 FCODE 同样不能确认身份 → null（不猜成这只基金的画像）
+        val noCode = """
+            {"Datas":{"FTYPE":"股票型","INDEXCODE":"000300"}}
+        """.trimIndent()
+        assertNull(FundNavParser.parseMeta(noCode, "015299"))
     }
 
     // ==================== 辅助 ====================

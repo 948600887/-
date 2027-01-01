@@ -399,9 +399,15 @@ class FundHoldingAPITest {
         val root = Files.createTempDirectory("lookthrough-attempt").toFile()
         try {
             FundHoldingAPI.init(FundHoldingDiskStore(root), FundHoldingAttemptLedger(root))
-            // fetchedAt 取当下：移动端口径的 TTL 只有 6 小时，用固定老时刻会让第二次调用又回源。
+            // fetchedAt 取当下：用固定老时刻会让第二次调用又回源。
+            // 用档案全量口径：移动端回落快照 2027-01-01 起不落盘，本用例要验证的是
+            // 「重启后磁盘缓存命中 → 游标不推进」，需要一份会落盘的档案快照。
             FundHoldingAPI.holdingSource = { code ->
-                snapshot(code).copy(fetchedAt = System.currentTimeMillis())
+                snapshot(code).copy(
+                    source = FundHoldingParser.SOURCE_ARCHIVE_FULL,
+                    coveragePercent = 92.0,
+                    fetchedAt = System.currentTimeMillis()
+                )
             }
             FundHoldingAPI.getHoldings("fund_110022")
 
@@ -1039,6 +1045,77 @@ class FundHoldingAPITest {
             now = at("2027-01-22T15:46:29+08:00")
             assertFalse(FundHoldingAPI.getHoldings("fund_005178").getOrNull()!!.isFromCache)
             assertEquals(2, calls)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `移动端回落快照不落盘_重启后重新回源`() = runBlocking {
+        // 2027-01-01 真机：东财配额限流时移动端持仓对任意 FCODE 回同一份假前十大，
+        // 4 只基金被写入并落盘。移动端回落快照统一只留内存，不写磁盘。
+        val root = Files.createTempDirectory("lookthrough-mobile-nopersist").toFile()
+        try {
+            FundHoldingAPI.init(FundHoldingDiskStore(root))
+            FundHoldingAPI.nowProvider = { at("2027-01-01T21:00:00+08:00") }
+            FundHoldingAPI.archiveFetcher = { _, _, _, bond -> if (bond) EMPTY_BODY else EMPTY_BODY }
+            var mobileCalls = 0
+            FundHoldingAPI.mobileFetcher = { code ->
+                mobileCalls++
+                snapshot(code).copy(reportDate = "2026-09-30", coveragePercent = 73.9)
+            }
+
+            val first = FundHoldingAPI.getHoldings("sh508080").getOrNull()!!
+            assertEquals(FundHoldingParser.SOURCE_MOBILE, first.source)
+            assertEquals(1, mobileCalls)
+            assertEquals(
+                "移动端回落快照不得写盘",
+                0,
+                FundHoldingDiskStore(root).fileCount()
+            )
+
+            // 模拟进程重启：内存清空、磁盘保留（本来就没有）
+            FundHoldingAPI.clearMemoryForTesting()
+            FundHoldingAPI.init(FundHoldingDiskStore(root))
+            val again = FundHoldingAPI.getHoldings("sh508080").getOrNull()!!
+            assertEquals(FundHoldingParser.SOURCE_MOBILE, again.source)
+            assertEquals(2, mobileCalls)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `旧版本落盘的移动端快照读回时被跳过_不把假持仓带进新进程`() = runBlocking {
+        val root = Files.createTempDirectory("lookthrough-mobile-legacy").toFile()
+        try {
+            // 旧版本写盘的「限流固定包」：source=mobile、报告期看似合法、coverage 73.9%
+            FundHoldingDiskStore(root).save(
+                "sh508080",
+                snapshot("sh508080").copy(
+                    reportDate = "2026-09-30",
+                    coveragePercent = 73.9,
+                    source = FundHoldingParser.SOURCE_MOBILE,
+                    fetchedAt = at("2026-12-31T22:57:00+08:00")
+                )
+            )
+            assertEquals(1, FundHoldingDiskStore(root).fileCount())
+            FundHoldingAPI.init(FundHoldingDiskStore(root))
+            FundHoldingAPI.nowProvider = { at("2027-01-01T21:00:00+08:00") }
+            var calls = 0
+            FundHoldingAPI.holdingSource = { code ->
+                calls++
+                snapshot(code).copy(
+                    source = FundHoldingParser.SOURCE_ARCHIVE_FULL,
+                    reportDate = "2026-06-30",
+                    coveragePercent = 92.0
+                )
+            }
+
+            val snap = FundHoldingAPI.getHoldings("sh508080").getOrNull()!!
+            assertFalse("旧的移动端落盘快照不得被当缓存读回", snap.isFromCache)
+            assertEquals(FundHoldingParser.SOURCE_ARCHIVE_FULL, snap.source)
+            assertEquals(1, calls)
         } finally {
             root.deleteRecursively()
         }

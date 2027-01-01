@@ -823,6 +823,11 @@ object FundAPI {
                         trace?.failureKind = NavFailureKind.SOURCE
                         trace?.countsTowardBreaker = true
                         lightweightStats.recordSourceFailure(roundId, "返回其他基金的数据")
+                        // 同域其它接口同受出口 IP 配额限流：打开移动端持仓回落静默窗
+                        // （移动端持仓响应没有基金码可自证身份，见 FundMobileGuard）。
+                        FundMobileGuard.markIdentityMismatch(
+                            "fund_nav", fundCode, null
+                        )
                         AppLogger.w(
                             FailureLogFormat.failureLine(
                                 roundId, fundCode, SOURCE_LIGHTWEIGHT,

@@ -105,7 +105,21 @@ class SinaFundDividendContractTest {
         assertEquals(true, parseFundProfileExists(exists, "110011"))
         assertEquals(false, parseFundProfileExists(missing, "999999"))
         assertNull(parseFundProfileExists(broken, "110011"))
-        assertEquals(false, parseFundProfileExists(exists, "161226"))
+        // 响应属于另一只基金 = 未知（2027-01-01 限流串号），绝不能判成「本基金不存在」
+        assertNull(parseFundProfileExists(exists, "161226"))
+        // 缺 FCODE 同样无法确认身份 → 未知
+        assertNull(parseFundProfileExists("""{"Datas":{"SHORTNAME":"x"},"Success":true}""", "110011"))
+        FundMobileGuard.resetForTesting()
+    }
+
+    @Test
+    fun `基金档案接口_限流串号计入身份不符并打开移动端静默窗`() {
+        val other = """{"Datas":{"FCODE":"161226","SHORTNAME":"x"},"Success":true}"""
+        assertNull(parseFundProfileExists(other, "015299"))
+        assertTrue((SourceIdentityGuard.mismatchSnapshot()["fund_profile:015299"] ?: 0L) >= 1L)
+        assertTrue(FundMobileGuard.isQuarantined())
+        FundMobileGuard.resetForTesting()
+        SourceIdentityGuard.resetForTesting()
     }
 
     @Test

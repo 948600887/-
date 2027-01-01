@@ -202,7 +202,7 @@ object FundNavParser {
      * 报文不是 JSON / 业务报错 / `Datas` 缺失一律返回 null；`"--"`、字面量 `"null"`
      * 与空串都按「没有该字段」处理（东财的无值占位符）。
      */
-    fun parseMeta(json: String): FundMeta? {
+    fun parseMeta(json: String, expectedCode: String): FundMeta? {
         if (json.isBlank()) return null
         val root = try {
             JSONObject(json)
@@ -211,6 +211,31 @@ object FundNavParser {
         }
         if (hasBusinessError(root)) return null
         val datas = root.optJSONObject("Datas") ?: return null
+        // 身份校验（2027-01-01 真机诊断）：fundmobapi 出口 IP 配额用尽后，任意 FCODE 都回
+        // 同一只基金（实测全变成 161226）的完整画像；不校验会把别的基金的 FTYPE / INDEXCODE
+        // 当成这只的。缺失 FCODE 同样按「无法确认」拒绝（返回 null 退回名称启发式），不猜。
+        val observed = datas.optString("FCODE", "").trim()
+        if (observed.isEmpty()) {
+            SourceIdentityGuard.record(
+                source = "fund_profile",
+                requestedCode = expectedCode,
+                observedCode = null,
+                status = SourceIdentity.UNVERIFIABLE,
+                detail = "画像响应缺少 FCODE"
+            )
+            return null
+        }
+        if (SourceIdentityGuard.checkCode(expectedCode, observed) == SourceIdentity.MISMATCH) {
+            SourceIdentityGuard.record(
+                source = "fund_profile",
+                requestedCode = expectedCode,
+                observedCode = observed,
+                status = SourceIdentity.MISMATCH,
+                detail = "画像响应属于其他基金"
+            )
+            FundMobileGuard.markIdentityMismatch("fund_profile", expectedCode, observed)
+            return null
+        }
         val meta = FundMeta(
             fundType = readMetaText(datas, "FTYPE"),
             indexCode = readMetaText(datas, "INDEXCODE"),

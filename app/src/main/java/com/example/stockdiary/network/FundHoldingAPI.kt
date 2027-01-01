@@ -14,6 +14,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Request
+import org.json.JSONObject
 import java.util.Calendar
 import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
@@ -396,7 +397,13 @@ object FundHoldingAPI : FundHoldingLoader {
                 // **限流回落快照不落盘**：它是「本轮打不开档案」的临时产物，落盘后重启
                 // 会被当可用数据（磁盘没有内存里那份 3 小时短 TTL 的上下文）。重启即重抓，
                 // 让下一轮有机会拿到全量（2026-12-20 线上 107 只被固化成前十大的修正）。
-                if (!snapshot.archiveThrottled) {
+                // **移动端回落快照同样不落盘**（2027-01-01）：东财配额限流时
+                // `FundMNInverstPosition` 对任意 FCODE 回同一份固定前十大且响应无基金码可自证，
+                // 误采信一次就不该被固化到磁盘跨进程续命；只留内存按 7 天 / 3 小时 TTL 自愈，
+                // 重启后重新回源（档案成功则自然覆盖成真数据）。
+                if (!snapshot.archiveThrottled &&
+                    snapshot.source != FundHoldingParser.SOURCE_MOBILE
+                ) {
                     diskStore?.save(code, snapshot)
                 }
             } else {
@@ -442,6 +449,10 @@ object FundHoldingAPI : FundHoldingLoader {
                 // 限流回落快照**不跨进程**视为有效：旧版本可能已把它写盘，这里读回后
                 // 直接跳过（不删文件，成功回源时会覆盖）。否则重启后又是 107 只前十大。
                 if (snapshot.archiveThrottled) return@forEach
+                // 移动端回落快照同样不跨进程有效（2027-01-01）：旧版本写盘的移动端快照里
+                // 可能混有限流固定包（2027-01-01 真机 4 只基金被写成假前十大并落盘），
+                // 读回一律跳过让它重新回源自愈，不把假持仓带进新进程。
+                if (snapshot.source == FundHoldingParser.SOURCE_MOBILE) return@forEach
                 // 不用「先 get 再 put」：并发抓取刚写入的新快照不该被磁盘里的旧副本覆盖。
                 cache.putIfAbsent(key, snapshot, snapshot.fetchedAt)
             }
@@ -523,6 +534,8 @@ object FundHoldingAPI : FundHoldingLoader {
         attemptLedger = null
         // 档案流量闸也是进程级单例：令牌 / 514 熔断 / 负缓存必须一起复位。
         FundArchiveTrafficGate.resetForTesting()
+        // 移动端串号静默窗与同指纹表也是进程级的。
+        FundMobileGuard.resetForTesting()
     }
 
     /**
@@ -1098,6 +1111,17 @@ object FundHoldingAPI : FundHoldingLoader {
      * 的瞬时脉冲（2026-12-19 真机事故的直接诱因之一）。
      */
     private suspend fun fetchFromMobile(code: String): FundHoldingParser.Snapshot {
+        // 串号静默窗（2027-01-01 真机诊断）：同域任一接口刚发现「返回其他基金的数据」，
+        // 说明出口 IP 正处于东财配额限流窗口，此刻移动端持仓对任意 FCODE 都回同一份固定前十大。
+        // 窗口内一个请求都不发、一份响应都不采信（连「第一只」也不放过）。
+        val guardNow = nowProvider()
+        if (FundMobileGuard.isQuarantined(guardNow)) {
+            throw FundHoldingParser.FundHoldingParseException(
+                "移动端持仓处于限流串号静默窗（剩余 " +
+                    "${FundMobileGuard.quarantineRemainingMs(guardNow) / 1000}s）: fundCode=$code",
+                FundHoldingParser.FailureKind.SOURCE
+            )
+        }
         if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_MOBILE)) {
             throw FundHoldingParser.FundHoldingParseException(
                 "移动端持仓接口同域限流熔断中: fundCode=$code",
@@ -1158,7 +1182,132 @@ object FundHoldingAPI : FundHoldingLoader {
                     "持仓响应体为空或超过大小上限: fundCode=$code",
                     FundHoldingParser.FailureKind.SOURCE
                 )
-            return FundHoldingParser.parse(body, code)
+            val snapshot = FundHoldingParser.parse(body, code)
+            return validateMobileSnapshot(code, fcode, snapshot)
+        }
+    }
+
+    /**
+     * 移动端持仓回落响应的**身份/伪包防护**（2027-01-01 真机诊断）。
+     *
+     * `FundMNInverstPosition` 的响应里没有基金代码，限流后对任意 FCODE 都返回同一份
+     * 固定前十大（实测 2176 字节、10 只股票、coverage 73.9%），无法直接判身份。两道闸：
+     * 1. 先看 [FundMobileGuard] 的串号静默窗（同域净值/画像/档案接口刚发现串号）；
+     * 2. 记指纹看同一份持仓是否在窗口内已经属于**另一只基金**：命中后调轻量档案接口
+     *    （带 `FCODE`）自证一次。一致 → 是 A/C 份额等共享组合，放行；不符 → 计入身份不符、
+     *    打开静默窗并丢弃；无法确认（请求失败/缺 FCODE）→ 同样丢弃，宁缺毋滥。
+     */
+    private suspend fun validateMobileSnapshot(
+        code: String,
+        fcode: String,
+        snapshot: FundHoldingParser.Snapshot
+    ): FundHoldingParser.Snapshot {
+        val now = nowProvider()
+        if (FundMobileGuard.isQuarantined(now)) {
+            throw FundHoldingParser.FundHoldingParseException(
+                "移动端持仓处于限流串号静默窗（剩余 " +
+                    "${FundMobileGuard.quarantineRemainingMs(now) / 1000}s）: fundCode=$code",
+                FundHoldingParser.FailureKind.SOURCE
+            )
+        }
+        val duplicateOf = FundMobileGuard.recordAndFindDuplicate(fcode, snapshot, now)
+            ?: return snapshot
+        val probe = probeMobileIdentity(fcode)
+        if (probe.status == SourceIdentity.MATCH) {
+            AppLogger.i(
+                "移动端持仓与 $duplicateOf 同指纹但档案接口身份一致（份额共享组合）: " +
+                    "code=$code fcode=$fcode",
+                TAG
+            )
+            return snapshot
+        }
+        if (probe.status == SourceIdentity.MISMATCH) {
+            SourceIdentityGuard.record(
+                source = "fund_holding_mobile",
+                requestedCode = fcode,
+                observedCode = probe.observedCode,
+                status = SourceIdentity.MISMATCH,
+                detail = "移动端持仓同指纹跨基金，档案接口返回其他基金"
+            )
+            FundMobileGuard.markIdentityMismatch(
+                "fund_holding_mobile", fcode, probe.observedCode, now
+            )
+        }
+        throw FundHoldingParser.FundHoldingParseException(
+            "移动端持仓疑似限流固定包（与 $duplicateOf 同指纹，身份自检=${probe.status}" +
+                "${probe.observedCode?.let { " observed=$it" } ?: ""}）: fundCode=$code",
+            FundHoldingParser.FailureKind.SOURCE
+        )
+    }
+
+    /**
+     * 用带 `FCODE` 的轻量档案接口（`FundMNBasicInformation`）给移动端持仓响应自证身份。
+     *
+     * 只在「同指纹跨基金」这一罕见分支上调用（A/C 份额 / 限流固定包），不增加常规回落的请求量。
+     * 任何失败都归为 [SourceIdentity.UNVERIFIABLE]，由调用方按不可信丢弃。
+     */
+    private suspend fun probeMobileIdentity(fcode: String): SourceIdentityCheck {
+        val url = APIEndpoints.Eastmoney.MOBILE_BASE_URL +
+            APIEndpoints.Eastmoney.FUND_BASIC_INFO_PATH +
+            "?FCODE=$fcode&deviceid=Wap&plat=Wap&product=EFund&version=2.0.0"
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("User-Agent", APIEndpoints.Headers.MOBILE_UA)
+            .addHeader("Referer", APIEndpoints.Headers.EASTMONEY_REFERER)
+            .build()
+        return try {
+            if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_MOBILE)) {
+                return SourceIdentityCheck(
+                    SourceIdentity.UNVERIFIABLE, fcode, detail = "同域限流熔断中，无法自证身份"
+                )
+            }
+            HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_MOBILE, TrafficPriority.INTERACTIVE)
+            val response = client.newCall(request).execute()
+            response.use {
+                if (it.code == HostTrafficGate.THROTTLE_HTTP_CODE ||
+                    it.code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE
+                ) {
+                    HostTrafficGate.markThrottled(
+                        HostTrafficGate.HOST_FUND_MOBILE,
+                        "identity:$fcode",
+                        it.code
+                    )
+                }
+                if (!it.isSuccessful) {
+                    return SourceIdentityCheck(
+                        SourceIdentity.UNVERIFIABLE, fcode, detail = "HTTP ${it.code}"
+                    )
+                }
+                val body = ResponseBodyLimits.readTextLimited(it.body)
+                    ?: return SourceIdentityCheck(
+                        SourceIdentity.UNVERIFIABLE, fcode, detail = "响应为空"
+                    )
+                val observed = try {
+                    JSONObject(body).optJSONObject("Datas")
+                        ?.optString("FCODE", "")
+                        ?.trim()
+                        .orEmpty()
+                } catch (e: Exception) {
+                    ""
+                }
+                if (observed.isEmpty()) {
+                    return SourceIdentityCheck(
+                        SourceIdentity.UNVERIFIABLE, fcode, detail = "响应缺少 FCODE"
+                    )
+                }
+                SourceIdentityCheck(
+                    status = SourceIdentityGuard.checkCode(fcode, observed),
+                    requestedCode = fcode,
+                    observedCode = observed,
+                    detail = "移动端持仓身份自检"
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            SourceIdentityCheck(
+                SourceIdentity.UNVERIFIABLE, fcode, detail = "身份自检失败: ${e.message}"
+            )
         }
     }
 
@@ -1171,6 +1320,8 @@ object FundHoldingAPI : FundHoldingLoader {
     private suspend fun fetchFundInvestmentRatio(code: String): Double? {
         // 资产配置接口同样是东财移动端：与移动端持仓共用 fundmobapi 的同域预算。
         if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_MOBILE)) return null
+        // 串号静默窗内该接口同样只会回别人的数据（且响应无基金码可自证身份）：按未取得处理。
+        if (FundMobileGuard.isQuarantined(nowProvider())) return null
         val fcode = requestFcode(code)
         val url = APIEndpoints.Eastmoney.MOBILE_BASE_URL +
             APIEndpoints.Eastmoney.FUND_ASSET_ALLOCATION_PATH +
@@ -1215,6 +1366,8 @@ object FundHoldingAPI : FundHoldingLoader {
      */
     private suspend fun fetchFundProfile(code: String): FundNavParser.FundMeta? {
         if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_MOBILE)) return null
+        // 串号静默窗内不白跑：限流时任何人问画像都回同一只基金，parseMeta 也会拒。
+        if (FundMobileGuard.isQuarantined(nowProvider())) return null
         val fcode = requestFcode(code)
         val url = APIEndpoints.Eastmoney.MOBILE_BASE_URL +
             APIEndpoints.Eastmoney.FUND_BASIC_INFO_PATH +
@@ -1241,7 +1394,7 @@ object FundHoldingAPI : FundHoldingLoader {
                 }
                 if (!it.isSuccessful) return null
                 val body = ResponseBodyLimits.readTextLimited(it.body) ?: return null
-                FundNavParser.parseMeta(body)
+                FundNavParser.parseMeta(body, fcode)
             }
         } catch (e: CancellationException) {
             throw e

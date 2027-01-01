@@ -202,8 +202,9 @@ internal fun parseSinaFundDividendResponse(
 /**
  * 基金档案接口：`Datas` 非空且 FCODE 对得上才算存在。
  *
- * 返回 null 表示「未知」（网络/业务繁忙等，调用方不得当不存在）；只有响应明确
- * `Success=true` 但 Datas 为空，或业务错误明确说「基金代码不存在」时才返回 false。
+ * 返回 null 表示「未知」（网络/业务繁忙、响应缺少 FCODE、或响应属于另一只基金——
+ * 东财出口 IP 配额限流后会整片回同一只基金的数据），调用方不得当不存在；
+ * 只有响应明确 `Success=true` 但 Datas 为空，或业务错误明确说「基金代码不存在」时才返回 false。
  */
 internal fun parseFundProfileExists(json: String, fundCode: String): Boolean? = runCatching {
     val root = JSONObject(json)
@@ -215,8 +216,26 @@ internal fun parseFundProfileExists(json: String, fundCode: String): Boolean? = 
         return if (errMsg.contains("不存在")) false else null
     }
     val datas = root.optJSONObject("Datas") ?: return false
-    val code = datas.optString("FCODE")
-    if (code.isBlank()) false else code == fundCode
+    val code = datas.optString("FCODE", "").trim()
+    when {
+        // 缺身份字段：既不能当存在也不能当不存在（限流串号 / 字段变更）→ 未知。
+        code.isEmpty() -> null
+        SourceIdentityGuard.checkCode(fundCode, code) == SourceIdentity.MATCH -> true
+        else -> {
+            // 响应明确属于另一只基金（2027-01-01 真机：限流后全部回 161226）。
+            // 旧实现返回 false 会把「限流串号」当成「这只基金不存在」，导致误报
+            // 「基金分红空结果无法确认：档案接口=false」并触发错误的下游分支。
+            SourceIdentityGuard.record(
+                source = "fund_profile",
+                requestedCode = fundCode,
+                observedCode = code,
+                status = SourceIdentity.MISMATCH,
+                detail = "基金档案接口返回其他基金的数据"
+            )
+            FundMobileGuard.markIdentityMismatch("fund_profile_exists", fundCode, code)
+            null
+        }
+    }
 }.getOrNull()
 
 /**

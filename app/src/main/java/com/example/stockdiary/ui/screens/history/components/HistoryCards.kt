@@ -1,6 +1,7 @@
 package com.example.stockdiary.ui.screens.history.components
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -26,16 +28,21 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -72,31 +79,53 @@ fun HistoryPeriodSelector(
     // 7 个 chip 按权重等宽铺满整行（3 字的「自定义」略宽），不再用横向滚动：
     // 之前 horizontalScroll 下 Row 拿不到视口宽度约束，chips 只按内容宽度靠左排，
     // 屏宽足够（如 412dp）时整行最右侧会空出一截，看起来像少了一个按钮。
-    Row(
+    //
+    // HST-06：小屏（<320dp 可用宽）或系统大字体时按可用宽/字体缩放降一档字号与内边距，
+    // 并加 Ellipsis 兜底（极端缩放宁可省略号也不切掉半个字）；chip 用 selectable + Role.Tab，
+    // 读屏能播报当前选中周期。
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(5.dp)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
     ) {
-        periodOptions.forEach { (key, label) ->
-            val isSelected = selectedPeriod == key
-            Surface(
-                modifier = Modifier
-                    .weight(if (label.length >= 3) 1.35f else 1f)
-                    .clickable { onPeriodSelected(key) },
-                shape = RoundedCornerShape(8.dp),
-                color = if (isSelected) AppTheme.colors.primary else AppTheme.colors.surfaceContainerLow,
-                contentColor = if (isSelected) AppTheme.colors.onPrimary else AppTheme.colors.onSurfaceVariant
-            ) {
-                Text(
-                    text = label, fontSize = 13.sp,
-                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                    maxLines = 1,
-                    textAlign = TextAlign.Center,
+        val fontScale = LocalDensity.current.fontScale
+        val compact = maxWidth < 320.dp || fontScale > 1.15f
+        val fontSize = when {
+            !compact -> 13.sp
+            fontScale >= 1.4f || maxWidth < 300.dp -> 10.sp
+            else -> 11.sp
+        }
+        val horizontalPadding = if (compact) 1.dp else 2.dp
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 5.dp)
+        ) {
+            periodOptions.forEach { (key, label) ->
+                val isSelected = selectedPeriod == key
+                Surface(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 2.dp, vertical = 6.dp)
-                )
+                        .weight(if (label.length >= 3) 1.35f else 1f)
+                        .selectable(
+                            selected = isSelected,
+                            role = Role.Tab,
+                            onClick = { onPeriodSelected(key) }
+                        ),
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (isSelected) AppTheme.colors.primary else AppTheme.colors.surfaceContainerLow,
+                    contentColor = if (isSelected) AppTheme.colors.onPrimary else AppTheme.colors.onSurfaceVariant
+                ) {
+                    Text(
+                        text = label, fontSize = fontSize,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = horizontalPadding, vertical = 6.dp)
+                    )
+                }
             }
         }
     }
@@ -117,15 +146,21 @@ fun HistoryCustomRangeBar(
     onApply: (LocalDate, LocalDate) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val today = remember { MarketClock.today() }
-    var draftStart by remember { mutableStateOf(appliedStart ?: today.withDayOfMonth(1)) }
-    var draftEnd by remember { mutableStateOf(appliedEnd ?: today) }
-    var showStartPicker by remember { mutableStateOf(false) }
-    var showEndPicker by remember { mutableStateOf(false) }
-
-    // 应用值变化（首次进自定义默认本月 / 上一次成功应用）时同步草稿
-    LaunchedEffect(appliedStart) { appliedStart?.let { draftStart = it } }
-    LaunchedEffect(appliedEnd) { appliedEnd?.let { draftEnd = it } }
+    // HST-01：草稿与日期选择器开关用 rememberSaveable（以 epochDay Long 保存，避免依赖
+    // LocalDate 的序列化），旋屏/配置变更后未点「确定」的草稿与打开的日期选择器都不丢。
+    // 不监听 appliedStart/End 回写草稿：应用成功时草稿本就等于应用值；切走周期再回来时
+    // 组件重新进入组合，会按最新 applied 值初始化。
+    val today = MarketClock.today()
+    var draftStartEpoch by rememberSaveable {
+        mutableStateOf((appliedStart ?: today.withDayOfMonth(1)).toEpochDay())
+    }
+    var draftEndEpoch by rememberSaveable {
+        mutableStateOf((appliedEnd ?: today).toEpochDay())
+    }
+    val draftStart = LocalDate.ofEpochDay(draftStartEpoch)
+    val draftEnd = LocalDate.ofEpochDay(draftEndEpoch)
+    var showStartPicker by rememberSaveable { mutableStateOf(false) }
+    var showEndPicker by rememberSaveable { mutableStateOf(false) }
 
     Row(
         modifier = modifier
@@ -136,12 +171,14 @@ fun HistoryCustomRangeBar(
     ) {
         RangeDateField(
             date = draftStart,
+            label = "开始日期",
             onClick = { showStartPicker = true },
             modifier = Modifier.weight(1f)
         )
         Text("至", fontSize = 13.sp, color = AppTheme.colors.onSurfaceVariant)
         RangeDateField(
             date = draftEnd,
+            label = "结束日期",
             onClick = { showEndPicker = true },
             modifier = Modifier.weight(1f)
         )
@@ -158,7 +195,7 @@ fun HistoryCustomRangeBar(
         HistoryDatePickerDialog(
             initialDate = draftStart,
             onConfirm = {
-                draftStart = it
+                draftStartEpoch = it.toEpochDay()
                 showStartPicker = false
             },
             onDismiss = { showStartPicker = false }
@@ -168,7 +205,7 @@ fun HistoryCustomRangeBar(
         HistoryDatePickerDialog(
             initialDate = draftEnd,
             onConfirm = {
-                draftEnd = it
+                draftEndEpoch = it.toEpochDay()
                 showEndPicker = false
             },
             onDismiss = { showEndPicker = false }
@@ -179,11 +216,15 @@ fun HistoryCustomRangeBar(
 @Composable
 private fun RangeDateField(
     date: LocalDate,
+    label: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Surface(
-        modifier = modifier.clickable(onClick = onClick),
+        // HST-06：两个日期框读屏要能区分「开始日期/结束日期」
+        modifier = modifier
+            .clickable(onClick = onClick)
+            .semantics { contentDescription = "$label $date" },
         shape = RoundedCornerShape(8.dp),
         color = AppTheme.colors.surfaceContainerLow,
         contentColor = AppTheme.colors.onSurface

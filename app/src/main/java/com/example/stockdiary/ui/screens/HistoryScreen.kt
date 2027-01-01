@@ -32,6 +32,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,8 +71,9 @@ fun HistoryScreen(
 
     // 提示宿主在导航层（见 GoldVaultNavHost）：本页只发消息，不持有 SnackbarHostState
     val appSnackbar = LocalAppSnackbar.current
-    var showSaveDialog by remember { mutableStateOf(false) }
-    var showSnapshotManager by remember { mutableStateOf(false) }
+    // HST-01：旋屏/配置变更后弹窗不丢（与设置页 P3-12 同口径）
+    var showSaveDialog by rememberSaveable { mutableStateOf(false) }
+    var showSnapshotManager by rememberSaveable { mutableStateOf(false) }
     val managerSnapshots by viewModel.managerSnapshots.collectAsStateWithLifecycle()
 
     // 快照管理列表只在其打开时订阅全表，关闭即停
@@ -149,9 +151,15 @@ fun HistoryScreen(
                             tint = AppTheme.colors.onSurfaceVariant
                         )
                     }
+                    // HST-04：首帧未就绪/读取失败/正在保存时不给点——此时 uiState.assets 为空，
+                    // 弹窗会显示「净资产 ¥0.00」且保存必报「当天没有持仓」，误导用户。
+                    val canSaveSnapshot = !uiState.isSaving &&
+                        uiState.snapshotsFrameReady &&
+                        uiState.loadError == null &&
+                        !uiState.isLoading
                     IconButton(
                         onClick = { showSaveDialog = true },
-                        enabled = !uiState.isSaving
+                        enabled = canSaveSnapshot
                     ) {
                         if (uiState.isSaving) {
                             CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
@@ -159,7 +167,11 @@ fun HistoryScreen(
                             Icon(
                                 Icons.Default.Save,
                                 contentDescription = "保存快照",
-                                tint = if (uiState.hasTodaySnapshot) AppTheme.colors.onSurfaceVariant else MaterialTheme.colorScheme.primary
+                                tint = when {
+                                    !canSaveSnapshot -> AppTheme.colors.onSurfaceVariant.copy(alpha = 0.38f)
+                                    uiState.hasTodaySnapshot -> AppTheme.colors.onSurfaceVariant
+                                    else -> MaterialTheme.colorScheme.primary
+                                }
                             )
                         }
                     }

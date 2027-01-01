@@ -21,7 +21,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -29,6 +29,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
 import com.example.stockdiary.database.AssetSnapshot
 import com.example.stockdiary.ui.theme.AppTheme
@@ -57,10 +58,32 @@ fun SnapshotManagerDialog(
     operationError: String? = null,
     operationNotice: String? = null
 ) {
-    var pendingAction by remember { mutableStateOf<PendingAction?>(null) }
-    var editingSnapshot by remember { mutableStateOf<AssetSnapshot?>(null) }
+    // HST-01：只保存可序列化的 date/动作类型/编辑目标日期，旋屏重建后确认框与编辑框能复原
+    // （PendingAction / AssetSnapshot 本身不进 Bundle；编辑目标按 date 从列表反查）。
+    var pendingActionKind by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingActionDate by rememberSaveable { mutableStateOf<String?>(null) }
+    val pendingAction = pendingActionDate?.let { date ->
+        when (pendingActionKind) {
+            ACTION_DELETE -> PendingAction.Delete(date)
+            ACTION_RESAVE -> PendingAction.Resave(date)
+            else -> null
+        }
+    }
+    var editingDate by rememberSaveable { mutableStateOf<String?>(null) }
+    val editingSnapshot = editingDate?.let { date -> snapshots.firstOrNull { it.date == date } }
+    val clearPending = {
+        pendingActionKind = null
+        pendingActionDate = null
+    }
 
-    Dialog(onDismissRequest = onDismiss) {
+    // HST-02：操作在途时不允许用返回键/点外部关闭弹窗（否则结果回执丢失且可能串到下次打开）
+    Dialog(
+        onDismissRequest = { if (!isOperating) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !isOperating,
+            dismissOnClickOutside = !isOperating
+        )
+    ) {
         Surface(
             shape = MaterialTheme.shapes.large,
             color = AppTheme.colors.surface,
@@ -145,12 +168,14 @@ fun SnapshotManagerDialog(
                                 snapshot = snapshot,
                                 previous = previous,
                                 enabled = !isOperating,
-                                onEdit = { editingSnapshot = snapshot },
+                                onEdit = { editingDate = snapshot.date },
                                 onDelete = {
-                                    pendingAction = PendingAction.Delete(snapshot.date)
+                                    pendingActionKind = ACTION_DELETE
+                                    pendingActionDate = snapshot.date
                                 },
                                 onResave = {
-                                    pendingAction = PendingAction.Resave(snapshot.date)
+                                    pendingActionKind = ACTION_RESAVE
+                                    pendingActionDate = snapshot.date
                                 }
                             )
                             HorizontalDivider(color = AppTheme.colors.outlineVariant)
@@ -163,7 +188,7 @@ fun SnapshotManagerDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End
                 ) {
-                    TextButton(onClick = onDismiss) { Text("关闭") }
+                    TextButton(onClick = onDismiss, enabled = !isOperating) { Text("关闭") }
                 }
             }
         }
@@ -171,7 +196,7 @@ fun SnapshotManagerDialog(
 
     pendingAction?.let { action ->
         AlertDialog(
-            onDismissRequest = { pendingAction = null },
+            onDismissRequest = { if (!isOperating) clearPending() },
             title = { Text(if (action is PendingAction.Delete) "删除快照" else "重存快照") },
             text = {
                 Text(
@@ -191,7 +216,7 @@ fun SnapshotManagerDialog(
                             is PendingAction.Delete -> onDelete(action.date)
                             is PendingAction.Resave -> onResave(action.date)
                         }
-                        pendingAction = null
+                        clearPending()
                     }
                 ) {
                     Text(if (action is PendingAction.Delete) "删除" else "重存")
@@ -200,7 +225,7 @@ fun SnapshotManagerDialog(
             dismissButton = {
                 TextButton(
                     enabled = !isOperating,
-                    onClick = { pendingAction = null }
+                    onClick = { clearPending() }
                 ) { Text("取消") }
             }
         )
@@ -209,14 +234,17 @@ fun SnapshotManagerDialog(
     editingSnapshot?.let { snapshot ->
         SnapshotEditDialog(
             snapshot = snapshot,
-            onDismiss = { editingSnapshot = null },
+            onDismiss = { editingDate = null },
             onConfirm = { input ->
                 onUpdate(snapshot.date, input)
-                editingSnapshot = null
+                editingDate = null
             }
         )
     }
 }
+
+private const val ACTION_DELETE = "delete"
+private const val ACTION_RESAVE = "resave"
 
 private sealed interface PendingAction {
     val date: String

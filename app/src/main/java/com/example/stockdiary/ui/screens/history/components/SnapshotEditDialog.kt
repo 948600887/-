@@ -21,6 +21,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -49,15 +50,17 @@ fun SnapshotEditDialog(
     onConfirm: (SnapshotAmountInput) -> Unit
 ) {
     val initial = remember(snapshot.id, snapshot.date) { SnapshotAmountEditor.inputOf(snapshot) }
-    var stockText by remember(initial) { mutableStateOf(SnapshotAmountEditor.amountText(initial.stock)) }
-    var fundText by remember(initial) { mutableStateOf(SnapshotAmountEditor.amountText(initial.fund)) }
-    var cryptoText by remember(initial) { mutableStateOf(SnapshotAmountEditor.amountText(initial.crypto)) }
-    var depositText by remember(initial) { mutableStateOf(SnapshotAmountEditor.amountText(initial.deposit)) }
-    var liabilitiesText by remember(initial) { mutableStateOf(SnapshotAmountEditor.amountText(initial.liabilities)) }
+    // HST-01：输入与二次确认态改用 rememberSaveable，旋屏/配置变更后已填的金额与确认步骤不丢
+    var stockText by rememberSaveable(snapshot.id, snapshot.date) { mutableStateOf(SnapshotAmountEditor.amountText(initial.stock)) }
+    var fundText by rememberSaveable(snapshot.id, snapshot.date) { mutableStateOf(SnapshotAmountEditor.amountText(initial.fund)) }
+    var cryptoText by rememberSaveable(snapshot.id, snapshot.date) { mutableStateOf(SnapshotAmountEditor.amountText(initial.crypto)) }
+    var depositText by rememberSaveable(snapshot.id, snapshot.date) { mutableStateOf(SnapshotAmountEditor.amountText(initial.deposit)) }
+    var liabilitiesText by rememberSaveable(snapshot.id, snapshot.date) { mutableStateOf(SnapshotAmountEditor.amountText(initial.liabilities)) }
 
-    var pendingConfirm by remember { mutableStateOf<SnapshotAmountInput?>(null) }
+    // 二次确认只需要一个布尔 + 已解析的输入（parsed 由上面 5 个文本实时重算，旋屏恢复后仍一致）
+    var confirming by rememberSaveable { mutableStateOf(false) }
     // 只有点过保存之后才把校验错误显形，避免刚打开还没输入就一片红
-    var submitAttempted by remember { mutableStateOf(false) }
+    var submitAttempted by rememberSaveable { mutableStateOf(false) }
 
     val parsed = parseInput(stockText, fundText, cryptoText, depositText, liabilitiesText)
     val errorText = when {
@@ -138,7 +141,7 @@ fun SnapshotEditDialog(
                                 input == null || !SnapshotAmountEditor.isValid(input) ->
                                     submitAttempted = true
                                 !SnapshotAmountEditor.hasChanges(snapshot, input) -> onDismiss()
-                                else -> pendingConfirm = input
+                                else -> confirming = true
                             }
                         }
                     ) { Text("保存") }
@@ -147,14 +150,15 @@ fun SnapshotEditDialog(
         }
     }
 
-    pendingConfirm?.let { input ->
+    val confirmInput = parsed?.takeIf { confirming && SnapshotAmountEditor.isValid(it) }
+    if (confirmInput != null) {
         SnapshotEditConfirmDialog(
             snapshot = snapshot,
-            input = input,
-            onCancel = { pendingConfirm = null },
+            input = confirmInput,
+            onCancel = { confirming = false },
             onConfirm = {
-                onConfirm(input)
-                pendingConfirm = null
+                onConfirm(confirmInput)
+                confirming = false
             }
         )
     }

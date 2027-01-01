@@ -9,7 +9,6 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
-| 小伍 | 01-01 15:10 | 全仓复审实施：gradle/proguard/文档归档 + utils/di/VM/分红链路（逐笔见 git log，依据 reviews/2027-01-01-架构与实现现状全面复审.md） | 预计 4~6h，超时刷新 |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
@@ -1876,3 +1875,15 @@ QA 回归结论 IS_PASS: YES，无源码 Bug。四条要收的已收完，**其�
   - `app/src/main/java/com/example/stockdiary/data/repository/AssetRepository.kt`：第 6 条修复链的调用顺序不能动——`runAssetRepair(` ×6 + `runSnapshotDedup(` ×1，`StartupRepairOrderTest` 会直接红。
   - `.gitattributes` 必须在工作区干净后单独提交；混进业务提交会把整仓换行噪声算进 diff。
 - **验证边界**：`check_gate.sh` 全绿（2104 例 / 0 skipped）；真机 UI 未验——本轮只动文档、测试与既有重构，未新增界面行为。
+
+### 2027-01-01 17:25 · 小伍（本机）— 复审 30 条全部实施（12 笔提交，未 push）
+
+- **为什么**：`docs/reviews/2027-01-01-架构与实现现状全面复审.md` 30 条，用户原话「全部优化，不用管ai-b」（授权见本页 15:10 行）。提交链：`994c11b0`(复审文档) → `c3b5d8e1`/`de58278a`(build 清理+proguard) → `f5d8f760`/`a09efbd5`/`f9f91530`(批次二) → `e215a501`(P1-1 单向化) → `b15f37ad`(P2-1 utils 红线) → `0e37010b`/`a6c96049`/`85f1c9b1`/`de4759ee`(VM 窄依赖/AppLogger/UA/门禁收尾)。
+- **坑（给下一个人）**：
+  1. **proguard 整库 keep 已删**（compose/lifecycle/okhttp，P1-2）：release dex 未压缩体积 44.2MB→26.2MB，构建级验证过；**真机冒烟未做**，下次出包后请优先回归「启动/行情/导入/备份恢复」。
+  2. **SyncResultTypes/SnapshotCompleteness 现在住在 data/price**：曾试放 common，因 data.contract/data.price 依赖违反 common 零下游红线被否——想再下沉先把 SourceStats/SyncErrorType 问题解决。
+  3. **check_invariants_selftest.py 的 A3/A8/A11 锚点是 `) : ViewModel() {`**（PortfolioViewModel 里唯一）；再改 PortfolioViewModel 结构时同步换锚点。
+  4. **utils→data.price 还剩 1 条豁免**（AssetExtensions→ExchangeRateManager，纯内存查表）：归零需把 database 的 AssetSnapshot 遗留列计算移出，单独授权。
+  5. **P2-3 只完成 VM 侧**：四个 Repository 的 getInstance 过渡入口仍在（sync Worker 无 container 入口，收口波及 12 main+13 test），单独排期。
+  6. **SettingsViewModel 按域拆分（P3-3 另一半）未做**：1181 行+大量测试桩，风险不配本轮收益，待单独授权。
+- **验证边界**：完整门禁 GATE PASSED（3080 例 / 0 失败 / 0 跳过 / 283 XML，10 步全 PASS）；check_invariants 11/11 + 自测 15/15；静态红线 grep 全部归零（repository→sync、dividend→repository、common 下游、viewmodels container）。未跑真机、未出包、未 push。

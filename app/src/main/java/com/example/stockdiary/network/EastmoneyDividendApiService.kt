@@ -1,6 +1,7 @@
 package com.example.stockdiary.network
 
 import com.example.stockdiary.common.APIEndpoints
+import com.example.stockdiary.common.Timeouts
 import com.example.stockdiary.data.dividend.DividendData
 import com.example.stockdiary.data.dividend.DividendDateValidator
 import kotlinx.coroutines.Dispatchers
@@ -139,7 +140,7 @@ class EastmoneyDividendApiService(private val context: Context) {
                         .header("Referer", "https://emweb.securities.eastmoney.com/PC_HSF10/Dividend/index?type=web&code=$refererCode")
                         .build()
                     
-                    val response = client.newCall(request).execute()
+                    val response = client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
                     // use：body 读取抛异常（连接中断 / 解压失败）时也必须关闭连接，
                     // 原先是 string() 之后再 close()，异常路径会漏关、把连接池拖垮。
                     // readTextLimited：不信任声明长度、边读边计数，超 16MB 当本次失败——
@@ -321,7 +322,7 @@ class EastmoneyDividendApiService(private val context: Context) {
                         .header("Referer", "https://emweb.securities.eastmoney.com/PC_HSF10/Dividend/index?type=web&code=${securityCodes.first()}")
                         .build()
 
-                    val response = client.newCall(request).execute()
+                    val response = client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
                     // 同逐条路径：use 保证读取异常时也关连接，readTextLimited 给读取封顶
                     val responseText = response.use { resp ->
                         if (!resp.isSuccessful) {

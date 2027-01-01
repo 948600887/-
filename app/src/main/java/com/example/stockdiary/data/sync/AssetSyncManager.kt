@@ -481,8 +481,8 @@ object AssetSyncManager {
      * 不会误伤）。没有在途手动同步时是 no-op；后台 Worker（startTime>0）从不登记，
      * 因此不受影响。
      *
-     * 取消会经协程树一路传到 [runSync]，在途请求的 await 立即返回、同步立即收尾，
-     * 残余阻塞在 OkHttp execute() 里的线程由 callTimeout（见 [com.example.stockdiary.network.NetworkClient]）兜底回收。
+     * 取消会经协程树一路传到 [runSync]，在途请求统一走带硬截止的可取消封装
+     * （OkHttpCallExt.awaitResponse/awaitTextResponse）：取消时立即 `Call.cancel()` 收尾。
      * 各调用方的 catch 已按铁律 `catch (CancellationException) { throw e }` 透传，刷新态在
      *  finally 里复位，不会弹错误提示也不会永久转圈。
      */

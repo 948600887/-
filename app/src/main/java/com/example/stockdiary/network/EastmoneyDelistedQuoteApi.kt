@@ -1,6 +1,7 @@
 package com.example.stockdiary.network
 
 import com.example.stockdiary.common.APIEndpoints
+import com.example.stockdiary.common.Timeouts
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.StockCodeManager
 import kotlinx.coroutines.CancellationException
@@ -64,7 +65,7 @@ object EastmoneyDelistedQuoteApi {
                 .build()
             if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_PUSH2HIS)) return null
             HostTrafficGate.acquire(HostTrafficGate.HOST_PUSH2HIS, TrafficPriority.BACKGROUND)
-            client.newCall(request).execute().use { response ->
+            client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS).use { response ->
                 if (!response.isSuccessful) {
                     if (response.code == HostTrafficGate.THROTTLE_HTTP_CODE ||
                         response.code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE

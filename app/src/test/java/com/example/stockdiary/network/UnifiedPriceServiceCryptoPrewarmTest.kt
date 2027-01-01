@@ -328,9 +328,10 @@ class UnifiedPriceServiceCryptoPrewarmTest {
     }
 
     @Test
-    fun `重试只切一层不递归_请求次数有硬上限`() = runBlocking {
-        // 60 个**全部非法**的 symbol：整片 400 → 切 6 个子片 → 子片全部 400 后直接回落。
-        // 若哪天被改成递归二分，请求数会炸到几十上百；这里钉死上限 = 1 + ⌈60/10⌉ = 7。
+    fun `重试切小后逐对隔离有预算硬上限_请求数不爆炸`() = runBlocking {
+        // 60 个**全部非法**的 symbol：整片 400 → 切 6 个子片 → 子片仍 400 时逐对隔离，
+        // 但隔离探测总预算固定为 CRYPTO_BATCH_ISOLATION_MAX_PROBES（12），
+        // 请求数硬上限 = 1 + ⌈60/10⌉ + 12 = 19；绝不能递归二分炸到上百次。
         val codes = (1..60).map { "BAD$it" }
         val client = recordingClient { req -> respond(400, """{"code":-1121,"msg":"Invalid symbol."}""", req) }
 
@@ -340,14 +341,73 @@ class UnifiedPriceServiceCryptoPrewarmTest {
         assertTrue("全部非法时不应有任何标的进 map", map.isEmpty())
         // 常量声明在 object UnifiedPriceService 内部，跨文件引用必须带对象限定名
         val retrySize = UnifiedPriceService.CRYPTO_BATCH_RETRY_SYMBOLS
-        val upperBound = 1 + (codes.size + retrySize - 1) / retrySize
+        val probeCap = UnifiedPriceService.CRYPTO_BATCH_ISOLATION_MAX_PROBES
+        val upperBound = 1 + (codes.size + retrySize - 1) / retrySize + probeCap
         val actual = requestCount.get()
-        assertEquals("请求数应为 1 次整片 + 6 次子片", upperBound, actual)
-        val withinBudget: Boolean = actual <= upperBound
+        assertEquals("1 次整片 + 6 次子片 + 12 次隔离探测", upperBound, actual)
+        assertTrue("请求数不得超过硬上限：实际 $actual > $upperBound", actual <= upperBound)
+    }
+
+    @Test
+    fun `代币化美股永续形态SPYUSDT_批量前直接剔除不再进请求`() = runBlocking {
+        val client = recordingClient { req ->
+            val asked = symbolsOf(req.url.toString())
+            assertTrue("SPYUSDT 不得进批量: $asked", "SPYUSDT" !in asked)
+            respond(200, tickers(*asked.map { it to "100" }.toTypedArray()), req)
+        }
+
+        val map = UnifiedPriceService.prewarmCryptoPrices(
+            listOf("BTC", "SPYUSDT"),
+            forceRefresh = true,
+            client = client
+        ).getOrThrow()
+
+        assertEquals("批量只应请求 BTCUSDT", listOf("BTCUSDT"), symbolsOf(lastUrl.get()))
+        assertEquals("只发 1 次整片请求，不再因 SPYUSDT 触发整片 400", 1, requestCount.get())
+        assertTrue("BTC 正常拿到价", "BTC" in map)
+        assertFalse("SPYUSDT 不进批量结果（回落逐标的）", "SPYUSDT" in map)
+    }
+
+    @Test
+    fun `批内孤立确认的坏交易对立即拉黑_下一轮批量前过滤只发合法片`() = runBlocking {
+        val valid = (1..10).map { "TOK$it" }
+        val invalidCode = "LDSHIB2"
+        val invalidPair = "SHIB2USDT"
+        val client = recordingClient { req ->
+            val asked = symbolsOf(req.url.toString())
+            if (invalidPair in asked) {
+                respond(400, """{"code":-1121,"msg":"Invalid symbol."}""", req)
+            } else {
+                respond(200, tickers(*asked.map { it to "100" }.toTypedArray()), req)
+            }
+        }
+
+        val first = UnifiedPriceService.prewarmCryptoPrices(
+            valid + invalidCode,
+            forceRefresh = true,
+            client = client
+        ).getOrThrow()
+        assertEquals("首轮合法标的仍从子片拿到价", 10, first.size)
+        assertTrue("首轮坏码不进 map", invalidCode !in first)
         assertTrue(
-            "请求数必须收敛在「1 + 子片数」以内，不得递归爆炸：实际 $actual > $upperBound",
-            withinBudget
+            "批内单符号 400 应立即登记坏交易对",
+            invalidPair in UnifiedPriceService.nonTradablePairsForTesting()
         )
+
+        requestCount.set(0)
+        lastUrl.set("")
+        val second = UnifiedPriceService.prewarmCryptoPrices(
+            valid + invalidCode,
+            forceRefresh = true,
+            client = client
+        ).getOrThrow()
+        assertEquals("次轮 10 个合法标的照常拿价", 10, second.size)
+        assertTrue("次轮坏码仍不进 map", invalidCode !in second)
+        assertTrue(
+            "次轮批量不应再含 $invalidPair: ${symbolsOf(lastUrl.get())}",
+            invalidPair !in symbolsOf(lastUrl.get())
+        )
+        assertEquals("次轮无坏码，只发 1 次整片请求", 1, requestCount.get())
     }
 
     // ---------- 5b. 整片超时：同样切小重试一层（附代价闸门） ----------

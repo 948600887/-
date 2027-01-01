@@ -20,7 +20,7 @@ import org.junit.Test
  *
  * - 确认过的无效交易对（持久化跨进程保留）在批量前按交易对剔除，同底层不同 code 也能拦住；
  * - 单只取价命中无效交易对黑名单时不再发网络请求；
- * - 小片（≤10）整片 400 不再原样重发一次同样的请求；
+ * - 小片（≤10）整片 400 不再原样重发同一批，而是逐对隔离（有请求上限），坏码拉黑、合法码照常回填；
  * - 持久化 JSON 解析按 7 天 TTL 过滤、编码可回读。
  */
 class UnifiedPriceServiceInvalidPairTest {
@@ -108,7 +108,7 @@ class UnifiedPriceServiceInvalidPairTest {
     }
 
     @Test
-    fun `小片400不再原样重发一次相同请求`() = runBlocking {
+    fun `小片400不再原样重发同一批而是逐对隔离`() = runBlocking {
         val codes = listOf("BAD1", "BAD2", "BAD3")
         val client = recordingClient { req ->
             respond(400, """{"code":-1121,"msg":"Invalid symbol."}""", req)
@@ -118,10 +118,47 @@ class UnifiedPriceServiceInvalidPairTest {
             .getOrThrow()
 
         assertTrue("全部无效时不应有任何标的进 map", map.isEmpty())
-        assertEquals("3 个交易对的小片 400 只应发 1 次，不再原样重发子片", 1, requestCount.get())
+        // 1 次整片 400 + 3 次单符号隔离；绝不原样重发 ["BAD1USDT","BAD2USDT","BAD3USDT"]
+        assertEquals("小片 400 后逐对隔离：共 4 次请求", 4, requestCount.get())
+        assertEquals("不得发出重复请求", requestCount.get(), requestedUrls.distinct().size)
+        assertTrue(
+            "坏交易对隔离后应登记进黑名单，下一轮批量前直接过滤",
+            "BAD1USDT" in UnifiedPriceService.nonTradablePairsForTesting()
+        )
         val stat = UnifiedPriceService.cryptoSourceStatsSnapshot().single()
-        assertEquals("小片 400 按符号级失败记账", 3, stat.symbolLevelFailure)
+        assertEquals("小片 400 隔离后按符号级失败记账", 3, stat.symbolLevelFailure)
         assertEquals("无效交易对不是源故障", 0, stat.sourceLevelFailure)
+    }
+
+    @Test
+    fun `小片内单个坏码不再拖垮整片_合法标的仍从隔离请求拿到价`() = runBlocking {
+        val client = recordingClient { req ->
+            val asked = symbolsOf(req.url.toString())
+            if ("BADUSDT" in asked) {
+                respond(400, """{"code":-1121,"msg":"Invalid symbol."}""", req)
+            } else {
+                respond(
+                    200,
+                    """[${asked.joinToString(",") { """{"symbol":"$it","lastPrice":"100"}""" }}]""",
+                    req
+                )
+            }
+        }
+
+        val map = UnifiedPriceService.prewarmCryptoPrices(
+            listOf("TOK1", "BAD", "TOK2"),
+            forceRefresh = true,
+            client = client
+        ).getOrThrow()
+
+        assertEquals("合法标的应拿到价", setOf("TOK1", "TOK2"), map.keys)
+        assertFalse("坏码不进 map", "BAD" in map)
+        assertEquals("1 次整片 400 + 3 次逐对隔离", 4, requestCount.get())
+        val stat = UnifiedPriceService.cryptoSourceStatsSnapshot().single()
+        assertEquals(2, stat.success)
+        assertEquals(1, stat.symbolLevelFailure)
+        assertEquals(0, stat.sourceLevelFailure)
+        assertEquals(0, stat.batchFailedShards)
     }
 
     @Test

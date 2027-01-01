@@ -9,6 +9,7 @@ import com.example.stockdiary.common.PriceFreshnessPolicy
 import com.example.stockdiary.common.RoundSourceFailureScope
 import com.example.stockdiary.common.SourceIds
 import com.example.stockdiary.common.Result
+import com.example.stockdiary.common.Timeouts
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CompletableDeferred
@@ -348,7 +349,7 @@ object SinaStockAPI : StockAPI {
                 // 批量价是后台高频只读：走后台优先级（给交互请求让行），
                 // 速率 4/s 与批量并发度 MAX_BATCH_CONCURRENCY 一致。
                 HostTrafficGate.acquire(HostTrafficGate.HOST_SINA_HQ, TrafficPriority.BACKGROUND)
-                val response = activeClient.newCall(httpRequest).execute()
+                val response = activeClient.newCall(httpRequest).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
                 reqUrl = httpRequest.url.toString()
                 response.use {
                     if (!it.isSuccessful) {

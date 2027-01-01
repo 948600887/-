@@ -3,6 +3,7 @@ package com.example.stockdiary.network
 import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.common.BoundedTtlCache
 import com.example.stockdiary.common.PriceCacheClearRegistry
+import com.example.stockdiary.common.Timeouts
 import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -371,7 +372,7 @@ internal object CsiIndexApi {
         }
         // 对账是旁路：后台批量让行，不与穿透主链抢令牌。
         HostTrafficGate.acquire(host, TrafficPriority.BACKGROUND)
-        val response = client.newCall(request(url)).execute()
+        val response = client.newCall(request(url)).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
         response.use {
             if (it.code == HostTrafficGate.THROTTLE_HTTP_CODE ||
                 it.code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE
@@ -395,7 +396,7 @@ internal object CsiIndexApi {
      */
     private suspend fun httpProfile(fundCode: String, url: String): String? {
         val startedAt = System.currentTimeMillis()
-        val response = client.newCall(request(url)).execute()
+        val response = client.newCall(request(url)).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
         response.use {
             val bodyLength = it.body?.contentLength() ?: -1L
             // 档案请求级一行：频度被 1 次/秒的令牌桶封顶，不会刷屏。
@@ -426,7 +427,7 @@ internal object CsiIndexApi {
             throw TransientFetchException("同域流量闸熔断中: $host")
         }
         HostTrafficGate.acquire(host, TrafficPriority.BACKGROUND)
-        val response = client.newCall(request(url)).execute()
+        val response = client.newCall(request(url)).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
         response.use {
             if (it.code == HostTrafficGate.THROTTLE_HTTP_CODE ||
                 it.code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE

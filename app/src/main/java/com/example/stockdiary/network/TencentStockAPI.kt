@@ -3,6 +3,7 @@ package com.example.stockdiary.network
 import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.common.Result
 import com.example.stockdiary.common.RoundSourceFailureScope
+import com.example.stockdiary.common.Timeouts
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.FailureLogFormat
 import com.example.stockdiary.utils.StockCodeManager
@@ -71,7 +72,7 @@ object TencentStockAPI : StockAPI {
                 }
                 // 逐只价是后台高频只读：后台优先级、速率 6/s 与同步并发度一致。
                 HostTrafficGate.acquire(HostTrafficGate.HOST_TENCENT, TrafficPriority.BACKGROUND)
-                val response = client.newCall(request).execute()
+                val response = client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
                 response.use {
                     if (!it.isSuccessful) {
                         if (it.code == HostTrafficGate.THROTTLE_HTTP_CODE ||

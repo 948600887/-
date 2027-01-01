@@ -1,6 +1,7 @@
 package com.example.stockdiary.network
 
 import com.example.stockdiary.common.APIEndpoints
+import com.example.stockdiary.common.Timeouts
 import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -56,7 +57,7 @@ class SinaExchangeRateSource : RateSource {
                 .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT)
                 .build()
 
-            NetworkClient.defaultClient.newCall(request).execute().use { response ->
+            NetworkClient.defaultClient.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS).use { response ->
                 if (!response.isSuccessful) {
                     AppLogger.w("汇率源 HTTP ${response.code}", TAG)
                     return@use null
@@ -149,7 +150,7 @@ class ErApiExchangeRateSource : RateSource {
                 .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT)
                 .build()
 
-            NetworkClient.defaultClient.newCall(request).execute().use { response ->
+            NetworkClient.defaultClient.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS).use { response ->
                 if (!response.isSuccessful) {
                     AppLogger.w("汇率兜底源 HTTP ${response.code}", TAG)
                     return@use null

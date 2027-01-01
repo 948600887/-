@@ -165,7 +165,7 @@ object EastmoneySkillApi {
                 .addHeader("Content-Type", "application/json")
                 .addHeader("apikey", key)
                 .build()
-            client.newCall(request).execute().use { response ->
+            client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS).use { response ->
                 if (response.isSuccessful) {
                     AppResult.Success(response.body?.string() ?: "")
                 } else {

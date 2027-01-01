@@ -2,6 +2,7 @@ package com.example.stockdiary.network
 
 import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.common.PriceCacheClearRegistry
+import com.example.stockdiary.common.Timeouts
 import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -265,13 +266,13 @@ object Sp500ProxyApi {
         diskStore?.clear()
     }
 
-    private fun httpText(url: String): String? {
+    private suspend fun httpText(url: String): String? {
         val request = Request.Builder()
             .url(url)
             .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT)
             .addHeader("Referer", "https://www.ishares.com/")
             .build()
-        val response = client.newCall(request).execute()
+        val response = client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
         response.use {
             if (!it.isSuccessful) return null
             return ResponseBodyLimits.readTextLimited(it.body, MAX_BODY_BYTES)

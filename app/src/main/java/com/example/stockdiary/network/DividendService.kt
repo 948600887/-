@@ -11,6 +11,7 @@ import com.example.stockdiary.data.dividend.DividendDateValidator
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.common.APIEndpoints
+import com.example.stockdiary.common.Timeouts
 import com.example.stockdiary.common.Result as AppResult
 import kotlinx.coroutines.CancellationException
 import okhttp3.OkHttpClient
@@ -99,7 +100,7 @@ class DividendService {
                     .build()
                 
                 // 3. 执行请求
-                val response = client.newCall(request).execute()
+                val response = client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
                 response.use {
                     if (!it.isSuccessful) {
                         if (it.code == com.example.stockdiary.network.HostTrafficGate.THROTTLE_HTTP_CODE ||

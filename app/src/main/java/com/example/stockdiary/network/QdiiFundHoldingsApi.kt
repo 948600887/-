@@ -3,6 +3,7 @@ package com.example.stockdiary.network
 import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.common.PriceCacheClearRegistry
 import com.example.stockdiary.common.Result
+import com.example.stockdiary.common.Timeouts
 import com.example.stockdiary.data.export.writeAtomically
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.StockCodeManager
@@ -254,7 +255,7 @@ object QdiiFundHoldingsApi : QdiiFundHoldingsLoader {
             .build()
         val htmlUrl: String
         val directBody: String?
-        redirectlessClient.newCall(request).execute().use { response ->
+        redirectlessClient.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS).use { response ->
             val code = response.code
             if (code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE ||
                 code == HostTrafficGate.THROTTLE_HTTP_CODE
@@ -300,7 +301,7 @@ object QdiiFundHoldingsApi : QdiiFundHoldingsLoader {
             .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT)
             .addHeader("Referer", REFERER)
             .build()
-        NetworkClient.fundClient.newCall(request).execute().use { response ->
+        NetworkClient.fundClient.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS).use { response ->
             if (response.code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE ||
                 response.code == HostTrafficGate.THROTTLE_HTTP_CODE
             ) {

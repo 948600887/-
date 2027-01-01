@@ -1,6 +1,7 @@
 package com.example.stockdiary.network
 
 import com.example.stockdiary.common.APIEndpoints
+import com.example.stockdiary.common.Timeouts
 import com.example.stockdiary.data.dividend.DividendDateValidator
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.utils.AppLogger
@@ -63,7 +64,7 @@ class SinaFundDividendApiService {
                 .url(url)
                 .header("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
                 .build()
-            val response = client.newCall(request).execute()
+            val response = client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
             val text = response.use { resp ->
                 if (!resp.isSuccessful) {
                     if (resp.code == HostTrafficGate.THROTTLE_HTTP_CODE ||
@@ -108,7 +109,7 @@ class SinaFundDividendApiService {
                 .url("$PROFILE_URL?FCODE=$fundCode&deviceid=Wap&plat=Wap&product=EFund&version=2.0.0")
                 .header("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
                 .build()
-            val response = client.newCall(request).execute()
+            val response = client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
             val text = response.use { resp ->
                 if (resp.code == HostTrafficGate.THROTTLE_HTTP_CODE ||
                     resp.code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE

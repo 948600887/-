@@ -493,6 +493,40 @@ class AppLoggerTest {
         assertTrue("出厂默认 = 开", AppLogger.isVerboseFileForTesting())
     }
 
+    /**
+     * 2027-01-02 诊断包：行情高峰 4 次队列溢出共丢 26 行。
+     * 旧上限 1000 + 2s flush 窗口下，短时间 1500 条必然丢最旧；新口径必须全部落盘且不出现溢出 WARN。
+     */
+    @Test
+    fun 爆发入队超过旧上限一千条_全部落盘且无溢出告警() {
+        val total = 1500
+        val (main, _) = withLogFile(debug = false) {
+            repeat(total) { index -> AppLogger.i("burst-line-$index", "BurstTag") }
+        }
+        val written = main.lineSequence().count { it.contains("burst-line-") }
+        assertEquals("1500 条爆发日志必须一行不少", total, written)
+        assertTrue("第一条也不能被丢", main.contains("burst-line-0"))
+        assertTrue("最后一条必须在", main.contains("burst-line-${total - 1}"))
+        assertFalse("正常爆发不应触发队列溢出告警:\n$main", main.contains("队列溢出丢弃"))
+    }
+
+    /** 队列容量与落盘节奏的口径护栏：容量必须远高于旧 1000，窗口必须短于旧 2s。 */
+    @Test
+    fun 日志队列容量与落盘窗口已调大调快() {
+        assertTrue(
+            "队列上限应至少 20000（旧 1000）",
+            LogFileWriter.MAX_QUEUE_SIZE >= 20_000
+        )
+        assertTrue(
+            "高水位应低于上限，提前触发落盘",
+            LogFileWriter.QUEUE_HIGH_WATER_MARK in 1 until LogFileWriter.MAX_QUEUE_SIZE
+        )
+        assertTrue(
+            "延迟落盘窗口应不超过 500ms（旧 2000ms）",
+            LogFileWriter.FLUSH_INTERVAL_MS <= 500L
+        )
+    }
+
     /** 同一原因连续跳过 ≥10 只折叠成一行，并保留首尾明细（2026-12-21） */
     @Test
     fun skip_同原因连续跳过十只起折叠且保留首尾() {

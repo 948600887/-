@@ -1,15 +1,21 @@
 package com.example.stockdiary.network
 
+import com.example.stockdiary.common.Timeouts
 import java.io.IOException
 import java.net.SocketTimeoutException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 
 /** 一次文本响应的最小结果：非 2xx 不读响应体（与各调用方既有行为一致）。 */
 internal data class HttpTextResponse(
@@ -77,4 +83,62 @@ internal suspend fun Call.awaitTextResponse(timeoutMs: Long): HttpTextResponse {
     } catch (e: TimeoutCancellationException) {
         throw SocketTimeoutException("请求超过硬截止时间 ${timeoutMs}ms")
     }
+}
+
+/**
+ * 所有同步阻塞 `Call.execute()` 的统一收口：把调用移到独立 IO 工作协程，
+ * 外层协程只挂起等待，受 [timeoutMs] 墙钟硬截止约束；取消/超时时调用 `Call.cancel()`
+ * 关闭连接与读取，调用方不再被阻塞在 `execute()` 上等到 callTimeout。
+ *
+ * 与 [awaitTextResponse] 的分工：
+ * - [awaitTextResponse] 用 `enqueue`，只给基金净值两条路径用（非 2xx 不读 body、限量读文本）；
+ * - [awaitResponse] 保留完整 `Response`（状态码 / 响应头 / 响应体），供其余各 API 调用点
+ *   原地替换 `withContext(Dispatchers.IO) { call.execute() }`，行为与响应处理代码零改动。
+ *
+ * 响应体在硬截止内一次性读入内存（沿用 [ResponseBodyLimits] 的 16MB 上限），因此超时与
+ * 取消同样覆盖「响应体读取」阶段；超过上限按 IOException 走既有失败/降级路径。
+ */
+internal suspend fun Call.awaitResponse(timeoutMs: Long = Timeouts.REQUEST_HARD_DEADLINE_MS): Response {
+    return try {
+        withTimeout(timeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                cont.invokeOnCancellation {
+                    runCatching { cancel() }
+                }
+                responseWorkerScope.launch {
+                    try {
+                        val materialized = materializeResponse(execute())
+                        if (cont.isActive) cont.resume(materialized) else materialized.close()
+                    } catch (t: Throwable) {
+                        if (cont.isActive) cont.resumeWithException(t)
+                    }
+                }
+            }
+        }
+    } catch (e: TimeoutCancellationException) {
+        throw SocketTimeoutException("请求超过硬截止时间 ${timeoutMs}ms")
+    }
+}
+
+/** 独立工作作用域：不随调用方协程取消而等待阻塞线程，由 `Call.cancel()` 终止底层 IO。 */
+private val responseWorkerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+/**
+ * 把 OkHttp 响应体在硬截止内读成内存快照，再重建一个可 `use`/`string()` 的 [Response]。
+ * 保留状态码、消息、响应头、协议与时间戳（Qdii 需要 `Location`，日志需要 `contentLength`）。
+ */
+private fun materializeResponse(response: Response): Response {
+    val body = response.body
+    val contentType = body?.contentType()
+    val bytes = try {
+        if (body == null) ByteArray(0) else ResponseBodyLimits.readBytesLimited(body)
+    } finally {
+        response.close()
+    }
+    if (bytes == null) {
+        throw IOException("响应体过大，已放弃")
+    }
+    return response.newBuilder()
+        .body(bytes.toResponseBody(contentType))
+        .build()
 }

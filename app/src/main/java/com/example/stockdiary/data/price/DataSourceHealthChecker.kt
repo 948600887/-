@@ -7,9 +7,11 @@ import kotlinx.coroutines.withContext
 import okhttp3.Request
 import com.example.stockdiary.common.APIEndpoints
 import com.example.stockdiary.common.ApiManager
+import com.example.stockdiary.common.Timeouts
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.network.EastmoneySkillApi
 import com.example.stockdiary.network.FundNavParser
+import com.example.stockdiary.network.awaitResponse
 import com.example.stockdiary.network.NetworkClient
 import com.example.stockdiary.network.TencentStockAPI
 import kotlinx.coroutines.CancellationException
@@ -198,7 +200,7 @@ object DataSourceHealthChecker {
 
             // 必须 use{}：ResponseBody 不 close 的话连接不会归还连接池，
             // 每次打开设置页都会泄漏 3 条，直到 keepAlive 60s 超时才释放
-            client.newCall(request).execute().use { response ->
+            client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS).use { response ->
                 val latency = System.currentTimeMillis() - startTime
                 val bodyText = if (response.isSuccessful) response.body?.string().orEmpty() else ""
 
@@ -262,7 +264,7 @@ object DataSourceHealthChecker {
                 .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
                 .build()
 
-            client.newCall(request).execute().use { response ->
+            client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS).use { response ->
                 val latency = System.currentTimeMillis() - startTime
                 val body = if (response.isSuccessful) response.body?.string().orEmpty() else ""
                 val parsed = if (response.isSuccessful) {
@@ -311,7 +313,7 @@ object DataSourceHealthChecker {
                 .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
                 .build()
 
-            client.newCall(request).execute().use { response ->
+            client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS).use { response ->
                 val latency = System.currentTimeMillis() - startTime
 
                 DataSourceHealth(

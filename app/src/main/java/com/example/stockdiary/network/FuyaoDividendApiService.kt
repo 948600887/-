@@ -1,6 +1,7 @@
 package com.example.stockdiary.network
 
 import com.example.stockdiary.common.APIEndpoints
+import com.example.stockdiary.common.Timeouts
 import com.example.stockdiary.data.dividend.DividendDateValidator
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.utils.AppLogger
@@ -79,7 +80,7 @@ class FuyaoDividendApiService(
                 .header("X-api-key", apiKey)
                 .header("User-Agent", USER_AGENT)
                 .build()
-            val response = client.newCall(request).execute()
+            val response = client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
             response.use { resp ->
                 if (resp.code == 429) {
                     enterBackoff()

@@ -498,6 +498,16 @@ object UnifiedPriceService {
     internal const val CRYPTO_BATCH_RETRY_SYMBOLS = 10
 
     /**
+     * 切小后的子片仍 400（或初始片 ≤10 直接 400）时，逐交易对隔离坏符号的**额外请求上限**。
+     *
+     * 币安 400 只回 `-1121 Invalid symbol.`，不告诉是哪一个 symbol；若止步于「整片回落逐标的」，
+     * 一个坏码会把同子片其余 9 个合法标的也拖去逐只请求（诊断包：SHIB2USDT / SPYUSDT 混进
+     * 批量导致整片 400、只能逐标的回落）。这里逐对拆成单符号批量请求，把坏码精确找出并拉黑，
+     * 同子片合法标的仍从预取拿价；全坏时用本上限硬收敛请求数，不会退化成 60 次递归探测。
+     */
+    internal const val CRYPTO_BATCH_ISOLATION_MAX_PROBES = 12
+
+    /**
      * 批量预取加密货币行情（走币安批量端点，N 个标的 ≈ ⌈N/[CRYPTO_BATCH_SYMBOLS]⌉ 次请求）。
      *
      * ## 为什么要有它
@@ -555,9 +565,9 @@ object UnifiedPriceService {
      * @param client 取价用的客户端，默认全局 [NetworkClient.binanceClient]；仅单测注入假
      *   [okhttp3.Interceptor] 驱动不同 HTTP 语义（与 [getCryptoPrice] 同惯例）。
      * @param deadlineMs 本轮同步的时间预算截止点（epoch ms，默认 [Long.MAX_VALUE] 表示不限）。
-     *   预取是**阻塞**在 OkHttp execute() 里的，协程取消打不断它；只有靠这个截止点
-     *   在片与片之间主动收手，否则整片超时会把刷新的时间预算吃光（见调用方
-     *   AssetSyncManager 的看门狗注释：看门狗在这段跑完之前还没启动）。
+     *   请求已统一走可取消硬截止（[awaitResponse]），协程取消会立即 `Call.cancel()`；
+     *   本截止点仍作为片间的主动预算闸门，避免请求回归正常但总耗时仍把刷新预算吃光
+     *   （见调用方 AssetSyncManager 的看门狗注释）。
      * @return `code -> AssetPrice.Crypto` 映射（仅含成功取回的代码）。
      */
     internal suspend fun prewarmCryptoPrices(
@@ -598,6 +608,12 @@ object UnifiedPriceService {
                 AppLogger.d("跳过代币化美股 $code，不进币安批量行情请求", TAG)
                 continue
             }
+            // 永续合约形态（如 SPYUSDT / COINUSDT）：基础 ticker 是代币化美股白名单，
+            // 但现货没有这个交易对。不能像旧逻辑那样等整片 400 再逐只回落确认，批量前直接剔除。
+            if (isTokenizedStockPerpPair(priceCode)) {
+                AppLogger.d("跳过代币化美股永续形态 $code，不进币安批量行情请求", TAG)
+                continue
+            }
 
             // 稳定币锚定 1 美元：币安上没有自我交易对，查价必然空——直接按 1.0 计，不进批量请求
             // 稳定币识别统一走 BinanceAPI.isLikelyStablecoin（白名单 + 命名兜底），
@@ -625,18 +641,18 @@ object UnifiedPriceService {
                 BinanceAPI.cryptoSymbolCandidates(priceCode)
             }
 
-            // 批量端点一次查多个 symbols，无法像单只那样「首候选 400 再试兜底候选」
-            // （一个非法符号会拖累整片）。所以只取主候选；取不到的标的本轮不进 map，
-            // 回落逐标的 [getCryptoPrice]——那里会逐个试候选，正确性不丢。
-            val pricedPair = candidates.firstOrNull()
-                ?.let { BinanceAPI.toUsdtPair(it) }
-                ?.takeIf { it.isNotEmpty() }
-            if (pricedPair == null) continue
-
-            // 已知无效交易对（上次确认过 / 持久化跨进程保留）：批量前先剔除，
-            // 避免一个坏交易对拖累整片 400 → 切小重试 → 逐只回落的连锁无效请求。
-            if (pricedPair.uppercase() in nonTradablePairs) {
-                AppLogger.d("跳过已知无效交易对 $pricedPair（$code），不进批量行情请求", TAG)
+            // 批量端点一次查多个 symbols，一个非法符号会拖累整片 400。所以批量前按候选顺序
+            // 选第一个未被确认无效的交易对（主候选坏了可退到兜底候选，如 WBETH → WBETHUSDT）；
+            // 全部候选都在黑名单里才跳过，本轮不进 map，回落逐标的 [getCryptoPrice]。
+            val candidatePairs = candidates
+                .mapNotNull { rawCandidate ->
+                    BinanceAPI.toUsdtPair(rawCandidate).takeIf { it.isNotEmpty() }
+                }
+                .distinct()
+            if (candidatePairs.isEmpty()) continue
+            val pricedPair = candidatePairs.firstOrNull { it.uppercase() !in nonTradablePairs }
+            if (pricedPair == null) {
+                AppLogger.d("跳过已知无效交易对 ${candidatePairs.joinToString("/")}（$code），不进批量行情请求", TAG)
                 continue
             }
 
@@ -708,6 +724,25 @@ object UnifiedPriceService {
             return applied
         }
 
+        /**
+         * 批内已确认无效的单符号交易对：立即登记并持久化，下一轮发起批量前直接过滤，
+         * 不必等逐只回落 [getCryptoPrice] 再次打到币安确认。只对「单符号片仍 400」调用——
+         * 这类 400 的责任明确落到该交易对，不会误伤同片合法标的。
+         */
+        fun markBatchRejectedPair(pair: String) {
+            val normalizedPair = pair.uppercase()
+            val affectedCodes = codeToPair
+                .filterValues { it.equals(normalizedPair, ignoreCase = true) }
+                .keys
+            if (affectedCodes.isEmpty()) {
+                markNonTradable("", normalizedPair)
+            } else {
+                affectedCodes.forEach { code ->
+                    markNonTradable(BinanceAPI.cryptoPriceCode(code), normalizedPair)
+                }
+            }
+        }
+
         /** 片级失败原因归类（只用于统计展示，不参与熔断判定） */
         fun shardFailureReason(fetched: ShardFetch): String = when {
             fetched.failureType == FailureType.REGION_BLOCKED ->
@@ -727,9 +762,56 @@ object UnifiedPriceService {
         val batchStartedAt = System.currentTimeMillis()
         var shardsAttempted = 0
         var failedShards = 0
+        var isolationProbesRemaining = CRYPTO_BATCH_ISOLATION_MAX_PROBES
+
+        /**
+         * 把 400 失败片里的交易对逐个用单符号批量请求隔离：合法的照常回填，
+         * 单符号仍 400 的登记为该交易对无效（下一轮批量前直接过滤），并受
+         * [CRYPTO_BATCH_ISOLATION_MAX_PROBES] / 时间预算 / 取消约束。
+         * @return 本片回填的 code 数
+         */
+        suspend fun isolateRejectedSymbols(symbols: List<String>): Int {
+            var applied = 0
+            for ((index, pair) in symbols.withIndex()) {
+                if (isolationProbesRemaining <= 0 ||
+                    !context.isActive ||
+                    System.currentTimeMillis() >= deadlineMs
+                ) {
+                    val pending = symbols.size - index
+                    if (pending > 0) {
+                        cryptoStats.recordSymbolFailure(roundId = roundId, count = pending)
+                    }
+                    break
+                }
+                isolationProbesRemaining--
+                val probe = fetchCryptoTickerShard(listOf(pair), client)
+                if (probe.quotes != null) {
+                    sawQuotes = true
+                    val probeApplied = applyQuotes(probe.quotes, setOf(pair.uppercase()))
+                    applied += probeApplied
+                    cryptoStats.recordSuccess(roundId = roundId, count = probeApplied)
+                } else if (probe.httpCode == 400) {
+                    markBatchRejectedPair(pair)
+                    cryptoStats.recordSymbolFailure(roundId = roundId, count = 1)
+                } else {
+                    cryptoStats.recordSourceFailure(roundId, shardFailureReason(probe), 1)
+                    noteFailure(probe.failureType)
+                    if (probe.timedOut) {
+                        val pending = symbols.size - index - 1
+                        if (pending > 0) {
+                            cryptoStats.recordSymbolFailure(roundId = roundId, count = pending)
+                        }
+                        break
+                    }
+                }
+            }
+            return applied
+        }
+
         try {
             for (shard in pairsToFetch.chunked(CRYPTO_BATCH_SYMBOLS)) {
-                // 取消 / 预算：预取阻塞在 execute() 里，取消打不断，只能在片与片之间主动收手。
+                // 取消 / 预算：请求本身可被硬截止与取消打断，这里仍在片与片之间主动收手，
+                // 避免在已取消/超预算后继续发后续分片。
                 // 这两种情况下**不做熔断记账**（不是主机不可达的证据），直接带着已取得的价返回。
                 if (!context.isActive || System.currentTimeMillis() >= deadlineMs) {
                     if (context.isActive) {
@@ -791,8 +873,15 @@ object UnifiedPriceService {
                         } else {
                             // 子片仍失败：直接回落逐标的，**不再往下切**（只切一层，不递归）
                             if (subFetched.httpCode == 400) {
-                                // 子片整片非法：按子片大小近似记符号级失败
-                                cryptoStats.recordSymbolFailure(roundId = roundId, count = subShard.size)
+                                if (subShard.size == 1) {
+                                    // 子片只剩 1 个交易对：它就是这个坏码，立刻拉黑进下一轮过滤
+                                    cryptoStats.recordSymbolFailure(roundId = roundId, count = 1)
+                                    markBatchRejectedPair(subShard[0])
+                                } else {
+                                    // 子片仍 400：逐对隔离，别让一个坏码拖垮同子片其余合法标的
+                                    val isolatedApplied = isolateRejectedSymbols(subShard)
+                                    appliedFromShard += isolatedApplied
+                                }
                             } else {
                                 cryptoStats.recordSourceFailure(
                                     roundId,
@@ -811,11 +900,20 @@ object UnifiedPriceService {
                     continue
                 }
 
+                // 小片（≤10）整片 400 且不止一个交易对：逐对隔离，避免单个坏码拖垮整片
+                if (fetched.httpCode == 400 && shard.size > 1) {
+                    cryptoStats.markDegraded(roundId, "整片 400（无效交易对），已逐对隔离")
+                    val isolatedApplied = isolateRejectedSymbols(shard)
+                    if (isolatedApplied == 0) failedShards++
+                    continue
+                }
+
                 // 非切小类的整片失败：对应 code 不进 map，回落逐标的，不重试
                 failedShards++
                 if (fetched.httpCode == 400) {
-                    // 小片 400 是无效交易对（符号级），不是源故障
-                    cryptoStats.recordSymbolFailure(roundId = roundId, count = shard.size)
+                    // 单符号片 400 是无效交易对（符号级），不是源故障；直接确认并拉黑
+                    cryptoStats.recordSymbolFailure(roundId = roundId, count = 1)
+                    markBatchRejectedPair(shard[0])
                 } else {
                     cryptoStats.recordSourceFailure(roundId, shardFailureReason(fetched), shard.size)
                 }
@@ -953,7 +1051,7 @@ object UnifiedPriceService {
      * 失败一律通过 [ShardFetch] 返回，**不抛异常**：调用方据此让该片回落逐标的，
      * 而不是让整个预取失败。[CancellationException] 例外——协程取消必须向上传播。
      */
-    private fun fetchCryptoTickerShard(shard: List<String>, client: OkHttpClient): ShardFetch {
+    private suspend fun fetchCryptoTickerShard(shard: List<String>, client: OkHttpClient): ShardFetch {
         val symbolsJson = shard.joinToString(",", prefix = "[", postfix = "]") { "\"${it.uppercase()}\"" }
         val url = "${APIEndpoints.Binance.MARKET_DATA_BASE_URL}/ticker/24hr?symbols=" +
             URLEncoder.encode(symbolsJson, "UTF-8")
@@ -963,7 +1061,7 @@ object UnifiedPriceService {
             .build()
         val startTime = System.currentTimeMillis()
         return try {
-            client.newCall(request).execute().use { resp ->
+            client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS).use { resp ->
                 val duration = System.currentTimeMillis() - startTime
                 // 高频成功流水：进 VERBOSE（独立 app.verbose.log），点上「耗时 / 片大小」便于复盘
                 AppLogger.v(
@@ -1115,6 +1213,17 @@ object UnifiedPriceService {
      * - `SPYUSDT`  → 剥 USDT 得到 `SPY` 直接命中，**这是永续合约形态，必须拒绝**。
      * 因此剥 USDT 后若仍是白名单裸 ticker（没有 B 壳层），一律返回 null。
      */
+    /**
+     * 判断代码是否是「币安代币化美股白名单基础 ticker + USDT」的永续/无效现货形态
+     * （如 `SPYUSDT`、`COINUSDT`）。这类代码在币安现货没有交易对，发进批量会拖累整片 400；
+     * 批量前直接剔除，逐只路径仍按既有逻辑尝试并回落美股源。
+     */
+    private fun isTokenizedStockPerpPair(priceCode: String): Boolean {
+        if (!priceCode.endsWith("USDT")) return false
+        val base = priceCode.removeSuffix("USDT")
+        return base in BINANCE_TOKENIZED_US_TICKERS
+    }
+
     internal fun tokenizedUsStockCode(code: String): String? {
         val normalized = BinanceAPI.cryptoPriceCode(code).uppercase()
         val ticker = if (normalized.endsWith("USDT")) {
@@ -1399,7 +1508,7 @@ object UnifiedPriceService {
 
                 val startTime = System.currentTimeMillis()
                 // 与币安其他客户端一致：同主机、同连接池（绝对 URL 下 BaseUrlInterceptor 直通）
-                val response = client.newCall(request).execute()
+                val response = client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
                 response.use {
                     val duration = System.currentTimeMillis() - startTime
 
@@ -1489,8 +1598,8 @@ object UnifiedPriceService {
                 // CancellationException 已在上面重抛，不会被误计成失败。
                 // 网络异常对所有候选都一样，不再试后续候选。
                 // 「我们自己放弃」不算主机不可达的证据，绝不喂熔断器。
-                // 典型是切后台（MainActivity onStop 取消同步）：协程取消了，但阻塞中的
-                // execute() 不会被打断，仍要跑到 callTimeout 才以 InterruptedIOException 收尾。
+                // 典型是切后台（MainActivity onStop 取消同步）：协程取消后请求立即被
+                // Call.cancel() 收尾，不把这次取消记成主机不可达。
                 // 这些失败若计入，一次切后台就能凑满阈值、把整个主机熔断 5 分钟——
                 // 真机日志实锤：20:06:59 切后台 → 20:07:05 六个 35s 超时 → 触发熔断。
                 val gaveUp = !currentCoroutineContext().isActive || isCancellationArtifact(e)
@@ -1576,6 +1685,9 @@ object UnifiedPriceService {
         priceCache.clear()
         pendingRequests.clear()
     }
+
+    /** 供测试断言黑名单：只读快照，避免测试直接改内部并发集合 */
+    internal fun nonTradablePairsForTesting(): Set<String> = nonTradablePairs.toSet()
 
     /** 测试隔离用：清空 [nonTradableCodes] / [nonTradablePairs]（object 单例跨用例共享，必须复位） */
     internal fun clearNonTradableForTesting() {

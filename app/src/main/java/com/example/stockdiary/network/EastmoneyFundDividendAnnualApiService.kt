@@ -1,6 +1,7 @@
 package com.example.stockdiary.network
 
 import com.example.stockdiary.common.APIEndpoints
+import com.example.stockdiary.common.Timeouts
 import com.example.stockdiary.data.dividend.DividendDateValidator
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.utils.AppLogger
@@ -177,7 +178,7 @@ class EastmoneyFundDividendAnnualApiService {
             .header("User-Agent", USER_AGENT)
             .header("Referer", "https://fund.eastmoney.com/")
             .build()
-        val response = client.newCall(request).execute()
+        val response = client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
         val text = response.use { resp ->
             if (!resp.isSuccessful) {
                 if (resp.code == HostTrafficGate.THROTTLE_HTTP_CODE ||

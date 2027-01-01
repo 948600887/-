@@ -9,8 +9,11 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
+| 小伍 | 2027-01-02 04:10 | network/UnifiedPriceService.kt、network/OkHttpCallExt.kt 及各网络请求收口、utils/LogFileWriter.kt、对应测试 | 诊断包三条：币安批量无效对/日志队列溢出/请求硬截止收口 |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
+
+- **2027-01-02 04:10** 依据本机诊断包日志三条问题与用户原话「本轮处理诊断包日志里查出的三条问题，都不涉及数据库结构……验证按分层规则：编译 + 针对性测试，完成后提交推送（C3 三段）」，用户已授权（2027-01-02）：本机实施 ① 币安批量前过滤无效/未知交易对（含代币化美股永续形态、候选跳过黑名单、批内 400 逐对隔离并拉黑坏交易对）；② 日志队列容量 1000→20000、落盘窗口 2000ms→500ms、半满高水位立即落盘，保留溢出 WARN；③ 全网络层请求统一收口到 `OkHttpCallExt.awaitResponse`（硬截止 + 取消 `Call.cancel()`），清除调用点 `withContext(Dispatchers.IO){ execute() }` 阻塞写法。范围：`network/*` 请求调用点、`utils/LogFileWriter.kt`、`common/APIConfig.kt`（注释）、`data/sync/AssetSyncManager.kt`（注释）及对应测试；**不碰** Room 版本/schema、OkHttp 请求头、并发常量与熔断阈值、AI-B 单主清单、出包脚本。
 
 - **2027-01-02 01:35** 依据「启动性能与耗电审查」「依赖与构建审查」结论与用户原话「按『启动性能与耗电审查』『依赖与构建审查』结论，修下面这些不需要产品决策的问题……改动要有单测或可验证的度量（seeds 数、dex 体积、唤醒次数表）。跑完整 `bash tools/check_gate.sh`……提交按 C3 三段写并推 origin/main」，用户已授权（2027-01-02）：本机实施 9 项——穿透计算下沉 `Dispatchers.Default` 且进度与 UiState 分离、资产卡片订阅上提列表层、`Application.onCreate` 可延后初始化下沉/懒加载（崩溃处理器仍最早、Room 构建保留、迁移仍后台）、启动埋点（进程基准/首帧/15 步耗时）、分红补齐周期 30 分钟→4 小时且关闭自动同步时取消、分红对账每日→每周、关闭自动同步漏洞只按 5/6 落并在日志/交接写清不受控任务、proguard 去掉 `kotlin.**`/`kotlinx.coroutines.**` 整库 keep 并收紧 `database.**`、清理被 BOM 覆盖的 `foundation:1.6.0`。范围仅上述文件及对应测试；**不碰** Room 版本与迁移代码、快照落点/收盘语义、穿透与分红计算口径、日志保留策略、其他会话的 WIP 文件（`PriceSync*`/`Snapshot*`/数据正确性对账 9 项等）。
 

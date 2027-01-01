@@ -5,6 +5,7 @@ import com.example.stockdiary.common.BoundedTtlCache
 import com.example.stockdiary.common.PriceCacheClearRegistry
 import com.example.stockdiary.common.Result
 import com.example.stockdiary.common.ThreeStateCircuitBreaker
+import com.example.stockdiary.common.Timeouts
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.StockCodeManager
 import kotlinx.coroutines.CancellationException
@@ -1073,7 +1074,7 @@ object FundHoldingAPI : FundHoldingLoader {
             .addHeader("Referer", "${APIEndpoints.Eastmoney.BASE_URL}/ccmx_$fcode.html")
             .build()
         val startedAt = System.currentTimeMillis()
-        val response = client.newCall(request).execute()
+        val response = client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
         response.use {
             // 档案请求级一行（2026-12-21）：代码 / URL 类型 / 闸门是否放行 / 熔断余量 /
             // HTTP 状态，复盘「这轮为什么没数据」只看这一行。频度被 1 次/秒的令牌桶封顶。
@@ -1150,7 +1151,7 @@ object FundHoldingAPI : FundHoldingLoader {
             .build()
 
         val mobileStartedAt = System.currentTimeMillis()
-        val response = client.newCall(request).execute()
+        val response = client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
         response.use {
             // 移动端请求级一行（2026-12-21）：与档案那行同形（http/bytes/costMs）。
             // 空档案分支现在会问**两次**移动端，没有这一行就分不清「第二次补 ETFCODE 也空」
@@ -1262,7 +1263,7 @@ object FundHoldingAPI : FundHoldingLoader {
                 )
             }
             HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_MOBILE, TrafficPriority.INTERACTIVE)
-            val response = client.newCall(request).execute()
+            val response = client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
             response.use {
                 if (it.code == HostTrafficGate.THROTTLE_HTTP_CODE ||
                     it.code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE
@@ -1334,7 +1335,7 @@ object FundHoldingAPI : FundHoldingLoader {
         return try {
             // acquire 在 try 内：排队期间同域熔断抛 ThrottledException → 按未取得处理（null）
             HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_MOBILE, TrafficPriority.INTERACTIVE)
-            val response = client.newCall(request).execute()
+            val response = client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
             response.use {
                 if (it.code == HostTrafficGate.THROTTLE_HTTP_CODE ||
                     it.code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE
@@ -1381,7 +1382,7 @@ object FundHoldingAPI : FundHoldingLoader {
         return try {
             // acquire 在 try 内：排队期间同域熔断按画像未取得处理（null）
             HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_MOBILE, TrafficPriority.INTERACTIVE)
-            val response = client.newCall(request).execute()
+            val response = client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
             response.use {
                 if (it.code == HostTrafficGate.THROTTLE_HTTP_CODE ||
                     it.code == HostTrafficGate.TOO_MANY_REQUESTS_HTTP_CODE

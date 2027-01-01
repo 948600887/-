@@ -72,8 +72,11 @@ internal object LogFileWriter {
      */
     private val droppedRecords = AtomicInteger(0)
 
-    /** 延迟 flush 是否已排期（合并 2 秒窗口内的多次入队，避免每来一条日志就换一次线程） */
+    /** 延迟 flush 是否已排期（合并 [FLUSH_INTERVAL_MS] 窗口内的多次入队，避免每来一条日志就换一次线程） */
     private val flushScheduled = AtomicBoolean(false)
+
+    /** 立即落盘是否已有任务在排队，避免队列高位期每条入队都往单线程执行器塞任务 */
+    private val immediateFlushQueued = AtomicBoolean(false)
 
     /** 文件写入锁：后台 writer 与崩溃路径的 forceFlush / clearLog 必须串行，否则会写坏文件 */
     private val fileLock = Any()
@@ -81,15 +84,21 @@ internal object LogFileWriter {
     /**
      * 内存队列上限。
      *
-     * 从前是 100：一次全量同步（几百个标的、每个标的一段 DEBUG/INFO 日志）在 2 秒
-     * flush 窗口内可以轻松超过 100 条，于是队列持续满、最旧的日志被 poll 掉——
-     * 排障最想看的「崩溃前那几百行」恰恰在同步爆发期被静默丢弃。
-     * 提到 1000：把窗口内的丢失概率压到极低；每条日志几十~一百多字节，
-     * 1000 条约百 KB，内存完全可接受。仍保留「超上限丢最旧、保最新」策略，
-     * 因为崩溃前后最新那段日志才是定位问题的关键。
+     * 2027-01-02 诊断包：行情高峰 2 秒窗口内曾有 4 次队列溢出、共丢弃 26 行（2+12+10+2）。
+     * 用户明确要求日志留全、不降级、不脱敏——1000 条上限在爆发期（一轮几百标的 ×
+     * 多条日志）缓冲不够。提到 20000：每条几十~一百多字节，满队约几 MB，仍远低于
+     * 触发 LMK 的内存水位，但足以扛住一次全量同步的峰值；同时把延迟窗口 2s 缩到
+     * 500ms、并在队列到半满时立即异步落盘，让写盘在溢出前就跟上。
+     * 仍保留「超上限丢最旧、保最新 + 补 `队列溢出丢弃 N 条` WARN」兜底（极端磁盘异常
+     * 时不能无限吃内存），只是正常路径不应再触发。
      */
-    private const val MAX_QUEUE_SIZE = 1000
-    private const val FLUSH_INTERVAL_MS = 2000L
+    internal const val MAX_QUEUE_SIZE = 20_000
+
+    /** 延迟落盘间隔（2027-01-02 从 2000ms 缩短到 500ms，减少爆发期积压窗口）。 */
+    internal const val FLUSH_INTERVAL_MS = 500L
+
+    /** 队列半满即主动触发一次立即落盘，避免只在达到上限后才开始排空。 */
+    internal const val QUEUE_HIGH_WATER_MARK = MAX_QUEUE_SIZE / 2
 
     /** 崩溃路径等待后台 flush 收尾的上限：够写完一两个批次，又不至于把闪退拖成 ANR */
     private const val FORCE_FLUSH_WAIT_MS = 500L
@@ -121,22 +130,22 @@ internal object LogFileWriter {
             // 时间戳在构造 LogRecord 时取（毫秒）：交给写盘线程统一取会把整批压成同一时刻
             val record = AppLogger.LogRecord(level, tag, message, verbose = verbose)
 
-            // 达到上限：丢弃最旧、保留最新（崩溃前后最新段最该保留），并立即落盘一次，
-            // 把「爆发期持续丢最早日志」的窗口压到最小——否则要等 2 秒窗口。
+            // 达到上限：丢弃最旧、保留最新（崩溃前后最新段最该保留），并立即落盘一次；
+            // 队列到高位（半满）也立即落盘，正常爆发期在触及上限前就开始排空，不丢行。
             // 丢掉的条数累加，下一次 flush 补一条 WARN：**丢弃本身必须可见**，
             // 否则「日志里没有某行」与「那行被丢了」无从区分（2026-12-21）。
-            val reachedLimit = synchronized(queueLock) {
+            val (reachedLimit, reachedHighWater) = synchronized(queueLock) {
                 val full = logQueue.size >= MAX_QUEUE_SIZE
                 if (full) {
                     logQueue.removeFirst()
                     droppedRecords.incrementAndGet()
                 }
                 logQueue.addLast(record)
-                full
+                full to (logQueue.size >= QUEUE_HIGH_WATER_MARK)
             }
 
-            // ERROR 与爆队列立即落盘；其余走 2 秒延迟窗口（每条日志都排一次，合并成一次 flush）
-            if (level == "ERROR" || reachedLimit) {
+            // ERROR / 爆队列 / 达到高水位立即落盘；其余走 500ms 延迟窗口
+            if (level == "ERROR" || reachedLimit || reachedHighWater) {
                 scheduleFlush()
             } else {
                 scheduleFlushDelayed()
@@ -153,10 +162,15 @@ internal object LogFileWriter {
      * 执行器被拒绝（极端情况）只丢这次落盘，不影响调用方。
      */
     private fun scheduleFlush() {
+        if (!immediateFlushQueued.compareAndSet(false, true)) return
         try {
-            logExecutor.execute { flushLogs() }
+            logExecutor.execute {
+                immediateFlushQueued.set(false)
+                flushLogs()
+            }
         } catch (e: Exception) {
             // 执行器被拒绝（极端情况）只丢这次落盘，不影响调用方
+            immediateFlushQueued.set(false)
         }
     }
 

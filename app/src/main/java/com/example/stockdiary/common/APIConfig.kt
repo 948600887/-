@@ -181,7 +181,7 @@ object Timeouts {
      * 比 [CALL_MS] 略大，正常情况下先由 OkHttp 自己的 callTimeout 结束；
      * 它兜的是 callTimeout 覆盖不到/不生效的场景（DNS 阻塞、排队、进程解冻后补触发），
      * 并且与协程取消绑定：看门狗/退后台取消协程时立即 `Call.cancel()`，
-     * 不会把阻塞在 `execute()` 里的 IO 线程和响应体一起留到下一轮。
+     * 全部 API 请求点都已统一走 OkHttpCallExt 的硬截止封装，不会再有无可中断的阻塞 execute 残留。
      */
     const val REQUEST_HARD_DEADLINE_MS = 30000L
 }

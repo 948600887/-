@@ -1,6 +1,7 @@
 package com.example.stockdiary.network
 
 import com.example.stockdiary.common.APIEndpoints
+import com.example.stockdiary.common.Timeouts
 import com.example.stockdiary.utils.AppLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -686,7 +687,7 @@ object BinanceAccountAPI {
                     .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
                     .build()
 
-                val response = httpClient.newCall(request).execute()
+                val response = httpClient.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
                 response.use { resp ->
                     val body = resp.body?.string() ?: return@withContext Result.failure(
                         Exception("币安返回了空响应")
@@ -927,7 +928,7 @@ object BinanceAccountAPI {
      * 从 [fetchLoanPage] 的循环体里抽出来，好让**单页请求**能被 [retryPageRequest] 包住重试
      * （重试的最小单位必须是「一次请求」，不能整段翻页重来——那会把已拉到的页重复累加）。
      */
-    private fun fetchLoanSinglePage(
+    private suspend fun fetchLoanSinglePage(
         url: String,
         apiKey: String,
         apiSecret: String,
@@ -947,7 +948,7 @@ object BinanceAccountAPI {
             .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
             .build()
 
-        val body = httpClient.newCall(request).execute().use { resp ->
+        val body = httpClient.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS).use { resp ->
             val b = resp.body?.string()
                 ?: throw IOException("币安返回了空响应")
             if (!resp.isSuccessful) {
@@ -1201,7 +1202,7 @@ object BinanceAccountAPI {
             .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
             .build()
 
-        val response = httpClient.newCall(request).execute()
+        val response = httpClient.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
         response.use { resp ->
             val body = resp.body?.string()
                 ?: throw IOException("币安返回了空响应")
@@ -1417,8 +1418,8 @@ object BinanceAccountAPI {
                 // 注意：JSON 解析等非 IO 异常不记账——它们不是"主机不可达"，不该顶爆熔断。
                 //
                 // 「我们自己放弃」不算主机不可达的证据，绝不喂熔断器。
-                // 典型是切后台（MainActivity onStop 取消同步/导入）：协程取消了，但阻塞中的
-                // execute() 不会被打断，仍要跑到 callTimeout 才以 InterruptedIOException 收尾。
+                // 典型是切后台（MainActivity onStop 取消同步/导入）：协程已取消时请求会立即
+                // 被 Call.cancel() 收尾，不把这次取消记成网络失败。
                 // 这些失败若计入，一次切后台就能凑满阈值、把整个主机熔断 5 分钟——
                 // 真机日志实锤：20:06:59 切后台 → 20:07:05 六个 35s 超时 → 触发熔断。
                 // 与行情路径 [UnifiedPriceService.getCryptoPrice] 同口径：用 isCancellationArtifact
@@ -1462,7 +1463,7 @@ object BinanceAccountAPI {
             .addHeader("User-Agent", APIEndpoints.Headers.USER_AGENT_BARE)
             .build()
 
-        val response = httpClient.newCall(request).execute()
+        val response = httpClient.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
         response.use { resp ->
             if (!resp.isSuccessful) {
                 // 451/403 是地区封锁：走独立的 REGION_BLOCKED 计数（它有自己的更小阈值）。

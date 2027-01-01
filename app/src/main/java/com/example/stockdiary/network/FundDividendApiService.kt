@@ -541,7 +541,7 @@ class FundDividendApiService {
                 .addHeader("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 .build()
 
-            client.newCall(request).execute().use { response ->
+            client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS).use { response ->
                 AppLogger.d("天天基金响应: code=${response.code}, isSuccessful=${response.isSuccessful}, contentType=${response.header("Content-Type")}", TAG)
                 if (response.isSuccessful) {
                     // 限量读：反爬页/异常服务端可能返回超大 HTML（拦截器只能拦声明了

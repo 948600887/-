@@ -9,8 +9,11 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
+| 小伍 | 01-01 15:10 | 全仓复审实施：gradle/proguard/文档归档 + utils/di/VM/分红链路（逐笔见 git log，依据 reviews/2027-01-01-架构与实现现状全面复审.md） | 预计 4~6h，超时刷新 |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
+
+- **2027-01-01 15:10** 依据 `docs/reviews/2027-01-01-架构与实现现状全面复审.md` 全部 30 条与用户原话「全部优化，不用管ai-b」，用户已授权（2027-01-01）：本机分批实施全部整改，**含跨 AI-B 单主清单文件**，覆盖范围（反引号列举）：`AddAssetDialog*.kt`、`EditAssetDialog*.kt`、`AssetInputValidation*`、`AssetRepository*.kt`、`SymbolPolicy.kt`、`StockCodeManager.kt`、各 `*SymbolRepair.kt`、`AmbiguousSymbol*.kt` 及其余复审条目涉及的 data/ui/utils/di/gradle/proguard 文件（以各笔提交列出的文件为准）。技术红线不变：Room 版本（v18）与 schema 不动、OkHttp 请求头发送值不动（UA 只做同值字面量归常量）、并发常量与熔断阈值不动、AGP/Gradle 版本与出包脚本不动；proguard 清洗后出 release 对照验证。
 
 - **2027-01-01 14:11** 依据本机 14:10 数据库质量评估的「不升版本就能做」4 条建议与用户原话「全部优化」，用户已授权（2027-01-01）：本机实施 ① 备份恢复事务外清洗（快照/分红/流水的日期合法性、明细 `snapshotId` 引用、同日快照保留 `timestamp` 最大）；② 启动只读数据库体检并写日志（接入启动修复序列，不修复不阻断）；③ `findDuplicate` 五字段口径与备份恢复校验差异的测试固化；④ 把 HST-03 的 SQL 语义检查沉淀为 `tools/validate_sql_semantics.py` 并接入门禁。范围：`data/backup/BackupManager.kt`、`data/backup/BackupRestoreSanitizer.kt`（新）、`database/DatabaseIntegrityAudit.kt`（新）、`data/sync/StartupSteps.kt`、`StartupOrchestrator.kt`、`StockDiaryApplication.kt`（仅注释）、`tools/validate_sql_semantics.py`（新）、`tools/check_gate.sh` 及对应测试；**不碰** Room 版本（v18）与 schema、迁移 SQL、`AssetRepository`/`SnapshotRepository` 等 AI-B 单主清单、OkHttp 请求头、并发常量与熔断阈值、出包脚本。
 

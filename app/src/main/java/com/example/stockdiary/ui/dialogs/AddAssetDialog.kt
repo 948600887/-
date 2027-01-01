@@ -19,7 +19,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -76,7 +76,7 @@ fun AddAssetDialog(
     }
     // 单向数据流：Composable 只读快照，所有写入都走 state.onXxx()。
     // 下面这批 val 是"只读投影"，让 UI 树的绑定表达式一个字都不用改。
-    val ui by state.ui.collectAsState()
+    val ui by state.ui.collectAsStateWithLifecycle()
     val selectedType = ui.selectedType
     val name = ui.name
     val symbol = ui.symbol

@@ -280,10 +280,6 @@ internal fun Long.isTodayAt(nowMillis: Long, zone: ZoneId): Boolean {
     return this >= start && this < end
 }
 
-// ========== 字符串处理 ==========
-
-fun String?.orEmpty(): String = this ?: ""
-
 // ========== 集合处理 ==========
 
 fun List<com.example.stockdiary.data.dividend.DividendData>.getLatest(): List<com.example.stockdiary.data.dividend.DividendData> =

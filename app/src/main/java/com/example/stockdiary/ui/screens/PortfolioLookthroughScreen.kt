@@ -70,15 +70,16 @@ import com.example.stockdiary.data.calculator.PortfolioLookthroughCalculator
 import com.example.stockdiary.network.FundHoldingTtlPolicy
 import com.example.stockdiary.ui.theme.AppTheme
 import com.example.stockdiary.ui.viewmodels.PortfolioLookthroughViewModel
+import com.example.stockdiary.utils.formatMoneyGrouped
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-/** 金额展示：与持仓页一致的两位小数；负数（负债）自然带符号。 */
+/** 金额展示：与持仓页一致的两位小数（大金额带千分位分组）；负数（负债）自然带符号。 */
 private fun formatAmount(value: Double): String =
-    String.format(Locale.CHINA, "%,.2f", value)
+    value.formatMoneyGrouped()
 
 private val FETCH_TIME_FORMATTER: DateTimeFormatter =
     DateFormats.ofPattern(DateFormats.MONTH_DAY_TIME)

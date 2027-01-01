@@ -124,6 +124,39 @@ fun Double.formatMoney(symbol: String = "¥", digits: Int = MONEY_DIGITS): Strin
 /** 金额的小数位（[formatMoney] 的默认精度）：全 App 金额一律 2 位，不要再写死别的 */
 const val MONEY_DIGITS = 2
 
+/** 千分位金额 pattern：整数部分每 3 位一组，小数固定 digits 位（[formatMoneyGrouped] 用） */
+private const val GROUPED_MONEY_PATTERN_PREFIX = "#,##0"
+
+/** [formatMoneyGrouped] 的按线程缓存：DecimalFormat 非线程安全，口径同 [decimalFormatCache] */
+private val groupedDecimalFormatCache = ThreadLocal<MutableMap<Int, DecimalFormat>>()
+
+/**
+ * 带**千分位**分组的金额格式化（如 `12,345.68`）。
+ *
+ * 与 [formatMoney] 的差别只有整数部分的千分位分组：同样固定 [MONEY_DIGITS] 位小数、
+ * HALF_UP 舍入、小数点/分组符锁 Locale.US（`.` / `,`），不随系统 locale 漂移。
+ * 供穿透页这类大金额列表使用——替换原先的 `String.format(Locale.CHINA, "%,.2f")`
+ * 旧 API 旁路（P3-11），CHINA 与 US 的数字符号相同，输出逐字一致。
+ *
+ * @param digits 固定 2 位，保留参数是为了将来真有需要时单点可改，调用方不要传
+ */
+fun Double.formatMoneyGrouped(digits: Int = MONEY_DIGITS): String {
+    // NaN / ±Infinity 两边输出不同（DecimalFormat 给 "∞"，String.format 给 "Infinity"），
+    // 同 [format]：交给旧实现保证行为不变
+    if (!isFinite()) return String.format("%,.${digits}f", this)
+    val perThread = groupedDecimalFormatCache.get()
+        ?: HashMap<Int, DecimalFormat>().also { groupedDecimalFormatCache.set(it) }
+    val formatter = perThread[digits] ?: DecimalFormat(
+        GROUPED_MONEY_PATTERN_PREFIX + if (digits > 0) "." + "0".repeat(digits) else ""
+    ).apply {
+        // DecimalFormat 默认 HALF_EVEN，与 String.format 的旧口径对齐用 HALF_UP
+        roundingMode = RoundingMode.HALF_UP
+        // pattern 里的 ',' 即分组开关；符号已由 Locale.US 锁定为 ',' / '.'
+        decimalFormatSymbols = DecimalFormatSymbols(Locale.US)
+    }.also { perThread[digits] = it }
+    return formatter.format(this)
+}
+
 /** 加密货币小数位上限：币安等现货的数量/价格常见到 10 位小数（如 0.1234567890）。
  * 少于这个数会被舍成 0 或 0.12，甚至被导入的变更判定当成「无变化」而跳过更新。
  * 所有加密货币精度都由这个常量驱动——将来要改成 12 位只动这一行。 */

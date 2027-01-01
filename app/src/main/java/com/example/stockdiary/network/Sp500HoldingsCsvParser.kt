@@ -1,5 +1,6 @@
 package com.example.stockdiary.network
 
+import com.example.stockdiary.common.DateFormats
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.StockCodeManager
 import java.text.SimpleDateFormat
@@ -142,12 +143,15 @@ object Sp500HoldingsCsvParser {
         } ?: return ""
         val raw = parseLine(line).getOrNull(1)?.trim().orEmpty()
         if (raw.isEmpty()) return ""
-        val patterns = listOf("MMM d, yyyy", "MMMM d, yyyy")
+        // pattern 一律取自 DateFormats 口径源（P3-11：不再写字面量）；
+        // 这里保留 SimpleDateFormat + Locale.US：月名字段必须按英文解析，
+        // 且实例每次现建、只在调用栈内使用，无线程安全负担。
+        val patterns = listOf(DateFormats.EN_SHORT_MONTH_DATE, DateFormats.EN_FULL_MONTH_DATE)
         patterns.forEach { pattern ->
             try {
                 val format = SimpleDateFormat(pattern, Locale.US).apply { isLenient = false }
                 val parsed = format.parse(raw) ?: return@forEach
-                return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(parsed)
+                return SimpleDateFormat(DateFormats.ISO_DATE, Locale.US).format(parsed)
             } catch (e: Exception) {
                 // 换下一种格式再试
             }

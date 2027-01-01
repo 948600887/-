@@ -3,7 +3,6 @@ package com.example.stockdiary.data.dividend
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
-import com.example.stockdiary.database.amountFor
 import com.example.stockdiary.database.perTenSharesToAmount
 import com.example.stockdiary.utils.ExchangeRateManager
 import com.example.stockdiary.utils.totalValueCny

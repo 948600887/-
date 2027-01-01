@@ -21,7 +21,7 @@ import com.example.stockdiary.data.dividend.cashDateOrNull
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.ui.theme.AppTheme
 import com.example.stockdiary.ui.components.rememberExchangeRateRevision
-import com.example.stockdiary.database.amountFor
+import com.example.stockdiary.data.dividend.amountFor
 import com.example.stockdiary.utils.format
 import com.example.stockdiary.utils.shareUnitWord
 import com.example.stockdiary.utils.ExchangeRateManager

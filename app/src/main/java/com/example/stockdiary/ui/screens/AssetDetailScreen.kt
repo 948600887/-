@@ -324,6 +324,18 @@ fun AssetDetailScreen(
                                     CircularProgressIndicator(modifier = Modifier.size(24.dp))
                                 } else if (dividends.isEmpty()) {
                                     Text("暂无分红数据", style = MaterialTheme.typography.bodyMedium, color = AppTheme.colors.onSurfaceVariant)
+                                    // 货基通常没有现金分红记录，但首页「今年预计」按每万份收益计入了它
+                                    // （见 DividendProgressCalculator 的货基分支）：详情页不补一行来源说明，
+                                    // 用户就对不上首页那个数（P3-15）。口径与本卡「年化收益」行同源
+                                    // （DividendIncomeCalculator.calculateAnnualIncome 的货基分支）。
+                                    val mci = a.millionCopiesIncome
+                                    if (a.type == AssetType.FUND && mci != null && mci > 0.0) {
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        DetailRow(
+                                            "按万份收益估算年化",
+                                            DividendIncomeCalculator.calculateAnnualIncome(a).formatMoney()
+                                        )
+                                    }
                                 } else {
                                     val ttm = shareBonus
                                     if (ttm != null) {

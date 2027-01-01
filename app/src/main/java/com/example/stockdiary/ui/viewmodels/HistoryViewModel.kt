@@ -14,6 +14,7 @@ import com.example.stockdiary.data.calculator.SnapshotStats
 import com.example.stockdiary.data.prefs.DashboardPreferencesManager
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.repository.SnapshotRepository
+import com.example.stockdiary.data.sync.shouldWarnIntradaySnapshot
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetSnapshot
@@ -340,6 +341,15 @@ class HistoryViewModel(
             }
         }
     }
+
+    /**
+     * 「盘中保存」提示判定：当前北京时间是否还在收盘前（15:00 前保存要提示价格可能非收盘价）。
+     *
+     * 原实现在 HistoryScreen 直接 import `data.sync` 的策略函数（P3-2：屏幕层不摸同步策略），
+     * 现下沉到本 VM 转发，屏幕层只消费 VM。行为与旧实现逐字一致：提示只在用户点
+     * 「保存」时计算一次（见 HistoryScreen 的 remember(showSaveDialog)），不生成常驻标签。
+     */
+    fun shouldWarnIntradayPrice(): Boolean = shouldWarnIntradaySnapshot()
 
     /**
      * 页面级「重试」：重新订阅读取流，而不是拿旧状态重算一遍。

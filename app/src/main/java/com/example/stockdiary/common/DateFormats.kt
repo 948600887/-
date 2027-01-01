@@ -39,6 +39,10 @@ object DateFormats {
     const val COMPACT_DATE = "yyyyMMdd"
     /** 斜杠日期：部分第三方数据源 */
     const val SLASH_DATE = "yyyy/MM/dd"
+    /** 英文短月名日期：iShares 持仓 CSV 头（`Fund Holdings as of,"Dec 18, 2026"`） */
+    const val EN_SHORT_MONTH_DATE = "MMM d, yyyy"
+    /** 英文全称月名日期：同上数据源的完整月份写法（`December 18, 2026`） */
+    const val EN_FULL_MONTH_DATE = "MMMM d, yyyy"
     /** 中文日期：导出文件、展示场景 */
     const val CN_DATE = "yyyy年MM月dd日"
     /** 中文日期时间：导出文件用 */

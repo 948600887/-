@@ -1,6 +1,7 @@
 package com.example.stockdiary.database
 
 import com.example.stockdiary.data.dividend.DividendRecord
+import com.example.stockdiary.data.dividend.amountFor
 import org.junit.Assert.assertEquals
 import org.junit.Test
 

@@ -145,6 +145,29 @@ class StartupPlanTest {
         assertEquals(listOf("probe_ambiguous_symbols"), afterIds)
     }
 
+    @Test
+    fun `每步耗时回调覆盖全部15步且异常步骤也回报`() = runTest {
+        val timed = mutableListOf<String>()
+        runStartupPlan(RecordingSteps(), startupRepairPlan()) { id, durationMs ->
+            assertTrue("耗时不得为负", durationMs >= 0)
+            timed += id
+        }
+        assertEquals("15 步修复序列每步都要有耗时上报", expectedRepairIds, timed)
+
+        val failedTimed = mutableListOf<String>()
+        runCatching {
+            runStartupPlan(
+                RecordingSteps().apply { failAt = "repair_duplicate_snapshots" },
+                startupRepairPlan()
+            ) { id, _ -> failedTimed += id }
+        }
+        assertEquals(
+            "异常步骤也应在 finally 里回报耗时，然后异常继续向上抛",
+            expectedRepairIds.takeWhile { it != "audit_database" },
+            failedTimed
+        )
+    }
+
     // ---------- ④ 现状记录：未捕获异常会中断后续步骤 ----------
 
     /**

@@ -9,6 +9,7 @@ import com.example.stockdiary.data.sync.ColdStartCatchUpGate
 import com.example.stockdiary.data.sync.ColdStartRefreshOutcome
 import com.example.stockdiary.data.sync.ColdStartSnapshotRoute
 import com.example.stockdiary.data.sync.ColdStartSnapshotWriteGate
+import com.example.stockdiary.data.sync.DividendAuditScheduler
 import com.example.stockdiary.data.sync.DividendPrefetchScheduler
 import com.example.stockdiary.data.sync.FloorSnapshotTrigger
 import com.example.stockdiary.data.sync.PriceSyncCoordinator
@@ -36,6 +37,8 @@ import com.example.stockdiary.di.AppContainer
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.data.price.ExchangeRateManager
 import com.example.stockdiary.diagnostics.GlobalExceptionHandler
+import com.example.stockdiary.diagnostics.StartupTrace
+import com.example.stockdiary.network.EastmoneySkillApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -127,7 +130,25 @@ class StartupOrchestrator(
         scope.launch {
             ExchangeRateManager.refresh()
         }
-        return launchStartupPlans(scope, this)
+        val stepDurations = java.util.Collections.synchronizedList(
+            ArrayList<Pair<String, Long>>()
+        )
+        val planStartedNs = System.nanoTime()
+        val repairJob = launchStartupPlans(scope, this) { stepId, durationMs ->
+            stepDurations += stepId to durationMs
+            StartupTrace.logStep(stepId, durationMs)
+        }
+        repairJob.invokeOnCompletion {
+            val totalMs = ((System.nanoTime() - planStartedNs) / 1_000_000).coerceAtLeast(0)
+            val breakdown = synchronized(stepDurations) { stepDurations.toList() }
+            StartupTrace.logPlanSummary(
+                stage = "修复序列",
+                stepCount = breakdown.size,
+                totalMs = totalMs,
+                breakdown = breakdown.joinToString(", ") { "${it.first}=${it.second}ms" }
+            )
+        }
+        return repairJob
     }
 
     /**
@@ -207,6 +228,9 @@ class StartupOrchestrator(
      */
     private suspend fun refreshPricesIfStale(): ColdStartRefreshOutcome {
         try {
+            // 妙想用户 Key 的加密偏好读/Keystore 初始化已下沉到后台协程；
+            // 任何首次取价路径都先等它就绪，保证「第一次取价前 key 已应用」的时序不变。
+            EastmoneySkillApi.awaitUserApiKeyLoaded()
             val prefs = container.priceSyncPreferencesManager
             val lastSyncMillis = prefs.getLastSyncTimeMillis()
             val lastFundNavStale = (prefs.getLastFullSyncResult()?.staleFundNavCount ?: 0) > 0
@@ -485,8 +509,28 @@ class StartupOrchestrator(
      */
     override suspend fun scheduleDividendPrefetch() {
         try {
+            // 读取失败时回落旧行为（照常调度），不让偏好层异常改变既有启动语义。
+            val autoSyncEnabled = runCatching {
+                container.priceSyncPreferencesManager.isAutoSyncEnabled()
+            }.getOrDefault(true)
             if (!container.assetRepository.hasAnyAsset()) {
+                // 即使资产为空，关闭自动同步时也要把可能残留的旧周期任务取消，
+                // 避免每次冷启动之后仍按周期空转唤醒。
+                if (!autoSyncEnabled) DividendPrefetchScheduler.cancel(appContext)
                 AppLogger.i("资产为空，跳过分红补齐调度", "StockDiaryApplication")
+                return
+            }
+            if (!autoSyncEnabled) {
+                // 自动同步总开关关闭：不排分红补齐（且取消旧任务），防止冷启动把刚取消的
+                // 周期任务又挂回来造成空转唤醒。分红对账不属于该开关控制范围，保持原样调度
+                // （Worker 内部仍按开关跳过联网），详见 HANDOFF 的不受控任务表。
+                DividendPrefetchScheduler.cancel(appContext)
+                DividendAuditScheduler.schedule(appContext)
+                AppLogger.i(
+                    "自动同步总开关已关闭：取消/跳过分红补齐调度；每日 21:40 快照与每周分红对账" +
+                        "不受该开关控制，保持原调度（对账 Worker 仍按开关跳过联网）",
+                    "StockDiaryApplication"
+                )
                 return
             }
             DividendPrefetchScheduler.schedule(appContext)

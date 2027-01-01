@@ -12,6 +12,8 @@
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
+- **2027-01-02 01:35** 依据「启动性能与耗电审查」「依赖与构建审查」结论与用户原话「按『启动性能与耗电审查』『依赖与构建审查』结论，修下面这些不需要产品决策的问题……改动要有单测或可验证的度量（seeds 数、dex 体积、唤醒次数表）。跑完整 `bash tools/check_gate.sh`……提交按 C3 三段写并推 origin/main」，用户已授权（2027-01-02）：本机实施 9 项——穿透计算下沉 `Dispatchers.Default` 且进度与 UiState 分离、资产卡片订阅上提列表层、`Application.onCreate` 可延后初始化下沉/懒加载（崩溃处理器仍最早、Room 构建保留、迁移仍后台）、启动埋点（进程基准/首帧/15 步耗时）、分红补齐周期 30 分钟→4 小时且关闭自动同步时取消、分红对账每日→每周、关闭自动同步漏洞只按 5/6 落并在日志/交接写清不受控任务、proguard 去掉 `kotlin.**`/`kotlinx.coroutines.**` 整库 keep 并收紧 `database.**`、清理被 BOM 覆盖的 `foundation:1.6.0`。范围仅上述文件及对应测试；**不碰** Room 版本与迁移代码、快照落点/收盘语义、穿透与分红计算口径、日志保留策略、其他会话的 WIP 文件（`PriceSync*`/`Snapshot*`/数据正确性对账 9 项等）。
+
 - **2027-01-02 01:25** 依据「测试盲区、升级路径与依赖构建审查」结论与用户原话「按结论补测试与升级保障（不改迁移 SQL、不动 Room 版本）：多起点迁移校验、修好 MigrationTest schema assets 接线、补备份容量/堆保护与启动编排/Worker 分支/SymbolAliasStore/TransactionRecorder/DividendBatchPrefetcher 单测、备份格式契约、ImportWizard/SettingsUiState/SettingsViewModelFactory 基础用例；跑完整 bash tools/check_gate.sh，按 C3 三段提交推 origin/main」，用户已授权（2027-01-02）：本机实施上述测试与升级保障。范围：`tools/validate_migration.py`、`tools/validate_migration_selftest.py`、`app/build.gradle.kts`（仅 androidTest assets 接 schemas）、`MigrationTest.kt`（仅注释）、`SettingsViewModel.kt`（仅备份读写辅助抽 internal 纯函数，行为不变）、`PriceSyncWorker.kt`、`SnapshotWorker.kt`、新增 `WorkerBranchPolicy.kt` 及对应测试。**不改** Room 版本（仍 v18）/schema/迁移 SQL/业务口径；不碰 AI-B 单主清单、并发常量、OkHttp 头、出包脚本。
 
 - **2027-01-01 20:35** 依据刚完成的「数据库与后台数据处理审查」结论（M1 备份/恢复内存放大、M2 不改 schema 的计数/分页导出/单笔导入去全表扫、M3 `QuoteAsOfStore.markAll`、M4 读缓存不写盘与价格同步一轮一次 apply、L1 事务内 Flow `.first()`、L2 每日体检门控、L3 删资产清缓存 key/删死方法/明细口径、L4 VACUUM/optimize、L5 `getAssetsBySymbols` 500 分片、L6 死代码清理、L7 `clearFetchState` 移出事务、L8 脏日期扫描短路、启动规模日志与关键写路径耗时日志）与用户原话「按刚完成的审查结论，把除加索引以外的所有项全部落地优化」，用户已授权（2027-01-01）：本机实施全部上述条目，含跨链路文件（`AssetRepository*.kt`、`SnapshotRepository*.kt`、`PriceSync*`、`SettingsViewModel*.kt` 等，以本笔提交列出的文件为准）。红线：不动 Room 版本 v18 与 schema（禁 `MIGRATION_18_19`）、不加索引、不改快照落点与收盘语义、不改穿透与分红口径、不改 verbose 日志不自动清理策略。
@@ -99,6 +101,45 @@
 - **穿透列表保持全铺开、不设最小金额门槛**：不隐藏小额持仓。
 - **保底点不加列表角标**：保底点身份只在详情页说明，不在列表加角标。
 - **明细表只增不减口径**：`asset_snapshot_details` 属快照从属明细，当前**没有保留策略**；正常运行不删历史明细，本次优化也不删除用户任何历史快照/明细/流水/分红行（只删掉无调用方的 `SnapshotDao.insertSnapshots` / `deleteOldSnapshots` 死方法）。若将来要清理旧快照或明细，必须先定出保留期限/容量策略并单独拍板，不得在后台维护里擅自删用户数据。
+
+## 本次交接（2027-01-02 · 启动性能与耗电 + 依赖与构建审查修复 9 项，1 笔提交，已推 origin/main）
+
+- **依据**：「启动性能与耗电审查」「依赖与构建审查」结论与用户原话「修下面这些不需要产品决策的问题……提交按 C3 三段写并推 origin/main」；授权记录见上方 2027-01-02 01:35 条。**未动** Room 版本/迁移代码、快照落点/收盘语义、穿透与分红计算口径、日志保留策略。
+- **逐项落点**：
+  1. **穿透计算下沉 + 进度分离**：`PortfolioLookthroughViewModel` 新增可注入 `calculationDispatcher: CoroutineDispatcher = Dispatchers.Default`，`publish()` 与代理回填两处 `PortfolioLookthroughCalculator.calculate()` 全部包进 `withContext(calculationDispatcher)`，`withContext` 结束回到 `viewModelScope` 主线程后再写 `_uiState`；`FetchProgress` 从 `UiState` 拆出为独立 `progress: StateFlow<FetchProgress?>`，`fetchBatch` 每补完一只只更新 `_progress.value`，不再触发整页 UiState 发射；`PortfolioLookthroughScreen` 用子 Composable `LookthroughProgressLine` 单独收集进度，整页只在首屏/收尾 publish 重组；`awaitingFirstFrame` 不再依赖 `UiState.progress`（语义等价：首屏前 isLoading=true）。
+  2. **资产卡片订阅上提**：`StockAssetItem` 不再每项各自订阅汇率版本 / `failedAssetIds` / `binanceUnavailable` 三个 Flow，改为只接收不可变参数 `rateRevision: Int`、`lastSyncFailed: Boolean`、`binanceUnavailable: Boolean`；`PortfolioScreen` 与 `PortfolioSearchDialog` 在列表层各订阅一次后传入（原先 N 项资产 = 3N 个订阅，现为列表层 3 个）。
+  3. **Application.onCreate 初始化评估/下沉**：`AppLogger.readAppVersionLabel` 进程内缓存（消除 `logSessionHeader` 与 `LogDiagnostics.environmentInfo` 的 PackageManager 重复调用）；`AppExitInfoLogger.logPreviousExitSummary`（`getHistoricalProcessExitReasons`）与 `NotificationHelper.cleanupRemovedDailyReminder`（旧闹钟清理）下沉 `applicationScope.launch` 后台；`SkillCredentialsManager.prefs` 改 `by lazy`（构造不再触发 `EncryptedSharedPreferences.create()`/Keystore），`Application` 改为 `EastmoneySkillApi.startUserApiKeyLoad(applicationScope)` 后台加载，所有首次取价/候选链入口（`EastmoneySkillApi.executeApi`、`StockDataManager.getStockData`、`UnifiedPriceService.prewarmStockPrices`、`DataSourceHealthChecker.checkAllHealth`、`StartupOrchestrator.refreshPricesIfStale`）通过 `awaitUserApiKeyLoaded()` 等就绪，保持「第一次取价前 key 已应用」时序；`GlobalExceptionHandler.initialize` + `CrashRecoveryManager.init` 提前到 `AppLogger.init` 之后最早初始化（不再延后）；Room 对象构建保留主线程、迁移仍走后台。
+  4. **启动埋点**：新增 `diagnostics/StartupTrace`（INFO，tag `StartupTrace`，一行一阶段）：`Application.onCreate` 记「启动基准 距进程启动 Xms（pid=…）」（`Process.getStartElapsedRealtime`），`MainActivity` setContent 后 `Choreographer.postFrameCallback` 记「启动首帧」（每进程一次），`StartupSteps.runStartupPlan` 增加可选 `onStepTimed` 计时回调（`finally` 上报，不改变异常传播），`StartupOrchestrator.launchBackgroundWork` 逐步骤打「启动步骤 <id> 耗时 Xms」并在 15 步结束打一行「启动汇总[修复序列] 共 N 步 总耗时 Xms | id=…ms, …」。
+  5. **分红补齐降频 + 关开关取消**：`DividendPrefetchScheduler.PREFETCH_INTERVAL_HOURS = 4`（PeriodicWork 30 分钟→4 小时，48→6 次/天）；`SettingsViewModel.setAutoPriceSyncEnabled(false)` 在取消价格同步的同时 `DividendPrefetchScheduler.cancel(appContext)`；`StartupOrchestrator.scheduleDividendPrefetch` 关闭自动同步时取消旧任务并跳过调度（冷启动不再把刚取消的周期任务挂回来），资产为空且关闭时也取消残留任务。
+  6. **分红对账降频**：`DividendAuditScheduler.AUDIT_INTERVAL_DAYS = 7`（PeriodicWork 1 天→7 天），`shouldCatchUpAudit` 同步改为「上次成功日 + 7 天的 22:30 才到期」的每周追赶，避免每日启动把每周任务补成每天一次；从未成功过仍保持首次启动立即补一次。
+  7. **「关闭自动同步」受影响范围（只按 5、6 落，其余保持原样）**：
+     | 后台任务 | 周期 | 关闭自动同步时行为 | 是否受开关控制 |
+     |---|---|---|---|
+     | `PriceSyncWorker` | 自适应（非盘中 4h） | 取消周期任务，Worker 提前返回 | 是（既有） |
+     | `DividendPrefetchWorker` | 每 4 小时（6 次/天） | 取消周期任务 + 冷启动守卫跳过/清理 | 是（本次 5） |
+     | `DividendAuditWorker` | 每周 22:30 | **不取消**；Worker 内部按开关提前 `Result.success()` 跳过联网，但周期唤醒仍存在（每周 1 次）；一次性 catch-up 不排队 | **否（保持原样，本次 6 只降频）** |
+     | `SnapshotWorker` | 每日 21:40 | **不取消**；关闭自动同步时 Worker 自己补一轮股票/基金以落收盘点（见 `SnapshotWorker` KDoc） | **否（保持原样）** |
+     日志同步说明：`SettingsViewModel` 关闭开关时打「已取消价格同步与分红补齐；每日 21:40 快照与每周分红对账不受此开关控制…」，`StartupOrchestrator` 冷启动跳过时同样写明。
+  8. **proguard 收紧**：删掉 `-keep class kotlin.** { *; }` 与 `-keep class kotlinx.coroutines.** { *; }`（自带 consumer rules）；把 `-keep class com.example.stockdiary.database.** { *; }` 收紧为 RoomDatabase 子类、`@Entity`/`@Dao`/`@TypeConverter` 注解范围、`Converters` 与 database 包枚举常量名（`AssetType`/`TransactionType` 存 `name()` 字符串必须保留）。同时发现原三条 `-keep class * { @androidx.room.Entity <fields>; }` 等规则因 `-keep class *` 匹配了**全仓所有类**（成员注解目标不存在也会保留类本身），这正是旧基线 seeds/ dex 虚高的主因；已替换为上述注解限定规则。
+     - **构建对照**（同一代码树，仅切 proguard 规则；`assembleRelease` 均成功）：
+       | 指标 | 改动前（HEAD proguard） | 改动后 | 变化 |
+       |---|---|---|---|
+       | `mapping/release/seeds.txt` 行数 | 61,966 | 6,264 | -55,702（-89.9%） |
+       | dex 未压缩总大小 | 26,280,100 B（classes.dex 23,534,020 + classes2.dex 2,746,080） | 6,263,740 B（classes.dex） | -20,016,360 B（-76.2%） |
+       | `app-release-unsigned.apk` | 71,044,727 B | 50,728,590 B | -20,316,137 B（-28.6%） |
+     - 关键类核对：`StockDatabase`/`StockDatabase_Impl`/`Asset`/`AssetDao`/`Converters`/`AssetType`/`TransactionType`/`Dividend` 映射均为原名，枚举常量保留；R8 仅剩库/AGP 自带默认构造器警告，无 Missing class 错误。**只能真机验证**：release 包启动、Room 打开/迁移、枚举读写、Gson（仅 `Map<String,String>`）与 WorkManager/ViewModel 反射加载。
+  9. **冗余依赖清理**：`app/build.gradle.kts` 删除 `implementation("androidx.compose.foundation:foundation:1.6.0")`（1.6.0 会覆盖 BOM 管理的 1.6.1；foundation 由 material3 传递依赖提供，BOM 统一版本），release 编译/打包通过。
+- **唤醒次数表**（周期唤醒/天，按非盘中 4h 价格同步口径）：
+  | 任务 | 改动前 | 改动后 | 变化 |
+  |---|---|---|---|
+  | 分红补齐 | 48 | 6 | -42（-87.5%） |
+  | 分红对账 | 1 | 1/7≈0.14 | -0.86（-85.7%） |
+  | 每日快照 21:40 | 1 | 1 | 0 |
+  | 价格同步（非盘中 4h） | 6 | 6 | 0 |
+  | 合计 | ≈56 | ≈13.1 | -42.9（-76.5%） |
+  分红补齐占全部周期唤醒比例由约 85.7% 降至约 45.7%。
+- **单测/验证**：新增/更新 `PortfolioLookthroughEnterRefreshTest`（补抓逐只进度不发射 UiState、计算走注入调度器且 UiState 写回主线程）、`DividendAuditSchedulerTest`（4h/7 天周期常量 + 每周追赶边界，成功后 6 天内不补跑）、`SettingsViewModelTest`（关闭自动同步同时取消价格同步与分红补齐、不取消快照与对账）、`StartupPlanTest`（15 步每步耗时回调 + 异常步骤 finally 仍回报）、既有 `SkillKeyPriorityTest` 等；完整 `bash tools/check_gate.sh` **GATE PASSED**（不变量/selftest/协作/主代码+androidTest 编译/迁移与 SQL 语义全过；`testDebugUnitTest` 3234 例、失败 0、错误 0、跳过 0；含其它会话在途用例）；`assembleRelease` 基线对照与最终各 1 次均 BUILD SUCCESSFUL。
+- **只能真机验证的点**：① release 包冷启动日志 tag `StartupTrace` 的进程基准/首帧/15 步耗时是否完整且数值合理；② 关闭自动同步后 WorkManager 诊断（`adb shell dumpsys jobscheduler` 或 App 日志）确认分红补齐不再每 4 小时唤醒，而快照/对账仍按原周期；③ 真机 Keystore 后台加载与首次取价等待时序（配置过妙想用户 Key 的升级用户）；④ release 包 Room/枚举/WorkManager/ViewModel 运行时正常；⑤ 穿透页 600+ 行列表补抓进度时整页不再逐只重组（Perfetto/Compose 重组计数）。
 
 ## 本次交接（2027-01-02 · 测试盲区与升级路径补测：多起点迁移校验 + androidTest schema 接线 + 88 条离线单测/契约，1 笔提交，未出包）
 

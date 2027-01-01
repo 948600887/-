@@ -3,6 +3,8 @@ package com.example.stockdiary.ui.components
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.stockdiary.di.LocalAppContainer
 import com.example.stockdiary.ui.theme.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -29,6 +31,12 @@ fun PortfolioSearchDialog(
 ) {
     val focusManager = LocalFocusManager.current
     var searchQuery by remember { mutableStateOf("") }
+    // 与持仓列表同口径：三个 Flow 在列表层订阅一次，搜索结果行只接收不可变数据。
+    val rateRevision = rememberExchangeRateRevision()
+    val failedAssetIds by LocalAppContainer.current.assetSyncFailureStore.failedAssetIds
+        .collectAsStateWithLifecycle()
+    val binanceUnavailable by LocalAppContainer.current.assetQuoteRepository.binanceUnavailable
+        .collectAsStateWithLifecycle()
 
     val filteredAssets by remember(assets, searchQuery) {
         // trim 提到 filter / derivedStateOf 之外，只做一次（原来每个资产都 trim 一遍）；
@@ -66,7 +74,14 @@ fun PortfolioSearchDialog(
         text = {
             LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp)) {
                 items(items = filteredAssets, key = { it.id }) { asset ->
-                    SearchAssetItem(asset = asset, onClick = { onAssetSelected(asset) }, onDividendClick = { onDividendSelected(asset) })
+                    SearchAssetItem(
+                        asset = asset,
+                        rateRevision = rateRevision,
+                        lastSyncFailed = asset.id in failedAssetIds,
+                        binanceUnavailable = binanceUnavailable,
+                        onClick = { onAssetSelected(asset) },
+                        onDividendClick = { onDividendSelected(asset) }
+                    )
                     Spacer(modifier = Modifier.height(4.dp))
                 }
                 if (filteredAssets.isEmpty() && searchQuery.isNotBlank()) {
@@ -93,9 +108,19 @@ fun PortfolioSearchDialog(
  * 到期日显示三处差异一并抹平，以后改价格口径只改一处。
  */
 @Composable
-fun SearchAssetItem(asset: Asset, onClick: () -> Unit, onDividendClick: () -> Unit) {
+fun SearchAssetItem(
+    asset: Asset,
+    rateRevision: Int,
+    lastSyncFailed: Boolean,
+    binanceUnavailable: Boolean,
+    onClick: () -> Unit,
+    onDividendClick: () -> Unit
+) {
     StockAssetItem(
         asset = asset,
+        rateRevision = rateRevision,
+        lastSyncFailed = lastSyncFailed,
+        binanceUnavailable = binanceUnavailable,
         onClick = { onClick() },
         onDividendClick = { onDividendClick() }
     )

@@ -20,10 +20,12 @@ import com.example.stockdiary.data.price.ExchangeRateManager
 import com.example.stockdiary.diagnostics.GlobalExceptionHandler
 import com.example.stockdiary.diagnostics.LogDiagnostics
 import com.example.stockdiary.diagnostics.NotificationHelper
+import com.example.stockdiary.diagnostics.StartupTrace
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
  * 应用入口：只做三件事——**同步初始化 → 起编排器 → 注册生命周期回调**。
@@ -62,23 +64,41 @@ class StockDiaryApplication : Application() {
         // 日志尽早初始化：下面 GlobalExceptionHandler.initialize 内部、以及应用启动日志都要用它。
         // 原先 AppLogger.init 放在 MainActivity，导致 Application 阶段的日志早于初始化而被丢弃。
         AppLogger.init(this, debug = BuildConfig.DEBUG)
+        // 崩溃处理必须挂在 Application 级且最早初始化（不能随其他初始化一起下沉后台）：
+        // 只在 MainActivity 初始化时，启动早期崩溃无人记录。
+        // GlobalExceptionHandler.initialize 有 isInitialized 幂等保护，MainActivity 重复调用无副作用。
+        // 崩溃详情（含完整堆栈）由 handler 内部直接 recordCrash，这里不需要再传 onCrash。
+        GlobalExceptionHandler.initialize(this)
+        // 伴生 init 只设置 appContext；实例 init 才会真正打开 SharedPreferences 并加载崩溃状态，
+        // 漏掉它 recordCrash 会因 prefs=null 静默空转（崩溃恢复功能等于不存在）。
+        CrashRecoveryManager.init(this)
+        CrashRecoveryManager.getInstance().init(this)
+        // 进程启动基准（距真实进程 fork）：与下面会话头/首帧/15 步耗时一起拆启动时间线。
+        StartupTrace.logProcessBaseline()
         // 会话标记：每次启动写一条带环境信息的日志——诊断报告里能看出第几次启动、
         // 装的什么版本、什么机型系统（从前报告头部只有生成时间和行数，看不出环境）
         AppLogger.i("会话开始 · ${LogDiagnostics.environmentInfo(this)}", "AppInit")
-        // 上一次进程如果是被系统/native 杀掉的（没有 Java 堆栈、没有崩溃报告），
-        // 启动时从 ApplicationExitInfo 打一行退出原因/时间戳摘要，下次能区分 ANR/LMK/native crash。
-        AppExitInfoLogger.logPreviousExitSummary(this)
-        // 「每日查看提醒」已下线：旧版本注册的 AlarmManager 闹钟不会随应用升级消失，
-        // 启动时取消残留闹钟、删除旧通知渠道与旧偏好键，避免升级用户继续被旧闹钟打扰。
-        // 幂等操作，旧版残留清完后后续启动为空转。
-        NotificationHelper.cleanupRemovedDailyReminder(this)
+        // 以下两项都是可延后的诊断/幂等清理，下沉到后台 IO，避免占用主线程启动窗口：
+        // - 上一次进程若是被系统/native 杀掉（没有 Java 堆栈、没有崩溃报告），
+        //   从 ApplicationExitInfo 打一行退出原因/时间戳摘要；
+        // - 「每日查看提醒」已下线：旧版本注册的 AlarmManager 闹钟不会随应用升级消失，
+        //   启动时取消残留闹钟、删除旧通知渠道与旧偏好键（幂等，清完后后续启动为空转）。
+        applicationScope.launch {
+            AppExitInfoLogger.logPreviousExitSummary(this@StockDiaryApplication)
+        }
+        applicationScope.launch {
+            NotificationHelper.cleanupRemovedDailyReminder(this@StockDiaryApplication)
+        }
         container = AppContainer(this)
         // 妙想 Skill 的用户覆盖 Key 必须在第一次取价前加载：候选链/体检都直接读
         // EastmoneySkillApi.isApiKeyConfigured()。为空时 effectiveApiKey() 回落 BuildConfig，
         // 未配置用户的既有行为不变。
-        EastmoneySkillApi.applyUserApiKey(
+        // 2027-01-02：EncryptedSharedPreferences.create() 会触发 Keystore 初始化，改到后台 IO
+        // 懒加载（SkillCredentialsManager 的 prefs 也改为 lazy）；所有首次取价/候选链入口
+        // 通过 awaitUserApiKeyLoaded() 等待就绪，保证「第一次取价前 key 已应用」的时序不变。
+        EastmoneySkillApi.startUserApiKeyLoad(applicationScope) {
             container.skillCredentialsManager.loadApiKey()
-        )
+        }
         // 行情门面初始化：STOCK/场内基金分支委托 data/price/StockDataManager
         // （多源容错策略），必须在第一次取价之前注入，否则该分支返回失败
         UnifiedPriceService.init(this)
@@ -94,14 +114,6 @@ class StockDiaryApplication : Application() {
         // 标普500 代理权重（IVV 持仓 csv）落盘：冷启动 / 断网时仍能展示，7 天后强制回源。
         // 同样不碰 Room、不改库版本；未注入时自动降级为纯内存。
         Sp500ProxyApi.init(Sp500ProxyDiskStore(filesDir))
-        // 崩溃处理必须挂在 Application 级：只在 MainActivity 初始化时，启动早期崩溃无人记录。
-        // GlobalExceptionHandler.initialize 有 isInitialized 幂等保护，MainActivity 重复调用无副作用。
-        // 崩溃详情（含完整堆栈）由 handler 内部直接 recordCrash，这里不需要再传 onCrash。
-        GlobalExceptionHandler.initialize(this)
-        // 伴生 init 只设置 appContext；实例 init 才会真正打开 SharedPreferences 并加载崩溃状态，
-        // 漏掉它 recordCrash 会因 prefs=null 静默空转（崩溃恢复功能等于不存在）。
-        CrashRecoveryManager.init(this)
-        CrashRecoveryManager.getInstance().init(this)
 
         // 读回上次持久化的 live 汇率（毫秒级 SharedPreferences 读，与
         // CrashRecoveryManager.init 同一模式）：此后 getRate 拿到的就是

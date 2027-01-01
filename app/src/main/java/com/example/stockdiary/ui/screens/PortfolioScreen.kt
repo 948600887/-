@@ -30,6 +30,7 @@ import com.example.stockdiary.data.prefs.SortOrder
 import com.example.stockdiary.data.prefs.lowValueThreshold
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
+import com.example.stockdiary.di.LocalAppContainer
 import com.example.stockdiary.ui.components.*
 import com.example.stockdiary.ui.dialogs.AddAssetDialog
 import com.example.stockdiary.ui.theme.*
@@ -382,6 +383,12 @@ fun PortfolioScreen(
     // （AssetCards 已订阅 revision）变了，顶部合计/分布/排序却停在旧汇率，同屏两个口径。
     // 冷启动那次汇率刷新与首帧竞速时最典型（页面已在组合中，没有任何状态变化逼它重算）。
     val rateRevision = rememberExchangeRateRevision()
+    // 同步失败集合与币安熔断状态在列表层只订阅一次，再以不可变布尔传给每张卡片；
+    // 原先每张 StockAssetItem 各自订阅 3 个 Flow（含汇率版本），N 项资产 = 3N 个订阅。
+    val failedAssetIds by LocalAppContainer.current.assetSyncFailureStore.failedAssetIds
+        .collectAsStateWithLifecycle()
+    val binanceUnavailable by LocalAppContainer.current.assetQuoteRepository.binanceUnavailable
+        .collectAsStateWithLifecycle()
     val displayAssets = remember(
         visibleAssets,
         preferences.hideLowValueCrypto,
@@ -1087,6 +1094,9 @@ fun PortfolioScreen(
                             val asset = row.asset
                             StockAssetItem(
                                 asset = asset,
+                                rateRevision = rateRevision,
+                                lastSyncFailed = asset.id in failedAssetIds,
+                                binanceUnavailable = binanceUnavailable,
                                 onClick = onAssetClick,
                                 onDividendClick = onAssetDividendClick,
                                 selectionMode = selectionMode,

@@ -11,13 +11,17 @@ import com.example.stockdiary.data.price.ExchangeRateManager
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
@@ -96,9 +100,9 @@ class PortfolioLookthroughEnterRefreshTest {
         assertTrue("后台静默补抓仍在进行", mid.backgroundFetching)
         assertNotNull("首屏的最新抓取时刻应来自缓存快照", mid.fetchedAt)
         assertEquals("缓存命中 1 只", 1, mid.cachedFundCount)
-        assertEquals(1, mid.progress?.filled)
-        assertEquals(2, mid.progress?.total)
-        assertEquals("剩余 1 只待补", 1, mid.progress?.pending)
+        assertEquals(1, vm.progress.value?.filled)
+        assertEquals(2, vm.progress.value?.total)
+        assertEquals("剩余 1 只待补", 1, vm.progress.value?.pending)
         assertTrue("缓存快照应已产出敞口，而不是白屏", mid.result.exposures.isNotEmpty())
 
         val calls = loader.allCalls()
@@ -118,7 +122,7 @@ class PortfolioLookthroughEnterRefreshTest {
         val done = vm.uiState.value
         assertFalse(done.isLoading)
         assertFalse("补抓收尾后后台态解除", done.backgroundFetching)
-        assertEquals(2, done.progress?.filled)
+        assertEquals(2, vm.progress.value?.filled)
         assertNull("静默补抓成功不应出现失败提示", done.error)
         assertEquals(2, done.result.penetratedFundCount)
     }
@@ -147,9 +151,9 @@ class PortfolioLookthroughEnterRefreshTest {
         assertEquals(0, loader.manualRefreshCount)
         assertFalse(vm.uiState.value.isLoading)
         assertFalse(vm.uiState.value.backgroundFetching)
-        assertEquals(20, vm.uiState.value.progress?.filled)
-        assertEquals(20, vm.uiState.value.progress?.total)
-        assertEquals(0, vm.uiState.value.progress?.pending)
+        assertEquals(20, vm.progress.value?.filled)
+        assertEquals(20, vm.progress.value?.total)
+        assertEquals(0, vm.progress.value?.pending)
     }
 
     // ---------- 三：只补缺失/过期，单次进入上限 5 只 ----------
@@ -180,8 +184,8 @@ class PortfolioLookthroughEnterRefreshTest {
         assertFalse(vm.uiState.value.isLoading)
         assertFalse(vm.uiState.value.backgroundFetching)
         // 12 只本来新鲜 + 本轮补 5 只 = 17；剩余 3 只仍待下次/手动刷新。
-        assertEquals(17, vm.uiState.value.progress?.filled)
-        assertEquals(3, vm.uiState.value.progress?.pending)
+        assertEquals(17, vm.progress.value?.filled)
+        assertEquals(3, vm.progress.value?.pending)
     }
 
     // ---------- 四：pendingEnter 只补小批量 ----------
@@ -216,8 +220,8 @@ class PortfolioLookthroughEnterRefreshTest {
         assertTrue("续跑也不得强刷", loader.fetches().none { it.forceRefresh })
         assertFalse(vm.uiState.value.isLoading)
         assertFalse(vm.uiState.value.backgroundFetching)
-        assertEquals(10, vm.uiState.value.progress?.filled)
-        assertEquals(2, vm.uiState.value.progress?.pending)
+        assertEquals(10, vm.progress.value?.filled)
+        assertEquals(2, vm.progress.value?.pending)
     }
 
     @Test
@@ -355,7 +359,7 @@ class PortfolioLookthroughEnterRefreshTest {
         vm.onEnter()
         advanceUntilIdle()
 
-        val progress = vm.uiState.value.progress!!
+        val progress = vm.progress.value!!
         assertEquals("3 只里 1 只档案无数据 → 已补 2", 2, progress.filled)
         assertEquals(3, progress.total)
         assertEquals(1, progress.noData)
@@ -443,7 +447,7 @@ class PortfolioLookthroughEnterRefreshTest {
         vm.refresh(forceRefresh = true)
         runCurrent()
 
-        val start = vm.uiState.value.progress!!
+        val start = vm.progress.value!!
         assertEquals("强刷首屏：已补仍是 N/N", 20, start.filled)
         assertEquals(20, start.total)
         assertEquals("本轮强刷从 0 开始", 0, start.forceDone)
@@ -452,7 +456,7 @@ class PortfolioLookthroughEnterRefreshTest {
         loader.gate!!.complete(Unit)
         advanceUntilIdle()
 
-        val done = vm.uiState.value.progress!!
+        val done = vm.progress.value!!
         assertEquals(20, done.filled)
         assertEquals(15, done.forceDone)
         assertEquals(15, done.forceTotal)
@@ -490,8 +494,8 @@ class PortfolioLookthroughEnterRefreshTest {
         )
         // 6 只缺失里首批补 5 只，自持目标 ETF 由二次穿透补上 → 不应算待补抓。
         assertEquals("自持目标 ETF 不再计入待补抓", 0, state.result.pendingFundCount)
-        assertEquals(7, state.progress?.filled)
-        assertEquals(0, state.progress?.pending)
+        assertEquals(7, vm.progress.value?.filled)
+        assertEquals(0, vm.progress.value?.pending)
     }
 
     @Test
@@ -537,6 +541,71 @@ class PortfolioLookthroughEnterRefreshTest {
         currency = "CNY"
     )
 
+    @Test
+    fun `补抓进度走独立流_逐只更新不触发整页uiState发射`() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val loader = FakeHoldingLoader()
+        val vm = viewModel(
+            assets = listOf(fund(1, "fund_110022"), fund(2, "fund_000961")),
+            loader = loader
+        )
+        val emissions = mutableListOf<PortfolioLookthroughViewModel.UiState>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            vm.uiState.collect { emissions += it }
+        }
+
+        vm.onEnter()
+        runCurrent()
+
+        // 首屏 publish 后：第一只已补完、第二只还在 900ms 轮间间隔里排队。
+        val afterFirstPublish = emissions.size
+        assertEquals(1, vm.progress.value?.filled)
+        assertEquals(2, vm.progress.value?.total)
+        assertEquals(1, vm.progress.value?.pending)
+        assertTrue("补抓中整页状态保持后台补抓", vm.uiState.value.backgroundFetching)
+        assertEquals(
+            "逐只推进度不得改写整页 UiState（否则整页 600+ 行列表随每只基金重组）",
+            afterFirstPublish,
+            emissions.size
+        )
+
+        advanceUntilIdle()
+        assertEquals(2, vm.progress.value?.filled)
+        assertEquals(0, vm.progress.value?.pending)
+        assertTrue("收尾 publish 仍应更新整页结果", emissions.size > afterFirstPublish)
+        assertEquals(2, vm.uiState.value.result.penetratedFundCount)
+    }
+
+    @Test
+    fun `穿透计算在注入调度器执行_uiState写回仍在主线程`() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val calcScheduler = TestCoroutineScheduler()
+        val calcDispatcher = StandardTestDispatcher(calcScheduler)
+        val vm = viewModel(
+            assets = listOf(fund(1, "fund_110022")),
+            loader = FakeHoldingLoader(),
+            calculationDispatcher = calcDispatcher
+        )
+
+        vm.onEnter()
+        runCurrent()
+        assertTrue("计算在独立调度器排队，主线程不应同步完成首屏 publish", vm.uiState.value.isLoading)
+
+        calcScheduler.advanceUntilIdle()
+        assertTrue(
+            "计算结果回到主线程队列后，未推进主线程前不得写 uiState",
+            vm.uiState.value.isLoading
+        )
+
+        runCurrent()
+        assertFalse("主线程推进后才应用计算结果", vm.uiState.value.isLoading)
+
+        calcScheduler.advanceUntilIdle()
+        runCurrent()
+        assertFalse(vm.uiState.value.backgroundFetching)
+        assertEquals(1, vm.uiState.value.result.penetratedFundCount)
+    }
+
     private fun snapshot(
         fundCode: String,
         fetchedAt: Long,
@@ -569,12 +638,17 @@ class PortfolioLookthroughEnterRefreshTest {
 
     private fun viewModel(
         assets: List<Asset>,
-        loader: FundHoldingLoader
+        loader: FundHoldingLoader,
+        calculationDispatcher: CoroutineDispatcher = Dispatchers.Unconfined
     ): PortfolioLookthroughViewModel {
         // 显式 stub（不用 relaxed）：忘了 stub 应该报错，而不是静默返回默认值。
         val repository = mockk<AssetRepository>()
         every { repository.getAllAssets() } returns flowOf(assets)
-        return PortfolioLookthroughViewModel(repository, loader).also { vm = it }
+        return PortfolioLookthroughViewModel(
+            repository,
+            loader,
+            calculationDispatcher = calculationDispatcher
+        ).also { vm = it }
     }
 
     /**

@@ -19,7 +19,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
 /**
- * 分红对账（每日一次，**只告警、不自动删除**）。
+ * 分红对账（每周一次，**只告警、不自动删除**）。
  *
  * 用「累计净值 - 单位净值 ≈ 历史每份分红之和」这条恒等式，把库里的分红记录和
  * 基金自己的净值口径对一遍：一旦某只基金的差额明显大于/小于记录之和，就说明
@@ -71,7 +71,7 @@ class DividendAuditWorker(
             //
             // 换标的时用户已拍板「历史不迁移」，旧 symbol 下的分红原样留在库里，成为孤儿。
             // 孤儿不需要对账：它不进「我的」页笔数、也没有卡片会取它的价，
-            // 每天为它白打一次净值请求、换季还可能每日报一条与用户无关的「不一致」WARN。
+            // 每周为它白打一次净值请求、换季还可能每周报一条与用户无关的「不一致」WARN。
             // 这里只在**读侧**过滤，一行都不删、迁移策略不动（孤儿仍可被备份带出）。
             val currentSymbols = db.assetDao()
                 .getAllAssetsSync()
@@ -195,7 +195,7 @@ class DividendAuditWorker(
     /**
      * 对账完整跑完（含「确实没有可对账的记录」这类确定性结论）后落盘成功日期，
      * 供 [DividendAuditScheduler] 在下次启动时判断要不要追赶。
-     * **自动同步总开关关闭的提前返回不算**：那是对账被有意停用，不是今天已经跑过。
+     * **自动同步总开关关闭的提前返回不算**：那是对账被有意停用，不是本周期已经跑过。
      */
     private fun successResult(): Result {
         DividendAuditScheduler.markSucceeded(applicationContext)

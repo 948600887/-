@@ -1,7 +1,10 @@
 package com.example.stockdiary.network
 
 import com.example.stockdiary.BuildConfig
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -45,6 +48,39 @@ object EastmoneySkillApi {
     /** 设置页保存/清除后同步进程内镜像；传 null 或空串即回落 BuildConfig。 */
     fun applyUserApiKey(apiKey: String?) {
         userApiKey = apiKey?.trim().orEmpty()
+    }
+
+    /**
+     * 启动时后台加载用户 Key 的就绪闸门。
+     *
+     * 2027-01-02：`EncryptedSharedPreferences.create()` 会触发 Keystore 初始化，原先在
+     * `Application.onCreate` 主线程同步执行；现改为后台协程加载，所有首次取价/候选链入口
+     * 通过 [awaitUserApiKeyLoaded] 等它完成，保证「第一次取价前 key 已应用」的时序不变。
+     * 单测不启动 Application 时该闸门为 null，等待立即返回。
+     */
+    @Volatile
+    private var userApiKeyLoadGate: CompletableDeferred<Unit>? = null
+
+    fun startUserApiKeyLoad(scope: CoroutineScope, loader: () -> String?) {
+        val gate = CompletableDeferred<Unit>()
+        userApiKeyLoadGate = gate
+        scope.launch(Dispatchers.IO) {
+            try {
+                applyUserApiKey(loader())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLogger.w("加载妙想用户 Key 失败: ${e.message}", TAG)
+            } finally {
+                gate.complete(Unit)
+            }
+        }.invokeOnCompletion { cause ->
+            if (cause != null) gate.complete(Unit)
+        }
+    }
+
+    internal suspend fun awaitUserApiKeyLoaded() {
+        userApiKeyLoadGate?.await()
     }
 
     internal var client: OkHttpClient = NetworkClient.defaultClient.newBuilder()
@@ -91,6 +127,7 @@ object EastmoneySkillApi {
      */
     internal fun resetForTesting() {
         skillHostBlockedUntil = 0L
+        userApiKeyLoadGate = null
         HostTrafficGate.resetHostForTesting(HostTrafficGate.HOST_EM_SKILL)
     }
 
@@ -111,6 +148,7 @@ object EastmoneySkillApi {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     
     private suspend fun executeApi(endpoint: String, query: String): AppResult<String> = withContext(Dispatchers.IO) {
+        awaitUserApiKeyLoaded()
         val key = effectiveApiKey()
         if (key.isEmpty()) {
             return@withContext AppResult.Error(Exception("未配置东方财富 Skill API Key"))

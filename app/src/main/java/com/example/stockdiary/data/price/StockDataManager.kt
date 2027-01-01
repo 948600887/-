@@ -412,6 +412,8 @@ class StockDataManager(
         
         // 5. 按优先级尝试各个数据源
         var lastError: Exception? = null
+        // 妙想用户 Key 后台加载完成后才组候选链，避免首次取价误把妙想移出候选源。
+        EastmoneySkillApi.awaitUserApiKeyLoaded()
         val currentDataSources = getCurrentDataSources()
         
         for ((apiName, dataSource) in currentDataSources) {

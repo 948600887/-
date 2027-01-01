@@ -106,7 +106,11 @@ class PortfolioLookthroughProxyLoadingTest {
                 )
             )
         }
-        val vm = PortfolioLookthroughViewModel(repository, loader).also { vm = it }
+        val vm = PortfolioLookthroughViewModel(
+            repository,
+            loader,
+            calculationDispatcher = Dispatchers.Unconfined
+        ).also { vm = it }
 
         // 第一轮：缓存全新鲜无补抓，但持有 SPY → 代理任务发起并卡在下载上。
         vm.onEnter()
@@ -175,7 +179,11 @@ class PortfolioLookthroughProxyLoadingTest {
                 )
             )
         }
-        val vm = PortfolioLookthroughViewModel(repository, loader).also { vm = it }
+        val vm = PortfolioLookthroughViewModel(
+            repository,
+            loader,
+            calculationDispatcher = Dispatchers.Unconfined
+        ).also { vm = it }
 
         vm.onEnter()
         runCurrent()

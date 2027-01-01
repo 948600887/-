@@ -61,6 +61,8 @@ object DataSourceHealthChecker {
      * 悄悄不同步。现在三处都只读 [PriceSourceCatalog.configuredStockSources]。
      */
     suspend fun checkAllHealth(): List<DataSourceHealth> = coroutineScope {
+        // 体检的候选源列表依赖妙想用户 Key 是否已配置：等后台加载就绪再组链。
+        EastmoneySkillApi.awaitUserApiKeyLoaded()
         val stockChecks = PriceSourceCatalog.configuredStockSources().map { spec ->
             async(Dispatchers.IO) {
                 when (spec.apiName) {

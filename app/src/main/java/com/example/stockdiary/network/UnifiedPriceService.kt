@@ -434,6 +434,8 @@ object UnifiedPriceService {
             ?: return@withContext Result.failure(
                 IllegalStateException("行情门面未初始化（UnifiedPriceService.init 未调用）")
             )
+        // 妙想用户 Key 后台加载完成后才读配置表，避免首次预取漏掉已配置的妙想源。
+        EastmoneySkillApi.awaitUserApiKeyLoaded()
         // 批量源由配置表算出（第一个「已配置且支持批量」的源），不在调用点写死新浪。
         val batchSource = PriceSourceCatalog.preferredBatchStockSource()
             ?: return@withContext Result.success(emptyMap())

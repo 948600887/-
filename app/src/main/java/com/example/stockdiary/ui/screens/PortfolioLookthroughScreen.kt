@@ -104,6 +104,47 @@ private fun formatFetchTime(epochMillis: Long): String = try {
  * 所以顶部有搜索框（按代码 / 名称即时过滤）、右侧有可拖动的快速滚动条。
  * 两者都**只改可见行与滚动位置**：排序、来源标注、代理与实盘的合并、覆盖率与四项对账一律不动。
  */
+/**
+ * 增量补抓进度行。
+ *
+ * 只在这里收集与补抓进度分离的 [PortfolioLookthroughViewModel.progress]，
+ * 抓取过程中每只基金完成只重组这一行；整页 UiState 只在首屏 / 收尾发布时变化。
+ */
+@Composable
+private fun LookthroughProgressLine(
+    viewModel: PortfolioLookthroughViewModel,
+    backgroundFetching: Boolean
+) {
+    val progress by viewModel.progress.collectAsStateWithLifecycle()
+    progress?.let { current ->
+        // 「档案无数据」单列：它们没有明细，不能混进「已补」把数做高（2026-12-21）。
+        val noDataSuffix = if (current.noData > 0) {
+            "，其中 ${current.noData} 只档案无数据"
+        } else {
+            ""
+        }
+        val suffix = if (current.pending > 0) {
+            "，剩余 ${current.pending} 只稍后继续（点刷新可接着补）"
+        } else {
+            ""
+        }
+        // 顶栏 loading 只覆盖首屏缓存读取；后台补抓期间用这行明确告诉用户还在补。
+        val backgroundPrefix = if (backgroundFetching) "后台补抓中 · " else ""
+        // 强刷时缓存快照仍在「已补 N/N」里，必须单列本轮 k/15，否则进度看起来冻住。
+        val forcePrefix = if (current.forceTotal > 0) {
+            "本轮强刷 ${current.forceDone}/${current.forceTotal} · "
+        } else {
+            ""
+        }
+        Text(
+            "${backgroundPrefix}${forcePrefix}已补 ${current.filled}/${current.total}$noDataSuffix$suffix",
+            style = MaterialTheme.typography.bodySmall,
+            color = AppTheme.colors.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PortfolioLookthroughScreen(
@@ -167,33 +208,11 @@ fun PortfolioLookthroughScreen(
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
             // 增量补抓提示：不让用户以为「页面坏了 / 数据已经全了」。
-            uiState.progress?.let { progress ->
-                // 「档案无数据」单列：它们没有明细，不能混进「已补」把数做高（2026-12-21）。
-                val noDataSuffix = if (progress.noData > 0) {
-                    "，其中 ${progress.noData} 只档案无数据"
-                } else {
-                    ""
-                }
-                val suffix = if (progress.pending > 0) {
-                    "，剩余 ${progress.pending} 只稍后继续（点刷新可接着补）"
-                } else {
-                    ""
-                }
-                // 顶栏 loading 只覆盖首屏缓存读取；后台补抓期间用这行明确告诉用户还在补。
-                val backgroundPrefix = if (uiState.backgroundFetching) "后台补抓中 · " else ""
-                // 强刷时缓存快照仍在「已补 N/N」里，必须单列本轮 k/15，否则进度看起来冻住。
-                val forcePrefix = if (progress.forceTotal > 0) {
-                    "本轮强刷 ${progress.forceDone}/${progress.forceTotal} · "
-                } else {
-                    ""
-                }
-                Text(
-                    "${backgroundPrefix}${forcePrefix}已补 ${progress.filled}/${progress.total}$noDataSuffix$suffix",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = AppTheme.colors.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-                )
-            }
+            // 进度单独收集在子 Composable 里，补抓每只基金只重组这一行，不重组整页列表。
+            LookthroughProgressLine(
+                viewModel = viewModel,
+                backgroundFetching = uiState.backgroundFetching
+            )
 
             // 顶部搜索框：输入即生效（不点按钮），清空即恢复全部；空结果提示在列表尾部。
             LookthroughSearchField(
@@ -222,7 +241,6 @@ fun PortfolioLookthroughScreen(
                         // 一张「0 只基金 / 覆盖率 0」的卡再闪成真实数据；占位仍算 1 个 item，
                         // 上方 firstExposureIndex 的下标映射不变。
                         val awaitingFirstFrame = uiState.isLoading &&
-                            uiState.progress == null &&
                             uiState.fetchedAt == null &&
                             uiState.error == null &&
                             result.totalFundCount == 0 &&

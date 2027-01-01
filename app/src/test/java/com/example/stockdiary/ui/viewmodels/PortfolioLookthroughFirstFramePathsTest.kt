@@ -272,7 +272,11 @@ class PortfolioLookthroughFirstFramePathsTest {
         // 显式 stub（不用 relaxed）：忘了 stub 应该报错，而不是静默返回默认值。
         val repository = mockk<AssetRepository>()
         every { repository.getAllAssets() } returns flowOf(listOf(asset, extra))
-        return PortfolioLookthroughViewModel(repository, loader).also { vm = it }
+        return PortfolioLookthroughViewModel(
+            repository,
+            loader,
+            calculationDispatcher = Dispatchers.Unconfined
+        ).also { vm = it }
     }
 
     /**

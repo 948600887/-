@@ -1,6 +1,7 @@
 package com.example.stockdiary
 
 import android.os.Bundle
+import android.view.Choreographer
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -34,6 +35,7 @@ import com.example.stockdiary.data.sync.AssetSyncManager
 import com.example.stockdiary.ui.navigation.GoldVaultNavHost
 import com.example.stockdiary.ui.theme.GoldVaultTheme
 import com.example.stockdiary.diagnostics.GlobalExceptionHandler
+import com.example.stockdiary.diagnostics.StartupTrace
 import com.example.stockdiary.utils.NotificationPermissionGate
 
 /** 崩溃恢复弹窗的冷却窗口：距上次崩溃小于此时长才弹出恢复提示（毫秒） */
@@ -105,6 +107,8 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        // 首帧埋点：setContent 后挂下一帧回调，进程内只记一次（配置变更重建不重复打）。
+        Choreographer.getInstance().postFrameCallback { StartupTrace.logFirstFrame() }
     }
 
     override fun onResume() {

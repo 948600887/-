@@ -3,7 +3,6 @@ package com.example.stockdiary.ui.components
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.stockdiary.ui.theme.*
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -20,7 +19,6 @@ import com.example.stockdiary.data.importer.isLoanDebtSymbol
 import com.example.stockdiary.data.importer.stripLoanSuffix
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
-import com.example.stockdiary.di.LocalAppContainer
 import com.example.stockdiary.data.price.ExchangeRateManager
 import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.utils.format
@@ -252,23 +250,42 @@ fun AccountHeaderCard(
  *
  * @param onToggleSelection 批量选择态下勾选/取消；不需要选择功能的调用方可以不传
  */
+/** 资产卡片右侧市值展示值：负债（含 #loan 借币，按 [Asset.isDebt]）取正展示，与组头口径一致。 */
+internal fun assetCardDisplayValueCny(asset: Asset): Double =
+    if (asset.isDebt) kotlin.math.abs(asset.totalValueCny) else asset.totalValueCny
+
+/**
+ * 资产卡片。
+ *
+ * 汇率版本、同步失败集合、币安熔断状态三个 Flow 的订阅统一上提到列表层
+ * （PortfolioScreen / PortfolioSearchDialog），本 item 只接收不可变数据：
+ * 列表 N 项不再各自订阅 3 个 Flow（原先 3N 个订阅），变化时也只由列表层统一传入新值。
+ *
+ * [rateRevision] 仅用于让汇率刷新时触发本卡片重组（实际汇率由 ExchangeRateManager 读取），
+ * 不在 item 内重新订阅。
+ */
 @Composable
 fun StockAssetItem(
     asset: Asset,
+    rateRevision: Int,
+    lastSyncFailed: Boolean,
+    binanceUnavailable: Boolean,
     onClick: (Long) -> Unit,
     onDividendClick: (Long) -> Unit,
     selectionMode: Boolean = false,
     isSelected: Boolean = false,
     onToggleSelection: (Long) -> Unit = {}
 ) {
+    // 汇率刷新后列表层会带着新的 rateRevision 重组本卡片；这里显式读取一次确保
+    // Compose 把该参数记入本卡片的依赖，避免被当作未使用参数优化掉重组触发。
+    @Suppress("UNUSED_VARIABLE")
+    val observedRateRevision = rateRevision
     val isLiability = asset.type.isLiability
     val currentPrice = asset.currentPrice
     // 精度口径单点定义（utils/Extensions.pricePrecisionFor）：基金 4 位、ETF 3 位、股票 2 位，
     // 列表、详情页、加减仓弹窗三处共用同一套判定
     val pricePrecision = pricePrecisionFor(asset.type, asset.symbol)
     val unitLabel = if (asset.type == AssetType.STOCK) "股" else "份"
-    // 订阅汇率版本：外币标的的「¥」折算在汇率刷新后立即跟着变，不再停留在旧汇率
-    rememberExchangeRateRevision()
 
     Card(
         modifier = Modifier.fillMaxWidth().clickable(onClick = { onClick(asset.id) }),
@@ -349,20 +366,8 @@ fun StockAssetItem(
                 }
             }
             // 行情提示只看「上一次刷新该资产的结果」，不再显示「N小时前 / N天前更新」。
-            // lastSyncFailed 仅由同步编排器在**真失败**时置位（断网无可用缓存、服务端/解析错误等），
-            // 熔断、不可交易、停牌、退市跳过、缓存过期等「跳过」一律不算失败；成功落价即清除。
-            // 读 StateFlow 而不是读 Asset 字段：该状态是轻量持久层（见 AssetSyncFailureStore），
-            // 不占 Room 列、不需要迁移；收藏集变化会精确触发本卡片重组。
-            val lastSyncFailed = asset.id in
-                LocalAppContainer.current.assetSyncFailureStore.failedAssetIds.collectAsStateWithLifecycle().value
-            // 币安主机级熔断期间（连不上币安公开行情）要给一个
-            // 区别于「价格待更新」的提示：前者是网络/主机问题，后者可能是数据源缺数据。
-            // 随生命周期订阅 StateFlow：熔断进入/解除的瞬间标签就刷新，不再依赖「下一轮同步后顺手重组」
-            // （旧实现读一次性 volatile 快照，值变了不会触发重组）。
-            // 它只读状态、不驱动熔断状态机（请求闸门是 tryAcquireProbe 的职责）。
-            // 经 AssetQuoteRepository 收口，UI 不再直接 import network 层（审计 H1）。
-            val binanceUnavailable = LocalAppContainer.current.assetQuoteRepository
-                .binanceUnavailable.collectAsStateWithLifecycle().value
+            // lastSyncFailed / binanceUnavailable 由列表层订阅一次后以不可变布尔传入：
+            // 原先每张卡片各自订阅 3 个 Flow，N 项资产会产生 3N 个订阅。
             val priceText = when {
                 isLiability -> "待偿还"
                 // 价格是原币口径（与 totalValue 同币种），而同行市值是折算后人民币。
@@ -386,10 +391,9 @@ fun StockAssetItem(
             // 这里的取舍与全项目一致：文字可以省略号，金额一个字符都不能少。
             // maxLines=1 兜住极端情况（超长金额 + 大字号无障碍设置）也不折行。
             Column(horizontalAlignment = Alignment.End) {
-                // 负债行按「欠多少」取正数展示：借币以负余额存储，直接透出会变成
-                // 「-¥12,000」，组内/组间看起来像负资产，与「负债合计取正」的口径也不一致。
-                val displayValue =
-                    if (isLiability) kotlin.math.abs(asset.totalValueCny) else asset.totalValueCny
+                // 负债行按「欠多少」取正数展示：与组头口径一致使用 isDebt（含 #loan 负余额借币），
+                // 而不是只看 type.isLiability——否则借币行在负债组内仍显示负数。
+                val displayValue = assetCardDisplayValueCny(asset)
                 Text(displayValue.formatMoney(), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, color = AppTheme.colors.onSurface, maxLines = 1)
                 Text(
                     // 状态词（「价格待更新」「退市」「币安暂不可达」）保持原样，不再拼任何相对时间。

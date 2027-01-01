@@ -492,6 +492,11 @@ object AppLogger {
         }
         // 落盘引擎侧：context / 丢弃计数 / 内存队列（原 resetForTesting 的复位范围，零增减）
         LogFileWriter.resetForTesting()
+        // 版本标签缓存同样复位：用例换 mock context 时不应读到上一个用例的 PackageManager 结果。
+        synchronized(versionLabelLock) {
+            versionLabelResolved = false
+            cachedVersionLabel = null
+        }
     }
 
     /**
@@ -513,6 +518,10 @@ object AppLogger {
     internal fun isVerboseFileForTesting(): Boolean = isVerboseFile
 }
 
+private val versionLabelLock = Any()
+@Volatile private var versionLabelResolved = false
+@Volatile private var cachedVersionLabel: String? = null
+
 /**
  * 读取 App 版本标签 "versionName(versionCode)"。
  *
@@ -521,25 +530,36 @@ object AppLogger {
  * 写一遍 PackageManager 取值逻辑——从前崩溃文件只记 versionCode，排查时
  * 看不到 versionName，反复来回问版本。取不到（或上下文为空）返回 null，
  * 由调用方决定兜底文案。
+ *
+ * 2027-01-02：进程内首次读取后缓存。Application.onCreate 里 AppLogger 会话头与
+ * LogDiagnostics.environmentInfo 会连续取两次版本，而 PackageManager 跨进程调用在主线程
+ * 上是可观的启动开销；版本名/版本码在进程生命周期内不会变，缓存不改变语义。
  */
 internal fun readAppVersionLabel(context: Context?): String? {
-    return try {
-        val ctx = context ?: return null
-        val packageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ctx.packageManager.getPackageInfo(
-                ctx.packageName,
-                android.content.pm.PackageManager.PackageInfoFlags.of(0)
-            )
-        } else {
-            @Suppress("DEPRECATION")
-            ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+    val ctx = context ?: return null
+    if (versionLabelResolved) return cachedVersionLabel
+    synchronized(versionLabelLock) {
+        if (versionLabelResolved) return cachedVersionLabel
+        val label = try {
+            val packageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ctx.packageManager.getPackageInfo(
+                    ctx.packageName,
+                    android.content.pm.PackageManager.PackageInfoFlags.of(0)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+            }
+            // minSdk = 29，longVersionCode（28+）恒可用，旧 versionCode 分支已删。
+            val versionCode = packageInfo.longVersionCode.toInt()
+            "${packageInfo.versionName}($versionCode)"
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
         }
-        // minSdk = 29，longVersionCode（28+）恒可用，旧 versionCode 分支已删。
-        val versionCode = packageInfo.longVersionCode.toInt()
-        "${packageInfo.versionName}($versionCode)"
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        null
+        cachedVersionLabel = label
+        versionLabelResolved = true
+        return label
     }
 }

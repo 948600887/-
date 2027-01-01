@@ -45,11 +45,17 @@ class SkillCredentialsManager private constructor(
 
     private val appContext = context.applicationContext
 
-    private val prefs: SharedPreferences = try {
-        encryptedPrefsProvider(appContext)
-    } catch (e: Exception) {
-        AppLogger.w("妙想密钥加密存储不可用，回退明文 SharedPreferences", TAG)
-        appContext.getSharedPreferences(PREFS_NAME_PLAINTEXT, Context.MODE_PRIVATE)
+    /**
+     * 懒加载加密偏好：构造本类时不再触发 `EncryptedSharedPreferences.create()`（Keystore 初始化），
+     * 首次真正读写 Key 时才打开；启动路径由后台协程首次触发，不再占用主线程。
+     */
+    private val prefs: SharedPreferences by lazy {
+        try {
+            encryptedPrefsProvider(appContext)
+        } catch (e: Exception) {
+            AppLogger.w("妙想密钥加密存储不可用，回退明文 SharedPreferences", TAG)
+            appContext.getSharedPreferences(PREFS_NAME_PLAINTEXT, Context.MODE_PRIVATE)
+        }
     }
 
     /** 用户是否配置了覆盖 Key（空白串按未配置处理）。 */

@@ -27,8 +27,10 @@ import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.utils.totalValueCny
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -38,6 +40,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -61,7 +64,14 @@ class PortfolioLookthroughViewModel(
      * network 层单例。默认实现委托 `Sp500ProxyApi`（缓存策略都在那边），
      * 旧测试按两参构造时走默认值，行为与改动前完全一致。
      */
-    private val sp500ProxySource: Sp500ProxySource = Sp500ProxySource.Default
+    private val sp500ProxySource: Sp500ProxySource = Sp500ProxySource.Default,
+    /**
+     * 穿透纯计算（[PortfolioLookthroughCalculator.calculate]）的执行调度器。
+     *
+     * 生产默认 [Dispatchers.Default]，避免 600 行敞口聚合在主线程执行；
+     * 单测注入测试调度器以便确定性推进并验证「计算不在主线程、写回仍在主线程」。
+     */
+    private val calculationDispatcher: CoroutineDispatcher = Dispatchers.Default
 ) : ViewModel() {
 
     data class UiState(
@@ -88,17 +98,23 @@ class PortfolioLookthroughViewModel(
          */
         val indexWeightChecks: List<IndexWeightReconciler.Check> = emptyList(),
         /**
-         * 增量补抓进度：已补 / 共 / 待补。UI 用它显示「已补 30/109，稍后继续」，
-         * 不让人以为页面卡住或数据已经全了。
-         */
-        val progress: FetchProgress? = null,
-        /**
          * 标普500 代理权重是否正在异步回填（首屏之后才发起，不阻塞首屏）。
          */
         val proxyLoading: Boolean = false,
         /** 代理权重取数失败 / 降级原因；null = 正常。失败时页面必须显示出来，不能当 0。 */
         val proxyFailure: String? = null
     )
+
+    private val _progress = MutableStateFlow<FetchProgress?>(null)
+
+    /**
+     * 增量补抓进度（已补 / 共 / 待补），与 [uiState] **分离**的独立流。
+     *
+     * 抓取过程中每补完一只只更新本流，不触发整页 UiState 发射；页面只在进度行
+     * 小 Composable 里收集它，避免整页（600+ 行敞口列表）随进度反复重组。
+     * 首屏/收尾的整页状态仍由 [uiState] 发布。
+     */
+    val progress: StateFlow<FetchProgress?> = _progress.asStateFlow()
 
     /** 一轮增量补抓的进度快照。 */
     data class FetchProgress(
@@ -275,12 +291,12 @@ class PortfolioLookthroughViewModel(
      *
      * 1. `cacheOnly=true` 把仍有效的快照一次读回（磁盘 / 内存），立刻出首屏；
      *    **首屏 publish 后 `isLoading` 即为 false**，顶栏转圈解除、刷新按钮可用，后台补抓转为
-     *    静默态（[UiState.backgroundFetching] + [UiState.progress] 提示仍在补）；
+     *    静默态（[UiState.backgroundFetching] + [progress] 提示仍在补）；
      * 2. 进入态（`forceRefresh=false`）**只补「缺失 / 过期」的基金**，单次最多 [enterBatchSize]
      *    只；缓存全新鲜时一个请求都不发。手动刷新仍按 [roundBatchSize] 15 只/轮，
      *    固定间隔 [fetchIntervalMs]，轮转顺序不变；
      * 3. 靠快照自己的 `fetchedAt` 断点续跑：手动刷新从最久没更新的开始，失败的下轮再来；
-     * 4. 进度写进 [UiState.progress]，UI 显示「已补 X/Y，稍后继续」，不静默等待；
+     * 4. 进度写进 [progress]，UI 显示「已补 X/Y，稍后继续」，不静默等待；
      * 5. 上一轮未收尾时再进入只记 [pendingEnter]，本轮收尾后按第 2 条规则再补一小批（同样
      *    受 [enterBatchSize] 约束），不再起完整一轮。
      */
@@ -306,12 +322,12 @@ class PortfolioLookthroughViewModel(
         refreshJob = viewModelScope.launch(exceptionHandler) {
           try {
             val roundStartedAt = System.currentTimeMillis()
+            _progress.value = null
             _uiState.update {
                 it.copy(
                     isLoading = true,
                     backgroundFetching = false,
-                    error = null,
-                    progress = null
+                    error = null
                 )
             }
             val assets = assetRepository.getAllAssets().first()
@@ -516,26 +532,31 @@ class PortfolioLookthroughViewModel(
                 )
             }
 
-            fun publish(
+            suspend fun publish(
                 activeSnapshots: Map<String, FundHoldingParser.Snapshot>,
                 pendingKeys: Set<String>,
                 paths: Map<String, LookthroughEtfResolver.Path>,
                 background: Boolean,
                 firstScreen: Boolean
             ) {
-                val result = PortfolioLookthroughCalculator.calculate(
-                    assets = assets,
-                    snapshots = activeSnapshots,
-                    failureReasons = failures,
-                    penetrationPaths = paths,
-                    pendingKeys = pendingKeys,
-                    // 先带上一次代理快照：代理任务回来之前，页面也能按上一份权重折算，
-                    // 不会每次进页面都先掉成「权重不可用 + 整笔未覆盖」（2026-12-21）。
-                    proxySnapshot = lastProxySnapshot,
-                    qdiiHoldings = HashMap(qdiiHoldings),
-                    qdiiUnderlyingSnapshots = HashMap(qdiiUnderlyingSnapshots)
-                )
+                // 纯计算（聚合 600+ 行敞口）放到后台调度器；withContext 结束后回到
+                // viewModelScope 的主线程，下面的 StateFlow 写入仍发生在主线程。
+                val result = withContext(calculationDispatcher) {
+                    PortfolioLookthroughCalculator.calculate(
+                        assets = assets,
+                        snapshots = activeSnapshots,
+                        failureReasons = failures,
+                        penetrationPaths = paths,
+                        pendingKeys = pendingKeys,
+                        // 先带上一次代理快照：代理任务回来之前，页面也能按上一份权重折算，
+                        // 不会每次进页面都先掉成「权重不可用 + 整笔未覆盖」（2026-12-21）。
+                        proxySnapshot = lastProxySnapshot,
+                        qdiiHoldings = HashMap(qdiiHoldings),
+                        qdiiUnderlyingSnapshots = HashMap(qdiiUnderlyingSnapshots)
+                    )
+                }
                 val progress = progressOf(activeSnapshots, pendingKeys)
+                _progress.value = progress
                 _uiState.update {
                     it.copy(
                         // 转圈只覆盖首屏缓存读取：首屏 publish 后立即解除 loading。
@@ -548,7 +569,6 @@ class PortfolioLookthroughViewModel(
                         cachedFundCount = activeSnapshots.values
                             .count { snapshot -> snapshot.isFromCache },
                         // 不清 indexWeightChecks：保留上一份直到新对账结果到达，避免每轮闪烁。
-                        progress = progress,
                         // 原因必须与「实际用的那份快照」配套：有快照时它是「更新失败，
                         // 仍用旧数据」，没快照时才是「权重不可用」。
                         proxyFailure = lastProxyFailure
@@ -737,18 +757,14 @@ class PortfolioLookthroughViewModel(
                     val noDataSoFar = snapshots.count { (key, snapshot) ->
                         snapshot.isEmptyArchive && !qdiiHoldings.containsKey(key)
                     }
-                    _uiState.update {
-                        it.copy(
-                            progress = FetchProgress(
-                                filled = snapshots.size - noDataSoFar,
-                                total = ordered.size,
-                                pending = (ordered.size - snapshots.size).coerceAtLeast(0),
-                                noData = noDataSoFar,
-                                forceDone = forceRoundDone,
-                                forceTotal = forceRoundTotal
-                            )
-                        )
-                    }
+                    _progress.value = FetchProgress(
+                        filled = snapshots.size - noDataSoFar,
+                        total = ordered.size,
+                        pending = (ordered.size - snapshots.size).coerceAtLeast(0),
+                        noData = noDataSoFar,
+                        forceDone = forceRoundDone,
+                        forceTotal = forceRoundTotal
+                    )
                 }
             }
 
@@ -927,16 +943,18 @@ class PortfolioLookthroughViewModel(
                         // 完全没有可用权重时置空，免得页面拿一份过期权重当「仍有数据」。
                         lastProxySnapshot = outcome.snapshot
                         lastProxyFailure = outcome.failureReason
-                        val withProxy = PortfolioLookthroughCalculator.calculate(
-                            assets = assets,
-                            snapshots = mergedSnapshots,
-                            failureReasons = failures,
-                            penetrationPaths = resolution.paths,
-                            pendingKeys = pendingKeys,
-                            proxySnapshot = outcome.snapshot,
-                            qdiiHoldings = HashMap(qdiiHoldings),
-                            qdiiUnderlyingSnapshots = HashMap(qdiiUnderlyingSnapshots)
-                        )
+                        val withProxy = withContext(calculationDispatcher) {
+                            PortfolioLookthroughCalculator.calculate(
+                                assets = assets,
+                                snapshots = mergedSnapshots,
+                                failureReasons = failures,
+                                penetrationPaths = resolution.paths,
+                                pendingKeys = pendingKeys,
+                                proxySnapshot = outcome.snapshot,
+                                qdiiHoldings = HashMap(qdiiHoldings),
+                                qdiiUnderlyingSnapshots = HashMap(qdiiUnderlyingSnapshots)
+                            )
+                        }
                         _uiState.update {
                             it.copy(
                                 result = withProxy,

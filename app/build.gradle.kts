@@ -138,8 +138,8 @@ dependencies {
     // （见 NetworkClient.networkLogInterceptor 的 KDoc：行数减半 + 非 2xx 提升 WARN），
     // 该依赖只在其 KDoc 里被提及，从未实例化。
 
-    // Jetpack Charts
-    implementation("androidx.compose.foundation:foundation:1.6.0")
+    // compose-foundation 由 material3 传递依赖提供，版本由上方 compose-bom 统一管理；
+    // 2027-01-02 依赖与构建审查删掉显式 1.6.0 声明（会覆盖 BOM 的 1.6.1，属于冗余版本钉死）。
 
     // Other
     implementation("androidx.core:core-ktx:1.13.0")

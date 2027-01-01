@@ -10,19 +10,26 @@
 -renamesourcefileattribute SourceFile
 
 # ========== Kotlin 协程 / 反射 / 序列化 ==========
--keep class kotlin.** { *; }
--keep class kotlinx.coroutines.** { *; }
+# kotlin-stdlib / kotlinx-coroutines 均自带 consumer rules，2027-01-02 依赖与构建审查
+# 删掉整库 -keep（曾让 R8 无法裁剪/重命名整个 stdlib 与 coroutines，直接放大 dex）。
 -dontwarn kotlinx.coroutines.**
 -keepclassmembernames class kotlinx.** {
     volatile <fields>;
 }
 
 # ========== Room 数据库 ==========
+# 只保留 Room 真正依赖反射/生成代码契约的范围（2027-01-02 收紧，原为
+# `-keep class com.example.stockdiary.database.** { *; }` 整包 keep，连审计/维护工具类
+# 和实体全部方法都被保留）：
+# - RoomDatabase 子类（含生成的 StockDatabase_Impl，Room 按类名反射加载）；
+# - 实体 / DAO / TypeConverter（生成代码与游标列映射契约）；
+# - 枚举常量名：数据库存的是 name() 字符串（AssetType / TransactionType），不能混淆。
 -keep class * extends androidx.room.RoomDatabase { *; }
--keep class * { @androidx.room.Entity <fields>; }
--keep class * { @androidx.room.Dao <methods>; }
--keep class * { @androidx.room.TypeConverter <methods>; }
--keep class com.example.stockdiary.database.** { *; }
+-keep @androidx.room.Entity class com.example.stockdiary.database.** { *; }
+-keep @androidx.room.Dao interface com.example.stockdiary.database.** { *; }
+-keep @androidx.room.TypeConverter class com.example.stockdiary.database.** { *; }
+-keep class com.example.stockdiary.database.Converters { *; }
+-keep enum com.example.stockdiary.database.** { *; }
 -keep class androidx.sqlite.db.** { *; }
 -dontwarn androidx.room.paging.**
 

@@ -126,7 +126,7 @@ class SettingsViewModelTest {
         mockkObject(SnapshotScheduler)
         every { PriceSyncScheduler.cancelDailySync(any()) } just Runs
         every { SnapshotScheduler.cancelDailySnapshot(any()) } just Runs
-        // deleteAllData 现在同时取消分红补齐（30 分钟）与分红对账（每日 + 补跑）调度
+        // deleteAllData 现在同时取消分红补齐（每 4 小时）与分红对账（每周 + 补跑）调度
         mockkObject(DividendPrefetchScheduler)
         mockkObject(DividendAuditScheduler)
         every { DividendPrefetchScheduler.cancel(any()) } just Runs
@@ -229,6 +229,19 @@ class SettingsViewModelTest {
         verify { DividendAuditScheduler.cancel(any()) }
         // 终态应为成功
         assertTrue(vm.uiState.value.deleteResult?.isSuccess == true)
+    }
+
+    @Test
+    fun `关闭自动同步时同时取消价格同步与分红补齐_快照与对账保持原样`() = runBlocking {
+        vm.setAutoPriceSyncEnabled(false)
+
+        // 总开关关闭：价格同步与分红补齐（每 4 小时）都必须取消，避免关闭后继续空转唤醒
+        verify(timeout = 3000) { PriceSyncScheduler.cancelDailySync(any()) }
+        verify { DividendPrefetchScheduler.cancel(any()) }
+        // 每日 21:40 快照与每周分红对账不受该开关控制（只按 5、6 落），不得被取消
+        verify(exactly = 0) { SnapshotScheduler.cancelDailySnapshot(any()) }
+        verify(exactly = 0) { DividendAuditScheduler.cancel(any()) }
+        assertFalse(vm.uiState.value.autoPriceSyncEnabled)
     }
 
     @Test

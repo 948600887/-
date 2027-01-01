@@ -55,7 +55,7 @@ class DividendPrefetchWorker(
         DividendCleanupRunner.getInstance(applicationContext).runIfNeeded()
 
         // 总开关（与 PriceSyncWorker:57-60 对齐）：「自动刷新价格与分红」关掉后，
-        // 这个 Worker 仍每 30 分钟联网跑天天基金，用户完全无从制止——
+        // 这个 Worker 仍每 4 小时联网跑天天基金，用户完全无从制止——
         // 设置页的开关话术是「价格**与分红**」，分红补齐必须受同一个总开关约束。
         // 关掉时直接 success 且**不重排**（重排由调度器负责，见 PriceSyncScheduler）；
         // 返回 success 而不是 failure，避免 WorkManager 把它当失败去做指数退避重试。

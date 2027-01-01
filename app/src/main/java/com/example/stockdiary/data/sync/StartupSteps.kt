@@ -119,9 +119,26 @@ internal fun startupAfterRepairsPlan(): List<StartupStep> = listOf(
     StartupStep("probe_ambiguous_symbols") { probeAmbiguousSymbols() }
 )
 
-/** 按声明顺序执行；**不做任何异常隔离**（见 KDoc 结尾的 R1 说明）。 */
-internal suspend fun runStartupPlan(steps: StartupSteps, plan: List<StartupStep>) {
-    for (step in plan) step.action(steps)
+/**
+ * 按声明顺序执行；**不做任何异常隔离**（见 KDoc 结尾的 R1 说明）。
+ *
+ * [onStepTimed] 仅做耗时上报（生产接 [StartupTrace.logStep]，测试可空）：计时放在
+ * `finally` 里，步骤抛异常/被取消也先回报已耗时再原样抛出，不改变异常传播语义。
+ */
+internal suspend fun runStartupPlan(
+    steps: StartupSteps,
+    plan: List<StartupStep>,
+    onStepTimed: (stepId: String, durationMs: Long) -> Unit = { _, _ -> }
+) {
+    for (step in plan) {
+        val startedNs = System.nanoTime()
+        try {
+            step.action(steps)
+        } finally {
+            val durationMs = ((System.nanoTime() - startedNs) / 1_000_000).coerceAtLeast(0)
+            onStepTimed(step.id, durationMs)
+        }
+    }
 }
 
 /**
@@ -146,9 +163,13 @@ internal suspend fun runStartupPlan(steps: StartupSteps, plan: List<StartupStep>
  * - 修复序列里未捕获的异常只会废掉 `repairJob` 这一个子协程，`join()` 正常返回，
  *   探测照跑（SupervisorJob 语义，现状如此）。
  */
-internal fun launchStartupPlans(scope: CoroutineScope, steps: StartupSteps): Job {
+internal fun launchStartupPlans(
+    scope: CoroutineScope,
+    steps: StartupSteps,
+    onStepTimed: (stepId: String, durationMs: Long) -> Unit = { _, _ -> }
+): Job {
     val repairJob = scope.launch {
-        runStartupPlan(steps, startupRepairPlan())
+        runStartupPlan(steps, startupRepairPlan(), onStepTimed)
     }
     scope.launch {
         repairJob.join()

@@ -18,27 +18,32 @@ import java.time.LocalTime
 import java.util.concurrent.TimeUnit
 
 /**
- * 分红对账的每日调度（[DividendAuditWorker]）。
+ * 分红对账的每周调度（[DividendAuditWorker]）。
  *
- * 每天 **22:30**（A 股收盘、基金净值基本更新完之后）跑一次，只告警不删数据。
+ * 每周 **22:30**（A 股收盘、基金净值基本更新完之后）跑一次，只告警不删数据。
+ * 2027-01-02 耗电审查从每日一次降到每周一次：对账是离线诊断性检查，不参与任何实时口径。
  *
  * ## 为什么用 KEEP
  *
  * 周期任务由 WorkManager 持久化，首次排期算好「到下一个 22:30 的延迟」即可。
- * 若用 UPDATE，每次冷启动都会按当前时间重算初始延迟——用户每天 22:30 前开一次 App
+ * 若用 UPDATE，每次冷启动都会按当前时间重算初始延迟——用户每周 22:30 前开一次 App
  * 就把执行时间往后推一次，可能长期不触发。这里用 KEEP，只在首次（或工作被系统清掉后）
- * 建立排期，之后由系统按 24 小时周期推进。
+ * 建立排期，之后由系统按 7 天周期推进。
  *
  * 不设前台服务、不发通知：对账结果只写诊断日志，符合「后台静默」的既有约定。
+ * 该任务**不受「自动刷新价格与分红」总开关取消**（只按该开关跳过联网，见 HANDOFF 不受控任务表）。
  */
 object DividendAuditScheduler {
 
     private const val TAG = "DividendAuditScheduler"
 
-    /** 每天对账时刻（北京时间）。 */
+    /** 对账周期（天）：每周一次。改这里同时同步 KDoc 与唤醒次数表。 */
+    internal const val AUDIT_INTERVAL_DAYS = 7
+
+    /** 每周对账时刻（北京时间）。 */
     private val AUDIT_TIME: LocalTime = LocalTime.of(22, 30)
 
-    /** 补跑的一次性工作名：与每日周期任务分开，避免 KEEP 把补跑当成重复周期。 */
+    /** 补跑的一次性工作名：与每周周期任务分开，避免 KEEP 把补跑当成重复周期。 */
     internal const val CATCH_UP_WORK_NAME = "com.example.stockdiary.DividendAuditWorker.catchUp"
 
     internal const val PREFS = "dividend_audit_state"
@@ -49,7 +54,10 @@ object DividendAuditScheduler {
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
 
-        val request = PeriodicWorkRequestBuilder<DividendAuditWorker>(1, TimeUnit.DAYS)
+        val request = PeriodicWorkRequestBuilder<DividendAuditWorker>(
+            AUDIT_INTERVAL_DAYS.toLong(),
+            TimeUnit.DAYS
+        )
             .setConstraints(constraints)
             .setInitialDelay(initialDelayMillis(), TimeUnit.MILLISECONDS)
             .setBackoffCriteria(
@@ -65,12 +73,15 @@ object DividendAuditScheduler {
             ExistingPeriodicWorkPolicy.KEEP,
             request
         )
-        AppLogger.i("分红对账已调度：每日 22:30（首次延迟 ${initialDelayMillis() / 60_000} 分钟）", TAG)
+        AppLogger.i(
+            "分红对账已调度：每 $AUDIT_INTERVAL_DAYS 天一次（22:30，首次延迟 ${initialDelayMillis() / 60_000} 分钟）",
+            TAG
+        )
 
         catchUpIfMissed(context)
     }
 
-    /** 「清除所有数据」时取消每日任务与补跑任务（两者是不同的 unique work）。 */
+    /** 「清除所有数据」时取消每周任务与补跑任务（两者是不同的 unique work）。 */
     fun cancel(context: Context) {
         val workManager = WorkManager.getInstance(context)
         workManager.cancelUniqueWork(DividendAuditWorker.WORK_NAME)
@@ -78,14 +89,14 @@ object DividendAuditScheduler {
     }
 
     /**
-     * 启动追赶：今天的 22:30 已经过了、但对账还没成功跑过，就补一个一次性任务。
+     * 启动追赶：本周的 22:30 已经过了、但对账还没成功跑过，就补一个一次性任务。
      *
      * 为什么需要：WorkManager 的周期任务在 Doze / App Standby / 网络约束不满足时会被系统
-     * **整体推迟**，周期还会按实际执行时刻重新锚定。12-12（周六）22:30 那次没跑、次日凌晨
-     * 才补，就是系统侧推迟，不是调度表达式漏了非交易日——[DividendAuditWorker] 本身没有任何
-     * 交易日闸门。真机限制无法消除，只能在下次启动时主动追赶，避免拖到第二天。
+     * **整体推迟**，周期还会按实际执行时刻重新锚定。真机限制无法消除，只能在下次启动时
+     * 主动追赶，避免拖到下一周。
      *
-     * 只补「今天该跑却没成功」的一次；成功日期由 Worker 落盘，同一天不会重复补。
+     * 每周口径（2027-01-02）：上次成功日 + [AUDIT_INTERVAL_DAYS] 天的 22:30 才算下一个到期
+     * 窗口，未到点不补；成功日期由 Worker 落盘，同一周期内不会重复补。
      * 仍然要求联网约束，且不设前台服务/通知。
      */
     private fun catchUpIfMissed(context: Context) {
@@ -108,30 +119,25 @@ object DividendAuditScheduler {
             ExistingWorkPolicy.KEEP,
             request
         )
-        AppLogger.i("今天 22:30 的对账尚未成功执行，启动时补跑一次（上次成功=$lastSuccess）", TAG)
+        AppLogger.i("本周 22:30 的对账尚未成功执行，启动时补跑一次（上次成功=$lastSuccess）", TAG)
     }
 
     /**
-     * 是否需要启动追赶。纯函数，便于 JVM 单测钉死跨日边界：
+     * 是否需要启动追赶。纯函数，便于 JVM 单测钉死跨周边界：
      *
-     * 取「最近一个已经到期的 22:30」：今天已过 22:30 就是今天，否则是昨天。
-     * 上次成功日期早于它 → 说明那个窗口被系统推迟/漏掉了，启动时补一次；
-     * 否则不补（交给周期任务）。
+     * 每周一次（[AUDIT_INTERVAL_DAYS] 天）：上次成功日 + 7 天的 22:30 为下一个到期窗口，
+     * 未到点不补（避免每日启动时把每周任务补成每天一次）；已到点仍未成功才补一次；
+     * 从未成功过（lastSuccessDate 为 null）时保持原口径：首次启动立即补一次。
      */
     internal fun shouldCatchUpAudit(
         now: java.time.LocalDateTime,
         lastSuccessDate: String?
     ): Boolean {
-        val today = now.toLocalDate()
-        val latestDueDate = if (now.isBefore(today.atTime(AUDIT_TIME))) {
-            today.minusDays(1)
-        } else {
-            today
-        }
         val lastSuccess = lastSuccessDate
             ?.let { runCatching { java.time.LocalDate.parse(it) }.getOrNull() }
             ?: return true
-        return lastSuccess.isBefore(latestDueDate)
+        val nextDue = lastSuccess.plusDays(AUDIT_INTERVAL_DAYS.toLong()).atTime(AUDIT_TIME)
+        return !now.isBefore(nextDue)
     }
 
     internal fun lastSuccessDate(context: Context): String? =

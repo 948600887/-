@@ -158,7 +158,12 @@ class PortfolioLookthroughQdiiViewModelTest {
             }
         }
 
-        val vm = PortfolioLookthroughViewModel(repository, holdingLoader, qdiiLoader).also { vm = it }
+        val vm = PortfolioLookthroughViewModel(
+            repository,
+            holdingLoader,
+            qdiiLoader,
+            calculationDispatcher = Dispatchers.Unconfined
+        ).also { vm = it }
         vm.onEnter()
         advanceUntilIdle()
 

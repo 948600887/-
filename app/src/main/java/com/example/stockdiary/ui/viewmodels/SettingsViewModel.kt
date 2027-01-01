@@ -1157,6 +1157,14 @@ class SettingsViewModel(
                     PriceSyncScheduler.scheduleDailySync(appContext)
                 } else {
                     PriceSyncScheduler.cancelDailySync(appContext)
+                    // 分红补齐（每 4 小时）同样受「自动刷新价格与分红」总开关控制：
+                    // 不取消的话，关闭后仍会每 4 小时唤醒一次（Worker 空转即退）。
+                    DividendPrefetchScheduler.cancel(appContext)
+                    AppLogger.i(
+                        "自动同步已关闭：已取消价格同步与分红补齐周期任务；每日 21:40 快照与每周分红对账" +
+                            "不受此开关控制，仍按各自周期调度（对账 Worker 内部按开关跳过联网）",
+                        "SettingsVM"
+                    )
                 }
             } catch (e: CancellationException) {
                 throw e

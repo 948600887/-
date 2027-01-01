@@ -16,11 +16,14 @@ import java.util.concurrent.TimeUnit
  *
  * ## 周期与预算
  *
- * - 周期 **30 分钟**：WorkManager 周期任务下限是 15 分钟，写更小会被静默夹取；
- *   30 分钟既能让「刷完就切后台」的用户在半小时内开始补齐，又不会频繁唤醒设备。
+ * - 周期 **4 小时**（2027-01-02 耗电审查从 30 分钟拉长）：原先 30 分钟一轮 = 48 次/天，
+ *   占全部周期唤醒约 85%；改为 4 小时一轮 = 6 次/天。分红数据按季/年变化，后台只需
+ *   把「刷新后切后台」的尾巴慢慢补完，不需要半小时就叫醒一次设备。
  * - 单轮预算 **4 分钟**（见 [DividendPrefetchWorker.RUN_BUDGET_MS]），远低于
  *   系统约 10 分钟的单次执行上限；一轮跑不完就下一轮按「最久没抓过」续跑。
  * - 加网络约束：离线时不空转，联网后由系统补跑。
+ * - 关闭「自动刷新价格与分红」总开关时由 [cancel] 一并取消（见 SettingsViewModel），
+ *   冷启动调度入口也会跳过并清掉旧任务，关闭后不再有空转唤醒。
  *
  * ## 为什么用 UPDATE 而不是 KEEP
  *
@@ -31,12 +34,18 @@ import java.util.concurrent.TimeUnit
  */
 object DividendPrefetchScheduler {
 
+    /** 分红补齐周期（小时）：一天 6 次。改这里同时同步 KDoc 与唤醒次数表。 */
+    internal const val PREFETCH_INTERVAL_HOURS = 4
+
     suspend fun schedule(context: Context) {
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
 
-        val request = PeriodicWorkRequestBuilder<DividendPrefetchWorker>(30, TimeUnit.MINUTES)
+        val request = PeriodicWorkRequestBuilder<DividendPrefetchWorker>(
+            PREFETCH_INTERVAL_HOURS.toLong(),
+            TimeUnit.HOURS
+        )
             .setConstraints(constraints)
             .setInitialDelay(5, TimeUnit.MINUTES)
             .setBackoffCriteria(
@@ -52,17 +61,20 @@ object DividendPrefetchScheduler {
             ExistingPeriodicWorkPolicy.UPDATE,
             request
         )
-        AppLogger.i("分红补齐已调度：每 30 分钟一轮，单轮预算 4 分钟", "DividendPrefetchScheduler")
+        AppLogger.i(
+            "分红补齐已调度：每 $PREFETCH_INTERVAL_HOURS 小时一轮（一天 6 次），单轮预算 4 分钟",
+            "DividendPrefetchScheduler"
+        )
         // 冷启动时记录一次系统限制与排期，用于区分「系统压住」和「排期算错」
         WorkDiagnostics.logSystemState(context, "启动调度")
         WorkDiagnostics.logWorkInfo(context, DividendPrefetchWorker.WORK_NAME, "启动调度")
 
-        // 分红对账（每日 22:30，只告警不删数据）。挂在这里而不是 Application：
+        // 分红对账（每周 22:30，只告警不删数据）。挂在这里而不是 Application：
         // 本方法已是分红周期任务的统一启动点，避免再改 Application 的启动挂点。
         DividendAuditScheduler.schedule(context)
     }
 
-    /** 「清除所有数据」时取消周期任务：不取消会继续每 30 分钟唤醒设备（Worker 空库即退）。 */
+    /** 关闭自动同步 /「清除所有数据」时取消周期任务：不取消会继续每 4 小时唤醒设备（Worker 空库即退）。 */
     fun cancel(context: Context) {
         WorkManager.getInstance(context).cancelUniqueWork(DividendPrefetchWorker.WORK_NAME)
     }

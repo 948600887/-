@@ -24,6 +24,7 @@ import com.example.stockdiary.database.perTenSharesToAmount
 import com.example.stockdiary.di.AppContainer
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.data.price.ExchangeRateManager
+import com.example.stockdiary.utils.PortfolioTotals
 import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.utils.totalValueCny
 import kotlinx.coroutines.CancellationException
@@ -376,14 +377,12 @@ class CalendarViewModel(
     }
 
     /**
-     * 实时净资产：全部非负债资产 totalValueCny 合计 − 负债合计。
-     * 与资产页/首页完全同口径，日历「今天」格与 FIRE 都依赖它。
-     * 抽出共用，避免 [refreshLiveAssets] 与 [generateAssetCalendarData] 两处各写一遍、
-     * 将来改口径时只改一处漏改另一处（今天格就与首页对不上）。
+     * 实时净资产：直接复用全 App 唯一口径 [PortfolioTotals.of]（负债按 [Asset.isDebt]、
+     * 取绝对值求和），不再另写 `isLiability` 相减公式，避免与资产页/首页漂移。
+     * 日历「今天」格与 FIRE 都依赖它。
      */
     private fun computeLiveNetAssets(assets: List<Asset>): Double =
-        assets.filter { !it.type.isLiability }.sumOf { it.totalValueCny } -
-            assets.filter { it.type.isLiability }.sumOf { it.totalValueCny }
+        PortfolioTotals.of(assets).netAssets
 
     /**
      * 日历输出真正依赖的资产字段签名：symbol（取哪些分红）、**name**（详情卡/当日分红展示的
@@ -833,7 +832,9 @@ class CalendarViewModel(
                     }
                 }
                 if (monthEntries.isNotEmpty()) {
-                    dividends.add(symbol to monthEntries.map { it.second })
+                    dividends.add(
+                        calendarAssetKey(symbol, asset.currency) to monthEntries.map { it.second }
+                    )
                     monthEntries.forEach { (date, _) -> dividendDates.add(date) }
                 }
                 } catch (e: CancellationException) {
@@ -899,7 +900,9 @@ class CalendarViewModel(
                     }
 
                     if (monthEntries.isNotEmpty()) {
-                        dividends.add(symbol to monthEntries.map { it.second })
+                        dividends.add(
+                            calendarAssetKey(symbol, asset.currency) to monthEntries.map { it.second }
+                        )
 
                         monthEntries.groupBy { it.first }.forEach { (date, dayRecords) ->
                             dividendDates.add(date)
@@ -991,24 +994,34 @@ internal fun buildAssetCalendarMonth(
     return data
 }
 
+/** 多账户合并键：规范化代码 + 币种（不同币种不能合并，也不能沿用第一条的币种）。 */
+internal fun calendarAssetKey(normalizedSymbol: String, currency: String): String =
+    "$normalizedSymbol|${currency.uppercase()}"
+
 /**
- * 分红明细用的「代码 → 资产」索引：**同代码多账户先把数量合并**。
+ * 分红明细用的「代码 + 币种 → 资产」索引：**同代码同币种多账户先把数量合并**。
  *
  * 日历金额是逐条资产累加的（同一只股票在两个账户各有一笔，两笔都该计入），
  * 而详情卡要靠持仓数量反查金额。若直接 `associateBy`，只会留下最后一条，
- * 明细金额就会比格子/月汇总少一个账户。这里按代码分组、balance 求和；
- * 名称/币种取第一条（同一代码这两个属性一致）。
+ * 明细金额就会比格子/月汇总少一个账户。这里按 (规范代码, 币种) 分组、balance 求和；
+ * 同代码但币种不同的账户各自保留独立分组，不沿用第一条的币种。
  */
 internal fun aggregateAssetsBySymbol(assets: List<Asset>): Map<String, Asset> =
     assets.mapNotNull { asset ->
         // 读侧聚合按**归一键**分组：库里的存量符号可能还有 fund_/纯数字、大小写等旧形态，
         // 直接按原始 symbol 分组会把同一只基金算成两笔、日历金额翻倍。
-        asset.symbol?.let { AssetWriteSanitizer.normalizeStoredSymbol(asset.type, it) to asset }
+        asset.symbol?.let {
+            val normalized = AssetWriteSanitizer.normalizeStoredSymbol(asset.type, it)
+            calendarAssetKey(normalized, asset.currency) to asset
+        }
     }
         .groupBy({ it.first }, { it.second })
         .mapValues { (key, group) ->
             val first = group.first()
-            // 合并后的资产也统一带归一键：下游按 asset.symbol 去查分红缓存/聚合金额，
+            // 合并后的资产也统一带归一代码：下游按 asset.symbol 去查分红缓存/聚合金额，
             // 单账户未合并时若保留旧写法（600900），就会与归一键（sh600900）对不上而查空。
-            first.copy(symbol = key, balance = group.sumOf { it.balance })
+            first.copy(
+                symbol = key.substringBefore('|'),
+                balance = group.sumOf { it.balance }
+            )
         }

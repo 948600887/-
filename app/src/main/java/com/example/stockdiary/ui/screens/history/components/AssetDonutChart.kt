@@ -13,7 +13,7 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import com.example.stockdiary.database.AssetSnapshot
 import com.example.stockdiary.ui.theme.AppTheme
-import com.example.stockdiary.utils.format
+import com.example.stockdiary.utils.formatMoney
 
 @Composable
 fun AssetDonutChart(
@@ -72,15 +72,14 @@ fun AssetDonutChart(
             startAngle += sweepAngle
         }
 
-        // 中心文字：显示快照里权威的净资产口径「总资产」(latest.totalAssets)，
-        // 与仪表盘一致；而非仅正值合计 total。当用户有负余额加密货币（借币/欠币）时，
-        // total 会漏掉这部分负债、低估总资产，必须用快照原始 totalAssets。
-        // 弧线比例仍按 total（正值合计）绘制，仅中心数字改用权威值。
+        // 中心文字：用快照里权威的净资产口径 (latest.netAssets)，与仪表盘/汇总一致；
+        // 不再用总资产（有负债时会比净资产大），金额按全 App 统一的两位小数展示。
+        // 弧线比例仍按 total（正值合计）绘制，仅中心数字用权威净资产。
         drawContext.canvas.nativeCanvas.drawText(
-            "总资产", center.x, center.y - 4f, labelPaint
+            "净资产", center.x, center.y - 4f, labelPaint
         )
         drawContext.canvas.nativeCanvas.drawText(
-            "¥${latest.totalAssets.format(0)}", center.x, center.y + 18f, valuePaint
+            latest.netAssets.formatMoney(), center.x, center.y + 18f, valuePaint
         )
     }
 }

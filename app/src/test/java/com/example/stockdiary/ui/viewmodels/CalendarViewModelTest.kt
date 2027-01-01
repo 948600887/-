@@ -11,6 +11,7 @@ import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetSnapshot
 import com.example.stockdiary.network.RateSource
+import com.example.stockdiary.utils.PortfolioTotals
 import com.example.stockdiary.data.price.ExchangeRateManager
 import com.example.stockdiary.database.AssetType
 import androidx.lifecycle.viewModelScope
@@ -326,7 +327,7 @@ class CalendarViewModelTest {
         assertEquals(1000.0, vm.uiState.value.calendarData[recDate] ?: 0.0, 0.001)
         assertTrue(vm.uiState.value.dividendDates.contains(recDate))
         assertEquals(1, vm.uiState.value.dividends.size)
-        assertEquals("sh600900", vm.uiState.value.dividends.first().first)
+        assertEquals("sh600900|CNY", vm.uiState.value.dividends.first().first)
         assertFalse(vm.uiState.value.isLoading)
     }
 
@@ -609,7 +610,7 @@ class CalendarViewModelTest {
         assertEquals(3000.0, vm.uiState.value.calendarData[recDate] ?: 0.0, 0.001)
         // 关键断言：同一 symbol 的 dividends 条目只能出现一次（修复前 = 2，详情卡金额翻倍）
         assertEquals(1, vm.uiState.value.dividends.size)
-        assertEquals("sh600900", vm.uiState.value.dividends.first().first)
+        assertEquals("sh600900|CNY", vm.uiState.value.dividends.first().first)
         assertEquals(1, vm.uiState.value.dividends.first().second.size)
 
         // 两 Tab 共用同一 dividends 来源，切回资产日历详情卡同样不能翻倍
@@ -619,6 +620,31 @@ class CalendarViewModelTest {
     }
 
     // ---------- 实时资产刷新去抖（P0-3） ----------
+
+    @Test
+    fun `实时净资产复用 PortfolioTotals 口径含借币与负债`() = runBlocking {
+        val pricedStock = stockAsset.copy(currentPrice = 10.0)
+        val loan = Asset(
+            name = "借币", type = AssetType.CRYPTO, symbol = "ETH#loan",
+            account = "币安", balance = -2.0, purchasePrice = 2000.0, currentPrice = 2000.0
+        )
+        // 历史脏行：负债类型余额为负，旧 isLiability 相减公式会把它当成正贡献
+        val dirtyLiability = Asset(
+            name = "信用卡", type = AssetType.CREDIT_CARD,
+            account = "银行", balance = -100.0
+        )
+        val assets = listOf(pricedStock, loan, dirtyLiability)
+        val expected = PortfolioTotals.of(assets).netAssets
+        val vm = buildVm(assets = assets)
+        waitUntil(timeoutMs = 6000) { !vm.uiState.value.isLoading }
+        vm.refreshLiveAssets()
+        val today = com.example.stockdiary.common.MarketClock.today()
+        assertTrue(
+            "实时净资产应等于 PortfolioTotals.netAssets",
+            waitUntil(timeoutMs = 6000) { vm.uiState.value.calendarData[today] == expected }
+        )
+        assertEquals(expected, vm.uiState.value.calendarData[today] ?: 0.0, 1e-9)
+    }
 
     @Test
     fun `refreshLiveAssets 值没变时不发新 uiState`() = runBlocking {

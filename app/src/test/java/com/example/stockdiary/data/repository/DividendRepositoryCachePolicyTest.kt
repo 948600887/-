@@ -16,15 +16,9 @@ import org.junit.Test
  * （首次 10 条、二次仅 2 条），就把另外 8 条洗掉，年化收入当场缩水，下次抓全了又涨回来，
  * 正是用户原始「刷新跳动」的残留根因。
  *
- * ## 关于 [shouldUpdateDividendCache] 两个用例（2026-11-11 勘误，R3）
- *
- * 它们是**纯函数层的防御性契约**，**不是 A16 主链路验证**：QA 已确认
- * `DividendRepository.kt:344-371` 写进缓存的是从 DB 读回的完整 `mergedData`
- * （`:344-354` 组装、`:364-371` 写缓存），「缓存守卫使主链路失效」不成立，A16 仍有效。
- * 这里只钉住「缓存写入决策与删库决策同口径」，防止将来改纯函数时把两者拆开。
- * `DividendRepository` 目前无完整单测（仅策略纯函数），写入侧实现已迁到
- * [DividendWriter]，见 [DividendWriterDeleteGuardTest]（R3）——主链路 cache 断言
- * 已在那边按「mock DAO + 注入事务执行器」的方式补上。
+ * 内存缓存的写入已统一收口到 [DividendRepository] 最终 merged 数据上（单次写入），
+ * [DividendWriter] 不再写缓存，故这里只保留删库守卫的纯函数契约。
+ * 写入侧实现见 [DividendWriterDeleteGuardTest]。
  */
 class DividendRepositoryCachePolicyTest {
 
@@ -62,22 +56,12 @@ class DividendRepositoryCachePolicyTest {
     }
 
     @Test
-    fun `防御性契约_残缺解析不覆盖缓存_非A16主链路验证`() {
-        // 纯函数防御性契约：全量刷新已判定禁止替换（残缺）时，缓存也不写本次残缺集合。
-        // 注意：这不是 A16 主链路验证 —— 主链路写的是从 DB 读回的完整 mergedData（见类 KDoc）。
+    fun `防御性契约_残缺解析不删库_缓存由仓库在最终 merged 数据上统一写一次`() {
+        // 缓存写入已从 Writer 移出到 Repository（见 DividendWriterDeleteGuardTest 的零写入断言），
+        // 这里只保留删库守卫的反向契约。
         assertFalse(
-            "全量刷新残缺（replaceAllowed=false）时不得覆盖内存缓存",
-            shouldUpdateDividendCache(isIncremental = false, replaceAllowed = false)
-        )
-    }
-
-    @Test
-    fun `防御性契约_完整或增量路径更新缓存_非A16主链路验证`() {
-        // 同上：纯函数契约，非主链路验证。
-        assertTrue(shouldUpdateDividendCache(isIncremental = false, replaceAllowed = true))
-        assertTrue(
-            "增量路径不删库、只补新记录，缓存照常更新",
-            shouldUpdateDividendCache(isIncremental = true, replaceAllowed = false)
+            "全量刷新残缺时不得删库",
+            shouldReplaceRecordsOnFullRefresh(10, 2)
         )
     }
 }

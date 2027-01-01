@@ -24,6 +24,8 @@ import com.example.stockdiary.ui.components.DialogInfoItem
 import com.example.stockdiary.ui.components.DialogSectionHeader
 import com.example.stockdiary.ui.components.rememberExchangeRateRevision
 import com.example.stockdiary.data.price.ExchangeRateManager
+import com.example.stockdiary.data.calculator.planPositionChange
+import com.example.stockdiary.data.calculator.resolvePositionTradePrice
 import com.example.stockdiary.utils.currencySymbol
 import com.example.stockdiary.utils.format
 import com.example.stockdiary.utils.formatMoney
@@ -38,7 +40,8 @@ import com.example.stockdiary.utils.quantityPrecisionFor
 fun AdjustPositionDialog(
     asset: Asset,
     onDismiss: () -> Unit,
-    onConfirm: (Asset) -> Unit
+    /** 第二个参数为本次成交单价（留空时已回退为 currentPrice ?: purchasePrice），显式交给仓储记账 */
+    onConfirm: (Asset, Double) -> Unit
 ) {
     var action by remember { mutableStateOf(PositionAction.ADD) }
     var amount by remember { mutableStateOf("") }
@@ -264,7 +267,11 @@ fun AdjustPositionDialog(
                             val quantity = amount.toDouble()
                             val delta = if (action == PositionAction.ADD) quantity else -quantity
                             val newBalance = asset.balance + delta
-                            val tradePrice = price.toDoubleOrNull() ?: (asset.currentPrice ?: asset.purchasePrice)
+                            val tradePrice = resolvePositionTradePrice(
+                                inputPrice = price.toDoubleOrNull(),
+                                currentPrice = asset.currentPrice,
+                                purchasePrice = asset.purchasePrice
+                            )
                             val tradeTotal = Math.abs(delta) * tradePrice
 
                             Column(
@@ -373,7 +380,7 @@ private fun submitAdjustPosition(
     amount: String,
     price: String,
     isSaving: MutableState<Boolean>,
-    onConfirm: (Asset) -> Unit
+    onConfirm: (Asset, Double) -> Unit
 ) {
     // P3-15（2026-12-31）：重入守卫统一收在入口。键盘 Done 路径原先不检查 isSaving，
     // 保存尚未落库时再按一次回车会重复提交同一笔加仓/减仓（持仓翻倍或重复扣减）。
@@ -390,18 +397,22 @@ private fun submitAdjustPosition(
     if (newBalance <= 0 && asset.type != AssetType.CRYPTO) return
 
     isSaving.value = true
-    val tradePrice = price.toDoubleOrNull()
-
-    val oldCost = asset.purchasePrice
-    val newCost = if (action == PositionAction.ADD && tradePrice != null) {
-        ((asset.balance * oldCost) + (kotlin.math.abs(delta) * tradePrice)) / newBalance
-    } else {
-        oldCost
-    }
+    val plan = planPositionChange(
+        currentBalance = asset.balance,
+        currentPurchasePrice = asset.purchasePrice,
+        currentPrice = asset.currentPrice,
+        isAdd = action == PositionAction.ADD,
+        quantity = quantity,
+        inputPrice = price.toDoubleOrNull()
+    )
 
     val updatedAsset = asset.copy(
         balance = newBalance,
-        purchasePrice = if (newCost.isFinite() && newCost > 0) newCost else asset.purchasePrice
+        purchasePrice = if (plan.newPurchasePrice.isFinite() && plan.newPurchasePrice > 0) {
+            plan.newPurchasePrice
+        } else {
+            asset.purchasePrice
+        }
     )
-    onConfirm(updatedAsset)
+    onConfirm(updatedAsset, plan.tradePrice)
 }

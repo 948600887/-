@@ -53,6 +53,7 @@ import com.example.stockdiary.database.AssetSnapshot
 import com.example.stockdiary.ui.theme.AppTheme
 import com.example.stockdiary.utils.format
 import com.example.stockdiary.utils.formatDateLabel
+import com.example.stockdiary.utils.formatMoney
 import com.example.stockdiary.ui.theme.profitColor
 import com.example.stockdiary.utils.toProfitDisplay
 import java.time.Instant
@@ -448,8 +449,8 @@ fun LazyListScope.historyRiskCard(stats: SnapshotStats?) {
                 horizontalArrangement = Arrangement.SpaceEvenly
             ) {
                 RiskMetric(Modifier.weight(1f), "日均增值额", s.avgDailyReturnAmount.toProfitDisplay("¥"), s.avgDailyReturnAmount.profitColor())
-                RiskMetric(Modifier.weight(1f), "最高净资产", "¥${s.maxValue.format(0)}", AppTheme.colors.onSurface)
-                RiskMetric(Modifier.weight(1f), "最低净资产", "¥${s.minValue.format(0)}", AppTheme.colors.onSurface)
+                RiskMetric(Modifier.weight(1f), "最高净资产", s.maxValue.formatMoney(), AppTheme.colors.onSurface)
+                RiskMetric(Modifier.weight(1f), "最低净资产", s.minValue.formatMoney(), AppTheme.colors.onSurface)
             }
             Spacer(modifier = Modifier.height(8.dp))
             // 快照有缺口时，日均/年化指标的分母是覆盖天数而非快照份数；

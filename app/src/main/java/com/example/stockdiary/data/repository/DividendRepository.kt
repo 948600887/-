@@ -451,7 +451,14 @@ class DividendRepository private constructor(
             }
 
             val mergedData = if (isIncremental && existingEntry != null && !trustworthyEmptyCleared) {
-                mergeDividendRecords(existingEntry.data, data)
+                // 增量落库后优先从 DB 读回完整记录：DB 里已包含源对自动记录的字段更正，
+                // 且保留用户手动记录；DAOs 为空（纯缓存场景）时才退回缓存+增量合并。
+                val dbRecords = dividendDao.getBySymbol(normalizedSymbol)
+                if (dbRecords.isNotEmpty()) {
+                    dividendRecordsFromDb(dbRecords)
+                } else {
+                    mergeDividendRecords(existingEntry.data, data)
+                }
             } else {
                 // 全量刷新后从数据库读取完整记录（含保留的手动记录），保证缓存与DB一致
                 val dbRecords = dividendDao.getBySymbol(normalizedSymbol)

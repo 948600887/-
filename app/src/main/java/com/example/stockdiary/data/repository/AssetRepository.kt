@@ -17,6 +17,8 @@ import com.example.stockdiary.database.SnapshotDao
 import com.example.stockdiary.database.TransactionType
 import com.example.stockdiary.data.contract.PendingPriceWrite
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
+import com.example.stockdiary.data.calculator.computeWeightedPurchasePrice
+import com.example.stockdiary.data.calculator.resolvePositionTradePrice
 import com.example.stockdiary.data.prefs.QuoteAsOfStore
 import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
 import kotlinx.coroutines.flow.Flow
@@ -682,11 +684,13 @@ class AssetRepository private constructor(
             val resultAsset = if (existingAsset != null) {
                 val newBalance = existingAsset.balance + balance
                 // 成本含买入手续费（与券商 App「摊薄成本」口径一致），全项目统一此口径
-                val newPurchasePrice = if (newBalance > 0) {
-                    ((existingAsset.balance * existingAsset.purchasePrice) + (balance * price) + fee) / newBalance
-                } else {
-                    price
-                }
+                val newPurchasePrice = computeWeightedPurchasePrice(
+                    existingBalance = existingAsset.balance,
+                    existingPurchasePrice = existingAsset.purchasePrice,
+                    addedQuantity = balance,
+                    tradePrice = price,
+                    fee = fee
+                )
                 assetDao.updateBalanceAndPrice(existingAsset.id, newBalance, newPurchasePrice, now)
                 existingAsset.copy(
                     balance = newBalance,
@@ -701,7 +705,13 @@ class AssetRepository private constructor(
                     account = account,
                     balance = balance,
                     // 新建成仓时同样把手续费摊入成本
-                    purchasePrice = if (balance > 0) price + fee / balance else price,
+                    purchasePrice = computeWeightedPurchasePrice(
+                        existingBalance = 0.0,
+                        existingPurchasePrice = 0.0,
+                        addedQuantity = balance,
+                        tradePrice = price,
+                        fee = fee
+                    ),
                     // 新建分支：把表单里的币种/到期日/备注/利率/现价一并落库，
                     // 否则外币（如美股 USD）会被静默重置成 CNY、到期日存了看不到。
                     currency = currency,
@@ -746,8 +756,20 @@ class AssetRepository private constructor(
      * 如果数量 >= 持有量，则删除资产；否则减少数量。
      * 资产变更与交易记录写入在同一事务中执行，确保数据一致。
      */
-    suspend fun sellStockAsset(asset: Asset, quantity: Double, fee: Double = 0.0): Asset? {
+    suspend fun sellStockAsset(
+        asset: Asset,
+        quantity: Double,
+        fee: Double = 0.0,
+        price: Double? = null
+    ): Asset? {
         val now = System.currentTimeMillis()
+        // 成交价由调用方显式传入（用户填写的成交价或回退后的参考价）；
+        // 未传时才回退到 currentPrice ?: purchasePrice，避免落库与流水价格不一致。
+        val tradePrice = resolvePositionTradePrice(
+            inputPrice = price,
+            currentPrice = asset.currentPrice,
+            purchasePrice = asset.purchasePrice
+        )
 
         var deletedSymbol: String? = null
         val result = StockDatabase.getInstance(context).withTransaction {
@@ -759,7 +781,7 @@ class AssetRepository private constructor(
                     asset.name,
                     TransactionType.SELL.value,
                     asset.balance,
-                    asset.currentPrice ?: asset.purchasePrice,
+                    tradePrice,
                     fee,
                     account = asset.account
                 )
@@ -772,7 +794,7 @@ class AssetRepository private constructor(
                     asset.name,
                     TransactionType.SELL.value,
                     quantity,
-                    asset.currentPrice ?: asset.purchasePrice,
+                    tradePrice,
                     fee,
                     account = asset.account
                 )

@@ -13,6 +13,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -56,6 +57,20 @@ import com.example.stockdiary.utils.SymbolPolicy
  */
 internal fun Double.toPlainInput(): String =
     if (!isFinite()) "0" else java.math.BigDecimal.valueOf(this).toPlainString()
+
+/**
+ * 编辑保存时代码或类型是否发生变化。变化后旧的现价/万份收益不再属于新标的，
+ * 必须清空交给下一次同步重取；弹窗也据此提示用户保存后刷新。
+ */
+internal fun isEditIdentityChanged(
+    original: Asset,
+    resolvedType: AssetType,
+    resolvedSymbol: String?
+): Boolean {
+    val originalSymbol = original.symbol?.takeIf { it.isNotBlank() }
+    val nextSymbol = resolvedSymbol?.takeIf { it.isNotBlank() }
+    return resolvedType != original.type || nextSymbol != originalSymbol
+}
 
 @Composable
 fun EditAssetDialog(
@@ -154,6 +169,20 @@ fun EditAssetDialog(
         }
     }
 
+    val willResetMarketFields by remember {
+        derivedStateOf {
+            val resolved = runCatching {
+                SymbolPolicy.resolve(selectedType, symbol, explicitType = true)
+            }.getOrNull()
+            resolved != null && selectedType != AssetType.BANK_DEPOSIT &&
+                isEditIdentityChanged(
+                    original = asset,
+                    resolvedType = resolved.type,
+                    resolvedSymbol = resolved.symbol.takeIf { it.isNotBlank() }
+                )
+        }
+    }
+
     /** 只在该字段已经被碰过时显示红字 */
     fun errorFor(field: String, error: FieldError?): String? =
         if (field in touched) error?.message else null
@@ -237,6 +266,14 @@ fun EditAssetDialog(
                                 )
                             }
                         }
+                    }
+
+                    if (willResetMarketFields) {
+                        Text(
+                            text = "代码或类型已变更：保存后将清空现价与万份收益，需在保存后刷新行情",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall
+                        )
                     }
 
                     DialogSectionHeader("基本信息")
@@ -354,6 +391,8 @@ fun EditAssetDialog(
                             // 编辑页类型是用户点 chip 的显式选择，所以 explicitType = true：
                             // 只归一代码形态、不按号段改类型（fund_ + 转债切到股票时改回 sh/sz）。
                             val resolved = SymbolPolicy.resolve(selectedType, symbol, explicitType = true)
+                            val resolvedSymbol = resolved.symbol.takeIf { it.isNotBlank() }
+                            val identityChanged = isEditIdentityChanged(asset, resolved.type, resolvedSymbol)
                             asset.copy(
                                 // 名称/账户/备注统一 trim，与添加页 AddAssetForm 的构造口径一致：
                                 // 名称尾随空格会让同名资产看起来一样、`.trim()` 后却不等，
@@ -364,7 +403,7 @@ fun EditAssetDialog(
                                 // 所以 trim 之后不可能落进库里一个空名称。
                                 name = name.trim(),
                                 type = resolved.type,
-                                symbol = resolved.symbol.takeIf { it.isNotBlank() },
+                                symbol = resolvedSymbol,
                                 // 账户/备注必须 trim，与添加页 AddAssetForm:790 的口径完全一致（#13）：
                                 // 账户尾随空格会让 (symbol + account) 精确匹配失效——同一个账户
                                 // 被当成两个，加仓不合并、持仓分组也分家；备注的尾空格虽然只影响
@@ -380,11 +419,13 @@ fun EditAssetDialog(
                                 // 存款恒为 1。但反过来——从存款改成股票/基金时，
                                 // asset.currentPrice 那个 1.0 是存款的占位值、不是真实行情价，
                                 // 必须置空交给后续价格同步填充，否则市值会按 1 元/份算。
+                                // 改代码或类型同理：旧现价/万份收益属于旧标的，清空交下一次同步重取。
                                 currentPrice = when {
                                     isDeposit -> 1.0
-                                    asset.type == AssetType.BANK_DEPOSIT -> null
+                                    asset.type == AssetType.BANK_DEPOSIT || identityChanged -> null
                                     else -> asset.currentPrice
                                 },
+                                millionCopiesIncome = if (identityChanged) null else asset.millionCopiesIncome,
                                 // 利率：存款/贷款都可能有；留空表示沿用原值，与校验的 rateRequired = false 对应
                                 interestRate = if (showRate) {
                                     interestRateInput.toDoubleOrNull() ?: asset.interestRate

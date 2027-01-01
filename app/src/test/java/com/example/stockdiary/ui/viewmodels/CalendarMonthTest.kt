@@ -88,11 +88,32 @@ class CalendarMonthTest {
 
         assertEquals(1, map.size)
         // 日历金额是两账户之和，明细必须按合计持仓折算，否则会比格子少一个账户
-        // 读侧按归一键分组（600900 → sh600900），两种旧写法会合并到同一格
-        assertEquals(1500.0, map.getValue("sh600900").balance, 1e-9)
+        // 读侧按归一键分组（600900 → sh600900），同币种合并键带 currency
+        assertEquals(1500.0, map.getValue("sh600900|CNY").balance, 1e-9)
         // 名称/类型等属性取第一条，不被合并改写
-        assertEquals("600900", map.getValue("sh600900").name)
-        assertEquals(AssetType.STOCK, map.getValue("sh600900").type)
+        assertEquals("600900", map.getValue("sh600900|CNY").name)
+        assertEquals(AssetType.STOCK, map.getValue("sh600900|CNY").type)
+    }
+
+    @Test
+    fun `同代码不同币种多账户不合并_按键保留各自币种`() {
+        val cny = stock("600900", 1000.0, account = "A")
+        val usd = Asset(
+            name = "600900",
+            type = AssetType.STOCK,
+            symbol = "600900",
+            account = "B",
+            balance = 5.0,
+            currency = "USD"
+        )
+
+        val map = aggregateAssetsBySymbol(listOf(cny, usd))
+
+        assertEquals(2, map.size)
+        assertEquals(1000.0, map.getValue("sh600900|CNY").balance, 1e-9)
+        assertEquals("CNY", map.getValue("sh600900|CNY").currency)
+        assertEquals(5.0, map.getValue("sh600900|USD").balance, 1e-9)
+        assertEquals("USD", map.getValue("sh600900|USD").currency)
     }
 
     @Test
@@ -107,8 +128,8 @@ class CalendarMonthTest {
         val map = aggregateAssetsBySymbol(listOf(a, b, deposit))
 
         assertEquals(2, map.size)
-        assertEquals(1000.0, map.getValue("sh600900").balance, 1e-9)
-        assertEquals(300.0, map.getValue("sh600519").balance, 1e-9)
+        assertEquals(1000.0, map.getValue("sh600900|CNY").balance, 1e-9)
+        assertEquals(300.0, map.getValue("sh600519|CNY").balance, 1e-9)
     }
 
     @Test

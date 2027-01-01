@@ -36,6 +36,7 @@ import com.example.stockdiary.utils.formatMoney
 import com.example.stockdiary.utils.CRYPTO_DECIMALS
 import com.example.stockdiary.utils.formatCryptoQuantity
 import com.example.stockdiary.utils.formatTrim
+import com.example.stockdiary.utils.currencySymbol
 import com.example.stockdiary.common.isPriceStale
 import com.example.stockdiary.common.priceAgeStamp
 import com.example.stockdiary.utils.pricePrecisionFor
@@ -239,7 +240,7 @@ fun AssetDetailScreen(
                                     // 金额**不取绝对值**：负债余额本该是正数（欠多少写多少），
                                     // 历史上也确实存在负值脏行（Asset.init 已不做校验，理由见 Asset.kt），
                                     // 负号本身就是「这行数据有问题」的信号，藏起来只会更难排查。
-                                    "¥" + a.balance.formatMoney()
+                                    a.balance.formatMoney()
                                 } else {
                                     val quantityText = when (a.type) {
                                         AssetType.STOCK -> a.balance.format(0)
@@ -339,8 +340,12 @@ fun AssetDetailScreen(
                                 } else {
                                     val ttm = shareBonus
                                     if (ttm != null) {
-                                        // 口径与首页「今年预计」同源：今年已宣告优先、无则 TTM
-                                        DetailRow("预计每十${a.shareUnitWord}分红", ttm.formatMoney())
+                                        // 口径与首页「今年预计」同源：今年已宣告优先、无则 TTM。
+                                        // 这是原币金额（外币持仓的分红不是人民币），不能套 ¥ 符号。
+                                        DetailRow(
+                                            "预计每十${a.shareUnitWord}分红",
+                                            ttm.formatMoney(symbol = currencySymbol(a.currency))
+                                        )
                                         // 股息率与上面展示的每十股分红同源：用同一个 per-ten-shares 口径算，
                                         // 不再单独走 TTM 窗口，否则「每十股分红」与「股息率」两套尺子对不上
                                         val price = a.currentPrice ?: a.purchasePrice
@@ -418,10 +423,10 @@ fun AssetDetailScreen(
         AdjustPositionDialog(
             asset = currentAsset,
             onDismiss = { showAdjustDialog = false },
-            onConfirm = { updatedAsset ->
+            onConfirm = { updatedAsset, tradePrice ->
                 scope.launch {
                     val failure = runCatching {
-                        viewModel.adjustPosition(updatedAsset)
+                        viewModel.adjustPosition(updatedAsset, tradePrice)
                     }.exceptionOrNull()
                     if (failure == null) {
                         appSnackbar.show("已记录")

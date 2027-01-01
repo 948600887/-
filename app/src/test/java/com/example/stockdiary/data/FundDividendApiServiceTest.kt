@@ -183,6 +183,83 @@ class FundDividendApiServiceTest {
         assertEquals(0.2, service.parseFundDividendAmount("每10份分红 0.2000 元"), 1e-9)
     }
 
+    @Test
+    fun `parseFundDividendAmount 无单元格单位时用表头单位作权威依据`() {
+        // 表头「每份分红」+ 单元格裸数字 0.0200 -> 0.2（每10份口径）
+        assertEquals(
+            0.2,
+            service.parseFundDividendAmount(
+                "0.0200",
+                FundDividendApiService.DividendAmountUnit.PER_SHARE
+            ),
+            1e-9
+        )
+        // 表头「每10份分红」+ 单元格裸数字 1.20 -> 1.2
+        assertEquals(
+            1.2,
+            service.parseFundDividendAmount(
+                "1.20",
+                FundDividendApiService.DividendAmountUnit.PER_TEN_SHARES
+            ),
+            1e-9
+        )
+    }
+
+    @Test
+    fun `parseFundDividendAmount 单元格单位优先于表头`() {
+        assertEquals(
+            0.2,
+            service.parseFundDividendAmount(
+                "每份派现金0.0200元",
+                FundDividendApiService.DividendAmountUnit.PER_TEN_SHARES
+            ),
+            1e-9
+        )
+    }
+
+    @Test
+    fun `parseFundDividendAmount 表头和单元格都无单位时不默认按每10份猜测`() {
+        assertEquals(0.0, service.parseFundDividendAmount("1.20"), 1e-9)
+    }
+
+    @Test
+    fun `parseDividendHtml 表头每份分红_单元格裸金额按每份换算`() {
+        val html = """
+            <table>
+              <tr><th>年份</th><th>权益登记日</th><th>除息日</th><th>每份分红</th><th>分红发放日</th></tr>
+              <tr><td>2023</td><td>2023-06-05</td><td>2023-06-06</td><td>0.0200</td><td>2023-06-09</td></tr>
+            </table>
+        """.trimIndent()
+        val records = service.parseDividendHtml(html, "110011")
+        assertEquals(1, records.size)
+        assertEquals("0.2", records[0].dividendPerShare)
+    }
+
+    @Test
+    fun `parseDividendHtml 表头每10份分红_单元格裸金额保持每10份口径`() {
+        val html = """
+            <table>
+              <tr><th>年份</th><th>权益登记日</th><th>除息日</th><th>每10份分红</th><th>分红发放日</th></tr>
+              <tr><td>2023</td><td>2023-06-05</td><td>2023-06-06</td><td>1.20</td><td>2023-06-09</td></tr>
+            </table>
+        """.trimIndent()
+        val records = service.parseDividendHtml(html, "110011")
+        assertEquals(1, records.size)
+        assertEquals("1.2", records[0].dividendPerShare)
+    }
+
+    @Test
+    fun `parseDividendHtml 表头与单元格都无单位时跳过该行`() {
+        val html = """
+            <table>
+              <tr><th>年份</th><th>权益登记日</th><th>除息日</th><th>分红</th><th>分红发放日</th></tr>
+              <tr><td>2023</td><td>2023-06-05</td><td>2023-06-06</td><td>1.20</td><td>2023-06-09</td></tr>
+            </table>
+        """.trimIndent()
+        val records = service.parseDividendHtml(html, "110011")
+        assertTrue("无法判定每份/每10份单位时必须跳过该行", records.isEmpty())
+    }
+
     // ---------- 是否真分红页 ----------
 
     @Test

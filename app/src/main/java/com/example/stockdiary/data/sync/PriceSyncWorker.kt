@@ -426,28 +426,22 @@ class PriceSyncWorker(
             if (todayDividends.isEmpty()) return
 
             // 多账户持有同一代码时，通知里的“今日到账总额”必须用合计持仓；
-            // 原先 associateBy 只留最后一个账户，金额会被低估。
-            val assetMap = stockFundAssets.groupBy { it.symbol }.mapValues { (_, group) ->
-                if (group.size == 1) {
-                    group.first()
-                } else {
-                    group.first().copy(balance = group.sumOf { it.balance })
-                }
-            }
+            // 合并键带币种：同代码不同币种的账户各自按自身币种结算，不沿用第一条的币种。
+            val assetGroups = mergeNotificationAssets(stockFundAssets)
             val prefs = context.getSharedPreferences("dividend_notifications", Context.MODE_PRIVATE)
             val editor = prefs.edit()
 
             var totalAmount = 0.0
             var newCount = 0
             for (dividend in todayDividends) {
-                val asset = assetMap[dividend.symbol] ?: continue
+                val assetsForSymbol = matchingNotificationAssets(assetGroups, dividend.symbol)
+                if (assetsForSymbol.isEmpty()) continue
                 val key = "${dividend.symbol}_${dividend.payDate ?: dividend.date}"
                 if (prefs.getBoolean(key, false)) continue
 
                 // 折算成人民币：外币持仓（USD/HKD）的分红按标的币种换算后再累加，
-                // 否则美元金额会按人民币数值计入今日到账总额，通知里的「¥总额」被低估。
-                val amount = ExchangeRateManager.toCny(dividend.amountFor(asset.balance), asset.currency)
-                totalAmount += amount
+                // 同代码跨币种时每个币种分组各算一次（各自换汇后再相加）。
+                totalAmount += assetsForSymbol.sumOf { dividendCnyForAsset(dividend.amount, it) }
                 newCount++
                 editor.putBoolean(key, true)
             }
@@ -455,7 +449,8 @@ class PriceSyncWorker(
 
             if (newCount > 0) {
                 val name = if (newCount == 1) {
-                    assetMap[todayDividends.first().symbol]?.name ?: "持仓"
+                    matchingNotificationAssets(assetGroups, todayDividends.first().symbol)
+                        .firstOrNull()?.name ?: "持仓"
                 } else {
                     "$newCount 只持仓"
                 }

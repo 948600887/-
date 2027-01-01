@@ -27,14 +27,33 @@ internal fun dividendRecordsFromDb(dbRecords: List<Dividend>): List<DividendReco
         )
     }
 
-/** 合并增量分红记录到现有数据中，按除息日去重 */
+/**
+ * 合并增量分红记录到现有数据中，按除息日去重。
+ *
+ * 同一除息日已存在时不再一律丢新值：自动记录允许被源更正，按字段合并
+ * （金额/到账日以源的新值为准；源缺失字段保留旧值），避免缓存停在旧金额。
+ */
 internal fun mergeDividendRecords(
     existing: List<DividendRecord>,
     newData: List<DividendRecord>
 ): List<DividendRecord> {
+    val newByDate = newData.associateBy { it.exDividendDate }
+    val mergedExisting = existing.map { old ->
+        val incoming = newByDate[old.exDividendDate]
+        if (incoming == null) {
+            old
+        } else {
+            old.copy(
+                dividendPerShare = incoming.dividendPerShare.ifBlank { old.dividendPerShare },
+                announceDate = incoming.announceDate.ifBlank { old.announceDate },
+                fiscalYear = incoming.fiscalYear.ifBlank { old.fiscalYear },
+                paymentDate = incoming.paymentDate ?: old.paymentDate
+            )
+        }
+    }
     val existingDates = existing.map { it.exDividendDate }.toSet()
     val uniqueNewRecords = newData.filter { it.exDividendDate !in existingDates }
-    return existing + uniqueNewRecords
+    return mergedExisting + uniqueNewRecords
 }
 
 /**

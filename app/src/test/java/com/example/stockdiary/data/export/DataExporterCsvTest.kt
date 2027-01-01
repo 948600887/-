@@ -6,6 +6,7 @@ import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.database.Dividend
 import com.example.stockdiary.database.Transaction
 import com.example.stockdiary.data.price.ExchangeRateManager
+import com.example.stockdiary.utils.PortfolioTotals
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -173,6 +174,49 @@ class DataExporterCsvTest {
         assertEquals(100_000.0, cells[4].toDouble(), 1e-9)
         assertEquals(100_000.0, cells[7].toDouble(), 1e-9)
         assertEquals("3.00", cells[13])
+    }
+
+    @Test
+    fun `导出负债行输出负号_总价值列逐行求和等于净资产`() {
+        val creditCard = Asset(
+            id = 20, name = "信用卡", type = AssetType.CREDIT_CARD, symbol = null,
+            account = "银行", balance = 5_000.0
+        )
+        val loan = Asset(
+            id = 21, name = "借币", type = AssetType.CRYPTO, symbol = "ETH#loan",
+            account = "币安", balance = -2.0, purchasePrice = 2_000.0, currentPrice = 2_000.0
+        )
+        val assets = listOf(stock, deposit, creditCard, loan)
+        val text = CsvContent.assets(assets)
+        val rows = text.lineSequence().takeWhile { it.isNotBlank() }.filter { it.isNotBlank() }.drop(1)
+            .map { parseRow(it) }
+            .toList()
+        // 负债类型余额为正也要输出负号；借币负余额保持负
+        assertEquals(-5_000.0, rows[2][8].toDouble(), 1e-9)
+        assertEquals(-4_000.0, rows[3][8].toDouble(), 1e-9)
+        val sumTotalValueCny = rows.sumOf { it[8].toDouble() }
+        val netAssets = PortfolioTotals.of(assets).netAssets
+        assertEquals("总价值(人民币)逐行求和必须等于净资产", netAssets, sumTotalValueCny, 1e-9)
+        // 汇率列明确标注为当前汇率
+        assertEquals("当前汇率", parseRow(dataSection(text).first())[10])
+    }
+
+    @Test
+    fun `综合对账单资产行同样带负债负号且逐行求和等于净资产`() {
+        val creditCard = Asset(
+            id = 20, name = "信用卡", type = AssetType.CREDIT_CARD, symbol = null,
+            account = "银行", balance = 5_000.0
+        )
+        val assets = listOf(stock, creditCard)
+        val text = CsvContent.statement(assets, emptyList(), emptyList(), emptyList())
+        val assetRows = text.lineSequence()
+            .filter { it.startsWith("资产,") }
+            .map { parseRow(it) }
+            .toList()
+        assertEquals(2, assetRows.size)
+        assertEquals(-5_000.0, assetRows[1][11].toDouble(), 1e-9)
+        assertEquals(PortfolioTotals.of(assets).netAssets, assetRows.sumOf { it[11].toDouble() }, 1e-9)
+        assertEquals("当前汇率", parseRow(text.lineSequence().first())[10])
     }
 
     @Test

@@ -250,7 +250,7 @@ fun DistributionItem(label: String, value: Double, percent: Double, isDebt: Bool
         Text(text = label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = "¥${if (kotlin.math.abs(value) >= 10000) "${(value / 10000).format(1)}万" else value.format(0)}",
+            text = value.formatMoney(),
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.Medium,
             color = if (isDebt) AppTheme.colors.lossRed else MaterialTheme.colorScheme.onSurface

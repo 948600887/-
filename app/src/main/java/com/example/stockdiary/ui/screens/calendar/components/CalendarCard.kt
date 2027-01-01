@@ -392,15 +392,13 @@ internal fun TabButton(
 }
 
 /**
- * 收支日历格子里的金额短文案。
+ * 收支日历格子里的金额文案。
  *
- * 小于 10 元必须保留两位小数：旧实现一律 `format(0)`，¥0.40 显示「+0」、¥0.50 显示「+1」，
- * 与当日详情卡和月汇总的两位小数对不上，用户会以为当天没分红或金额错了。
- * ≥10 元沿用取整（格宽有限，两位小数放不下大额）；正值加 `+` 号。
+ * 金融金额统一两位小数，与当日详情卡/月汇总保持同一数字同一精度：
+ * 旧实现大额时 `format(0)`，格子「+1235」与详情「+¥1235.00」对不上；正值加 `+` 号。
  */
 internal fun formatIncomeCellAmount(value: Double): String {
-    val magnitude = if (value < 0) -value else value
-    val text = if (magnitude < 10.0) value.format(2) else value.format(0)
+    val text = value.format(2)
     return if (value > 0) "+$text" else text
 }
 

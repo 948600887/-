@@ -809,6 +809,7 @@ class FundDividendApiService {
                     AppLogger.d("未识别到分红表头，尝试下一表格", TAG)
                     continue
                 }
+                val headerUnit = parseHeaderDividendUnit(table)
 
                 val recordsBeforeTable = records.size
                 val rows = table.select("tr")
@@ -828,7 +829,7 @@ class FundDividendApiService {
                         // 归一后恒为 10 字符 yyyy-MM-dd，下游可直接当合法日期用。
                         val exDate = DividendDateValidator.normalizeOrNull(rawExDate) ?: continue
 
-                        val dividendPerShare = parseFundDividendAmount(dividendText)
+                        val dividendPerShare = parseFundDividendAmount(dividendText, headerUnit)
                         if (dividendPerShare > 0 && dividendPerShare <= MAX_DIVIDEND_PER_TEN_SHARES) {
                             val fiscalYear = exDate.substring(0, 4)
                             val paymentDate = parsePayDate(cells, headerIndices.payDateIndex)
@@ -944,6 +945,27 @@ class FundDividendApiService {
         val payDateIndex: Int
     )
 
+    /** 分红金额列的单位；表头与单元格都无法判定时返回 null，由调用方跳过该行并 WARN。 */
+    internal enum class DividendAmountUnit { PER_SHARE, PER_TEN_SHARES }
+
+    private fun parseHeaderDividendUnit(table: org.jsoup.nodes.Element): DividendAmountUnit? {
+        val rows = table.select("tr")
+        val headerRow = rows.firstOrNull { row ->
+            val text = row.text()
+            text.contains("除息日") || text.contains("权益登记日") || text.contains("分红发放日") ||
+                text.contains("每10份分红") || text.contains("每份分红") || text.contains("每 10 份")
+        } ?: return null
+        // 表头列单位示例：「每10份分红」「每份分红」「每10份派」「每份派」。
+        // 只从表头行文本判定，避免把数据行里的「每10份派现金…」误当整列单位。
+        return detectDividendUnit(headerRow.text())
+    }
+
+    internal fun detectDividendUnit(text: String): DividendAmountUnit? = when {
+        Regex("每\\s*10\\s*份").containsMatchIn(text) -> DividendAmountUnit.PER_TEN_SHARES
+        Regex("每\\s*份").containsMatchIn(text) -> DividendAmountUnit.PER_SHARE
+        else -> null
+    }
+
     private fun parseFundDividendHeaders(table: org.jsoup.nodes.Element): FundDividendHeaderIndices {
         // 顺序敏感：payDate 必须先于 dividend，否则「分红发放日」会被泛化的「分红」抢走该列。
         // 与旧 when 分支顺序（除息日→权益登记日→分红发放日→分红）保持一致。
@@ -983,8 +1005,15 @@ class FundDividendApiService {
      * 解析天天基金分红金额文本，统一转换为"每10份"单位
      * 支持："每10份派现金0.2000元" -> 0.2，"每份派现金0.0200元" -> 0.2
      * 注意：不能简单提取所有数字，否则会误把"每10份"中的"10"也当作金额一部分。
+     *
+     * 单位口径：单元格自带单位词时以单元格为准；没有单位词时采用表头解析出的
+     * [headerUnit]（权威依据）；两者都无法判定时返回 0.0 并 WARN（调用方会跳过该行），
+     * 绝不默认按每10份猜测。
      */
-    internal fun parseFundDividendAmount(text: String): Double {
+    internal fun parseFundDividendAmount(
+        text: String,
+        headerUnit: DividendAmountUnit? = null
+    ): Double {
         if (text.isBlank()) return 0.0
 
         // 标准格式：每10份派现金0.2000元 / 每份派现金0.0200元（允许「派 0.2」「派现金人民币0.2」）
@@ -996,7 +1025,7 @@ class FundDividendApiService {
             // 旧实现拼全文所有数字，会把「每10份」里的 10 拼成 100.2000 → 超 100 上限整行丢弃。
             AppLogger.w("无法按标准格式解析分红金额: $text，尝试兜底提取", TAG)
             val cleaned = text.replace(
-                Regex("每\\s*10\\s*份|每份|人民币|现金|分红|派|元|\\s+"),
+                Regex("每\\s*10\\s*份|每\\s*份|人民币|现金|分红|派|元|\\s+"),
                 ""
             )
             Regex("[0-9]+(?:\\.[0-9]+)?").find(cleaned)?.value?.toDoubleOrNull() ?: 0.0
@@ -1004,13 +1033,14 @@ class FundDividendApiService {
 
         if (numericValue <= 0) return 0.0
 
-        return when {
-            text.contains("每10份") -> numericValue
-            text.contains("每份") -> numericValue * 10.0
-            else -> {
-                AppLogger.w("无法识别的分红单位: $text，默认按每10份处理", TAG)
-                numericValue
-            }
+        val unit = detectDividendUnit(text) ?: headerUnit
+        if (unit == null) {
+            AppLogger.w("无法判定分红单位（单元格与表头均无单位词），跳过该行: $text", TAG)
+            return 0.0
+        }
+        return when (unit) {
+            DividendAmountUnit.PER_TEN_SHARES -> numericValue
+            DividendAmountUnit.PER_SHARE -> numericValue * 10.0
         }
     }
 }

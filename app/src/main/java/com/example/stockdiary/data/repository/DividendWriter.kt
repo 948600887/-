@@ -20,11 +20,12 @@ private const val MAX_DIVIDEND_PER_TEN_SHARES_FUND = 100.0
 private const val MAX_DIVIDEND_PER_TEN_SHARES_STOCK = 1000.0
 
 /**
- * 分红写库（含全量/增量两条路径、异常值过滤、残缺解析保护与缓存更新）。
+ * 分红写库（含全量/增量两条路径、异常值过滤、残缺解析保护）。
  *
- * 从 [DividendRepository] 外提：这里只负责「把记录安全地落到 Room，并同步内存缓存」，
- * 不决定什么时候抓、抓哪个源。写库规则单独成文件，是为了让「什么情况下会删旧记录」
- * 这类高风险改动只影响这一处。
+ * 从 [DividendRepository] 外提：这里只负责「把记录安全地落到 Room」，
+ * 不决定什么时候抓、抓哪个源，也不写内存缓存——缓存统一由 [DividendRepository]
+ * 在最终 merged 数据上写一次，避免并发读者读到写窄的中间态。写库规则单独成文件，
+ * 是为了让「什么情况下会删旧记录」这类高风险改动只影响这一处。
  */
 internal class DividendWriter(
     private val context: Context,
@@ -181,33 +182,41 @@ internal class DividendWriter(
                 }
             }
 
-            // 增量与全量统一逻辑：跳过已存在记录（含手动记录），避免覆盖用户修正
-            val dividends = validRecords.mapNotNull { record ->
+            // 增量与全量统一逻辑：
+            // - 手动记录（isManual=1）保留用户修正，自动源不得覆盖；
+            // - 自动记录已存在同一 (symbol,date) 时允许被源更正：按字段合并更新金额/到账日
+            //   （源未给到账日时保留原值，避免把有值洗成 null），不再一律跳过。
+            val dividends = mutableListOf<Dividend>()
+            val updates = mutableListOf<Dividend>()
+            validRecords.forEach { record ->
                 val existing = dao.getBySymbolAndDate(symbol, record.exDividendDate)
+                val incomingAmount = record.dividendPerShare.toDoubleOrNull() ?: 0.0
                 if (existing == null) {
-                    Dividend(
+                    dividends += Dividend(
                         symbol = symbol,
                         name = "",
-                        amount = record.dividendPerShare.toDoubleOrNull() ?: 0.0,
+                        amount = incomingAmount,
                         date = record.exDividendDate,
                         payDate = record.paymentDate,
                         isManual = false
                     )
-                } else {
-                    null
+                } else if (!existing.isManual) {
+                    val merged = existing.copy(
+                        amount = incomingAmount,
+                        payDate = record.paymentDate ?: existing.payDate
+                    )
+                    if (merged != existing) {
+                        updates += merged
+                    }
                 }
             }
 
             if (dividends.isNotEmpty()) {
                 dao.insertAll(dividends)
             }
+            updates.forEach { dao.update(it) }
         }
-        // A16：残缺解析时上面已跳过删库（DB 保留旧记录），内存缓存同样不能写入残缺集合 ——
-        // 否则 [DividendCacheReader.tryGetFromCache] 会在 24h 内直接返回「只解析到一部分」的列表，
-        // DB 与缓存口径不一致、年化收入缩水。此时保留旧缓存（若有）不覆盖。
-        if (shouldUpdateDividendCache(isIncremental, replaceAllowed)) {
-            cache.put(symbol, DividendCacheEntry(validRecords, System.currentTimeMillis()))
-            cache.trimIfNeeded()
-        }
+        // 内存缓存不在此处写入：由 [DividendRepository] 在最终 merged 数据上统一写一次，
+        // 避免并发读者在 saveFromFetch 返回前读到「只含本次增量」的写窄缓存。
     }
 }

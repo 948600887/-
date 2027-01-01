@@ -107,7 +107,7 @@ fun DividendDayDetail(
         ) {
             Column(modifier = Modifier.weight(1f, fill = true)) {
                 Text(
-                    text = asset?.name ?: symbol,
+                    text = asset?.name ?: symbol.substringBefore('|'),
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = AppTheme.colors.onSurface,

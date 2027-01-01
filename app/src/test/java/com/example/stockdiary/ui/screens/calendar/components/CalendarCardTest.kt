@@ -73,9 +73,9 @@ class CalendarCardTest {
         assertEquals("+0.50", formatIncomeCellAmount(0.50))
         assertEquals("+1.49", formatIncomeCellAmount(1.49))
         assertEquals("+9.99", formatIncomeCellAmount(9.99))
-        // 大额沿用取整与正号
-        assertEquals("+10", formatIncomeCellAmount(10.0))
-        assertEquals("+1235", formatIncomeCellAmount(1234.6))
+        // 大额同样保留两位小数，与详情卡同一数字同一精度
+        assertEquals("+10.00", formatIncomeCellAmount(10.0))
+        assertEquals("+1234.60", formatIncomeCellAmount(1234.6))
         // 负值保持负号（理论不出现，防御分支）
         assertEquals("-1.20", formatIncomeCellAmount(-1.20))
     }

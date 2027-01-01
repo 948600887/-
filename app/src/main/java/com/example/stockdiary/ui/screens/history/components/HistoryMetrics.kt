@@ -17,6 +17,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.stockdiary.ui.theme.AppTheme
 import com.example.stockdiary.utils.format
+import com.example.stockdiary.utils.formatMoney
 
 @Composable
 internal fun RiskMetric(modifier: Modifier = Modifier, label: String, value: String, valueColor: Color = AppTheme.colors.onSurface) {
@@ -46,7 +47,7 @@ internal fun DistributionLegend(
             Text(name, fontSize = 13.sp, color = AppTheme.colors.onSurface)
         }
         Column(horizontalAlignment = Alignment.End) {
-            Text("¥${value.format(0)}", fontSize = 13.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium, color = AppTheme.colors.onSurface)
+            Text(value.formatMoney(), fontSize = 13.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium, color = AppTheme.colors.onSurface)
             Text("${percent.format(1)}%", fontSize = 11.sp, color = AppTheme.colors.onSurfaceVariant)
         }
     }

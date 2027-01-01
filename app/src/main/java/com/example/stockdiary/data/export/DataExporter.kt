@@ -722,7 +722,7 @@ internal object CsvContent {
 
     val ASSET_HEADER = listOf(
         "名称", "类型", "代码", "账户", "数量", "参考单价", "当前价", "总价值(原币)",
-        "总价值(人民币)", "币种", "汇率", "备注", "到期日", "参考利率(%)", "万份收益"
+        "总价值(人民币)", "币种", "当前汇率", "备注", "到期日", "参考利率(%)", "万份收益"
     )
 
     private val SNAPSHOT_HEADER = listOf(
@@ -760,7 +760,7 @@ internal object CsvContent {
      */
     private val STATEMENT_HEADER = listOf(
         "区块", "日期", "名称", "代码", "类别", "账户", "数量", "单价",
-        "金额(原币)", "币种", "汇率", "金额(人民币)", "备注"
+        "金额(原币)", "币种", "当前汇率", "金额(人民币)", "备注"
     )
 
     private val SNAPSHOT_METRICS: List<Pair<String, (AssetSnapshot) -> Double>> = listOf(
@@ -809,8 +809,8 @@ internal object CsvContent {
                 asset.currentPrice ?: asset.purchasePrice,
                 exportPriceDigits(asset.type, asset.symbol)
             ) else "",
-            csvNumber(asset.totalValue, MONEY_DIGITS),
-            csvNumber(asset.totalValueCny, MONEY_DIGITS),
+            csvNumber(exportSignedTotalValue(asset), MONEY_DIGITS),
+            csvNumber(exportSignedTotalValueCny(asset), MONEY_DIGITS),
             asset.currency,
             csvNumber(ExchangeRateManager.getRate(asset.currency), 4),
             asset.notes ?: "",
@@ -819,6 +819,16 @@ internal object CsvContent {
             asset.millionCopiesIncome?.let { csvNumber(it, 4) } ?: ""
         )
     }
+
+    /**
+     * 导出对账符号：负债行统一输出负数（负债类型余额存正数取负；借币余额本为负数保持负），
+     * 这样「总价值(人民币)」列逐行求和恰好等于汇总区的净资产。
+     */
+    internal fun exportSignedTotalValue(asset: Asset): Double =
+        if (asset.isDebt) -kotlin.math.abs(asset.totalValue) else asset.totalValue
+
+    internal fun exportSignedTotalValueCny(asset: Asset): Double =
+        if (asset.isDebt) -kotlin.math.abs(asset.totalValueCny) else asset.totalValueCny
 
     // ---------------------------------------------------------------- 快照
 
@@ -1018,10 +1028,10 @@ internal object CsvContent {
                         asset.currentPrice ?: asset.purchasePrice,
                         exportPriceDigits(asset.type, asset.symbol)
                     ) else "",
-                    csvNumber(asset.totalValue, MONEY_DIGITS),
+                    csvNumber(exportSignedTotalValue(asset), MONEY_DIGITS),
                     asset.currency,
                     csvNumber(ExchangeRateManager.getRate(asset.currency), 4),
-                    csvNumber(asset.totalValueCny, MONEY_DIGITS),
+                    csvNumber(exportSignedTotalValueCny(asset), MONEY_DIGITS),
                     asset.notes ?: ""
                 )
             )
@@ -1268,10 +1278,10 @@ internal object CsvContent {
                         asset.currentPrice ?: asset.purchasePrice,
                         exportPriceDigits(asset.type, asset.symbol)
                     ) else "",
-                    csvNumber(asset.totalValue, MONEY_DIGITS),
+                    csvNumber(exportSignedTotalValue(asset), MONEY_DIGITS),
                     asset.currency,
                     csvNumber(ExchangeRateManager.getRate(asset.currency), 4),
-                    csvNumber(asset.totalValueCny, MONEY_DIGITS),
+                    csvNumber(exportSignedTotalValueCny(asset), MONEY_DIGITS),
                     asset.notes ?: ""
                 )
             )
@@ -1429,7 +1439,7 @@ internal object CsvContent {
                             " (¥${csvNumber(asset.totalValueCny, MONEY_DIGITS)})"
                     )
                     if (asset.currency != "CNY") {
-                        sb.appendLine("      汇率: ${csvNumber(ExchangeRateManager.getRate(asset.currency), 4)}")
+                        sb.appendLine("      当前汇率: ${csvNumber(ExchangeRateManager.getRate(asset.currency), 4)}")
                     }
                     sb.appendLine()
                 }

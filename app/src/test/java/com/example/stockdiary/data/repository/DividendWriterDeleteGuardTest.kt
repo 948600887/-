@@ -14,7 +14,7 @@ import org.junit.Test
 /**
  * A16（阻断）「残缺解析洗库」的**写入侧集成**回归。
  *
- * 此前只有 [shouldReplaceRecordsOnFullRefresh] / [shouldUpdateDividendCache] 的纯函数级用例，
+ * 此前只有 [shouldReplaceRecordsOnFullRefresh] 的纯函数级用例，
  * 「[DividendWriter.saveInternal] 真的在删库前调用了它」这条路径**零断言**——
  * 把 `DividendWriter.kt` 里 `replaceAllowed = shouldReplaceRecordsOnFullRefresh(...)`
  * 改成 `replaceAllowed = true`，纯函数用例照样全绿，而残缺解析会重新开始洗库
@@ -81,7 +81,7 @@ class DividendWriterDeleteGuardTest {
     }
 
     @Test
-    fun `全量刷新解析条数正常_确实删除旧自动记录并更新缓存`() = runTest {
+    fun `全量刷新解析条数正常_确实删除旧自动记录_缓存留给仓库最终 merged 数据写`() = runTest {
         val dao = mockk<DividendDao>(relaxed = true)
         val cache = mockk<DividendMemoryCache>(relaxed = true)
         coEvery { dao.getBySymbol(symbol) } returns existingAutoRecords(10)
@@ -99,6 +99,139 @@ class DividendWriterDeleteGuardTest {
 
         coVerify(exactly = 1) { dao.deleteNonManualBySymbol(symbol) }
         coVerify(exactly = 1) { dao.insertAll(any()) }
-        verify(exactly = 1) { cache.put(symbol, any()) }
+        // Writer 不再写缓存：避免并发读者读到写窄的中间态，缓存由 Repository 在 mergedData 上写一次
+        verify(exactly = 0) { cache.put(any(), any()) }
+    }
+
+    @Test
+    fun `增量遇到已存在的自动记录_按源字段合并更新金额与到账日`() = runTest {
+        val dao = mockk<DividendDao>(relaxed = true)
+        val cache = mockk<DividendMemoryCache>(relaxed = true)
+        val day = com.example.stockdiary.common.MarketClock.today().minusMonths(2).toString()
+        val nextDay = com.example.stockdiary.common.MarketClock.today().minusMonths(2).plusDays(1).toString()
+        val existing = Dividend(
+            id = 7,
+            symbol = symbol,
+            name = "贵州茅台",
+            amount = 20.0,
+            date = day,
+            payDate = "2025-06-25",
+            isManual = false
+        )
+        coEvery { dao.getBySymbolAndDate(symbol, day) } returns existing
+        coEvery { dao.getBySymbolAndDate(symbol, nextDay) } returns null
+        val incoming = listOf(
+            DividendRecord(
+                exDividendDate = day,
+                dividendPerShare = "21.5",
+                announceDate = "2025-06-10",
+                fiscalYear = "2025",
+                paymentDate = "2025-06-28"
+            ),
+            DividendRecord(
+                exDividendDate = nextDay,
+                dividendPerShare = "10.0",
+                announceDate = "2025-06-11",
+                fiscalYear = "2025",
+                paymentDate = null
+            )
+        )
+        val writer = DividendWriter(
+            context = mockk<Context>(relaxed = true),
+            dao = dao,
+            cache = cache,
+            transactionRunner = { it() }
+        )
+
+        writer.saveFromFetch(symbol, incoming, isIncremental = true)
+
+        coVerify(exactly = 1) {
+            dao.update(match {
+                it.id == 7 && it.amount == 21.5 && it.payDate == "2025-06-28" &&
+                    it.symbol == symbol && !it.isManual
+            })
+        }
+        coVerify(exactly = 1) { dao.insertAll(match { it.size == 1 && it[0].date == nextDay }) }
+        verify(exactly = 0) { cache.put(any(), any()) }
+    }
+
+    @Test
+    fun `增量遇到已存在的自动记录_源未给到账日时保留原到账日`() = runTest {
+        val dao = mockk<DividendDao>(relaxed = true)
+        val cache = mockk<DividendMemoryCache>(relaxed = true)
+        val day = com.example.stockdiary.common.MarketClock.today().minusMonths(2).toString()
+        val existing = Dividend(
+            id = 8,
+            symbol = symbol,
+            name = "贵州茅台",
+            amount = 20.0,
+            date = day,
+            payDate = "2025-06-25"
+        )
+        coEvery { dao.getBySymbolAndDate(symbol, day) } returns existing
+        val writer = DividendWriter(
+            context = mockk<Context>(relaxed = true),
+            dao = dao,
+            cache = cache,
+            transactionRunner = { it() }
+        )
+
+        writer.saveFromFetch(
+            symbol,
+            listOf(
+                DividendRecord(
+                    exDividendDate = day,
+                    dividendPerShare = "22.0",
+                    announceDate = "",
+                    fiscalYear = "2025",
+                    paymentDate = null
+                )
+            ),
+            isIncremental = true
+        )
+
+        coVerify(exactly = 1) {
+            dao.update(match { it.id == 8 && it.amount == 22.0 && it.payDate == "2025-06-25" })
+        }
+    }
+
+    @Test
+    fun `增量遇到已存在的手动记录_保留用户修正不覆盖`() = runTest {
+        val dao = mockk<DividendDao>(relaxed = true)
+        val cache = mockk<DividendMemoryCache>(relaxed = true)
+        val day = com.example.stockdiary.common.MarketClock.today().minusMonths(2).toString()
+        val manual = Dividend(
+            id = 9,
+            symbol = symbol,
+            name = "贵州茅台",
+            amount = 99.0,
+            date = day,
+            payDate = "2025-06-30",
+            isManual = true
+        )
+        coEvery { dao.getBySymbolAndDate(symbol, day) } returns manual
+        val writer = DividendWriter(
+            context = mockk<Context>(relaxed = true),
+            dao = dao,
+            cache = cache,
+            transactionRunner = { it() }
+        )
+
+        writer.saveFromFetch(
+            symbol,
+            listOf(
+                DividendRecord(
+                    exDividendDate = day,
+                    dividendPerShare = "21.0",
+                    announceDate = "",
+                    fiscalYear = "2025",
+                    paymentDate = "2025-06-28"
+                )
+            ),
+            isIncremental = true
+        )
+
+        coVerify(exactly = 0) { dao.update(any()) }
+        coVerify(exactly = 0) { dao.insertAll(any()) }
     }
 }

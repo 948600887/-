@@ -23,6 +23,7 @@ import com.example.stockdiary.database.Asset
 import com.example.stockdiary.ui.dialogs.sanitizeDecimalInput
 import com.example.stockdiary.ui.theme.AppTheme
 import com.example.stockdiary.utils.format
+import com.example.stockdiary.utils.formatMoney
 import com.example.stockdiary.utils.sumTotalValueCny
 import com.example.stockdiary.utils.sumDebtValueCny
 import com.example.stockdiary.utils.excludingDebts
@@ -149,7 +150,7 @@ fun FireCalculationDialog(
                         ) {
                             Column {
                                 Text("年化收入", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text("¥${annualDividend.format(0)}", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                                Text(annualDividend.formatMoney(), fontSize = 16.sp, fontWeight = FontWeight.Bold)
                             }
                             Column(horizontalAlignment = Alignment.End) {
                                 Text("年化收入率", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -169,7 +170,7 @@ fun FireCalculationDialog(
                 ) {
                     Column {
                         Text("月度收入", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text("¥${monthlyDividend.format(0)}", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        Text(monthlyDividend.formatMoney(), fontSize = 18.sp, fontWeight = FontWeight.Bold)
                     }
                     Column(horizontalAlignment = Alignment.End) {
                         Text("FIRE覆盖率", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -207,11 +208,11 @@ fun FireCalculationDialog(
                     // 目标需要月度生活费做分母推出的年支出；待输入阶段只报净资产，
                     // 不显示 ¥0 这个假目标（¥0 会被读成「我已经达成 FIRE 了」）。
                     if (isExpensePending) {
-                        Text("当前净资产: ¥${totalValue.format(0)}", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("当前净资产: ${totalValue.formatMoney()}", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text("FIRE目标: 待填写月度生活费", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     } else {
-                        Text("FIRE目标: ¥${fireTarget.format(0)}", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text("当前净资产: ¥${totalValue.format(0)}", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("FIRE目标: ${fireTarget.formatMoney()}", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("当前净资产: ${totalValue.formatMoney()}", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 } else {
                     Text("暂无分红数据，无法推算FIRE目标", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)

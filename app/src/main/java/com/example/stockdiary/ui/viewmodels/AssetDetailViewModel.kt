@@ -246,32 +246,29 @@ class AssetDetailViewModel(
         _uiState.update { it.copy(asset = updatedAsset) }
     }
 
-    suspend fun adjustPosition(updatedAsset: Asset) {
+    /**
+     * 提交加减仓。[tradePrice] 是本次成交单价（弹窗在用户留空时已回退为
+     * `currentPrice ?: purchasePrice`），显式传给仓储同时用于流水成交价、成交金额与加权成本，
+     * 不再从摊薄后的成本反解。
+     */
+    suspend fun adjustPosition(updatedAsset: Asset, tradePrice: Double) {
         val currentAsset = _uiState.value.asset ?: return
         val delta = updatedAsset.balance - currentAsset.balance
         if (delta > 0) {
-            // UI 传进来的 purchasePrice 已经是"加仓后摊薄的新成本"，
-            // 而 addOrUpdateStockAsset 会自己再按余额做一次加权平均 ——
-            // 直接把它当成交单价传下去就是双重加权，成本会被算错（越加越偏低）。
-            // 这里反解出本次这笔的成交单价：新增总金额 / 增量数量。
-            val blendedCost = updatedAsset.purchasePrice
-            val incrementalPrice = if (blendedCost.isFinite()) {
-                val derived = (blendedCost * updatedAsset.balance -
-                    currentAsset.balance * currentAsset.purchasePrice) / delta
-                if (derived.isFinite() && derived > 0) derived else blendedCost
-            } else {
-                updatedAsset.currentPrice ?: currentAsset.purchasePrice
-            }
             assetRepository.addOrUpdateStockAsset(
                 symbol = currentAsset.symbol ?: "",
                 name = currentAsset.name,
                 balance = delta,
-                price = incrementalPrice,
+                price = tradePrice,
                 account = currentAsset.account,
                 assetType = currentAsset.type
             )
         } else if (delta < 0) {
-            assetRepository.sellStockAsset(currentAsset, kotlin.math.abs(delta))
+            assetRepository.sellStockAsset(
+                asset = currentAsset,
+                quantity = kotlin.math.abs(delta),
+                price = tradePrice
+            )
         } else {
             // 数量没变（用户只改了成本价）。此前落进「减仓」分支，
             // 会用 0 数量写一条卖出流水，而用户真正改动的成本价反而不保存。

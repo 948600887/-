@@ -5,7 +5,7 @@ import com.example.stockdiary.database.AssetSnapshot
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.database.Dividend
 import com.example.stockdiary.database.Transaction
-import com.example.stockdiary.utils.ExchangeRateManager
+import com.example.stockdiary.data.price.ExchangeRateManager
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue

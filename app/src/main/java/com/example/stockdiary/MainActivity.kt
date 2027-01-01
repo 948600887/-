@@ -33,7 +33,7 @@ import com.example.stockdiary.di.LocalAppContainer
 import com.example.stockdiary.data.sync.AssetSyncManager
 import com.example.stockdiary.ui.navigation.GoldVaultNavHost
 import com.example.stockdiary.ui.theme.GoldVaultTheme
-import com.example.stockdiary.utils.GlobalExceptionHandler
+import com.example.stockdiary.diagnostics.GlobalExceptionHandler
 import com.example.stockdiary.utils.NotificationPermissionGate
 
 /** 崩溃恢复弹窗的冷却窗口：距上次崩溃小于此时长才弹出恢复提示（毫秒） */

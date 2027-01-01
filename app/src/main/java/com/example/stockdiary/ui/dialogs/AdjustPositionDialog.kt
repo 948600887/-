@@ -23,7 +23,7 @@ import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.ui.components.DialogInfoItem
 import com.example.stockdiary.ui.components.DialogSectionHeader
 import com.example.stockdiary.ui.components.rememberExchangeRateRevision
-import com.example.stockdiary.utils.ExchangeRateManager
+import com.example.stockdiary.data.price.ExchangeRateManager
 import com.example.stockdiary.utils.currencySymbol
 import com.example.stockdiary.utils.format
 import com.example.stockdiary.utils.formatMoney

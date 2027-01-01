@@ -3,7 +3,7 @@ package com.example.stockdiary.utils
 /**
  * 一轮价格同步的**如实文案**（纯函数，无 Android 依赖，JVM 单测可直调）。
  *
- * 为什么单独抽出来：通知（[NotificationHelper.showPriceSyncNotification]）与 Worker 日志
+ * 为什么单独抽出来：通知（[com.example.stockdiary.diagnostics.NotificationHelper.showPriceSyncNotification]）与 Worker 日志
  * 从前各写一份 when，口径一漂移就会出现「通知说成功、日志说没更新」；更要命的是
  * 旧文案对「0 成功 / 0 失败 / N 跳过」这一轮照样输出「成功同步 0 个资产」——
  * 用户以为刷新生效，实际一个标的价格都没动。这里统一成唯一文案来源：
@@ -43,7 +43,7 @@ fun buildPriceSyncReasonSuffix(skippedByReason: Map<String, Int>): String {
 /**
  * 通知的标题与正文（纯函数，JVM 单测可直调）。
  *
- * [com.example.stockdiary.utils.NotificationHelper.showPriceSyncNotification] 只做
+ * [com.example.stockdiary.diagnostics.NotificationHelper.showPriceSyncNotification] 只做
  * 「取文案 → 交给系统通知栏」这一层薄壳，标题/正文全部由这里生成：这样通知的如实性
  * （尤其全跳过时不许出现「价格同步完成 / 成功同步 0 个资产」）能在 JVM 单测里钉死，
  * 不必起 Context / NotificationManager。正文仍复用 [buildPriceSyncMessage]，与 Worker

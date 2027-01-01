@@ -1,6 +1,8 @@
-package com.example.stockdiary.utils
+package com.example.stockdiary.diagnostics
 
 import com.example.stockdiary.common.DateFormats
+import com.example.stockdiary.utils.AppLogger
+import com.example.stockdiary.utils.readAppVersionLabel
 import com.example.stockdiary.data.export.dedupedFileName
 import com.example.stockdiary.data.export.fileNameStamp
 import android.app.Application
@@ -475,37 +477,6 @@ class CrashRecoveryManager private constructor() {
         AUTO_RECOVER,
         SHOW_RECOVERY_OPTIONS,
         REQUIRE_CLEAN_START
-    }
-}
-
-/**
- * 读取 App 版本标签 "versionName(versionCode)"。
- *
- * 崩溃文件（[GlobalExceptionHandler] 的 buildCrashInfo）和诊断报告头部
- * （[LogDiagnostics.environmentInfo]）都要带它，统一走这一份，避免两处各自
- * 写一遍 PackageManager 取值逻辑——从前崩溃文件只记 versionCode，排查时
- * 看不到 versionName，反复来回问版本。取不到（或上下文为空）返回 null，
- * 由调用方决定兜底文案。
- */
-internal fun readAppVersionLabel(context: Context?): String? {
-    return try {
-        val ctx = context ?: return null
-        val packageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ctx.packageManager.getPackageInfo(
-                ctx.packageName,
-                android.content.pm.PackageManager.PackageInfoFlags.of(0)
-            )
-        } else {
-            @Suppress("DEPRECATION")
-            ctx.packageManager.getPackageInfo(ctx.packageName, 0)
-        }
-        // minSdk = 29，longVersionCode（28+）恒可用，旧 versionCode 分支已删。
-        val versionCode = packageInfo.longVersionCode.toInt()
-        "${packageInfo.versionName}($versionCode)"
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        null
     }
 }
 

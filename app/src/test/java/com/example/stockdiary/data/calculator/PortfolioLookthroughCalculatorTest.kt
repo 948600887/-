@@ -6,7 +6,7 @@ import com.example.stockdiary.network.FundHoldingParser
 import com.example.stockdiary.network.FundHoldingTtlPolicy
 import com.example.stockdiary.network.Sp500HoldingsCsvParser
 import com.example.stockdiary.network.Sp500ProxyApi
-import com.example.stockdiary.utils.ExchangeRateManager
+import com.example.stockdiary.data.price.ExchangeRateManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before

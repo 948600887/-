@@ -11,7 +11,7 @@ import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetSnapshot
 import com.example.stockdiary.network.RateSource
-import com.example.stockdiary.utils.ExchangeRateManager
+import com.example.stockdiary.data.price.ExchangeRateManager
 import com.example.stockdiary.database.AssetType
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.cancel

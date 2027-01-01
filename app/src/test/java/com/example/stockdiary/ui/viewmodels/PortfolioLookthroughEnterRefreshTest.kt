@@ -7,7 +7,7 @@ import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.network.FundHoldingLoader
 import com.example.stockdiary.network.FundHoldingParser
-import com.example.stockdiary.utils.ExchangeRateManager
+import com.example.stockdiary.data.price.ExchangeRateManager
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred

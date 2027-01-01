@@ -3,7 +3,7 @@ package com.example.stockdiary.ui.screens
 import com.example.stockdiary.data.prefs.SortOrder
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
-import com.example.stockdiary.utils.ExchangeRateManager
+import com.example.stockdiary.data.price.ExchangeRateManager
 import com.example.stockdiary.utils.PortfolioTotals
 import com.example.stockdiary.utils.totalValueCny
 import org.junit.After

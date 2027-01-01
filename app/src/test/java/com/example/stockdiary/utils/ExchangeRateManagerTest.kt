@@ -1,7 +1,9 @@
 package com.example.stockdiary.utils
 
+import com.example.stockdiary.data.price.ExchangeRateManager
 import com.example.stockdiary.network.FallbackRateSource
 import com.example.stockdiary.network.RateSource
+import com.example.stockdiary.utils.InMemoryRateStore
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.test.runTest

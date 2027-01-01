@@ -26,7 +26,7 @@ import com.example.stockdiary.network.FundAPI
 import com.example.stockdiary.network.UnifiedPriceService
 import com.example.stockdiary.network.model.AssetPrice
 import com.example.stockdiary.utils.AppLogger
-import com.example.stockdiary.utils.GlobalExceptionHandler
+import com.example.stockdiary.diagnostics.GlobalExceptionHandler
 import com.example.stockdiary.utils.StockCodeManager
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger

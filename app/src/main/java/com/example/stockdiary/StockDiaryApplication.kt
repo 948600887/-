@@ -15,11 +15,11 @@ import com.example.stockdiary.network.Sp500ProxyDiskStore
 import com.example.stockdiary.network.UnifiedPriceService
 import com.example.stockdiary.utils.AppExitInfoLogger
 import com.example.stockdiary.utils.AppLogger
-import com.example.stockdiary.utils.CrashRecoveryManager
-import com.example.stockdiary.utils.ExchangeRateManager
-import com.example.stockdiary.utils.GlobalExceptionHandler
-import com.example.stockdiary.utils.LogDiagnostics
-import com.example.stockdiary.utils.NotificationHelper
+import com.example.stockdiary.diagnostics.CrashRecoveryManager
+import com.example.stockdiary.data.price.ExchangeRateManager
+import com.example.stockdiary.diagnostics.GlobalExceptionHandler
+import com.example.stockdiary.diagnostics.LogDiagnostics
+import com.example.stockdiary.diagnostics.NotificationHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob

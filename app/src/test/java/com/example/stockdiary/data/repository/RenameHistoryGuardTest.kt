@@ -13,7 +13,7 @@ import com.example.stockdiary.database.SnapshotDao
 import com.example.stockdiary.database.StockDatabase
 import com.example.stockdiary.database.TransactionDao
 import com.example.stockdiary.utils.AppLogger
-import com.example.stockdiary.utils.ExchangeRateManager
+import com.example.stockdiary.data.price.ExchangeRateManager
 import io.mockk.Runs
 import io.mockk.coEvery
 import io.mockk.coVerify

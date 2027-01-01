@@ -1,5 +1,6 @@
 package com.example.stockdiary.utils
 
+import com.example.stockdiary.diagnostics.LogDiagnostics
 import android.content.Context
 import android.content.Intent
 import android.net.Uri

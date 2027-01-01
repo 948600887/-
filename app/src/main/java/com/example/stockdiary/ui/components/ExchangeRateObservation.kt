@@ -2,7 +2,7 @@ package com.example.stockdiary.ui.components
 
 import androidx.compose.runtime.Composable
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.stockdiary.utils.ExchangeRateManager
+import com.example.stockdiary.data.price.ExchangeRateManager
 
 /**
  * 订阅汇率版本号，返回当前值（无 UI 输出）。

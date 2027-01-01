@@ -27,9 +27,9 @@ import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.data.repository.TransactionRepository
 import com.example.stockdiary.utils.AppLogger
-import com.example.stockdiary.utils.DataSourceHealth
-import com.example.stockdiary.utils.DataSourceHealthChecker
-import com.example.stockdiary.utils.ExchangeRateManager
+import com.example.stockdiary.data.price.DataSourceHealth
+import com.example.stockdiary.data.price.DataSourceHealthChecker
+import com.example.stockdiary.data.price.ExchangeRateManager
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import io.mockk.Runs

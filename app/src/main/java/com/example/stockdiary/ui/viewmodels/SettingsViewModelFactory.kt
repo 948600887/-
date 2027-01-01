@@ -4,7 +4,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.stockdiary.di.AppContainer
-import com.example.stockdiary.utils.DataSourceHealthChecker
+import com.example.stockdiary.data.price.DataSourceHealthChecker
 
 /**
  * [SettingsViewModel] 的构造工厂，从 VM 的 companion 抽出独立成文件，

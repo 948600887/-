@@ -12,7 +12,7 @@ import java.nio.charset.Charset
 /**
  * 汇率数据源。
  *
- * 与 [com.example.stockdiary.utils.ExchangeRateManager] 的解耦点：管理器只依赖
+ * 与 [com.example.stockdiary.data.price.ExchangeRateManager] 的解耦点：管理器只依赖
  * 本接口，默认实现走网络，测试可整体替换为假源——单测因此完全离线可跑。
  */
 interface RateSource {
@@ -107,7 +107,7 @@ class SinaExchangeRateSource : RateSource {
         private const val TAG = "ExchangeRateSource"
 
         /**
-         * 与 [com.example.stockdiary.utils.ExchangeRateManager] 静态默认表一致的外币集合。
+         * 与 [com.example.stockdiary.data.price.ExchangeRateManager] 静态默认表一致的外币集合。
          * CNY 恒为 1.0，无需拉取。
          */
         private val FOREIGN_CURRENCIES =
@@ -259,7 +259,7 @@ class FallbackRateSource(
 /**
  * 空数据源：fetch 恒返回 null。
  *
- * 仅供 [com.example.stockdiary.utils.ExchangeRateManager.resetForTesting] 默认注入，
+ * 仅供 [com.example.stockdiary.data.price.ExchangeRateManager.resetForTesting] 默认注入，
  * 保证单元测试在任何情况下都不会误触真实网络。
  */
 class NoOpRateSource : RateSource {

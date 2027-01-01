@@ -16,7 +16,7 @@ import com.example.stockdiary.database.TransactionType
 import com.example.stockdiary.database.perTenSharesToAmount
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.CRYPTO_DECIMALS
-import com.example.stockdiary.utils.ExchangeRateManager
+import com.example.stockdiary.data.price.ExchangeRateManager
 import com.example.stockdiary.utils.MONEY_DIGITS
 import com.example.stockdiary.utils.StockCodeManager
 import com.example.stockdiary.utils.pricePrecisionFor
@@ -36,7 +36,7 @@ import java.util.Locale
 /**
  * 诊断报告导出文件的文件名前缀。
  *
- * 与 [com.example.stockdiary.utils.LogDiagnostics.export] 共用同一个常量，
+ * 与 [com.example.stockdiary.diagnostics.LogDiagnostics.export] 共用同一个常量，
  * 保证「清理分组识别到的诊断文件」与「诊断实际写出的文件名」不会各自漂移。
  */
 internal const val DIAGNOSTICS_FILE_PREFIX = "goldvault_diagnostics_"

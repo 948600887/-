@@ -1,7 +1,7 @@
 package com.example.stockdiary.data.importer
 
 import com.example.stockdiary.data.dividend.DividendDateValidator
-import com.example.stockdiary.utils.ExchangeRateManager
+import com.example.stockdiary.data.price.ExchangeRateManager
 import com.example.stockdiary.utils.NumberFormatUtils
 
 /**

@@ -60,7 +60,7 @@ import com.example.stockdiary.data.repository.StockQuote
 import com.example.stockdiary.ui.components.DialogSectionHeader
 import com.example.stockdiary.ui.components.DialogTypeChip
 import com.example.stockdiary.ui.theme.AppTheme
-import com.example.stockdiary.utils.ExchangeRateManager
+import com.example.stockdiary.data.price.ExchangeRateManager
 import com.example.stockdiary.utils.SymbolPolicy
 import com.example.stockdiary.utils.StockCodeManager.CodeCategory
 

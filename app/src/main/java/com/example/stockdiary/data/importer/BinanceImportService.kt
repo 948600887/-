@@ -8,7 +8,7 @@ import com.example.stockdiary.network.BinanceAccountAPI
 import com.example.stockdiary.network.BinanceBalance
 import com.example.stockdiary.network.BinanceEarnPosition
 import com.example.stockdiary.utils.AppLogger
-import com.example.stockdiary.utils.ExchangeRateManager
+import com.example.stockdiary.data.price.ExchangeRateManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope

@@ -24,7 +24,7 @@ import com.example.stockdiary.ui.components.rememberExchangeRateRevision
 import com.example.stockdiary.data.dividend.amountFor
 import com.example.stockdiary.utils.format
 import com.example.stockdiary.utils.shareUnitWord
-import com.example.stockdiary.utils.ExchangeRateManager
+import com.example.stockdiary.data.price.ExchangeRateManager
 import java.time.LocalDate
 
 @Composable

@@ -1,5 +1,7 @@
 package com.example.stockdiary.utils
 
+import com.example.stockdiary.data.price.DataSourceHealth
+import com.example.stockdiary.data.price.DataSourceHealthChecker
 import org.junit.Assert.assertEquals
 import org.junit.Test
 

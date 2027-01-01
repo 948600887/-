@@ -12,7 +12,7 @@ import java.time.ZoneId
 /**
  * 启动时读取系统记录的「上一次进程退出原因」，补上崩溃处理器覆盖不到的盲区。
  *
- * [GlobalExceptionHandler] 只能记录 Java 未捕获异常；native 崩溃、LMK 杀进程、ANR 被系统
+ * [com.example.stockdiary.diagnostics.GlobalExceptionHandler] 只能记录 Java 未捕获异常；native 崩溃、LMK 杀进程、ANR 被系统
  * 直接回收时根本不会走到它，表现为「导出里 0 份崩溃报告、无 FATAL EXCEPTION、进程突然消失」。
  * Android 11（API 30）起 [ActivityManager.getHistoricalProcessExitReasons] 会保留最近的退出
  * 记录（原因码、时间戳、状态/描述、RSS/PSS），下次启动打一行摘要即可区分

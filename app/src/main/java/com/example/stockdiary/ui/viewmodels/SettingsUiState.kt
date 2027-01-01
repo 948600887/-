@@ -1,7 +1,7 @@
 package com.example.stockdiary.ui.viewmodels
 
 import com.example.stockdiary.common.Result
-import com.example.stockdiary.utils.DataSourceHealth
+import com.example.stockdiary.data.price.DataSourceHealth
 
 /**
  * 设置页状态机（原 [SettingsViewModel] 的嵌套 UiState，抽出为独立顶层类型）。

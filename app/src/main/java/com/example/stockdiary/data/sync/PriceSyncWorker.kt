@@ -19,8 +19,8 @@ import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.database.StockDatabase
 import com.example.stockdiary.database.amountFor
 import com.example.stockdiary.utils.AppLogger
-import com.example.stockdiary.utils.NotificationHelper
-import com.example.stockdiary.utils.ExchangeRateManager
+import com.example.stockdiary.diagnostics.NotificationHelper
+import com.example.stockdiary.data.price.ExchangeRateManager
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CancellationException
 

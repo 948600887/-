@@ -32,8 +32,8 @@ import com.example.stockdiary.data.sync.shouldRefreshOnColdStart
 import com.example.stockdiary.database.DatabaseIntegrityAudit
 import com.example.stockdiary.di.AppContainer
 import com.example.stockdiary.utils.AppLogger
-import com.example.stockdiary.utils.ExchangeRateManager
-import com.example.stockdiary.utils.GlobalExceptionHandler
+import com.example.stockdiary.data.price.ExchangeRateManager
+import com.example.stockdiary.diagnostics.GlobalExceptionHandler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers

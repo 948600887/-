@@ -3,7 +3,7 @@ package com.example.stockdiary.data.dividend
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.database.perTenSharesToAmount
-import com.example.stockdiary.utils.ExchangeRateManager
+import com.example.stockdiary.data.price.ExchangeRateManager
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.time.LocalDate

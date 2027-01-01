@@ -1,6 +1,7 @@
 package com.example.stockdiary.utils
 
 import com.example.stockdiary.database.Asset
+import com.example.stockdiary.data.price.ExchangeRateManager
 import com.example.stockdiary.database.AssetType
 
 val Asset.totalValueCny: Double

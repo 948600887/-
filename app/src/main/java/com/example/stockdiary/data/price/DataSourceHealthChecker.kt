@@ -1,4 +1,4 @@
-package com.example.stockdiary.utils
+package com.example.stockdiary.data.price
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -6,7 +6,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import com.example.stockdiary.common.ApiManager
-import com.example.stockdiary.data.price.PriceSourceCatalog
+import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.network.EastmoneySkillApi
 import com.example.stockdiary.network.FundNavParser
 import com.example.stockdiary.network.NetworkClient

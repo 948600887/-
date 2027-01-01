@@ -33,7 +33,7 @@ import com.example.stockdiary.network.QdiiFundHoldingsApi
 import com.example.stockdiary.network.QdiiFundHoldingsLoader
 import com.example.stockdiary.network.FundNavCacheStore
 import com.example.stockdiary.utils.AppLogger
-import com.example.stockdiary.utils.CrashRecoveryManager
+import com.example.stockdiary.diagnostics.CrashRecoveryManager
 
 /**
  * 简易 DI 容器，替代 Service Locator 反模式

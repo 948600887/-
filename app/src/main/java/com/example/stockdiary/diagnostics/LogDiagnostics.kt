@@ -1,4 +1,4 @@
-package com.example.stockdiary.utils
+package com.example.stockdiary.diagnostics
 
 import android.content.ClipData
 import android.content.Context
@@ -14,7 +14,10 @@ import com.example.stockdiary.data.export.writeAtomically
 import com.example.stockdiary.data.price.PriceCacheManager
 import com.example.stockdiary.network.BinanceHostGate
 import com.example.stockdiary.data.sync.AssetSyncManager
-import com.example.stockdiary.utils.ExchangeRateManager
+import com.example.stockdiary.data.price.ExchangeRateManager
+import com.example.stockdiary.data.price.DataSourceHealthChecker
+import com.example.stockdiary.utils.AppLogger
+import com.example.stockdiary.utils.readAppVersionLabel
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -167,7 +170,7 @@ object LogDiagnostics {
      * 由调用方取好转交。
      */
     fun environmentInfo(context: Context): String {
-        // 复用 GlobalExceptionHandler.readAppVersionLabel：崩溃文件与诊断报告头部
+        // 复用 utils 包的 readAppVersionLabel：崩溃文件与诊断报告头部
         // 同源，避免两处各自写一遍 PackageManager 取值逻辑。
         val version = try {
             readAppVersionLabel(context) ?: "Unknown"

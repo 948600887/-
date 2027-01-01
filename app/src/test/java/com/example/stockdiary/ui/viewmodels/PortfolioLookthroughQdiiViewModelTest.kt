@@ -10,7 +10,7 @@ import com.example.stockdiary.network.FundHoldingParser
 import com.example.stockdiary.network.QdiiFundHoldings
 import com.example.stockdiary.network.QdiiFundHoldingsLoader
 import com.example.stockdiary.network.QdiiUnderlyingFund
-import com.example.stockdiary.utils.ExchangeRateManager
+import com.example.stockdiary.data.price.ExchangeRateManager
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.Dispatchers

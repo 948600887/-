@@ -25,15 +25,14 @@ android {
             useSupportLibrary = true
         }
         
-        // 从 local.properties 读取 API_KEY
+        // 从 local.properties 读取东方财富妙想 Skill 的 API Key
+        // （旧 BuildConfig.API_KEY 全仓零引用、实际只有 EASTMONEY_SKILL_API_KEY 被使用，已删）
         val localProperties = Properties()
         val localPropertiesFile = rootProject.file("local.properties")
         if (localPropertiesFile.exists()) {
             localProperties.load(localPropertiesFile.inputStream())
-            buildConfigField("String", "API_KEY", "\"${localProperties.getProperty("api_key", "demo")}\"")
             buildConfigField("String", "EASTMONEY_SKILL_API_KEY", "\"${localProperties.getProperty("eastmoney_skill_api_key", "")}\"")
         } else {
-            buildConfigField("String", "API_KEY", "\"demo\"")
             buildConfigField("String", "EASTMONEY_SKILL_API_KEY", "\"\"")
         }
 
@@ -106,8 +105,8 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
+    // Jetpack Compose（M2 material 全量库已删：全仓仅用 material.icons.*，图标由 icons-extended 传递 icons-core）
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.navigation:navigation-compose:2.7.7")
 
@@ -152,7 +151,6 @@ dependencies {
     
     // WorkManager
     implementation("androidx.work:work-runtime-ktx:2.9.0")
-    implementation("androidx.annotation:annotation-experimental:1.4.0")
     implementation("com.google.android.material:material:1.12.0")
     
     // ML Kit 中文文字识别（捆绑版，模型内置在 APK 中，不依赖 Google Play 服务，无需联网下载）
@@ -160,10 +158,7 @@ dependencies {
 
     // HTML解析
     implementation("org.jsoup:jsoup:1.17.2")
-    
-    // JSON处理
-    implementation("com.google.code.gson:gson:2.10.1")
-    
+
     // Testing
     testImplementation("junit:junit:4.13.2")
     // JVM 单测驱动 viewModelScope（Dispatchers.Main 接管）+ MockK 伪造 final 类 / AppContainer
@@ -173,13 +168,12 @@ dependencies {
     // 分页/映射逻辑跑不出真实语义），补真 org.json 让东财分红接口的分页与映射可单测
     testImplementation("org.json:json:20231013")
     androidTestImplementation("androidx.test.ext:junit:1.1.5")
-    androidTestImplementation("androidx.test.espresso:espresso-core:3.5.1")
-    androidTestImplementation("androidx.compose.ui:ui-test-junit4:1.5.1")
+    // androidTest 只有 MigrationTest.kt（import 仅 room-testing / test runner / core），
+    // espresso-core / compose ui-test-junit4 / ui-test-manifest 零使用已删。
     // Room 迁移测试：MigrationTestHelper 依赖 androidx.test.runner / core，
     // 显式声明避免只靠 ext:junit 的传递依赖在不同 AGP 下解析不稳。
     androidTestImplementation("androidx.test:runner:1.5.2")
     androidTestImplementation("androidx.test:core:1.5.0")
     androidTestImplementation("androidx.room:room-testing:2.6.1")
     debugImplementation("androidx.compose.ui:ui-tooling")
-    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

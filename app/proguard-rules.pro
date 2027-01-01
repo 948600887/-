@@ -27,24 +27,17 @@
 -dontwarn androidx.room.paging.**
 
 # ========== Gson 序列化/反序列化 ==========
--keep class com.google.gson.** { *; }
--keep class com.example.stockdiary.data.ExportData { *; }
--keep class com.example.stockdiary.data.ImportResult { *; }
--keep class com.example.stockdiary.data.ExportResult { *; }
--keepclassmembers class * {
-    @com.google.gson.annotations.SerializedName <fields>;
-}
+# Gson 自带 consumer rules；旧导出模块的 ExportData/ImportResult/ExportResult 与
+# @SerializedName 规则指向的类全仓已不存在，2027-01-01 复审清理。
 -keepattributes Signature
 -keepattributes *Annotation*
 -keepattributes EnclosingMethod
 -keepattributes InnerClasses
 
 # ========== Compose / AndroidX ==========
--keep class androidx.compose.** { *; }
--keepclassmembers class androidx.compose.** { *; }
+# 去掉整库 keep（曾使 R8 对 compose/lifecycle/navigation 全关、直接放大 APK）：
+# 三个库均随构件自带 consumer rules，只留 dontwarn。
 -dontwarn androidx.compose.**
--keep class androidx.lifecycle.** { *; }
--keep class androidx.navigation.** { *; }
 
 # ========== ViewModel Factory ==========
 -keepclassmembers class * extends androidx.lifecycle.ViewModel {
@@ -52,15 +45,10 @@
 }
 -keep class * extends androidx.lifecycle.ViewModelProvider$Factory { *; }
 
-# ========== WebView ==========
--keepclassmembers class * {
-    @android.webkit.JavascriptInterface <methods>;
-}
-
 # ========== OkHttp / Retrofit ==========
+# OkHttp/okio 自带 consumer rules，整库 keep 已删（复审 P1-2），只留 dontwarn。
 -dontwarn okhttp3.**
 -dontwarn okio.**
--keep class com.squareup.okhttp3.** { *; }
 
 # ========== JSpecify 注解（jsoup 1.17.2 引用，运行时缺失） ==========
 # jsoup 1.17.x 起用 org.jspecify.annotations.NullMarked 标注包级空安全契约。

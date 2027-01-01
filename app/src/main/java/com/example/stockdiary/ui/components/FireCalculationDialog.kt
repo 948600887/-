@@ -18,6 +18,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.stockdiary.data.dividend.estimateDisclosureNote
 import com.example.stockdiary.data.prefs.DEFAULT_MONTHLY_EXPENSE
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.ui.dialogs.sanitizeDecimalInput
@@ -143,6 +144,13 @@ fun FireCalculationDialog(
                 ) {
                     Column(modifier = Modifier.padding(12.dp)) {
                         Text("实际收益情况", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        Spacer(modifier = Modifier.height(2.dp))
+                        // 年化收入/月度收入/覆盖率均按当前持仓回算，整卡只标一次
+                        Text(
+                            text = estimateDisclosureNote("分红收入"),
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                         Spacer(modifier = Modifier.height(8.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),

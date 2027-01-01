@@ -790,10 +790,12 @@ class FundDividendApiService {
         var expectedRowCount = 0
         val seenRecordKeys = mutableSetOf<String>()
         var hasSplit = false
+        var splitDate: String? = null
 
         try {
             val doc = Jsoup.parse(html)
             hasSplit = detectFundShareSplit(doc)
+            splitDate = detectFundShareSplitDate(doc)
             val tables = doc.select("table")
 
             for (table in tables) {
@@ -934,7 +936,8 @@ class FundDividendApiService {
             observedCode = identityCheck.observedCode,
             pageTitle = identityCheck.pageTitle,
             pageFingerprint = fingerprint,
-            hasSplit = hasSplit
+            hasSplit = hasSplit,
+            splitDate = splitDate
         )
     }
 
@@ -1061,7 +1064,12 @@ internal data class FundDividendParseResult(
      * `累计净值 - 单位净值` 不再是「名义每份分红之和」的同口径量，
      * 对账必须跳过（否则 260101 这类 2007 年 1:2.1307 折算的基金会长期误报）。
      */
-    val hasSplit: Boolean = false
+    val hasSplit: Boolean = false,
+    /**
+     * 「拆分详情」表里最近一次拆分/份额折算日（yyyy-MM-dd）。
+     * 折算日之前的记录是旧份额口径，TTM/年度预计只算折算日之后的记录。
+     */
+    val splitDate: String? = null
 )
 
 /**
@@ -1088,7 +1096,8 @@ internal data class FundDividendFetchOutcome(
     val pageTitle: String? = null,
     val pageFingerprint: String? = null,
     val source: String = SOURCE_EASTMONEY_FHSP,
-    val hasSplit: Boolean = false
+    val hasSplit: Boolean = false,
+    val splitDate: String? = null
 ) {
     /**
      * 可信空结论：页面明确声明「暂无分红信息」**且**页面确属请求的基金。
@@ -1112,7 +1121,8 @@ internal fun FundDividendParseResult.toFetchOutcome(
     observedCode = observedCode,
     pageTitle = pageTitle,
     pageFingerprint = pageFingerprint,
-    hasSplit = hasSplit
+    hasSplit = hasSplit,
+    splitDate = splitDate
 )
 
 /** 404（该基金在天天基金没有 fhsp 页）：能确定「没有数据」，但无从确认页面归属。 */
@@ -1181,6 +1191,29 @@ internal fun detectFundShareSplit(doc: org.jsoup.nodes.Document): Boolean =
 /** 字符串入口，便于 JVM 单测直接喂 HTML。 */
 internal fun hasFundShareSplit(html: String): Boolean =
     runCatching { detectFundShareSplit(Jsoup.parse(html)) }.getOrDefault(false)
+
+/**
+ * 从拆分详情表里取出最近一次拆分/份额折算日（yyyy-MM-dd）。
+ *
+ * 表头固定含「拆分折算日」，数据行形如 `2007 | 2007-03-19 | 份额折算 | 1:2.1307`。
+ * 只认带表头且不含「暂无拆分信息」的表；取所有可解析日期中最晚的一条（多次折算取最近）。
+ */
+internal fun detectFundShareSplitDate(doc: org.jsoup.nodes.Document): String? {
+    var latest: String? = null
+    val dateRegex = Regex("\\d{4}-\\d{2}-\\d{2}")
+    doc.select("table").forEach { table ->
+        val text = table.text()
+        if (!text.contains("拆分折算日") || text.contains("暂无拆分信息")) return@forEach
+        table.select("tr").forEach { row ->
+            row.select("td").forEach { cell ->
+                val match = dateRegex.find(cell.text())?.value ?: return@forEach
+                val currentLatest = latest
+                if (currentLatest == null || match > currentLatest) latest = match
+            }
+        }
+    }
+    return latest
+}
 
 /**
  * 分红页 + 解析结果的三态判定（R1：区分「确实无分红」与「解析可疑的 0 条」）。

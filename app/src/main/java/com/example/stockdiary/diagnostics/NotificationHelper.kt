@@ -9,6 +9,7 @@ import android.content.Intent
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import com.example.stockdiary.MainActivity
+import com.example.stockdiary.data.sync.dividendNotificationMessage
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.NotificationPermissionHelper
 import com.example.stockdiary.utils.buildPriceSyncNotificationText
@@ -201,7 +202,7 @@ object NotificationHelper {
 
     fun showDividendNotification(context: Context, stockName: String, amount: Double) {
         val title = "股息到账"
-        val message = "$stockName 发放股息: ¥${amount.format(2)}"
+        val message = dividendNotificationMessage(stockName, amount)
         showNotification(
             context,
             title,

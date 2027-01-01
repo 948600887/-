@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.data.dividend.DividendYieldCalculator
+import com.example.stockdiary.data.dividend.estimateDisclosureNote
 import com.example.stockdiary.data.dividend.DividendIncomeCalculator
 import com.example.stockdiary.ui.components.LocalAppSnackbar
 import com.example.stockdiary.ui.components.SingleLineText
@@ -58,6 +59,7 @@ fun AssetDetailScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val asset = uiState.asset
     val dividends = uiState.dividends
+    val splitDate = uiState.splitDate
     val isLoading = uiState.isLoading
     val isDividendLoading = uiState.isDividendLoading
     val errorMessage = uiState.errorMessage
@@ -91,12 +93,12 @@ fun AssetDetailScreen(
         }
     }
 
-    val shareBonus = remember(asset, dividends) {
+    val shareBonus = remember(asset, dividends, splitDate) {
         val assetVal = asset ?: return@remember null
         val symbol = StockCodeManager.normalizeSymbol(assetVal.symbol ?: "")
         if (symbol.isBlank()) return@remember null
         // 与首页收息进度同源：「今年已宣告优先、无则 TTM」（见 DividendYieldCalculator.getDeclaredOrTTMPerTenShares）
-        DividendYieldCalculator.getDeclaredOrTTMPerTenShares(dividends)
+        DividendYieldCalculator.getDeclaredOrTTMPerTenShares(dividends, splitDate = splitDate)
     }
 
     Scaffold(
@@ -353,6 +355,17 @@ fun AssetDetailScreen(
                                         DetailRow("年化收益", annualIncome.formatMoney())
                                     }
                                     DetailRow("分红次数", "${dividends.size}次")
+                                }
+                                // 年化收益（含万份收益分支）都是按当前持仓回算的估算值，整卡只标一次
+                                if (!isDividendLoading &&
+                                    (dividends.isNotEmpty() || (a.millionCopiesIncome ?: 0.0) > 0.0)
+                                ) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Text(
+                                        text = estimateDisclosureNote("年化收益"),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = AppTheme.colors.onSurfaceVariant
+                                    )
                                 }
                             }
                         }

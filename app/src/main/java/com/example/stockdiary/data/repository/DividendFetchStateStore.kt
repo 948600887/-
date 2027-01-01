@@ -330,6 +330,46 @@ internal class DividendFetchStateStore(
     fun hasSplit(symbol: String): Boolean =
         runCatching { prefs.getBoolean(SPLIT_KEY_PREFIX + symbol, false) }.getOrDefault(false)
 
+    /**
+     * 记录该基金最近一次拆分/份额折算日（yyyy-MM-dd），并同时置位拆分标记。
+     *
+     * **只前进、不回退**：折算日是历史事实，同一只基金多次折算取最晚一次；某次页面残缺
+     * 只解析出更早/空的日期时，不能把已记下的折算日改旧。
+     */
+    fun markSplitDate(symbol: String, date: String?) {
+        if (DataMaintenanceGate.isActive()) return
+        val normalized = date?.trim()?.takeIf { it.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) } ?: return
+        val existing = splitDate(symbol)
+        val latest = if (existing != null && existing > normalized) existing else normalized
+        runCatching {
+            prefs.edit()
+                .putBoolean(SPLIT_KEY_PREFIX + symbol, true)
+                .putString(SPLIT_DATE_KEY_PREFIX + symbol, latest)
+                .apply()
+        }
+    }
+
+    /** 该基金最近一次拆分/份额折算日（yyyy-MM-dd）；没记录过返回 null。 */
+    fun splitDate(symbol: String): String? =
+        runCatching {
+            prefs.getString(SPLIT_DATE_KEY_PREFIX + symbol, null)
+                ?.takeIf { it.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) }
+        }.getOrNull()
+
+    /** 批量读取多只基金的折算日，只返回有记录的条目。 */
+    fun splitDates(symbols: Collection<String>): Map<String, String> {
+        if (symbols.isEmpty()) return emptyMap()
+        val all = runCatching { prefs.all }.getOrNull() ?: return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (symbol in symbols) {
+            val value = all[SPLIT_DATE_KEY_PREFIX + symbol] as? String
+            if (value != null && value.matches(Regex("\\d{4}-\\d{2}-\\d{2}"))) {
+                out[symbol] = value
+            }
+        }
+        return out
+    }
+
     private fun writeAuxTimestamp(symbol: String, prefix: String, pending: MutableMap<String, Long>) {
         if (DataMaintenanceGate.isActive()) return
         val now = clock()
@@ -645,6 +685,9 @@ internal class DividendFetchStateStore(
 
         /** 拆分/份额折算标记：symbol → true（只写 true，永不回退） */
         const val SPLIT_KEY_PREFIX = "split_"
+
+        /** 拆分/份额折算日：symbol → yyyy-MM-dd（只前进不回退） */
+        const val SPLIT_DATE_KEY_PREFIX = "split_date_"
     }
 }
 

@@ -141,10 +141,16 @@ class SinaFundDividendApiService {
     }
 }
 
-/** 新浪基金分红的一次应答：记录 + 是否发生过拆分。 */
+/**
+ * 新浪基金分红的一次应答：记录 + 是否发生过拆分 + 最近一次拆分/份额折算日。
+ *
+ * `splitDate` 取 `cf[]` 里各条折算的除权日（`cqcxr_*`）中**最晚**的一条（yyyy-MM-dd）；
+ * 拿不到可解析日期时为 null，此时仍保留 `hasSplit=true`（只影响对账跳过，不影响记录过滤）。
+ */
 internal data class SinaFundDividendResult(
     val records: List<DividendRecord>,
-    val hasSplit: Boolean
+    val hasSplit: Boolean,
+    val splitDate: String? = null
 )
 
 /**
@@ -164,8 +170,9 @@ internal fun parseSinaFundDividendResponse(
 
     val splitArray = data.optJSONArray("cf")
     val hasSplit = splitArray != null && splitArray.length() > 0
+    val splitDate = splitArray?.let { parseSinaSplitDate(it, onExchange) }
 
-    val fh = data.optJSONArray("fh") ?: return SinaFundDividendResult(emptyList(), hasSplit)
+    val fh = data.optJSONArray("fh") ?: return SinaFundDividendResult(emptyList(), hasSplit, splitDate)
     val records = mutableListOf<DividendRecord>()
     for (index in 0 until fh.length()) {
         val item = fh.optJSONObject(index) ?: continue
@@ -196,9 +203,29 @@ internal fun parseSinaFundDividendResponse(
     }
     SinaFundDividendResult(
         records = records.sortedByDescending { it.exDividendDate },
-        hasSplit = hasSplit
+        hasSplit = hasSplit,
+        splitDate = splitDate
     )
 }.getOrNull()
+
+/** 从新浪 `cf[]` 提取最近一次拆分/份额折算的除权日（yyyy-MM-dd），字段缺失/不可解析返回 null。 */
+private fun parseSinaSplitDate(
+    splitArray: org.json.JSONArray,
+    onExchange: Boolean
+): String? {
+    var latest: String? = null
+    for (index in 0 until splitArray.length()) {
+        val item = splitArray.optJSONObject(index) ?: continue
+        val raw = if (onExchange) {
+            firstNonBlank(item.optString("cqcxr_cn"), item.optString("cqcxr_cw"))
+        } else {
+            firstNonBlank(item.optString("cqcxr_cw"), item.optString("cqcxr_cn"))
+        }
+        val date = DividendDateValidator.normalizeOrNull(raw) ?: continue
+        if (latest == null || date > latest) latest = date
+    }
+    return latest
+}
 
 /**
  * 基金档案接口：`Datas` 非空且 FCODE 对得上才算存在。

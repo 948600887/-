@@ -129,7 +129,8 @@ class DashboardViewModel(
             val progress = withContext(Dispatchers.Default) {
                 DividendProgressCalculator.calculate(
                     assets = assetsOnly,
-                    recordsBySymbol = result.recordsBySymbol
+                    recordsBySymbol = result.recordsBySymbol,
+                    splitDates = result.splitDates
                 )
             }
             _uiState.update { state ->
@@ -406,7 +407,8 @@ class DashboardViewModel(
                         dividendProgress = withContext(Dispatchers.Default) {
                             DividendProgressCalculator.calculate(
                                 assets = assetsOnly,
-                                recordsBySymbol = result.recordsBySymbol
+                                recordsBySymbol = result.recordsBySymbol,
+                                splitDates = result.splitDates
                             )
                         },
                         incomeCalculationStatus = when {

@@ -32,6 +32,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.stockdiary.data.dividend.DividendProgressCalculator
+import com.example.stockdiary.data.dividend.ESTIMATED_BY_CURRENT_HOLDINGS
+import com.example.stockdiary.data.dividend.titleWithEstimateDisclosure
 import com.example.stockdiary.ui.theme.AppTheme
 import com.example.stockdiary.utils.format
 import com.example.stockdiary.common.MarketClock
@@ -85,7 +87,7 @@ fun DividendProgressCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("今年收息进度", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                Text(titleWithEstimateDisclosure("今年收息进度"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                 if (progress.receivedCount > 0) {
                     Text(
                         "已除息 ${progress.receivedCount} 笔",
@@ -249,7 +251,7 @@ fun MonthlyCashFlowCard(
             // 存款与货基按日计提也拆进各月，12 个月合计与「今年预计」对账；文案要跟上口径，
             // 否则用户会以为「已收/已到账」全是真金白银。
             Text(
-                "已宣告的按除息日计入，未宣告的按近 12 个月同期月份预估，存款与货基按日计提；12 个月合计 = 今年预计",
+                "$ESTIMATED_BY_CURRENT_HOLDINGS；已宣告的按除息日计入，未宣告的按近 12 个月同期月份预估，存款与货基按日计提；12 个月合计 = 今年预计",
                 style = MaterialTheme.typography.labelSmall,
                 color = AppTheme.colors.onSurfaceVariant
             )

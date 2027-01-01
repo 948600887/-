@@ -15,6 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.stockdiary.data.dividend.estimateDisclosureNote
 import com.example.stockdiary.data.importer.isLoanDebtSymbol
 import com.example.stockdiary.data.importer.stripLoanSuffix
 import com.example.stockdiary.database.Asset
@@ -100,6 +101,13 @@ fun PortfolioOverviewCard(
                 PortfolioMetricColumn("月均分红", if (estimatedAnnualDividend > 0) (estimatedAnnualDividend / 12).formatMoney() else "-", false)
                 PortfolioMetricColumn(dividendStatus ?: "持有", if (dividendStatus != null) "" else "$assetCount", isDividendLoading && dividendStatus != null)
             }
+            Spacer(modifier = Modifier.height(8.dp))
+            // 年度/月均分红都是按当前持仓回算的估算值，卡片内统一标一次
+            Text(
+                text = estimateDisclosureNote("年度/月均分红"),
+                style = MaterialTheme.typography.labelSmall,
+                color = AppTheme.colors.onSurfaceVariant
+            )
         }
     }
 }

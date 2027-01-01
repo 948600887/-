@@ -341,7 +341,7 @@ class DataExporterCsvTest {
         )
         assertTrue(text.contains("每10份派息(元)"))
         assertTrue(text.contains("每10份派息合计(元),12.5000"))
-        assertTrue(text.contains("折算金额合计(人民币),1250.00"))
+        assertTrue(text.contains("折算金额合计(人民币，按当前持仓估算),1250.00"))
         assertTrue(text.contains("无法折算的分红记录数,0"))
         assertTrue(text.contains("记录数,2"))
     }

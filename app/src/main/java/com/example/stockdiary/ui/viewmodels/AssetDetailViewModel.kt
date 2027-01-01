@@ -55,6 +55,8 @@ class AssetDetailViewModel(
     data class AssetDetailUiState(
         val asset: Asset? = null,
         val dividends: List<DividendRecord> = emptyList(),
+        /** 该标的拆分/份额折算日（yyyy-MM-dd）；TTM/年度预计只算折算日之后的记录 */
+        val splitDate: String? = null,
         /**
          * 分红陈旧提示：最近一次抓取未取到、当前沿用 N 天前的旧记录时非空。
          * 空结果保留旧值是刻意的数据策略（不清库），但用户必须能看见，
@@ -174,7 +176,13 @@ class AssetDetailViewModel(
                     now = System.currentTimeMillis()
                 )
                 if (generation == dividendLoadGeneration) {
-                    _uiState.update { it.copy(dividends = result, dividendStaleHint = staleHint) }
+                    _uiState.update {
+                        it.copy(
+                            dividends = result,
+                            splitDate = dividendRepository.splitDate(symbol),
+                            dividendStaleHint = staleHint
+                        )
+                    }
                 }
             }
         } catch (e: CancellationException) {

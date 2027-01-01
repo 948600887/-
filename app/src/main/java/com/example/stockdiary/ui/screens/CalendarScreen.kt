@@ -1,6 +1,7 @@
 package com.example.stockdiary.ui.screens
 
 import com.example.stockdiary.data.dividend.DividendRecord
+import com.example.stockdiary.data.dividend.titleWithEstimateDisclosure
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -588,7 +589,7 @@ private fun MonthlySummary(
             modifier = Modifier.padding(16.dp)
         ) {
             Text(
-                text = if (isAssetCalendar) "本月资产总览" else "本月分红汇总",
+                text = if (isAssetCalendar) "本月资产总览" else titleWithEstimateDisclosure("本月分红汇总"),
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
                 color = AppTheme.colors.onSurface

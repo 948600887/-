@@ -130,7 +130,9 @@ object DividendProgressCalculator {
     fun calculate(
         assets: List<Asset>,
         recordsBySymbol: Map<String, List<DividendRecord>>,
-        today: LocalDate = MarketClock.today()
+        today: LocalDate = MarketClock.today(),
+        /** symbol → 拆分/份额折算日（yyyy-MM-dd）；给了就只算折算日之后的记录 */
+        splitDates: Map<String, String> = emptyMap()
     ): Progress {
         val year = today.year
         val yearStart = "$year-01-01"
@@ -147,7 +149,12 @@ object DividendProgressCalculator {
         // 显式标签：外层遍历资产、内层遍历分红记录，两个都叫 @forEach 会让 return@forEach 产生歧义
         assets.filter { it.type == AssetType.STOCK || it.type == AssetType.FUND }.forEach assetLoop@{ asset ->
             val symbol = asset.symbol ?: return@assetLoop
-            val records = recordsBySymbol[symbol].orEmpty()
+            val splitDate = splitDates[symbol]
+            // 折算/拆分前的记录是旧份额口径：统一先过滤，避免与折算后的记录/当前份额混算
+            val records = DividendYieldCalculator.filterRecordsAfterSplit(
+                recordsBySymbol[symbol].orEmpty(),
+                splitDate
+            )
 
             // 货币基金不发现金分红，收益是每日「每万份收益」，必须在这里单独进收息进度：
             // 否则它会撞上下面「无分红记录 → 跳过」，今年预计里永远是 0。
@@ -180,7 +187,7 @@ object DividendProgressCalculator {
                 exDate.length == 10 && exDate >= yearStart && exDate <= yearEnd
             }
             if (!declaredThisYear) {
-                DividendYieldCalculator.getTTMRecordsWithDates(records, today).forEach { (exDate, perTenShares) ->
+                DividendYieldCalculator.getTTMRecordsWithDates(records, today, splitDate).forEach { (exDate, perTenShares) ->
                     val amount = ExchangeRateManager.toCny(
                         perTenSharesToAmount(perTenShares, balance),
                         asset.currency
@@ -295,7 +302,7 @@ object DividendProgressCalculator {
         // 循环里只算过 yearReceived / 月度柱图 / nextPayout，yearProjected 在此一次性算出。
         // 分子已含上面按天数计提的存款利息，分母同龄含全年存款利息 → 两边同源，
         // 有息存款时进度条能正常走到 100%。
-        yearProjected = naturalYearAnnualIncome(assets, recordsBySymbol, today)
+        yearProjected = naturalYearAnnualIncome(assets, recordsBySymbol, today, splitDates)
 
         return Progress(
             yearReceived = yearReceived,
@@ -329,7 +336,9 @@ object DividendProgressCalculator {
     fun naturalYearAnnualIncome(
         assets: List<Asset>,
         recordsBySymbol: Map<String, List<DividendRecord>>,
-        today: LocalDate
+        today: LocalDate,
+        /** symbol → 拆分/份额折算日（yyyy-MM-dd）；给了就只算折算日之后的记录 */
+        splitDates: Map<String, String> = emptyMap()
     ): Double {
         val year = today.year
         val yearStart = "$year-01-01"
@@ -355,7 +364,13 @@ object DividendProgressCalculator {
                         val daily = ExchangeRateManager.toCny(balance * mci / COPIES_PER_UNIT, asset.currency)
                         daily * daysInYear
                     } else {
-                        val records = recordsBySymbol[asset.symbol ?: ""].orEmpty()
+                        val symbol = asset.symbol ?: ""
+                        val splitDate = splitDates[symbol]
+                        // 折算日之前的记录不参与年度预计（旧份额口径）
+                        val records = DividendYieldCalculator.filterRecordsAfterSplit(
+                            recordsBySymbol[symbol].orEmpty(),
+                            splitDate
+                        )
                         // 今年已宣告（除息日 ≥ 今年 1/1，含已排定未到账）→ 这些记录实额 × 持仓
                         val thisYear = records.filter { record ->
                             val exDate = record.exDividendDate.take(10)
@@ -369,7 +384,7 @@ object DividendProgressCalculator {
                             // 今年还没宣告 → 退回 TTM 每十股分红 × 持仓
                             ExchangeRateManager.toCny(
                                 perTenSharesToAmount(
-                                    DividendYieldCalculator.getTTMDividend(records, today),
+                                    DividendYieldCalculator.getTTMDividend(records, today, splitDate),
                                     balance
                                 ),
                                 asset.currency

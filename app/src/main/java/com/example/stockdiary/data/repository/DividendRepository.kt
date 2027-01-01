@@ -315,6 +315,29 @@ class DividendRepository private constructor(
         return fetchedAt == null || failedAt > fetchedAt
     }
 
+    /** 该标的最近一次拆分/份额折算日（yyyy-MM-dd）；没记录过返回 null。 */
+    fun splitDate(symbol: String): String? {
+        val normalized = StockCodeManager.normalizeSymbol(symbol)
+        return fetchStateStore.splitDate(normalized)
+    }
+
+    /**
+     * 批量读取折算日：入参用调用方的原始 symbol 作 key，方便直接按 `asset.symbol` 取。
+     * 存储侧按归一化后的 symbol 记，所以这里两边各归一一次。
+     */
+    fun splitDates(symbols: Collection<String>): Map<String, String> {
+        if (symbols.isEmpty()) return emptyMap()
+        val normalizedDates = fetchStateStore.splitDates(
+            symbols.map { StockCodeManager.normalizeSymbol(it) }.distinct()
+        )
+        if (normalizedDates.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (symbol in symbols) {
+            normalizedDates[StockCodeManager.normalizeSymbol(symbol)]?.let { out[symbol] = it }
+        }
+        return out
+    }
+
     suspend fun getDividendsBySymbol(
         symbol: String,
         forceRefresh: Boolean = false,
@@ -474,7 +497,9 @@ class DividendRepository private constructor(
             fundOutcome.get()?.let { outcome ->
                 // 拆分/份额折算一旦出现就是永久事实：置位后对账会跳过这只基金的
                 // 净值恒等式（折算前后「每 10 份分红」与净值差不同口径），但记录本身照常保存。
+                // 同时记下最近一次折算日（只前进不回退），TTM/年度预计据此只算折算日之后的记录。
                 if (outcome.hasSplit) fetchStateStore.markHasSplit(normalizedSymbol)
+                outcome.splitDate?.let { fetchStateStore.markSplitDate(normalizedSymbol, it) }
                 outcome.pageFingerprint?.let { fingerprint ->
                     fetchStateStore.recordProvenance(
                         DividendProvenance(
@@ -724,10 +749,12 @@ class DividendRepository private constructor(
         // 1. 新浪基金分红（主源）
         var sinaAnsweredEmpty = false
         var sinaHasSplit = false
+        var sinaSplitDate: String? = null
         try {
             recordSourceSegment("新浪基金")
             val sina = fetchFromSinaFund(fundCode, onExchange)
             sinaHasSplit = sina.hasSplit
+            sinaSplitDate = sina.splitDate
             if (sina.records.isNotEmpty()) {
                 fundOutcomeOut?.set(
                     FundDividendFetchOutcome(
@@ -736,7 +763,8 @@ class DividendRepository private constructor(
                         identity = SourceIdentity.MATCH,
                         observedCode = fundCode,
                         source = SOURCE_SINA_FUND,
-                        hasSplit = sina.hasSplit
+                        hasSplit = sina.hasSplit,
+                        splitDate = sina.splitDate
                     )
                 )
                 return sina.records
@@ -763,7 +791,8 @@ class DividendRepository private constructor(
                         identity = SourceIdentity.MATCH,
                         observedCode = fundCode,
                         source = SOURCE_ANNUAL,
-                        hasSplit = sinaHasSplit
+                        hasSplit = sinaHasSplit,
+                        splitDate = sinaSplitDate
                     )
                 )
                 return annual.records
@@ -791,7 +820,8 @@ class DividendRepository private constructor(
                                 identity = SourceIdentity.MATCH,
                                 observedCode = fundCode,
                                 source = SOURCE_FUYAO,
-                                hasSplit = sinaHasSplit
+                                hasSplit = sinaHasSplit,
+                                splitDate = sinaSplitDate
                             )
                         )
                         return fuyao.records
@@ -823,7 +853,8 @@ class DividendRepository private constructor(
                         identity = SourceIdentity.MATCH,
                         observedCode = fundCode,
                         source = SOURCE_SINA_FUND,
-                        hasSplit = sinaHasSplit
+                        hasSplit = sinaHasSplit,
+                        splitDate = sinaSplitDate
                     )
                 )
                 AppLogger.i(

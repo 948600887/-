@@ -53,7 +53,12 @@ class DividendIncomeLoader(
          * 数值上它们与按 0 计入相同，但界面必须据此提示「N 个标的未更新」——
          * 否则用户看到年收入变小，会误以为分红真的降了。
          */
-        val failedSymbols: Set<String> = emptySet()
+        val failedSymbols: Set<String> = emptySet(),
+        /**
+         * 本次计算用到的拆分/份额折算日（原始 symbol → yyyy-MM-dd），供调用方把同一口径
+         * 传给 [DividendProgressCalculator.calculate] 计算收息进度，避免两处口径不一致。
+         */
+        val splitDates: Map<String, String> = emptyMap()
     )
 
     /**
@@ -71,6 +76,8 @@ class DividendIncomeLoader(
         cacheOnly: Boolean = false
     ): IncomeResult = withContext(Dispatchers.IO) {
         val stockAssets = assets.filter { it.type == AssetType.STOCK || it.type == AssetType.FUND }
+        // 拆股/份额折算日：折算日之前的记录是旧份额口径，TTM 与年度预计只算折算日之后的记录
+        val splitDates = dividendRepository.splitDates(stockAssets.mapNotNull { it.symbol })
 
         // ===== 同日短路：零网络复用上次算好的结果，杀掉同日抖动 =====
         // 抖动根因：同一天内 TTM 滑窗不变，但不同次抓取拿到的 records 集不同 → TTM 求和变。
@@ -104,7 +111,7 @@ class DividendIncomeLoader(
             }
 
             if (allHit && cachedRecords.isNotEmpty()) {
-                val currentHash = computeDataHash(cachedRecords, assets)
+                val currentHash = computeDataHash(cachedRecords, assets, splitDates)
                 val today = MarketClock.today().format(DATE_FORMATTER)
                 val cached = incomeCache?.loadCached(scopeKey(assets))
                 // 同日 + 底层数据未变 → 直接复用缓存的 IncomeResult，彻底消掉同日抖动
@@ -125,13 +132,14 @@ class DividendIncomeLoader(
                         totalAnnualIncome = cached.totalAnnualIncome,
                         hasDividendData = cached.hasDividendData,
                         // 失败标的随缓存一起回放：丢失会让「N 个标的未取到分红」提示凭空消失（P3-07）
-                        failedSymbols = cached.failedSymbols
+                        failedSymbols = cached.failedSymbols,
+                        splitDates = splitDates
                     )
                 }
                 // 全命中但未复用（缓存为空 / 跨日 / 底层数据变了）：
                 // cacheOnly 零请求重算并落盘；正常路径继续往下走抓取。
                 if (cacheOnly) {
-                    return@withContext buildAndSave(assets, cachedRecords, currentHash, today, tag)
+                    return@withContext buildAndSave(assets, cachedRecords, currentHash, today, tag, splitDates)
                 }
             }
             // allHit=false（有标的连过期数据都没有）时，cacheOnly 原有语义是「整批走抓取」，
@@ -188,7 +196,10 @@ class DividendIncomeLoader(
                             fetchFailed = true
                         }
                         if (fetchFailed) failedSymbols.add(symbol)
-                        val ttmDividend = DividendYieldCalculator.getTTMDividend(dividends)
+                        val ttmDividend = DividendYieldCalculator.getTTMDividend(
+                            dividends,
+                            splitDate = splitDates[symbol]
+                        )
                         dividendsBySymbol[symbol] = ttmDividend
                         recordsBySymbol[symbol] = dividends
                         if (ttmDividend > 0) hasDividendFlag.set(true)
@@ -198,19 +209,22 @@ class DividendIncomeLoader(
             }
         }
 
-        val totalAnnualIncome = DividendProgressCalculator.naturalYearAnnualIncome(assets, recordsBySymbol, MarketClock.today())
+        val totalAnnualIncome = DividendProgressCalculator.naturalYearAnnualIncome(
+            assets, recordsBySymbol, MarketClock.today(), splitDates
+        )
 
         val result = IncomeResult(
             dividendsBySymbol = dividendsBySymbol,
             recordsBySymbol = recordsBySymbol,
             totalAnnualIncome = totalAnnualIncome,
             hasDividendData = hasDividendFlag.get(),
-            failedSymbols = failedSymbols.toSet()
+            failedSymbols = failedSymbols.toSet(),
+            splitDates = splitDates
         )
 
         // 落盘：仅当注入了缓存层。date=今天、dataHash=本次 records + 持仓的哈希，
         // 下次同日且底层输入（分红记录/持仓）不变时即可短路复用，杀掉同日抖动
-        val savedHash = computeDataHash(recordsBySymbol, assets)
+        val savedHash = computeDataHash(recordsBySymbol, assets, splitDates)
         val savedScope = scopeKey(assets)
         incomeCache?.save(
             result,
@@ -243,9 +257,10 @@ class DividendIncomeLoader(
         recordsBySymbol: Map<String, List<DividendRecord>>,
         dataHash: String,
         date: String,
-        tag: String
+        tag: String,
+        splitDates: Map<String, String>
     ): IncomeResult {
-        val result = buildResult(assets, recordsBySymbol)
+        val result = buildResult(assets, recordsBySymbol, splitDates)
         incomeCache?.save(result, dataHash, date, scopeKey(assets))
         AppLogger.d(
             "冷启动零请求重算预计收入并落盘（date=$date, tag=$tag, " +
@@ -263,10 +278,11 @@ class DividendIncomeLoader(
      */
     private fun buildResult(
         assets: List<Asset>,
-        recordsBySymbol: Map<String, List<DividendRecord>>
+        recordsBySymbol: Map<String, List<DividendRecord>>,
+        splitDates: Map<String, String>
     ): IncomeResult {
-        val dividendsBySymbol = recordsBySymbol.mapValues { (_, records) ->
-            DividendYieldCalculator.getTTMDividend(records)
+        val dividendsBySymbol = recordsBySymbol.mapValues { (symbol, records) ->
+            DividendYieldCalculator.getTTMDividend(records, splitDate = splitDates[symbol])
         }
         // 零请求路径同样要还原「哪些标的抓取失败」：从抓取状态簿记重算（成功抓取会清失败标记，
         // 所以只反映最近一次真实抓取结果），否则首页/日历的「未取到分红」提示会消失（P3-07）
@@ -276,9 +292,12 @@ class DividendIncomeLoader(
         return IncomeResult(
             dividendsBySymbol = dividendsBySymbol,
             recordsBySymbol = recordsBySymbol,
-            totalAnnualIncome = DividendProgressCalculator.naturalYearAnnualIncome(assets, recordsBySymbol, MarketClock.today()),
+            totalAnnualIncome = DividendProgressCalculator.naturalYearAnnualIncome(
+                assets, recordsBySymbol, MarketClock.today(), splitDates
+            ),
             hasDividendData = dividendsBySymbol.values.any { it > 0 },
-            failedSymbols = failedSymbols
+            failedSymbols = failedSymbols,
+            splitDates = splitDates
         )
     }
 
@@ -333,9 +352,16 @@ class DividendIncomeLoader(
 
     private fun computeDataHash(
         recordsBySymbol: Map<String, List<DividendRecord>>,
-        assets: List<Asset>
-    ): String =
+        assets: List<Asset>,
+        splitDates: Map<String, String>
+    ): String {
+        // 折算日也参与输入哈希：新识别出折算日会改变年度预计，缓存必须随之失效重算。
+        val splitKey = splitDates.entries.sortedBy { it.key }
+            .joinToString(",") { "${it.key}=${it.value}" }
         // 与 recordsDigest / requestKey 共用 DividendIncomeSignature，字段口径不再各写一套；
         // 输出 SHA-256 摘要，不再用 32 位 String.hashCode（碰撞会复用错缓存）。
-        DividendIncomeSignature.digest(DividendIncomeSignature.combined(assets, recordsBySymbol))
+        return DividendIncomeSignature.digest(
+            DividendIncomeSignature.combined(assets, recordsBySymbol) + "|split=$splitKey"
+        )
+    }
 }

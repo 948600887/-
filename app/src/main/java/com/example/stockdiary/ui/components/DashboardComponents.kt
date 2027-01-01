@@ -19,6 +19,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.stockdiary.data.calculator.AssetGrowthCalculator
+import com.example.stockdiary.data.dividend.estimateDisclosureNote
 import com.example.stockdiary.data.prefs.SortOrder
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
@@ -136,6 +137,17 @@ fun TotalAssetCard(
                 IncomeDisplay(
                     annualIncome = realAnnualIncome,
                     dividendLoading = dividendLoading
+                )
+            }
+
+            if (showTotalAssets || showNetAssets || showProfit) {
+                // 收入类指标（每日预估/年化收入率/年度收入/月均）都是按当前持仓回算的估算值，
+                // 只在卡片底部统一标一次，不在每个数字旁重复标注。
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = estimateDisclosureNote("分红/利息收入"),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AppTheme.colors.onSurfaceVariant
                 )
             }
         }

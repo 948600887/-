@@ -38,6 +38,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.stockdiary.data.dividend.estimateDisclosureNote
 import com.example.stockdiary.ui.theme.AppTheme
 import com.example.stockdiary.common.MarketClock
 import com.example.stockdiary.utils.compactFormat
@@ -200,6 +201,15 @@ fun CalendarCard(
                 Spacer(modifier = Modifier.width(8.dp))
                 // 今天只用描边，不再用与“负收益”相近的绿色底色，色弱环境也能区分。
                 LegendItem(color = AppTheme.colors.primary, label = "今天", outlined = true)
+            }
+            if (!isAssetCalendar) {
+                Spacer(modifier = Modifier.height(6.dp))
+                // 收支日历每格金额都是按当前持仓回算的，整张卡片只在这里标一次，不逐格重复
+                Text(
+                    text = estimateDisclosureNote("格子金额"),
+                    fontSize = 11.sp,
+                    color = AppTheme.colors.onSurfaceVariant
+                )
             }
         }
     }

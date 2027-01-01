@@ -7,6 +7,7 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import com.example.stockdiary.common.Result
 import com.example.stockdiary.data.calculator.SnapshotAnalyzer
+import com.example.stockdiary.data.dividend.ESTIMATED_BY_CURRENT_HOLDINGS
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetSnapshot
 import com.example.stockdiary.database.AssetType
@@ -707,6 +708,17 @@ internal class AssetLookup(assets: List<Asset>) {
 /** 交易行解析结果；[currency] 为 null 表示无法确定币种（资产已删 / 多账户不同币种）。 */
 internal data class ResolvedTxAsset(val asset: Asset?, val account: String, val currency: String?)
 
+/**
+ * 分红导出「合计」行标签：折算金额是用**当前持仓**回算的估算值，合计列名必须把口径写明。
+ * 只在汇总行标一次，逐行数据不重复堆标注。
+ */
+internal fun dividendCnyTotalLabel(): String =
+    "折算金额合计(人民币，$ESTIMATED_BY_CURRENT_HOLDINGS)"
+
+/** 综合对账单里分红折算合计行的标签（口径同上）。 */
+internal fun statementDividendCnyTotalLabel(): String =
+    "分红折算合计(人民币，$ESTIMATED_BY_CURRENT_HOLDINGS)"
+
 /** 代码对应的当前持仓合计；[currency] 为 null 表示多账户币种不一致，不能静默折算。 */
 internal data class ResolvedHolding(
     val asset: Asset?,
@@ -913,7 +925,7 @@ internal object CsvContent {
         sb.appendLine()
         sb.appendLine("汇总信息")
         sb.appendLine("每10份派息合计(元),${csvNumber(perTenTotal, DIVIDEND_RATE_DIGITS)}")
-        sb.appendLine("折算金额合计(人民币),${csvNumber(cnyTotal, MONEY_DIGITS)}")
+        sb.appendLine("${dividendCnyTotalLabel()},${csvNumber(cnyTotal, MONEY_DIGITS)}")
         sb.appendLine("无法折算的分红记录数,$unconvertible")
         sb.appendLine("记录数,${dividends.size}")
         return sb.toString()
@@ -1135,7 +1147,7 @@ internal object CsvContent {
         sb.appendLine(summaryRow("资产数量", assets.size.toDouble()))
         sb.appendLine(summaryRow("交易笔数", transactions.size.toDouble()))
         sb.appendLine(summaryRow("快照天数", snapshots.map { it.date }.distinct().size.toDouble()))
-        sb.appendLine(summaryRow("分红折算合计(人民币)", dividendCnyTotal))
+        sb.appendLine(summaryRow(statementDividendCnyTotalLabel(), dividendCnyTotal))
         sb.appendLine(summaryRow("无法折算的分红记录数", unconvertibleDividends.toDouble()))
         return sb.toString()
     }
@@ -1239,7 +1251,7 @@ internal object CsvContent {
         out.line()
         out.line("汇总信息")
         out.line("每10份派息合计(元),${csvNumber(perTenTotal, DIVIDEND_RATE_DIGITS)}")
-        out.line("折算金额合计(人民币),${csvNumber(cnyTotal, MONEY_DIGITS)}")
+        out.line("${dividendCnyTotalLabel()},${csvNumber(cnyTotal, MONEY_DIGITS)}")
         out.line("无法折算的分红记录数,$unconvertible")
         out.line("记录数,$count")
     }
@@ -1394,7 +1406,7 @@ internal object CsvContent {
         out.line(summaryRow("资产数量", assets.size.toDouble()))
         out.line(summaryRow("交易笔数", transactionCount.toDouble()))
         out.line(summaryRow("快照天数", snapshots.map { it.date }.distinct().size.toDouble()))
-        out.line(summaryRow("分红折算合计(人民币)", dividendCnyTotal))
+        out.line(summaryRow(statementDividendCnyTotalLabel(), dividendCnyTotal))
         out.line(summaryRow("无法折算的分红记录数", unconvertibleDividends.toDouble()))
     }
 

@@ -58,6 +58,8 @@ class SinaFundDividendContractTest {
         ) ?: error("真实应答应能解析")
 
         assertTrue(parsed.hasSplit)
+        // cf[] 里带折算除权日：只算折算日之后的记录需要它
+        assertEquals("2005-02-04", parsed.splitDate)
         assertTrue(parsed.records.isNotEmpty())
         val latest = parsed.records.first()
         assertEquals("2026-12-02", latest.exDividendDate)

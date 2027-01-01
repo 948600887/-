@@ -93,14 +93,18 @@ object DividendYieldCalculator {
      */
     fun getTTMRecordsWithDates(
         dividends: List<DividendRecord>,
-        today: LocalDate = MarketClock.today()
+        today: LocalDate = MarketClock.today(),
+        splitDate: String? = null
     ): List<Pair<LocalDate, Double>> {
         if (dividends.isEmpty()) return emptyList()
         val twelveMonthsAgo = today.minusMonths(12)
+        val splitBoundary = parseSplitDate(splitDate)
         return dividends.mapNotNull { dividend ->
             try {
                 val date = parseDate(dividend.exDividendDate)
-                if (date != null && !date.isBefore(twelveMonthsAgo) && !date.isAfter(today)) {
+                // 折算日之前的记录是旧份额口径，不能拿来给当前份额预估（只要折算日后的记录）
+                val afterSplit = splitBoundary == null || (date != null && !date.isBefore(splitBoundary))
+                if (date != null && !date.isBefore(twelveMonthsAgo) && !date.isAfter(today) && afterSplit) {
                     date to (dividend.dividendPerShare.toDoubleOrNull() ?: 0.0)
                 } else {
                     null
@@ -114,14 +118,41 @@ object DividendYieldCalculator {
     }
 
     /**
+     * 只保留折算日（含当天）之后的分红记录；没有折算日时原样返回。
+     *
+     * 折算/拆分前的「每十份派息」是旧份额口径，与折算后的份额不可相加，也不能乘以
+     * 折算后的当前持仓。TTM、年度预计、今年已收等按当前持仓回算的路径都要先过这道闸。
+     * 无法解析除息日的记录在存在折算日时直接跳过（无法判断是否在折算日之后）。
+     */
+    fun filterRecordsAfterSplit(
+        dividends: List<DividendRecord>,
+        splitDate: String?
+    ): List<DividendRecord> {
+        val boundary = parseSplitDate(splitDate) ?: return dividends
+        return dividends.filter { dividend ->
+            val date = parseDate(dividend.exDividendDate)
+            date != null && !date.isBefore(boundary)
+        }
+    }
+
+    private fun parseSplitDate(splitDate: String?): LocalDate? {
+        if (splitDate.isNullOrBlank()) return null
+        return parseDate(splitDate.take(10))
+    }
+
+    /**
      * 获取最近12个月（TTM）的年度分红总额（每十股）
      * 正确处理一年内多次分红的情况，将所有 TTM 内的分红累加
      *
      * 窗口是 **[今天-12个月, 今天]** 闭区间：正好落在边界那天要算进去，
      * 用 isAfter 严格大于会把那天漏掉一天。
      */
-    fun getTTMDividend(dividends: List<DividendRecord>, today: LocalDate = MarketClock.today()): Double {
-        return getTTMRecordsWithDates(dividends, today).sumOf { it.second }
+    fun getTTMDividend(
+        dividends: List<DividendRecord>,
+        today: LocalDate = MarketClock.today(),
+        splitDate: String? = null
+    ): Double {
+        return getTTMRecordsWithDates(dividends, today, splitDate).sumOf { it.second }
     }
 
     /**
@@ -139,22 +170,25 @@ object DividendYieldCalculator {
      */
     fun getDeclaredOrTTMPerTenShares(
         dividends: List<DividendRecord>,
-        today: LocalDate = MarketClock.today()
+        today: LocalDate = MarketClock.today(),
+        splitDate: String? = null
     ): Double {
         if (dividends.isEmpty()) return 0.0
         val year = today.year
         val yearStart = "$year-01-01"
         val yearEnd = "$year-12-31"
+        // 折算日之前的记录是旧份额口径，不参与今年已宣告合计与 TTM 退回
+        val effective = filterRecordsAfterSplit(dividends, splitDate)
         // 必须配上界：只写 >= yearStart 会把「明年及以后除息」也算进今年
         // （字符串比较下 "2027-03-15" >= "2026-01-01" 为真），跨年后重复计入两个年度。
-        val thisYear = dividends.filter { dividend ->
+        val thisYear = effective.filter { dividend ->
             val exDate = dividend.exDividendDate.take(10)
             exDate.length == 10 && exDate >= yearStart && exDate <= yearEnd
         }
         if (thisYear.isNotEmpty()) {
             return thisYear.sumOf { it.dividendPerShare.toDoubleOrNull() ?: 0.0 }
         }
-        return getTTMDividend(dividends, today)
+        return getTTMDividend(effective, today)
     }
 
     /**

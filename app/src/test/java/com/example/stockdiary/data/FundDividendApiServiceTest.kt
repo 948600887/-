@@ -130,6 +130,7 @@ class FundDividendApiServiceTest {
         val parsed = service.parseDividendHtmlDetailed(html, "260101")
 
         assertTrue(parsed.hasSplit)
+        assertEquals("2007-03-19", parsed.splitDate)
         assertEquals(1, parsed.records.size)
         assertTrue(com.example.stockdiary.network.hasFundShareSplit(html))
     }
@@ -151,6 +152,7 @@ class FundDividendApiServiceTest {
         """.trimIndent()
 
         assertFalse(service.parseDividendHtmlDetailed(html, "110011").hasSplit)
+        assertTrue(service.parseDividendHtmlDetailed(html, "110011").splitDate == null)
         assertFalse(com.example.stockdiary.network.hasFundShareSplit(html))
     }
 

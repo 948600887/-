@@ -12,6 +12,8 @@
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
+- **2027-01-02 03:44** 依据用户已拍板的两项分红口径调整（经并行会话转达原话「所有按当前持仓回算出来的分红数字……统一措辞用『按当前持仓估算』」「TTM 与年度预计的计算只使用折算日之后的记录」「只算折算日后的」「不改动分红抓取与存储口径」「不碰数据库结构」），本机实施：① 估算口径标注统一到 `ESTIMATED_BY_CURRENT_HOLDINGS`，只在汇总区/标题行/通知正文/导出合计列名标一次；② 从既有新浪 `cf[]` 与天天基金拆分详情表解析最近一次拆分/份额折算日，存入 `DividendFetchStateStore`（SharedPreferences，只前进不回退），TTM/年度预计/今年已收/每十份分红按折算日过滤记录。范围：`data/dividend/*`、`data/export/DataExporter.kt`、`data/repository/{DividendFetchStateStore,DividendIncomeLoader,DividendRepository}.kt`、`data/sync/DividendNotificationAssets.kt`、`diagnostics/NotificationHelper.kt`、`network/{SinaFundDividendApiService,FundDividendApiService}.kt`、`ui/components/*`、`ui/screens/{AssetDetailScreen,CalendarScreen,calendar/components/CalendarCard}.kt`、`ui/viewmodels/{AssetDetailViewModel,DashboardViewModel}.kt` 及对应测试。**不碰** Room v19 版本/schema/迁移、分红抓取与存储口径、历史页布局、并发常量与熔断阈值、OkHttp 头、AI-B 单主清单、出包脚本。
+
 - **2027-01-02 04:10** 依据本机诊断包日志三条问题与用户原话「本轮处理诊断包日志里查出的三条问题，都不涉及数据库结构……验证按分层规则：编译 + 针对性测试，完成后提交推送（C3 三段）」，用户已授权（2027-01-02）：本机实施 ① 币安批量前过滤无效/未知交易对（含代币化美股永续形态、候选跳过黑名单、批内 400 逐对隔离并拉黑坏交易对）；② 日志队列容量 1000→20000、落盘窗口 2000ms→500ms、半满高水位立即落盘，保留溢出 WARN；③ 全网络层请求统一收口到 `OkHttpCallExt.awaitResponse`（硬截止 + 取消 `Call.cancel()`），清除调用点 `withContext(Dispatchers.IO){ execute() }` 阻塞写法。范围：`network/*` 请求调用点、`utils/LogFileWriter.kt`、`common/APIConfig.kt`（注释）、`data/sync/AssetSyncManager.kt`（注释）及对应测试；**不碰** Room 版本/schema、OkHttp 请求头、并发常量与熔断阈值、AI-B 单主清单、出包脚本。
 
 - **2027-01-02 01:35** 依据「启动性能与耗电审查」「依赖与构建审查」结论与用户原话「按『启动性能与耗电审查』『依赖与构建审查』结论，修下面这些不需要产品决策的问题……改动要有单测或可验证的度量（seeds 数、dex 体积、唤醒次数表）。跑完整 `bash tools/check_gate.sh`……提交按 C3 三段写并推 origin/main」，用户已授权（2027-01-02）：本机实施 9 项——穿透计算下沉 `Dispatchers.Default` 且进度与 UiState 分离、资产卡片订阅上提列表层、`Application.onCreate` 可延后初始化下沉/懒加载（崩溃处理器仍最早、Room 构建保留、迁移仍后台）、启动埋点（进程基准/首帧/15 步耗时）、分红补齐周期 30 分钟→4 小时且关闭自动同步时取消、分红对账每日→每周、关闭自动同步漏洞只按 5/6 落并在日志/交接写清不受控任务、proguard 去掉 `kotlin.**`/`kotlinx.coroutines.**` 整库 keep 并收紧 `database.**`、清理被 BOM 覆盖的 `foundation:1.6.0`。范围仅上述文件及对应测试；**不碰** Room 版本与迁移代码、快照落点/收盘语义、穿透与分红计算口径、日志保留策略、其他会话的 WIP 文件（`PriceSync*`/`Snapshot*`/数据正确性对账 9 项等）。
@@ -103,6 +105,13 @@
 - **穿透列表保持全铺开、不设最小金额门槛**：不隐藏小额持仓。
 - **保底点不加列表角标**：保底点身份只在详情页说明，不在列表加角标。
 - **明细表只增不减口径**：`asset_snapshot_details` 属快照从属明细，当前**没有保留策略**；正常运行不删历史明细，本次优化也不删除用户任何历史快照/明细/流水/分红行（只删掉无调用方的 `SnapshotDao.insertSnapshots` / `deleteOldSnapshots` 死方法）。若将来要清理旧快照或明细，必须先定出保留期限/容量策略并单独拍板，不得在后台维护里擅自删用户数据。
+
+## 本次交接（2027-01-02 · 分红估算口径标注 + 拆股/份额折算日过滤）
+
+- **为什么**：分红记录只存「每十份派息」，界面/通知/导出里的金额都是用**当前持仓**回算的估算值，之前没有统一说明；另外基金拆分/份额折算前后的「每十份派息」是不同份额口径，直接混算会高估。
+- **拆股/折算现状（改动前）**：`SinaFundDividendApiService` 的 `cf[]` 只产出 `hasSplit=true`，`FundDividendApiService` 的「拆分详情」表只做 `detectFundShareSplit` 布尔检测；该标记写入 `DividendFetchStateStore` 后**只用于对账跳过净值恒等式**，不参与任何分红计算，也没有保存折算日；TTM（`DividendYieldCalculator`）与年度预计/收息进度（`DividendProgressCalculator`）会把折算日前后的记录直接相加。
+- **改动**：`DividendFetchStateStore` 新增 `markSplitDate`（取最晚、只前进不回退）/`splitDate`/`splitDates`（SharedPreferences，无 DB 结构变更）；新浪 `cf[]` 取 `cqcxr_*` 最晚日期、天天基金拆分表解析「拆分折算日」，经 `FundDividendFetchOutcome.splitDate` 持久化；`DividendYieldCalculator.filterRecordsAfterSplit` 统一过滤（折算日含当天及之后保留，无折算日保持旧行为），TTM/年度预计/收息进度/每十份分红/详情页近 12 个月均只算折算日后的记录；`DividendIncomeLoader` 把 `splitDates` 纳入缓存哈希并随 `IncomeResult` 传给进度计算。估算措辞统一为常量 `ESTIMATED_BY_CURRENT_HOLDINGS = "按当前持仓估算"`：收息进度标题括注、全年收息节奏说明、资产总览底部一行、组合卡底部一行、收支日历卡片底部与本月汇总标题括注、FIRE/资产详情卡片底部一行、分红通知正文、导出「折算金额合计(人民币，按当前持仓估算)」与对账单「分红折算合计(人民币，按当前持仓估算)」只标一次，数据行不重复标注；历史页布局未动。
+- **验证边界**：独立 `GRADLE_USER_HOME` 在干净 worktree（HEAD + 本会话改动）编译与针对性单测通过：`DividendSplitAdjustmentTest`、`DividendEstimateDisclosureTest`、`DataExporterCsvTest`、`FundDividendApiServiceTest`、`SinaFundDividendContractTest`、`NaturalYearIncomeTest`、`DividendProgressCalculatorTest`、`DividendProgressFooterTextTest`、`DividendIncomeLoaderTest`、`DividendIncomeCacheVerifyTest`；未跑完整 `check_gate.sh` 与真机。折算日只对已抓到折算日的新数据生效（旧安装首次刷新后补上）；无法解析日期的记录在有折算日时跳过。新增常量 `DividendEstimateDisclosure.kt`。
 
 ## 本次交接（2027-01-02 · 诊断包三条：币安批量无效对 / 日志队列溢出 / 请求硬截止，提交 b4bf3395 已推 origin/main）
 

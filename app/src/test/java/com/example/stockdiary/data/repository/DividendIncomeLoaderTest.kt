@@ -62,6 +62,8 @@ class DividendIncomeLoaderTest {
         // 默认「没失败过」：绝大多数用例关心的是「确实没分红」这条语义。
         // 需要验证「抓取失败被标成未知」的用例自己 coEvery 覆盖成 true。
         every { repository.wasLastFetchFailed(any()) } returns false
+        // 折算日本文件不关心，统一返回空：保持「无折算日 → 记录原样参与」的旧行为
+        every { repository.splitDates(any()) } returns emptyMap()
         coEvery { repository.getCachedAllowingStaleBatch(any()) } coAnswers {
             @Suppress("UNCHECKED_CAST")
             val symbols = invocation.args[0] as List<String>

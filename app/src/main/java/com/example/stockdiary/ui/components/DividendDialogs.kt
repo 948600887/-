@@ -65,6 +65,7 @@ fun DividendDetailDialog(
 
     var isLoading by remember { mutableStateOf(true) }
     var records by remember { mutableStateOf<List<Dividend>>(emptyList()) }
+    var splitDate by remember { mutableStateOf<String?>(null) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var isEditMode by remember { mutableStateOf(false) }
 
@@ -89,9 +90,11 @@ fun DividendDetailDialog(
         loadError = null
         try {
             val result = withContext(Dispatchers.IO) {
-                container.dividendRepository.getDbDividendsBySymbol(symbol)
+                val dbRecords = container.dividendRepository.getDbDividendsBySymbol(symbol)
+                dbRecords to container.dividendRepository.splitDate(symbol)
             }
-            records = result.sortedByDescending { it.date }
+            records = result.first.sortedByDescending { it.date }
+            splitDate = result.second
         } catch (e: CancellationException) {
             // 必须第一个 catch：对话框被关掉时这个协程会被取消，吞掉取消会让
             // 下面 finally 里的 isLoading=false 照写一个已废弃的组合树状态，
@@ -178,7 +181,11 @@ fun DividendDetailDialog(
                     val oneYearAgo = remember {
                         MarketClock.today().minusYears(1).format(DateFormats.ISO_DATE_FORMATTER)
                     }
-                    val recentRecords = records.filter { it.date >= oneYearAgo }
+                    // 折算日之前的记录是旧份额口径，不参与近 12 个月（TTM）分红估算
+                    val effectiveRecords = splitDate?.let { boundary ->
+                        records.filter { it.date.take(10) >= boundary }
+                    } ?: records
+                    val recentRecords = effectiveRecords.filter { it.date >= oneYearAgo }
                     val recentAmount = perTenSharesToAmount(
                         recentRecords.sumOf { it.amount },
                         asset.balance
@@ -209,7 +216,7 @@ fun DividendDetailDialog(
                             // 分红是按「除息日当天持有的份额」发的，App 只存了当前份额，
                             // 所以这里只能拿当前份额去折算 —— 必须讲清楚它不是真实到账金额。
                             Text(
-                                text = "按当前 ${asset.balance.format(0)} $unitWord 估算，非实际到账",
+                                text = "按当前持仓估算（当前 ${asset.balance.format(0)} $unitWord），非实际到账",
                                 fontSize = 10.sp,
                                 color = AppTheme.colors.onSurfaceVariant,
                                 textAlign = TextAlign.Center,

@@ -293,9 +293,12 @@ class AssetSyncManagerTest {
         verify { SyncBudget.isExceeded(any(), eq(SyncBudget.MANUAL_SYNC_TIME_LIMIT_MS), any()) }
 
         // 后台 Worker（传 startTime + 自己的上限）
+        // startTime 必须用当前时刻：若传远古时间戳（如 12345L），看门狗算出的 remaining
+        // 立即 <=0 并短路（不调 isExceeded）且会取消刚创建的 job，job 里的预算检查
+        // 可能来不及执行就返回，导致下面的 verify 偶发失败（与真实 Worker 传当前时刻一致）。
         AssetSyncManager.syncAllAssets(
             context, repository, listOf(fundAsset("fund_010002")), {}, forceRefresh = true,
-            startTime = 12345L, timeLimitMs = 540_000L
+            startTime = System.currentTimeMillis(), timeLimitMs = 540_000L
         )
         verify { SyncBudget.prefetchPhaseBudget(540_000L) }
         verify { SyncBudget.isExceeded(any(), eq(540_000L), any()) }

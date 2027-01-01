@@ -29,12 +29,14 @@ import com.example.stockdiary.data.sync.saveTodaySnapshotIfEligible
 import com.example.stockdiary.data.sync.shouldAdvanceLastSyncTimeAfterColdStart
 import com.example.stockdiary.data.sync.shouldRefreshOnColdStart
 import com.example.stockdiary.data.sync.snapshotSkipReason
+import com.example.stockdiary.database.DatabaseIntegrityAudit
 import com.example.stockdiary.di.AppContainer
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.ExchangeRateManager
 import com.example.stockdiary.utils.GlobalExceptionHandler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
@@ -111,7 +113,7 @@ class StartupOrchestrator(
     )
 
     /**
-     * 启动后台工作：汇率刷新（独立协程）→ 修复序列 14 步 → `join()` → 歧义探测。
+     * 启动后台工作：汇率刷新（独立协程）→ 修复序列 15 步 → `join()` → 歧义探测。
      *
      * @return `repairJob` 供测试等待；生产不 await（首屏不等待这条链）。
      *
@@ -672,6 +674,30 @@ class StartupOrchestrator(
             throw e
         } catch (e: Exception) {
             AppLogger.e("清理同日重复快照失败: ${e.message}", e, "StockDiaryApplication")
+        }
+    }
+
+    /**
+     * 数据库只读体检（2027-01-01 数据库质量优化 ②）：统计脏日期 / 同日重复快照 / 孤儿明细 /
+     * 同账户同代码重复资产并写日志——**只读、不修复、不阻断后续步骤**。
+     *
+     * 为什么放 IO：Room 禁止主线程查询；[DatabaseIntegrityAudit.run] 直接走 `readableDatabase`。
+     * 为什么不用 `container.assetRepository` 等业务仓库：体检要跨表原始 SQL，不属于任何业务读路径。
+     */
+    override suspend fun auditDatabase() {
+        try {
+            val report = withContext(Dispatchers.IO) {
+                DatabaseIntegrityAudit.run(container.database)
+            }
+            if (report.isClean) {
+                AppLogger.i("数据库体检通过：${report.summary()}", "StockDiaryApplication")
+            } else {
+                AppLogger.w("数据库体检发现异常：${report.summary()}", "StockDiaryApplication")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.e("数据库体检失败: ${e.message}", e, "StockDiaryApplication")
         }
     }
 

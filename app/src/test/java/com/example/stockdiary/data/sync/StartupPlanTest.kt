@@ -47,6 +47,7 @@ class StartupPlanTest {
         "repair_sz_prefixed_fund_forms",
         "repair_delisted_symbol_forms",
         "repair_duplicate_snapshots",
+        "audit_database",
         "warn_if_trading_calendar_outdated",
         "prune_crash_files",
         "cleanup_stale_temp_exports"
@@ -57,7 +58,7 @@ class StartupPlanTest {
     @Test
     fun `修复序列的声明顺序`() {
         assertEquals(
-            "修复序列的声明顺序变了。14 步里有 5 处是硬约束（见 startupRepairPlan 的 KDoc），" +
+            "修复序列的声明顺序变了。15 步里有 6 处是硬约束（见 startupRepairPlan 的 KDoc），" +
                 "改顺序必须先把 STARTUP_PLAN_REVISION +1 并在提交正文写明理由",
             expectedRepairIds,
             startupRepairPlan().map { it.id }
@@ -69,7 +70,7 @@ class StartupPlanTest {
         assertEquals(
             "顺序表与版本号必须一起改：这条断言存在的意义就是让改顺序的人" +
                 "必须同时面对这个常量，而不是悄悄重排",
-            3,
+            4,
             STARTUP_PLAN_REVISION
         )
     }
@@ -168,6 +169,10 @@ class StartupPlanTest {
             recorder.calls.contains("repair_duplicate_snapshots")
         )
         assertFalse(
+            "audit_database 排在异常步骤之后，不该被执行（它自己 catch 异常，但不该被调用到）",
+            recorder.calls.contains("audit_database")
+        )
+        assertFalse(
             "warn_if_trading_calendar_outdated 排在异常步骤之后，不该被执行；" +
                 "如果它跑了，说明有人加了 try/catch",
             recorder.calls.contains("warn_if_trading_calendar_outdated")
@@ -224,6 +229,7 @@ internal class RecordingSteps : StartupSteps {
     override suspend fun repairSzPrefixedFundForms() = rec("repair_sz_prefixed_fund_forms")
     override suspend fun repairDelistedSymbolForms() = rec("repair_delisted_symbol_forms")
     override suspend fun repairDuplicateSnapshots() = rec("repair_duplicate_snapshots")
+    override suspend fun auditDatabase() = rec("audit_database")
     override suspend fun warnIfTradingCalendarOutdated() = rec("warn_if_trading_calendar_outdated")
     override suspend fun pruneCrashFiles() = rec("prune_crash_files")
     override suspend fun cleanupStaleTempExports() = rec("cleanup_stale_temp_exports")

@@ -140,7 +140,7 @@ class StockDiaryApplication : Application() {
             override fun onActivityDestroyed(activity: Activity) = Unit
         })
 
-        // 汇率刷新（独立协程）→ 修复序列 14 步 → join → 歧义探测。
+        // 汇率刷新（独立协程）→ 修复序列 15 步 → join → 歧义探测。
         // 顺序本身在 data/sync/StartupSteps.kt；这里只负责把协程起起来，同步返回，
         // 保持 onCreate 不阻塞首屏的既有性质。
         orchestrator.launchBackgroundWork()

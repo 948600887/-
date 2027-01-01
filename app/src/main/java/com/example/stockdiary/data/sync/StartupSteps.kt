@@ -46,8 +46,9 @@ internal interface StartupSteps {
     suspend fun repairSzPrefixedFundForms()
     suspend fun repairDelistedSymbolForms()
 
-    // —— 非资产类收尾（4）——
+    // —— 非资产类收尾（5）——
     suspend fun repairDuplicateSnapshots()
+    suspend fun auditDatabase()
     suspend fun warnIfTradingCalendarOutdated()
     suspend fun pruneCrashFiles()
     suspend fun cleanupStaleTempExports()
@@ -70,7 +71,7 @@ internal class StartupStep(
 )
 
 /**
- * 修复序列：14 步，**声明顺序即执行顺序**。
+ * 修复序列：15 步，**声明顺序即执行顺序**。
  *
  * ## 顺序的理由（别顺手排整齐）
  *
@@ -81,6 +82,8 @@ internal class StartupStep(
  * - `cb_type` 必须先于 `fund_prefix_type`：否则 `fund_127110` 会被按前缀一律纠成 FUND。
  * - `sz_prefixed_fund` / `delisted` 是追加项，允许排在七个修复之后，但不得插队。
  * - `duplicate_snapshots` 是唯一非资产类修复，压在全部资产类之后。
+ * - `audit_database` 只读体检排在 `duplicate_snapshots` 之后：此时存量重复快照已被清理，
+ *   它看到的是修复后的库；只统计写日志，不修复、不阻断后续步骤（实现内 try/catch）。
  * - 三个调度在最前：它们是幂等注册，早挂早生效，与修复结果无关。
  *
  * 改动本表的规矩：先把 [STARTUP_PLAN_REVISION] +1，再在提交正文里写清为什么改顺序。
@@ -97,6 +100,7 @@ internal fun startupRepairPlan(): List<StartupStep> = listOf(
     StartupStep("repair_sz_prefixed_fund_forms") { repairSzPrefixedFundForms() },
     StartupStep("repair_delisted_symbol_forms") { repairDelistedSymbolForms() },
     StartupStep("repair_duplicate_snapshots") { repairDuplicateSnapshots() },
+    StartupStep("audit_database") { auditDatabase() },
     StartupStep("warn_if_trading_calendar_outdated") { warnIfTradingCalendarOutdated() },
     StartupStep("prune_crash_files") { pruneCrashFiles() },
     StartupStep("cleanup_stale_temp_exports") { cleanupStaleTempExports() }
@@ -121,7 +125,7 @@ internal suspend fun runStartupPlan(steps: StartupSteps, plan: List<StartupStep>
 }
 
 /**
- * 启动两段序列：先修复（14 步），`join()` 之后才跑第二阶段（探测）。
+ * 启动两段序列：先修复（15 步），`join()` 之后才跑第二阶段（探测）。
  *
  * @return `repairJob`，供测试等待；生产不 await（首屏不等待这条链）。
  *
@@ -161,7 +165,7 @@ internal fun launchStartupPlans(scope: CoroutineScope, steps: StartupSteps): Job
  * 它不承担「防重排」职责（顺序测试本身防重排），它防的是「改了顺序却没人注意到」：
  * 改动顺序的人必须同时面对这个常量，以及 `StartupPlanTest.启动序列版本号必须与顺序变更同步`。
  */
-internal const val STARTUP_PLAN_REVISION = 3
+internal const val STARTUP_PLAN_REVISION = 4
 
 /**
  * 冷启动补刷的一次性闸门（每进程只触发一次，被取消时回滚）。

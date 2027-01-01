@@ -32,7 +32,6 @@ import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.data.repository.TransactionRepository
 import com.example.stockdiary.data.dividend.FuyaoCredentialsManager
 import com.example.stockdiary.data.price.SkillCredentialsManager
-import com.example.stockdiary.network.EastmoneySkillApi
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.DataSourceHealth
 import com.example.stockdiary.utils.DataSourceHealthChecker
@@ -762,7 +761,7 @@ class SettingsViewModel(
                 // - 妙想用户 Key 的进程内镜像仍在生效：磁盘 Key 已随偏好清掉、界面已刷成未配置，
                 //   但 effectiveApiKey() 仍返回旧用户 Key，直到进程重启。
                 runCatching { AssetSyncFailureStore.getInstance(appContext).clear() }
-                runCatching { EastmoneySkillApi.applyUserApiKey(null) }
+                runCatching { skillCredentialsManager.resetApiKeyToRuntime() }
                 // 汇率单例还持有内存里的旧汇率与刷新时间（磁盘偏好已清），
                 // 不同步复位的话设置页会一直显示清除前的值，直到重启进程
                 ExchangeRateManager.resetToDefaultRates()
@@ -1076,7 +1075,7 @@ class SettingsViewModel(
                 fuyaoKeyMasked = maskApiKey(fuyaoKey.orEmpty()),
                 skillKeyUsingOverride = skillKey != null,
                 skillKeyMasked = maskApiKey(skillKey.orEmpty()),
-                skillKeyBuiltInConfigured = EastmoneySkillApi.apiKey.isNotEmpty()
+                skillKeyBuiltInConfigured = skillCredentialsManager.hasBuiltInApiKey()
             )
         }
     }
@@ -1106,8 +1105,9 @@ class SettingsViewModel(
     /**
      * 保存妙想覆盖 Key。
      *
-     * 空白保存等价于清除 → 立刻回落到 `BuildConfig` 注入值；[EastmoneySkillApi] 的进程内
-     * 镜像与磁盘同时更新，下一次候选链/体检马上按「用户优先、否则内置」取 Key。
+     * 空白保存等价于清除 → 立刻回落到 `BuildConfig` 注入值；[SkillCredentialsManager]
+     * 会同步 `EastmoneySkillApi` 的进程内镜像与磁盘，下一次候选链/体检马上按
+     * 「用户优先、否则内置」取 Key。
      */
     fun saveSkillKey(apiKey: String): Boolean {
         val ok = skillCredentialsManager.saveApiKey(apiKey)
@@ -1115,7 +1115,7 @@ class SettingsViewModel(
             _uiState.update { it.copy(errorMessage = "保存妙想 API Key 失败") }
             return false
         }
-        EastmoneySkillApi.applyUserApiKey(skillCredentialsManager.loadApiKey())
+        skillCredentialsManager.syncApiKeyToRuntime()
         refreshDataSourceKeys()
         return true
     }
@@ -1127,7 +1127,7 @@ class SettingsViewModel(
             _uiState.update { it.copy(errorMessage = "清除妙想 API Key 失败") }
             return false
         }
-        EastmoneySkillApi.applyUserApiKey(skillCredentialsManager.loadApiKey())
+        skillCredentialsManager.syncApiKeyToRuntime()
         refreshDataSourceKeys()
         return true
     }

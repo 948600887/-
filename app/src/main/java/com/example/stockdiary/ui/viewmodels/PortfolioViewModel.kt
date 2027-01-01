@@ -18,6 +18,7 @@ import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.di.AppContainer
 import com.example.stockdiary.utils.AppLogger
+import com.example.stockdiary.utils.excludingDebts
 import com.example.stockdiary.utils.isDisplayEquivalentTo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -394,6 +395,18 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
                 throw e
             } catch (e: Exception) {
                 AppLogger.e("计算分红失败: ${e.message}", e, "PortfolioVM")
+                // 与首页同款（P2-7）：算失败不能静默——界面摆的可能是旧缓存值，
+                // 用户看不出「这一次其实没算成」。走已有的 incomeCalculationStatus
+                // 非阻塞通道上屏，不打断正常数据展示。
+                _uiState.update {
+                    it.copy(
+                        incomeCalculationStatus = if (it.estimatedAnnualDividend != 0.0) {
+                            "本次计算失败，显示的是上次结果"
+                        } else {
+                            "计算失败"
+                        }
+                    )
+                }
             } finally {
                 _uiState.update { it.copy(dividendLoading = false) }
             }
@@ -591,7 +604,9 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
                 // 直到全量刷新或持仓集合变化才恢复。
                 // 注意：本函数入参也叫 assets（勾选项），会遮蔽同名的全量 StateFlow，
                 // 故这里必须写 this.assets 显式取全量
-                val allAssets = uiState.value.assets.filter { !it.type.isLiability }
+                // P3-13：与主路径（loadDividendIncome / 首页）同口径，走 excludingDebts()——
+                // 币安借币的负余额持仓也算欠款，不能混进「非负债资产」参与分红合计。
+                val allAssets = uiState.value.assets.excludingDebts()
                 if (allAssets.isNotEmpty()) {
                     val income = incomeUseCase.load(allAssets, forceRefresh = false, tag = "PortfolioVM")
                     _uiState.update { it.copy(estimatedAnnualDividend = income.totalAnnualIncome) }

@@ -154,7 +154,7 @@ open class HoldingSnapshotViewModel(
                 // 一码通那批是证券，跟库里的场外基金不是同一类资产，比了就是乱报。
                 // 账户范围取界面当前值：只和该账户下的基金比，避免跨账户误报。
                 checkTruncation = source == Source.FUND_EXPORT,
-                account = _uiState.value.account
+                account = uiState.value.account
             )
             AppLogger.i(
                 "持仓截图解析（$source）：${parsed.holdings.size} 条 → 合并后 ${preview.items.size} 条",
@@ -179,7 +179,7 @@ open class HoldingSnapshotViewModel(
     private var syncJob: Job? = null
 
     fun onAccountChange(value: String) {
-        val changed = _uiState.value.account != value
+        val changed = uiState.value.account != value
         updateState { state -> state.copy(account = value) }
         if (changed) scheduleTruncationRecompute(value)
     }
@@ -191,12 +191,12 @@ open class HoldingSnapshotViewModel(
      * 300ms 防抖只保留最后一次输入；只替换 preview.truncation，不动已对齐的 items。
      */
     private fun scheduleTruncationRecompute(account: String) {
-        val preview = _uiState.value.preview
+        val preview = uiState.value.preview
         if (preview == null || !preview.checkTruncation) return
         accountRecomputeJob?.cancel()
         accountRecomputeJob = viewModelScope.launch {
             delay(300)
-            val current = _uiState.value.preview ?: return@launch
+            val current = uiState.value.preview ?: return@launch
             if (!current.checkTruncation) return@launch
             val updated = withContext(Dispatchers.IO) {
                 service.recomputeTruncation(current, account)
@@ -295,8 +295,8 @@ open class HoldingSnapshotViewModel(
      * 基金E账户来源落库后会**自动**再跑一次行情同步（见 [syncPrices] 的分来源说明）。
      */
     fun commit() {
-        val preview = _uiState.value.preview ?: return
-        if (_uiState.value.step == Step.COMMITTING) return
+        val preview = uiState.value.preview ?: return
+        if (uiState.value.step == Step.COMMITTING) return
 
         launchIo(
             logTag = "HoldingSnapshotVM",
@@ -312,7 +312,7 @@ open class HoldingSnapshotViewModel(
             onCancel = { updateState { it.copy(step = Step.PREVIEW) } }
         ) {
             updateState { state -> state.copy(step = Step.COMMITTING, error = null) }
-            val result = service.commit(preview, _uiState.value.account)
+            val result = service.commit(preview, uiState.value.account)
             updateState { state -> state.copy(step = Step.RESULT, result = result) }
             // 基金E账户：落库后自动补一次行情同步，把文件里滞后的净值更新到最新
             // （截图来源**不**自动，原因见 syncPrices 注释，别顺手统一）。
@@ -350,8 +350,8 @@ open class HoldingSnapshotViewModel(
      * 再切 IO 查库，与三个 VM 共用的 IO 模板形态不同，保留私有实现。
      */
     fun syncPrices() {
-        if (_uiState.value.syncing || syncJob?.isActive == true) return
-        val symbols = _uiState.value.preview?.items?.map { it.symbol }.orEmpty()
+        if (uiState.value.syncing || syncJob?.isActive == true) return
+        val symbols = uiState.value.preview?.items?.map { it.symbol }.orEmpty()
         if (symbols.isEmpty()) return
 
         // R-04：记下启动时的代际号，reset() 递增 resetEpoch 后所有旧回调一律不再写状态，

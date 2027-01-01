@@ -19,7 +19,9 @@ import com.example.stockdiary.network.FundHoldingLoader
 import com.example.stockdiary.network.FundHoldingParser
 import com.example.stockdiary.network.QdiiFundHoldings
 import com.example.stockdiary.network.QdiiFundHoldingsLoader
-import com.example.stockdiary.network.Sp500ProxyApi
+import com.example.stockdiary.data.price.Sp500ProxyOutcome
+import com.example.stockdiary.data.price.Sp500ProxySnapshot
+import com.example.stockdiary.data.price.Sp500ProxySource
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.StockCodeManager
@@ -53,7 +55,13 @@ class PortfolioLookthroughViewModel(
      * QDII 基金中基金的季报底层基金取数入口；null = 不启用该增强（旧测试 / 灰度）。
      * 生产由 `AppContainer.qdiiFundHoldingsLoader` 注入。
      */
-    private val qdiiFundLoader: QdiiFundHoldingsLoader? = null
+    private val qdiiFundLoader: QdiiFundHoldingsLoader? = null,
+    /**
+     * 标普500 代理权重的取数端口（审计 P2-4）：UI 只依赖契约、不直接持有
+     * network 层单例。默认实现委托 `Sp500ProxyApi`（缓存策略都在那边），
+     * 旧测试按两参构造时走默认值，行为与改动前完全一致。
+     */
+    private val sp500ProxySource: Sp500ProxySource = Sp500ProxySource.Default
 ) : ViewModel() {
 
     data class UiState(
@@ -161,7 +169,7 @@ class PortfolioLookthroughViewModel(
     private var proxyJob: Job? = null
 
     /** 代理权重真正的下载任务：跨轮复用，直到完成 / 无代理资产时才取消。 */
-    private var proxyLoadTask: Deferred<Sp500ProxyApi.Outcome>? = null
+    private var proxyLoadTask: Deferred<Sp500ProxyOutcome>? = null
 
     /** 轮次号：只允许最新一轮的对账写回 UiState，避免旧轮结果覆盖新结果。 */
     private var round = 0
@@ -175,7 +183,7 @@ class PortfolioLookthroughViewModel(
      * 处于「权重不可用 + 整笔代理市值未覆盖」——这条与网络无关，纯粹是重算时没传快照。
      * 现在首屏就用上一份先算，代理任务回来再覆盖一次。
      */
-    private var lastProxySnapshot: Sp500ProxyApi.Snapshot? = null
+    private var lastProxySnapshot: Sp500ProxySnapshot? = null
 
     /** 与 [lastProxySnapshot] 配套的失败 / 降级原因；null = 无原因。 */
     private var lastProxyFailure: String? = null
@@ -908,7 +916,7 @@ class PortfolioLookthroughViewModel(
                 // 刚发出的网络数据）；已完成的任务 isActive=false，会按 forceRefresh 重新取数。
                 val activeTask = proxyLoadTask?.takeIf { it.isActive }
                 val task = activeTask ?: viewModelScope.async {
-                    Sp500ProxyApi.load(forceRefresh)
+                    sp500ProxySource.load(forceRefresh)
                 }.also { proxyLoadTask = it }
                 proxyJob?.cancel()
                 proxyJob = viewModelScope.launch {
@@ -990,7 +998,8 @@ class PortfolioLookthroughViewModel(
                 PortfolioLookthroughViewModel(
                     container.assetRepository,
                     container.fundHoldingLoader,
-                    container.qdiiFundHoldingsLoader
+                    container.qdiiFundHoldingsLoader,
+                    container.sp500ProxySource
                 )
             }
         }

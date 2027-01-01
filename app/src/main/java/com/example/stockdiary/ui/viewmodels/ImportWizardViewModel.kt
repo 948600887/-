@@ -22,7 +22,7 @@ import kotlinx.coroutines.withContext
  * 上下文。本类收掉其中**纯机械**的部分，来源特有的字段与步骤留在子类。
  *
  * ## 托管什么
- * - 状态流管道：`_uiState` / [uiState] / [updateState]
+ * - 状态流管道：`uiState`（读）/ [updateState]（写）
  * - IO 协程 catch 模板 [launchIo]：CancellationException 原样重抛 +
  *   AppLogger.e + 调用方落状态
  * - 已知账户预填 [loadKnownAccounts]
@@ -38,8 +38,11 @@ import kotlinx.coroutines.withContext
  */
 abstract class ImportWizardViewModel<S>(initialState: S) : ViewModel() {
 
-    /** 子类 UiState 的单一事实来源。读走 `_uiState.value`，写走 [updateState] */
-    protected val _uiState = MutableStateFlow(initialState)
+    /**
+     * 子类 UiState 的单一事实来源（审计 P3-4：收私有，子类读走 [uiState].value、
+     * 写走 [updateState]，不再直接摸可变流）。
+     */
+    private val _uiState = MutableStateFlow(initialState)
 
     /** 暴露给 UI 的状态流。UI 收集到的仍是各子类的 UiState 类型，字段与迁移前一致 */
     val uiState: StateFlow<S> = _uiState.asStateFlow()

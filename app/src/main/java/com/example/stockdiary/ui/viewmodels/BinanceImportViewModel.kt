@@ -144,7 +144,7 @@ open class BinanceImportViewModel(
      * 存一个无效密钥没有意义，还会让下次带着错密钥直接拉取。
      */
     fun fetch() {
-        val current = _uiState.value
+        val current = uiState.value
         if (current.fetching) return
         if (current.apiKey.isBlank() || current.apiSecret.isBlank()) {
             updateState { it.copy(error = "请先填写 API Key 与 Secret") }
@@ -237,8 +237,8 @@ open class BinanceImportViewModel(
      * 价格是拉取那一刻的，用户核对预览期间可能略有偏差，下一轮行情同步即刷新。
      */
     fun commit() {
-        val preview = _uiState.value.preview ?: return
-        if (_uiState.value.step == Step.COMMITTING) return
+        val preview = uiState.value.preview ?: return
+        if (uiState.value.step == Step.COMMITTING) return
 
         // 同 fetch：占位必须在同步段完成，否则两次极快点击会在 IO 协程调度前
         // 都通过 step 检查，导致同一批持仓被提交两次（UPDATE 尚幂等，NEW 会重复插入）。
@@ -255,7 +255,7 @@ open class BinanceImportViewModel(
             // 写入进行中被取消时回到预览（保留 preview 让用户重试），避免停在 COMMITTING 转圈。
             onCancel = { updateState { it.copy(step = Step.PREVIEW) } }
         ) {
-            val result = service.commit(preview, _uiState.value.account, _uiState.value.prices)
+            val result = service.commit(preview, uiState.value.account, uiState.value.prices)
             updateState { state -> state.copy(step = Step.RESULT, result = result) }
             // 落库成功后自动补一轮行情：预填价只覆盖拉取时取到价的标的，
             // 冷门币/新币（取不到价）与核对期间变动的价格靠这轮补齐，

@@ -94,14 +94,16 @@ class ImportWizardCancellationTest {
 
         /** 直接种一个预览态，便于单测 syncPrices（不经过 OCR/解析） */
         fun seedPreviewForTest(items: List<HoldingSnapshotService.SnapshotItem>) {
-            _uiState.value = _uiState.value.copy(
-                step = HoldingSnapshotViewModel.Step.PREVIEW,
-                preview = HoldingSnapshotService.Preview(
-                    items = items,
-                    dataDate = null,
-                    incomplete = emptyList()
+            updateState { state ->
+                state.copy(
+                    step = HoldingSnapshotViewModel.Step.PREVIEW,
+                    preview = HoldingSnapshotService.Preview(
+                        items = items,
+                        dataDate = null,
+                        incomplete = emptyList()
+                    )
                 )
-            )
+            }
         }
     }
 

@@ -121,7 +121,7 @@ open class ImportBrokerageViewModel(
 
     /** 切换编码后重新解析（保留用户已调的列映射索引） */
     fun changeCharset(charsetName: String) {
-        val uri = _uiState.value.uri ?: return
+        val uri = uiState.value.uri ?: return
         val charset = supportedCharsets.firstOrNull { it.first == charsetName }?.second ?: return
         // P2-09：同步段先置「重解析中」——UI 立刻禁用「下一步」，applyMapping 也会拒绝用旧解析结果；
         // launchIo 会取消在途的旧解析/旧映射任务并作废其回调，避免旧编码结果晚到覆盖新结果。
@@ -136,7 +136,7 @@ open class ImportBrokerageViewModel(
             },
             onCancel = { updateState { it.copy(reparsing = false) } }
         ) {
-            val oldMapping = _uiState.value.parseResult?.mapping
+            val oldMapping = uiState.value.parseResult?.mapping
             val result = service.reparse(uri, charset)
             val headers = result.csv.headers
             val clamped = result.mapping.copy(
@@ -161,7 +161,7 @@ open class ImportBrokerageViewModel(
 
     /** 更新某个字段映射的列索引 */
     fun updateMapping(field: String, colIndex: Int) {
-        val current = _uiState.value.parseResult ?: return
+        val current = uiState.value.parseResult ?: return
         val mapping = current.mapping
         val idx = if (field == "不映射") -1 else colIndex
         val newMapping = when (field) {
@@ -180,7 +180,7 @@ open class ImportBrokerageViewModel(
 
     /** 确认列映射 → mapRows → 进入预览 */
     fun applyMapping() {
-        val snapshot = _uiState.value
+        val snapshot = uiState.value
         // P2-09（2026-12-31）：重解析未完成时不能拿旧的 parseResult 生成预览——那时 charsetName
         // 已经换成新编码、内容却还是旧编码的乱码，写进 transactions 会一路带到落库。
         if (snapshot.reparsing) return
@@ -208,7 +208,7 @@ open class ImportBrokerageViewModel(
 
     /** 在预览页切换某行的跳过勾选 */
     fun toggleSkip(rowNumber: Int) {
-        val txs = _uiState.value.transactions.map {
+        val txs = uiState.value.transactions.map {
             if (it.rowNumber == rowNumber) it.copy(skip = !it.skip) else it
         }
         updateState { state -> state.copy(transactions = txs) }
@@ -244,7 +244,7 @@ open class ImportBrokerageViewModel(
             try {
                 val valid = validateSymbolRow(rowNumber)
                 if (valid) {
-                    val tx = _uiState.value.transactions.firstOrNull { it.rowNumber == rowNumber }
+                    val tx = uiState.value.transactions.firstOrNull { it.rowNumber == rowNumber }
                     if (tx != null && tx.symbol.isNotBlank() && tx.name.isNotBlank()) {
                         // 记住这次手填，下次同名标的直接自动回填
                         service.rememberSymbol(tx.name, tx.symbol)
@@ -268,7 +268,7 @@ open class ImportBrokerageViewModel(
      * 6 位数字毫无意义。填一行，其余自动跟随（标记来源「本批同名」，用户一眼看得出是联动的）。
      */
     private suspend fun propagateToSameName(originRow: Int) {
-        val snapshot = _uiState.value.transactions
+        val snapshot = uiState.value.transactions
         val origin = snapshot.firstOrNull { it.rowNumber == originRow } ?: return
         val key = SymbolResolver.key(origin.name)
         if (key.isBlank() || origin.symbol.isBlank()) return
@@ -281,7 +281,7 @@ open class ImportBrokerageViewModel(
         val targetRows = targets.map { it.rowNumber }.toSet()
         updateState { state ->
             state.copy(
-                transactions = _uiState.value.transactions.map { tx ->
+                transactions = uiState.value.transactions.map { tx ->
                     if (tx.rowNumber !in targetRows) tx
                     else tx.copy(
                         symbol = origin.symbol,
@@ -308,11 +308,11 @@ open class ImportBrokerageViewModel(
      * 候选以 chips 形式展示在预览页，用户点一下即可填入（并顺带写进记忆）。
      */
     private suspend fun refreshSuggestions() {
-        val pending = _uiState.value.transactions.filter {
+        val pending = uiState.value.transactions.filter {
             it.symbol.isBlank() && it.name.isNotBlank()
         }
         if (pending.isEmpty()) {
-            if (_uiState.value.suggestions.isNotEmpty()) {
+            if (uiState.value.suggestions.isNotEmpty()) {
                 updateState { state -> state.copy(suggestions = emptyMap()) }
             }
             return
@@ -334,7 +334,7 @@ open class ImportBrokerageViewModel(
      * @return 代码是否合法（非空且格式正确）且不与库内记录重复。调用方据此决定是否写入记忆。
      */
     private suspend fun validateSymbolRow(rowNumber: Int): Boolean {
-        val tx = _uiState.value.transactions.firstOrNull { it.rowNumber == rowNumber } ?: return false
+        val tx = uiState.value.transactions.firstOrNull { it.rowNumber == rowNumber } ?: return false
         var duplicate = false
         val notes = when {
             tx.symbol.isBlank() -> listOf(BrokerageImportService.ERR_SYMBOL_REQUIRED)
@@ -369,7 +369,7 @@ open class ImportBrokerageViewModel(
         rowNumber: Int,
         transform: (BrokerageImportService.ParsedTransaction) -> BrokerageImportService.ParsedTransaction
     ) {
-        val txs = _uiState.value.transactions.map {
+        val txs = uiState.value.transactions.map {
             if (it.rowNumber == rowNumber) transform(it) else it
         }
         updateState { state -> state.copy(transactions = txs) }
@@ -381,10 +381,10 @@ open class ImportBrokerageViewModel(
         // service.commit 的去重是「先查再写」，两个并发事务都会先查到「库里没有这条」，
         // 于是同一批交易回放两遍、持仓直接翻倍。连点两下「确认导入」就够触发。
         // 写法与 SettingsViewModel.exportData:167 的导出守卫一致（同步置位再 launch）。
-        if (_uiState.value.committing) return
+        if (uiState.value.committing) return
         updateState { state -> state.copy(committing = true) }
 
-        val txs = _uiState.value.transactions
+        val txs = uiState.value.transactions
         launchIo(
             logTag = "ImportVM",
             logMessage = { e -> "交割单提交失败: ${e.message}" },
@@ -428,7 +428,7 @@ open class ImportBrokerageViewModel(
         cancelActiveJob()
         symbolCheckJobs.values.forEach { it.cancel() }
         symbolCheckJobs.clear()
-        _uiState.value = UiState()
+        updateState { UiState() }
     }
 
     fun clearError() {

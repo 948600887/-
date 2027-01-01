@@ -446,16 +446,15 @@ fun SettingsScreen(
                     icon = Icons.Default.CurrencyExchange,
                     title = "汇率",
                     subtitle = buildString {
-                        if (usdRate > 0.0) {
-                            append("1 美元 ≈ ¥")
-                            append(usdRate.format(2))
-                        } else {
-                            append("汇率获取中（未连上汇率源时用内置默认）")
-                        }
+                        // P3-16：usdRate 恒大于 0（USD 有静态默认值，未知币种兜底 1.0），
+                        // 原先的 else 分支（「汇率获取中…」）永远走不到，直接删掉。
+                        append("1 美元 ≈ ¥")
+                        append(usdRate.format(2))
                         if (usdRateUpdatedAt > 0) {
                             append(" · 更新于 ")
                             append(formatPriceSyncTime(usdRateUpdatedAt))
-                        } else if (usdRate > 0.0) {
+                        } else {
+                            // usdRate 恒大于 0（USD 静态默认值 + 未知币种兜底），无更新时间即内置默认
                             append(" · 内置默认汇率")
                         }
                         append(" · 点此刷新")

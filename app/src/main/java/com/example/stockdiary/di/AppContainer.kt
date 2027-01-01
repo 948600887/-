@@ -15,6 +15,7 @@ import com.example.stockdiary.data.dividend.DividendIncomeLoader
 import com.example.stockdiary.data.dividend.DividendIncomeUseCase
 import com.example.stockdiary.data.dividend.FuyaoCredentialsManager
 import com.example.stockdiary.data.price.SkillCredentialsManager
+import com.example.stockdiary.data.price.Sp500ProxySource
 import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.data.repository.TransactionRepository
@@ -119,6 +120,12 @@ class AppContainer(private val context: Context) {
      * 不建 Room 表、不升库版本。
      */
     val qdiiFundHoldingsLoader: QdiiFundHoldingsLoader by lazy { QdiiFundHoldingsApi }
+
+    /**
+     * 标普500 代理权重的取数端口（审计 P2-4）：生产实现委托 network 层的
+     * `Sp500ProxyApi`，缓存策略全部留在那边。穿透页 VM 只依赖契约，便于单测替换假源。
+     */
+    val sp500ProxySource: Sp500ProxySource by lazy { Sp500ProxySource.Default }
 
     val dataExporter: DataExporter by lazy { DataExporter.getInstance(context) }
     val brokerageImportService: BrokerageImportService by lazy { BrokerageImportService.getInstance(context) }

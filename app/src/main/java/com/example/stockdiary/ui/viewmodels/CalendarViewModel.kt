@@ -145,6 +145,15 @@ class CalendarViewModel(
     private var incomeJob: Job? = null
 
     /**
+     * 收入重算失败时走 [UiState.dividendCoverageHint] 上屏的提示文案（P2-7，与首页一致）。
+     *
+     * 首页失败时会上屏「本次计算失败，显示的是上次结果」，日历页原先只记日志：
+     * FIRE 用的年度收入停在旧值，用户完全看不出「这一次其实没算成」。
+     * 复用同一个非阻塞提示通道，不让失败打断正常数据展示。
+     */
+    private val incomeFailureHint = "本次计算失败，显示的是上次结果"
+
+    /**
      * 最近一次实时净资产快照（日期 + 值 + 单调序号）。
      *
      * 用途是「落库前校验新鲜度」：日历生成在 IO 线程里读到的价格可能早于
@@ -408,11 +417,21 @@ class CalendarViewModel(
                 tag = "CalendarVM",
                 cacheOnly = !forceRefresh
             )
-            _uiState.update { state -> state.copy(realAnnualIncome = result.totalAnnualIncome) }
+            _uiState.update { state ->
+                state.copy(
+                    realAnnualIncome = result.totalAnnualIncome,
+                    // 上一轮失败留的提示在重算成功后清掉；生成阶段写的覆盖率提示
+                    // （N 个标的未取到分红…）不是失败文案，不能误清。
+                    dividendCoverageHint = state.dividendCoverageHint?.takeIf { it != incomeFailureHint }
+                )
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             AppLogger.e("计算分红收入失败: ${e.message}", e, "CalendarVM")
+            _uiState.update { state ->
+                state.copy(dividendCoverageHint = incomeFailureHint)
+            }
         }
     }
 

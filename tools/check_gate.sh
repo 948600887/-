@@ -183,6 +183,12 @@ run_step "validate_migration_selftest.py" "$PY_CMD" tools/validate_migration_sel
 # 迁移数据保留校验：同样不需要设备，逐位比对搬表迁移有没有把数据搬丢
 run_step "validate_migration_data.py" "$PY_CMD" tools/validate_migration_data.py || FAILED=1
 
+# SQL 语义校验（2027-01-01）：sqlite3 内存库实跑 DatabaseIntegrityAudit 的 SQL 常量（从 Kotlin
+# 源码抽取）、SnapshotDao 脏日期条件 / 同日取最新、TransactionDao.findDuplicate 五字段键。
+# 补 validate_migration.py（只验 schema 形状）与 validate_migration_data.py（只验搬表保留）
+# 都覆盖不到的「查询语义」盲区；HST-03 的 date() 行为结论由此固化。
+run_step "validate_sql_semantics.py" "$PY_CMD" tools/validate_sql_semantics.py || FAILED=1
+
 if [[ "$SKIP_UNIT_TEST" -eq 0 ]]; then
     run_step "testDebugUnitTest" "$GRADLEW" testDebugUnitTest --rerun || FAILED=1
     if [[ "$FAILED" -eq 0 ]]; then

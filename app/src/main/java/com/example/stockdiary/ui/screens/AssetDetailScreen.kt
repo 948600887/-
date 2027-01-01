@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.data.dividend.DividendYieldCalculator
+import com.example.stockdiary.data.dividend.DividendIncomeCalculator
 import com.example.stockdiary.ui.components.LocalAppSnackbar
 import com.example.stockdiary.ui.components.SingleLineText
 import com.example.stockdiary.ui.components.rememberExchangeRateRevision
@@ -324,6 +325,18 @@ fun AssetDetailScreen(
                                     CircularProgressIndicator(modifier = Modifier.size(24.dp))
                                 } else if (dividends.isEmpty()) {
                                     Text("暂无分红数据", style = MaterialTheme.typography.bodyMedium, color = AppTheme.colors.onSurfaceVariant)
+                                    // 货基通常没有现金分红记录，但首页「今年预计」按每万份收益计入了它
+                                    // （见 DividendProgressCalculator 的货基分支）：详情页不补一行来源说明，
+                                    // 用户就对不上首页那个数（P3-15）。口径与本卡「年化收益」行同源
+                                    // （DividendIncomeCalculator.calculateAnnualIncome 的货基分支）。
+                                    val mci = a.millionCopiesIncome
+                                    if (a.type == AssetType.FUND && mci != null && mci > 0.0) {
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        DetailRow(
+                                            "按万份收益估算年化",
+                                            DividendIncomeCalculator.calculateAnnualIncome(a).formatMoney()
+                                        )
+                                    }
                                 } else {
                                     val ttm = shareBonus
                                     if (ttm != null) {
@@ -333,6 +346,15 @@ fun AssetDetailScreen(
                                             "预计每十${a.shareUnitWord}分红",
                                             ttm.formatMoney(symbol = currencySymbol(a.currency))
                                         )
+                                        // 股息率与上面展示的每十股分红同源：用同一个 per-ten-shares 口径算，
+                                        // 不再单独走 TTM 窗口，否则「每十股分红」与「股息率」两套尺子对不上
+                                        val price = a.currentPrice ?: a.purchasePrice
+                                        DetailRow(
+                                            "股息率",
+                                            if (price > 0) "${((ttm / 10.0 / price) * 100).format(2)}%" else "—"
+                                        )
+                                        val annualIncome = DividendIncomeCalculator.calculateAnnualIncome(a, ttm)
+                                        DetailRow("年化收益", annualIncome.formatMoney())
                                     }
                                     DetailRow("分红次数", "${dividends.size}次")
                                 }

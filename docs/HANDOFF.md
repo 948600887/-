@@ -9,7 +9,6 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
-| 小伍 | 2027-01-02 04:10 | network/UnifiedPriceService.kt、network/OkHttpCallExt.kt 及各网络请求收口、utils/LogFileWriter.kt、对应测试 | 诊断包三条：币安批量无效对/日志队列溢出/请求硬截止收口 |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
@@ -104,6 +103,12 @@
 - **穿透列表保持全铺开、不设最小金额门槛**：不隐藏小额持仓。
 - **保底点不加列表角标**：保底点身份只在详情页说明，不在列表加角标。
 - **明细表只增不减口径**：`asset_snapshot_details` 属快照从属明细，当前**没有保留策略**；正常运行不删历史明细，本次优化也不删除用户任何历史快照/明细/流水/分红行（只删掉无调用方的 `SnapshotDao.insertSnapshots` / `deleteOldSnapshots` 死方法）。若将来要清理旧快照或明细，必须先定出保留期限/容量策略并单独拍板，不得在后台维护里擅自删用户数据。
+
+## 本次交接（2027-01-02 · 诊断包三条：币安批量无效对 / 日志队列溢出 / 请求硬截止，提交 b4bf3395 已推 origin/main）
+
+- **为什么**：诊断包日志出现 SHIB2USDT / SPYUSDT 混进币安批量导致 12 次整片 400 与逐只回落；行情高峰日志队列溢出 4 次丢 26 行；12-31 16:04 有一次 384 秒超时（270045 轻量源），需确认硬截止覆盖所有请求路径。
+- **取舍 / 坑**：① `UnifiedPriceService` 批量前新增剔除代币化美股永续形态（`SPYUSDT`/`COINUSDT` 等裸 ticker+USDT）、候选按序跳过黑名单；批内 400 切小后子片仍失败则逐对隔离（`CRYPTO_BATCH_ISOLATION_MAX_PROBES=12` 硬上限），单符号 400 立即持久化拉黑，下一轮批量前过滤；② `LogFileWriter` 队列 1000→20000、延迟窗口 2000→500ms、半满高水位立即落盘 + 立即任务去重，保留溢出 WARN；③ `OkHttpCallExt.awaitResponse` 把 execute() 移到独立 IO 工作协程并加 30s 墙钟硬截止，取消调用 `Call.cancel()`，响应体在截止内按 16MB 快照并保留状态码/响应头；FundAPI 轻量/legacy 原已走 `awaitTextResponse`，其余 34 个请求点全部迁移，主源码已无调用点级阻塞 `execute()`。
+- **验证边界**：独立 `GRADLE_USER_HOME` + 只读依赖缓存下 `compileDebugKotlin` 通过；针对性单测（AppLoggerTest、OkHttpCallExtTest、UnifiedPriceServiceCryptoPrewarmTest、UnifiedPriceServiceInvalidPairTest 及全部 mock/真实拦截器受影响的 network/data.price 用例）通过；未跑完整 `check_gate.sh` 与真机，均需后续合流验证。
 
 ## 本次交接（2027-01-02 · 启动性能与耗电 + 依赖与构建审查修复 9 项，1 笔提交，已推 origin/main）
 

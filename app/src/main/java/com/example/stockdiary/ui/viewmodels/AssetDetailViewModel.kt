@@ -11,9 +11,12 @@ import com.example.stockdiary.data.sync.SyncScenario
 import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.repository.ambiguousProbeHintFor
 import com.example.stockdiary.data.repository.staleDividendHint
+import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
 import com.example.stockdiary.di.AppContainer
+import android.content.Context
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.utils.StockCodeManager
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,10 +26,12 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
 
-class AssetDetailViewModel(private val container: AppContainer, private val assetId: Long) : ViewModel() {
-
-    private val repository = container.assetRepository
-    private val dividendRepository = container.dividendRepository
+class AssetDetailViewModel(
+    private val assetRepository: AssetRepository,
+    private val dividendRepository: DividendRepository,
+    private val appContext: Context,
+    private val assetId: Long
+) : ViewModel() {
 
     /**
      * 资产详情页状态机：一次「进场加载 / 下拉刷新 / 编辑 / 加减仓」先后推进哪些字段，全在这里。
@@ -112,7 +117,7 @@ class AssetDetailViewModel(private val container: AppContainer, private val asse
      */
     private suspend fun loadAssetDataSuspending(forceRefreshDividend: Boolean): Boolean {
         return try {
-            val foundAsset = repository.getAssetById(assetId)
+            val foundAsset = assetRepository.getAssetById(assetId)
             _uiState.update {
                 it.copy(
                     asset = foundAsset,
@@ -141,7 +146,7 @@ class AssetDetailViewModel(private val container: AppContainer, private val asse
      * （外层 catch 会那样做）。数据来源是已持久化的 `decided:` 键，不触发任何探测。
      */
     private fun ambiguousSymbolHintOf(asset: Asset): String? = try {
-        ambiguousProbeHintFor(container.applicationContext, asset.id)
+        ambiguousProbeHintFor(appContext, asset.id)
     } catch (e: Exception) {
         AppLogger.w("读取歧义符号提示失败: ${e.message}", "AssetDetailVM")
         null
@@ -198,8 +203,8 @@ class AssetDetailViewModel(private val container: AppContainer, private val asse
                     try {
                         // 统一入口：ASSET_DETAIL_REFRESH → 场景推导出 forceRefresh=true（手动刷新必须强制）。
                         PriceSyncCoordinator.sync(
-                            context = container.applicationContext,
-                            repository = repository,
+                            context = appContext,
+                            repository = assetRepository,
                             request = PriceSyncRequest(
                                 scenario = SyncScenario.ASSET_DETAIL_REFRESH,
                                 assets = listOf(currentAsset),
@@ -233,11 +238,11 @@ class AssetDetailViewModel(private val container: AppContainer, private val asse
     }
 
     suspend fun deleteAsset() {
-        _uiState.value.asset?.let { repository.deleteAsset(it) }
+        _uiState.value.asset?.let { assetRepository.deleteAsset(it) }
     }
 
     suspend fun updateAsset(updatedAsset: Asset) {
-        repository.updateAsset(updatedAsset)
+        assetRepository.updateAsset(updatedAsset)
         _uiState.update { it.copy(asset = updatedAsset) }
     }
 
@@ -257,7 +262,7 @@ class AssetDetailViewModel(private val container: AppContainer, private val asse
             } else {
                 updatedAsset.currentPrice ?: currentAsset.purchasePrice
             }
-            repository.addOrUpdateStockAsset(
+            assetRepository.addOrUpdateStockAsset(
                 symbol = currentAsset.symbol ?: "",
                 name = currentAsset.name,
                 balance = delta,
@@ -266,13 +271,13 @@ class AssetDetailViewModel(private val container: AppContainer, private val asse
                 assetType = currentAsset.type
             )
         } else if (delta < 0) {
-            repository.sellStockAsset(currentAsset, kotlin.math.abs(delta))
+            assetRepository.sellStockAsset(currentAsset, kotlin.math.abs(delta))
         } else {
             // 数量没变（用户只改了成本价）。此前落进「减仓」分支，
             // 会用 0 数量写一条卖出流水，而用户真正改动的成本价反而不保存。
-            repository.updateAsset(updatedAsset)
+            assetRepository.updateAsset(updatedAsset)
         }
-        _uiState.update { it.copy(asset = repository.getAssetById(currentAsset.id)) }
+        _uiState.update { it.copy(asset = assetRepository.getAssetById(currentAsset.id)) }
     }
 
     companion object {
@@ -281,7 +286,14 @@ class AssetDetailViewModel(private val container: AppContainer, private val asse
          * 免去手写 create(modelClass) 逐个 cast 的样板（原 9 个 VM 各一份，漏改一个就是运行期 ClassCastException）。
          */
         fun factory(container: AppContainer, assetId: Long): ViewModelProvider.Factory = viewModelFactory {
-            initializer { AssetDetailViewModel(container, assetId) }
+            initializer {
+                AssetDetailViewModel(
+                    assetRepository = container.assetRepository,
+                    dividendRepository = container.dividendRepository,
+                    appContext = container.applicationContext,
+                    assetId = assetId
+                )
+            }
         }
     }
 }

@@ -1,6 +1,8 @@
 package com.example.stockdiary.ui.viewmodels
 
+import android.content.Context
 import com.example.stockdiary.data.prefs.DashboardPreferences
+import com.example.stockdiary.data.prefs.DashboardPreferencesManager
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
@@ -13,6 +15,10 @@ import com.example.stockdiary.data.dividend.daysInCurrentYear
 import com.example.stockdiary.data.dividend.dividendInputFingerprint
 import com.example.stockdiary.data.price.SyncProgress
 import com.example.stockdiary.data.price.SyncResult
+import com.example.stockdiary.data.repository.AssetRepository
+import com.example.stockdiary.data.repository.DividendIncomeUseCase
+import com.example.stockdiary.data.repository.DividendRepository
+import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetSnapshot
 import com.example.stockdiary.database.AssetType
@@ -36,7 +42,19 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 
-class DashboardViewModel(private val container: AppContainer) : ViewModel() {
+/**
+ * 首页 ViewModel。显式窄依赖（P2-3）：不再持有整个 [AppContainer]，
+ * 只声明本页真正用到的仓库 / 用例 / 偏好管理与 Context，
+ * 由 [factory] 从容器解包注入，便于单测逐项伪造。
+ */
+class DashboardViewModel(
+    private val assetRepository: AssetRepository,
+    private val snapshotRepository: SnapshotRepository,
+    private val dashboardPreferencesManager: DashboardPreferencesManager,
+    private val dividendIncomeUseCase: DividendIncomeUseCase,
+    private val dividendRepository: DividendRepository,
+    private val applicationContext: Context
+) : ViewModel() {
 
     /**
      * 刷新/同步路径的兜底异常处理。
@@ -65,22 +83,14 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    private val repository = container.assetRepository
-
-    /** 快照读写的真实入口：不再绕 [AssetRepository] 上那条一行转发（体检第 7 条） */
-    private val snapshotRepository = container.snapshotRepository
-    private val preferencesManager = container.dashboardPreferencesManager
-    private val incomeUseCase = container.dividendIncomeUseCase
-    private val dividendRepository = container.dividendRepository
-
     /** 两段式刷新执行器：控制流与持仓页共用，首页特有的 epoch/合并窗口在调用处注入。 */
     private val refreshRunner by lazy {
         TwoPhaseRefreshRunner(
             scope = viewModelScope,
-            context = container.applicationContext,
-            repository = repository,
-            incomeUseCase = incomeUseCase,
-            preferencesManager = preferencesManager,
+            context = applicationContext,
+            repository = assetRepository,
+            incomeUseCase = dividendIncomeUseCase,
+            preferencesManager = dashboardPreferencesManager,
             dividendRepository = dividendRepository,
             exceptionHandler = refreshExceptionHandler
         )
@@ -201,7 +211,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
     private val _assetsFrameReady = MutableStateFlow(false)
     val assetsFrameReady: StateFlow<Boolean> = _assetsFrameReady.asStateFlow()
 
-    private val assetsFlow: StateFlow<List<Asset>> = repository.getAllAssets()
+    private val assetsFlow: StateFlow<List<Asset>> = assetRepository.getAllAssets()
         .distinctUntilChanged { a, b -> a.isDisplayEquivalentTo(b) }
         .onEach { _assetsFrameReady.value = true }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -233,7 +243,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
      * 这份**全应用唯一**的流：设置页 / 日历页的任何写入都会立即推送到这里，
      * 本 VM 不再持有副本，也不需要回前台 reload。
      */
-    val preferences: StateFlow<DashboardPreferences> = preferencesManager.preferences
+    val preferences: StateFlow<DashboardPreferences> = dashboardPreferencesManager.preferences
 
     private val _existingAccounts = MutableStateFlow<List<String>>(emptyList())
     val existingAccounts: StateFlow<List<String>> = _existingAccounts.asStateFlow()
@@ -269,7 +279,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
     fun refreshAccounts() {
         viewModelScope.launch {
             try {
-                _existingAccounts.value = repository.getAllAccounts().sorted()
+                _existingAccounts.value = assetRepository.getAllAccounts().sorted()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -377,7 +387,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
 
                 // cacheOnly：冷启动只读缓存，TTL 过期也照用（30 天硬上限）。
                 // 连过期数据都没有时内部会自己走抓取流程，所以首次安装仍然有数可显示
-                val result = incomeUseCase.load(
+                val result = dividendIncomeUseCase.load(
                     assetsOnly,
                     forceRefresh = false,
                     tag = "DashboardVM",
@@ -417,7 +427,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
                 // 三处（首页进场 / 首页刷新 phase-2 / 持仓页）共用同一方法、同一口径，
                 // 不再各自直写偏好，杜绝跨页两个数与「新→旧→新」闪跳。
                 // 同时写入记录版本摘要（A1b 修复：手动改分红后缓存立刻失效）。
-                preferencesManager.persistAnnualDividendIncome(
+                dashboardPreferencesManager.persistAnnualDividendIncome(
                     assetsOnly,
                     result.recordsBySymbol,
                     result.totalAnnualIncome
@@ -510,7 +520,7 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
 
     suspend fun addAsset(asset: Asset) {
         if ((asset.type == AssetType.STOCK || asset.type == AssetType.FUND) && asset.symbol != null) {
-            repository.addOrUpdateStockAsset(
+            assetRepository.addOrUpdateStockAsset(
                 symbol = asset.symbol,
                 name = asset.name,
                 balance = asset.balance,
@@ -527,9 +537,9 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
             )
         } else if (asset.type == AssetType.CRYPTO && asset.symbol != null) {
             // 加密货币按 (symbol, account) 去重，避免手动重复添加出现两条持仓（#21）
-            repository.upsertCryptoAsset(asset)
+            assetRepository.upsertCryptoAsset(asset)
         } else {
-            repository.insertAsset(asset)
+            assetRepository.insertAsset(asset)
         }
         // 新账户名（或改动过的账户）立即进入下拉，连加第二笔时可见。
         refreshAccounts()
@@ -547,7 +557,16 @@ class DashboardViewModel(private val container: AppContainer) : ViewModel() {
          * 免去手写 create(modelClass) 逐个 cast 的样板（原 9 个 VM 各一份，漏改一个就是运行期 ClassCastException）。
          */
         fun factory(container: AppContainer): ViewModelProvider.Factory = viewModelFactory {
-            initializer { DashboardViewModel(container) }
+            initializer {
+                DashboardViewModel(
+                    assetRepository = container.assetRepository,
+                    snapshotRepository = container.snapshotRepository,
+                    dashboardPreferencesManager = container.dashboardPreferencesManager,
+                    dividendIncomeUseCase = container.dividendIncomeUseCase,
+                    dividendRepository = container.dividendRepository,
+                    applicationContext = container.applicationContext
+                )
+            }
         }
     }
 }

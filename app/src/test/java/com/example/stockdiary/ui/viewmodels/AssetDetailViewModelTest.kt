@@ -67,7 +67,7 @@ class AssetDetailViewModelTest {
             // getAssetById 是 suspend，录桩要用 coEvery（every 的录制 lambda 不在 coroutine 中）
             coEvery { assetRepo.getAssetById(assetId) } returns current
         }
-        return AssetDetailViewModel(container, assetId).also {
+        return AssetDetailViewModel(assetRepo, divRepo, mockk(relaxed = true), assetId).also {
             // P3-13：VM 的 init 不再自动加载（加载入口收口到页面 LaunchedEffect），
             // 测试里用同样的入口把首屏数据读进 state（Main 是 UnconfinedTestDispatcher，立即跑完）。
             it.loadAssetData()

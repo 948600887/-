@@ -1,5 +1,6 @@
 package com.example.stockdiary.ui.viewmodels
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
@@ -9,7 +10,11 @@ import com.example.stockdiary.data.sync.PriceSyncCoordinator
 import com.example.stockdiary.data.sync.PriceSyncRequest
 import com.example.stockdiary.data.sync.SyncScenario
 import com.example.stockdiary.data.prefs.DashboardPreferences
+import com.example.stockdiary.data.prefs.DashboardPreferencesManager
+import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.repository.DividendIncomeLoader
+import com.example.stockdiary.data.repository.DividendIncomeUseCase
+import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.data.dividend.dividendInputFingerprint
 import com.example.stockdiary.data.prefs.SortOrder
 import com.example.stockdiary.data.price.SyncProgress
@@ -41,7 +46,18 @@ import kotlinx.coroutines.CoroutineExceptionHandler
  */
 internal fun normalizeNewAccountName(raw: String): String? = raw.trim().takeIf { it.isNotEmpty() }
 
-class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
+/**
+ * 持仓页 ViewModel。显式窄依赖（P2-3）：不再持有整个 [AppContainer]，
+ * 只声明本页真正用到的仓库 / 用例 / 偏好管理与 Context，
+ * 由 [factory] 从容器解包注入，便于单测逐项伪造。
+ */
+class PortfolioViewModel(
+    private val assetRepository: AssetRepository,
+    private val dividendIncomeUseCase: DividendIncomeUseCase,
+    private val dividendRepository: DividendRepository,
+    private val dashboardPreferencesManager: DashboardPreferencesManager,
+    private val applicationContext: Context
+) : ViewModel() {
 
     /**
      * 刷新路径的兜底异常处理。
@@ -69,18 +85,14 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    private val repository = container.assetRepository
-    private val incomeUseCase = container.dividendIncomeUseCase
-    private val dividendRepository = container.dividendRepository
-
     /** 两段式刷新执行器：控制流与首页共用；本页没有额外的收入写入策略。 */
     private val refreshRunner by lazy {
         TwoPhaseRefreshRunner(
             scope = viewModelScope,
-            context = container.applicationContext,
-            repository = repository,
-            incomeUseCase = incomeUseCase,
-            preferencesManager = container.dashboardPreferencesManager,
+            context = applicationContext,
+            repository = assetRepository,
+            incomeUseCase = dividendIncomeUseCase,
+            preferencesManager = dashboardPreferencesManager,
             dividendRepository = dividendRepository,
             exceptionHandler = refreshExceptionHandler
         )
@@ -172,7 +184,7 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
      * 去重口径与原来单独一条时完全相同（[Asset.isDisplayEquivalentTo]：
      * 按界面真正依赖的字段去重，避免落价只改时间戳也整屏重组）。
      */
-    val uiState: StateFlow<PortfolioUiState> = repository.getAllAssets()
+    val uiState: StateFlow<PortfolioUiState> = assetRepository.getAllAssets()
         .distinctUntilChanged { a, b -> a.isDisplayEquivalentTo(b) }
         // assets 真正发射过（哪怕为空）才算首帧已到；空初值不能当「没有资产」
         .combine(_uiState) { assets, state ->
@@ -198,7 +210,7 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
      * 初始化/后台刷新只想记日志，批量删除则要把刷新失败算进整体结果。
      */
     private suspend fun loadExistingAccounts() {
-        _existingAccounts.value = repository.getAllAccounts().sorted()
+        _existingAccounts.value = assetRepository.getAllAccounts().sorted()
     }
 
     /**
@@ -224,7 +236,7 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
     // 资产列表已从资产页并入这里，显示开关与排序偏好随之接管。
     // 直接复用 Manager 的全应用唯一偏好流：设置页写入立即推送过来，
     // 不再持有本地副本、也不需要回前台 reload。
-    val preferences: StateFlow<DashboardPreferences> = container.dashboardPreferencesManager.preferences
+    val preferences: StateFlow<DashboardPreferences> = dashboardPreferencesManager.preferences
 
     /**
      * 持仓页各分组的展开/收起状态。
@@ -319,7 +331,7 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
         if (stockAssets.isEmpty()) return
         // A1 / A4：手动增删改分红后，主动作废年度分红缓存（指纹 + 记录版本一并清掉），
         // 让下方进场判据失效、立刻重算并看到新数字（旧实现只清指纹、漏记录版本，仍会 stale）。
-        container.dashboardPreferencesManager.invalidateAnnualDividendIncome()
+        dashboardPreferencesManager.invalidateAnnualDividendIncome()
         loadDividendIncome(stockAssets)
     }
 
@@ -367,7 +379,7 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
             try {
                 // cacheOnly：冷启动只读缓存，不为了「预计分红」去敲几十个接口。
                 // 下面的批量同步 / 下拉刷新路径不带这个参数，走的是最新数据
-                val result = incomeUseCase.load(
+                val result = dividendIncomeUseCase.load(
                     stockAssets,
                     forceRefresh = false,
                     tag = "PortfolioVM",
@@ -386,7 +398,7 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
                 // 抓到手就存缓存：下次进场同一批持仓直接命中。
                 // A1 统一收口：经 [DashboardPreferencesManager.persistAnnualDividendIncome] 唯一写入点，
                 // 与首页共用同一口径、同一组字段（含记录版本摘要），关闭跨页两个数。
-                container.dashboardPreferencesManager.persistAnnualDividendIncome(
+                dashboardPreferencesManager.persistAnnualDividendIncome(
                     stockAssets,
                     result.recordsBySymbol,
                     result.totalAnnualIncome
@@ -424,7 +436,7 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
     }
     suspend fun addAsset(asset: Asset) {
         if ((asset.type == AssetType.STOCK || asset.type == AssetType.FUND) && asset.symbol != null) {
-            repository.addOrUpdateStockAsset(
+            assetRepository.addOrUpdateStockAsset(
                 symbol = asset.symbol,
                 name = asset.name,
                 balance = asset.balance,
@@ -441,9 +453,9 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
             )
         } else if (asset.type == AssetType.CRYPTO && asset.symbol != null) {
             // 与首页一致：加密货币按 (symbol, account) 去重，避免手动重复添加出现两条
-            repository.upsertCryptoAsset(asset)
+            assetRepository.upsertCryptoAsset(asset)
         } else {
-            repository.insertAsset(asset)
+            assetRepository.insertAsset(asset)
         }
         // 三个写入分支都成功后才刷新：只在库里真正存在的账户才该出现在「移动账户」弹窗。
         // 取消照旧重抛；读账户失败只记日志，不把已经成功的保存变成一次失败反馈。
@@ -496,13 +508,13 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
      * 从根上保证「只动我改的字段」，杜绝互相踩踏。
      */
     private fun persistPreferences(mutate: (DashboardPreferences) -> DashboardPreferences) {
-        container.dashboardPreferencesManager.updatePreferences(mutate)
+        dashboardPreferencesManager.updatePreferences(mutate)
     }
 
     fun batchDelete(assetIds: Set<Long>) {
         viewModelScope.launch {
             val result = runCatching {
-                repository.deleteAssetsByIds(assetIds)
+                assetRepository.deleteAssetsByIds(assetIds)
                 loadExistingAccounts()
             }.onFailure { e ->
                 // runCatching 会把协程取消也吞掉，必须重新抛出保证取消语义
@@ -525,7 +537,7 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
         val account = normalizeNewAccountName(targetAccount) ?: return
         viewModelScope.launch {
             val result = runCatching {
-                repository.updateAccountForAssets(assetIds, account)
+                assetRepository.updateAccountForAssets(assetIds, account)
                 loadExistingAccounts()
             }.onFailure { e ->
                 // runCatching 会把协程取消也吞掉，必须重新抛出保证取消语义
@@ -581,8 +593,8 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
                 AppLogger.i("批量同步开始：${assets.size} 项", "PortfolioVM")
                 // 统一入口：PORTFOLIO_BATCH_REFRESH → 场景推导出 forceRefresh=true。
                 val result = PriceSyncCoordinator.sync(
-                    context = container.applicationContext,
-                    repository = repository,
+                    context = applicationContext,
+                    repository = assetRepository,
                     request = PriceSyncRequest(
                         scenario = SyncScenario.PORTFOLIO_BATCH_REFRESH,
                         assets = assets,
@@ -597,7 +609,7 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
                     _uiState.update { it.copy(errorMessage = "同步超时，已保留上次数据") }
                 }
                 // 同步完刷新年度分红——但必须按**全量**持仓算，不能用本次勾选的子集。
-                // 原来这里直接 incomeUseCase.load(assets /* 仅勾选项 */) 并把子集合计赋给
+                // 原来这里直接 dividendIncomeUseCase.load(assets /* 仅勾选项 */) 并把子集合计赋给
                 // _estimatedAnnualDividend，而这个值平时是全量口径（loadDividendIncome/refresh
                 // 都用 assetsOnly）。于是勾选 2~3 只点「同步」后，顶部年度分红变成了这几只的合计；
                 // 更糟的是 dividendSymbolsKey 没变、LaunchedEffect 不会重跑，错值会一直挂着，
@@ -608,7 +620,7 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
                 // 币安借币的负余额持仓也算欠款，不能混进「非负债资产」参与分红合计。
                 val allAssets = uiState.value.assets.excludingDebts()
                 if (allAssets.isNotEmpty()) {
-                    val income = incomeUseCase.load(allAssets, forceRefresh = false, tag = "PortfolioVM")
+                    val income = dividendIncomeUseCase.load(allAssets, forceRefresh = false, tag = "PortfolioVM")
                     _uiState.update { it.copy(estimatedAnnualDividend = income.totalAnnualIncome) }
                 }
                 // 与整页刷新同一套反馈：把本轮结果交给页面弹「刷新完成：成功 N…」。
@@ -637,7 +649,15 @@ class PortfolioViewModel(private val container: AppContainer) : ViewModel() {
          * 免去手写 create(modelClass) 逐个 cast 的样板（原 9 个 VM 各一份，漏改一个就是运行期 ClassCastException）。
          */
         fun factory(container: AppContainer): ViewModelProvider.Factory = viewModelFactory {
-            initializer { PortfolioViewModel(container) }
+            initializer {
+                PortfolioViewModel(
+                    assetRepository = container.assetRepository,
+                    dividendIncomeUseCase = container.dividendIncomeUseCase,
+                    dividendRepository = container.dividendRepository,
+                    dashboardPreferencesManager = container.dashboardPreferencesManager,
+                    applicationContext = container.applicationContext
+                )
+            }
         }
     }
 }

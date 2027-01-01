@@ -1,5 +1,6 @@
 package com.example.stockdiary.ui.viewmodels
 
+import android.content.Context
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.sync.AssetSyncManager
 import com.example.stockdiary.data.prefs.DashboardPreferences
@@ -12,7 +13,7 @@ import com.example.stockdiary.data.price.SyncResult
 import com.example.stockdiary.data.sync.SyncScenario
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
-import com.example.stockdiary.di.AppContainer
+import com.example.stockdiary.data.repository.DividendRepository
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -49,7 +50,7 @@ import org.junit.BeforeClass
 import org.junit.Test
 
 /**
- * PortfolioViewModel 单测。与 Dashboard 同：AppContainer / Repository 需 Context 且为 final 类，
+ * PortfolioViewModel 单测。与 Dashboard 同：Repository / DashboardPreferencesManager 需 Context 且为 final 类，
  * 用 MockK 伪造；Dispatchers.Main 在 @BeforeClass 设一次、@AfterClass 才 reset。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -74,7 +75,8 @@ class PortfolioViewModelTest {
     private val assetRepo = mockk<AssetRepository>(relaxed = true)
     private val prefsMgr = mockk<DashboardPreferencesManager>(relaxed = true)
     private val useCase = mockk<DividendIncomeUseCase>(relaxed = true)
-    private val container = mockk<AppContainer>(relaxed = true)
+    private val dividendRepo = mockk<DividendRepository>(relaxed = true)
+    private val appContext = mockk<Context>(relaxed = true)
 
     /**
      * 模拟 Manager 持有的**全应用唯一**偏好流。
@@ -104,10 +106,6 @@ class PortfolioViewModelTest {
         initialPrefs: DashboardPreferences = DashboardPreferences(),
         initialAssets: List<Asset> = emptyList()
     ): PortfolioViewModel {
-        every { container.assetRepository } returns assetRepo
-        every { container.dividendIncomeUseCase } returns useCase
-        every { container.dashboardPreferencesManager } returns prefsMgr
-        every { container.applicationContext } returns mockk(relaxed = true)
         prefsFlow = MutableStateFlow(initialPrefs)
         every { prefsMgr.loadPreferences() } returns initialPrefs
         every { prefsMgr.preferences } returns prefsFlow
@@ -132,7 +130,13 @@ class PortfolioViewModelTest {
         coEvery { assetRepo.addOrUpdateStockAsset(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns stockAsset
         coEvery { assetRepo.upsertCryptoAsset(any()) } returns 1L
         coEvery { assetRepo.insertAsset(any()) } returns 1L
-        return PortfolioViewModel(container)
+        return PortfolioViewModel(
+            assetRepository = assetRepo,
+            dividendIncomeUseCase = useCase,
+            dividendRepository = dividendRepo,
+            dashboardPreferencesManager = prefsMgr,
+            applicationContext = appContext
+        )
     }
 
     @Test

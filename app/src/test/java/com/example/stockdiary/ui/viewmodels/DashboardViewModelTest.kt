@@ -1,5 +1,6 @@
 package com.example.stockdiary.ui.viewmodels
 
+import android.content.Context
 import com.example.stockdiary.data.repository.AssetRepository
 import com.example.stockdiary.data.repository.SnapshotRepository
 import com.example.stockdiary.data.sync.AssetSyncManager
@@ -14,7 +15,7 @@ import com.example.stockdiary.data.dividend.recordsDigest
 import com.example.stockdiary.data.price.SyncResult
 import com.example.stockdiary.database.Asset
 import com.example.stockdiary.database.AssetType
-import com.example.stockdiary.di.AppContainer
+import com.example.stockdiary.data.repository.DividendRepository
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -44,7 +45,7 @@ import org.junit.BeforeClass
 import org.junit.Test
 
 /**
- * DashboardViewModel 单测。AppContainer 与各 Repository 都是需 Context 的 final 类
+ * DashboardViewModel 单测。各 Repository / DashboardPreferencesManager 都是需 Context 的 final 类
  * （private 构造函数），JVM 单测无法直接构造，统一用 MockK 伪造。
  *
  * Main dispatcher 在 @BeforeClass 设一次、@AfterClass 才 reset：
@@ -75,7 +76,8 @@ class DashboardViewModelTest {
     private val snapshotRepo = mockk<SnapshotRepository>(relaxed = true)
     private val prefsMgr = mockk<DashboardPreferencesManager>(relaxed = true)
     private val useCase = mockk<DividendIncomeUseCase>(relaxed = true)
-    private val container = mockk<AppContainer>(relaxed = true)
+    private val dividendRepo = mockk<DividendRepository>(relaxed = true)
+    private val appContext = mockk<Context>(relaxed = true)
 
     /** Manager 持有的全应用唯一偏好流；VM 直接订阅它，不再自建副本 */
     private lateinit var prefsFlow: MutableStateFlow<DashboardPreferences>
@@ -99,11 +101,6 @@ class DashboardViewModelTest {
     }
 
     private fun buildVm(initialAssets: List<Asset> = emptyList()): DashboardViewModel {
-        every { container.assetRepository } returns assetRepo
-        every { container.snapshotRepository } returns snapshotRepo
-        every { container.dividendIncomeUseCase } returns useCase
-        every { container.dashboardPreferencesManager } returns prefsMgr
-        every { container.applicationContext } returns mockk(relaxed = true)
         val initialPrefs = DashboardPreferences()
         prefsFlow = MutableStateFlow(initialPrefs)
         // 非挂起函数用 every / 挂起函数用 coEvery
@@ -152,7 +149,14 @@ class DashboardViewModelTest {
         )
         coEvery { assetRepo.addOrUpdateStockAsset(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns stockAsset
         coEvery { assetRepo.insertAsset(any()) } returns 1L
-        return DashboardViewModel(container)
+        return DashboardViewModel(
+            assetRepository = assetRepo,
+            snapshotRepository = snapshotRepo,
+            dashboardPreferencesManager = prefsMgr,
+            dividendIncomeUseCase = useCase,
+            dividendRepository = dividendRepo,
+            applicationContext = appContext
+        )
     }
 
     @Test

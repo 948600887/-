@@ -12,6 +12,8 @@
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
+- **2027-01-01 13:49** 依据用户原话「全部修复」（回应 `docs/reviews/2027-01-01-历史页只读检查.md` 的 6 条 P3：HST-01~HST-06），用户已授权（2027-01-01）：本机修复历史页全部 6 条——弹窗/草稿 `rememberSaveable` 防旋屏丢失、管理在途禁关窗且关闭后不串旧回执、脏日期兜底覆盖日历非法值并对 SQL 初筛结果复验、保存入口按加载态禁用且 `saveSnapshot` 防重入、快照管理列表保留前导零资产快照（`normalizeForManager`）、周期 chip 小屏/大字体自适应与无障碍语义。范围：`ui/screens/HistoryScreen.kt`、`ui/screens/history/components/{HistoryCards,SnapshotManagerDialog,SnapshotEditDialog}.kt`、`ui/viewmodels/HistoryViewModel.kt`、`data/calculator/SnapshotAnalyzer.kt`、`database/SnapshotDao.kt` 及对应测试；**不碰** Room 版本（v18）与表结构、快照写入语义、并发常量与熔断阈值、OkHttp 头、AI-B 单主清单、出包脚本。
+
 - **2027-01-01 12:50** 依据用户原话「B,但是加起来数据也不对啊，全年3600，每月20多，全年也就两百多」（回应「收息节奏与收息进度对不上」诊断，选方案 B 并要求月柱合计与全年预计对账），用户已授权（2027-01-01）：本机修正 `DividendProgressCalculator` 月柱口径——存款利息按日拆入 12 个月（已过天数进 received、剩余进 scheduled）；未宣告而分母走 TTM 退回的标的按 TTM 窗口内历史记录的除息月份排入今年同月 scheduled（与 `naturalYearAnnualIncome` 同源，不改年度口径）；`DividendYieldCalculator` 抽出 `getTTMRecordsWithDates` 供两处共用；`DividendProgressComponents` 文案/图例同步。范围仅 `DividendProgressCalculator.kt` / `DividendYieldCalculator.kt` / `DividendProgressComponents.kt` 与 `DividendProgressCalculatorTest.kt`；**不碰** Room 版本（v18）、快照语义、并发常量与熔断阈值、OkHttp 头、AI-B 单主清单、出包脚本。
 
 - **2026-12-31 23:55** 依据 `docs/reviews/2026-12-31-全面只读检查.md` 第 P2-01～P2-11、P3-01～P3-18 条与用户原话「全部优化」，用户已授权（2026-12-31）：本机实施上述 29 条修复及同报告存疑项中风险可控的收口。范围：取价缓存/网络数据源、快照落点与收盘补偿调度、导入对齐、分红导出与收入缓存、QDII 穿透守卫、界面/ViewModel 交互与并发守卫，及对应测试。**不碰**：Room 版本（v18）与 schema、OkHttp 请求头、并发常量与熔断阈值、AI-B 单主清单修复段（`StockCodeManager` / `AssetRepository` 修复段 / `*SymbolRepair` / `AddAssetDialog` / `EditAssetDialog` / `AssetInputValidation`）、出包脚本；恢复备份 sanitize 如涉及 `BackupManager` 只在落库前调用既有 sanitizer，不改备份格式。
@@ -88,6 +90,20 @@
 - **未知币种继续拒绝落点**：快照落点遇未知币种保持抛异常拒绝，不做 1:1 兜底。
 - **穿透列表保持全铺开、不设最小金额门槛**：不隐藏小额持仓。
 - **保底点不加列表角标**：保底点身份只在详情页说明，不在列表加角标。
+
+## 本次交接（2027-01-01 · 历史页复查 6 条 P3 全修：HST-01~HST-06，2 笔提交，未出包）
+
+- **依据**：`docs/reviews/2027-01-01-历史页只读检查.md` 的 HST-01~HST-06 与用户原话「全部修复」；授权记录见上方 2027-01-01 13:49 条。未动 Room 版本（v18）/schema（只改查询 SQL）、快照写入语义、并发常量、OkHttp 头、AI-B 单主清单。
+- **改了什么（2 笔）**：
+  1. `dd4e54e2`（HST-02/03/04/05 数据与 VM 侧）：`SnapshotDao.getInvalidDateSnapshots` 追加 `date(date) IS NULL OR date(date) <> date`（捞出 `2026-13-01`、`2026-02-30` 等日历非法行）；`HistoryViewModel` 固定周期/自定义两条流对 SQL 初筛结果用 `isSnapshotInWindow`/`isSnapshotInDateRange` 复验（脏行 timestamp 兜底）；`SnapshotAnalyzer.normalizeForManager`（同日去重排序、不丢前导零资产快照）接进 `managerSnapshots`；`setSnapshotManagerVisible` 开关都清消息、三处管理动作仅弹窗可见时写回执；`saveSnapshot` 首行 `if (isSaving) return`。测试 +5（HST-02 关窗后不回写、HST-03 复验不漏不误收、HST-04 重入只创建一次、HST-05 管理列出空快照、SnapshotAnalyzer 管理口径），既有 4 条管理动作用例补 `setSnapshotManagerVisible(true)`。
+  2. `1b80f599`（HST-01/02/04/06 UI 侧）：`HistoryScreen` 弹窗开关 `rememberSaveable`、保存图标按 `!isSaving && snapshotsFrameReady && loadError == null && !isLoading` 禁用并置灰；`SnapshotManagerDialog` 确认/编辑目标存可保存的 date+动作类型（编辑按 date 反查），在途禁返回/点外部/关闭按钮；`SnapshotEditDialog` 金额输入/确认态/提交态 `rememberSaveable`；`HistoryCards` 自定义日期草稿 `rememberSaveable`（epochDay）并去掉 LaunchedEffect 回写，周期 chip 在小屏/大字体下降字号+Ellipsis+`selectable(role=Tab)`，日期框加开始/结束 contentDescription。
+- **取舍**：展示/统计口径仍丢前导零资产空快照（仅快照管理可见可删，若要让历史页也展示需另行拍板）；弹窗关闭后完成的动作不补写回执（数据已生效，重开列表即结果）；日期草稿切走周期再回来仍重置为已应用值（与改前一致），但旋屏不丢未应用草稿；周期 chip 用降字号而非换行/横向滚动，保留 12-31 拍板的单行等宽铺满。
+- **验证**：历史页 6 类定向单测全绿（HistoryViewModelTest 16、HistoryPeriodFilterTest 15、AssetTrendChartTest 26、MonthlyChartLabelThinningTest 5、SnapshotAnalyzerTest 26、SnapshotAmountEditorTest 7）；变异 1 点——固定周期流去掉 `inRange.filter { isSnapshotInWindow(...) }` 复验 → 恰 HST-03 用例红，还原后该类 16 例全绿。未跑全量 `tools/check_gate.sh`（出包前再跑）；未出包、未 push。
+- **只能真机确认的点**：
+  1. 快速旋屏/切深色：保存确认框、快照管理、编辑金额与自定义日期草稿不丢；管理操作在途时返回键/点外部/关闭按钮无效。
+  2. 冷启动首帧与读取错误页：右上角保存图标置灰不可点；保存进行中连点只保存一次。
+  3. 320dp 屏或系统大字体：7 个周期 chip 不裁字；读屏播报当前选中周期及「开始日期/结束日期」。
+  4. 快照管理里能看到并删除前导零资产空快照（如自动补空遗留）；历史页图表/统计仍不显示它们。
 
 ## 本次交接（2027-01-01 · 全年收息节奏与年度预计对账：存款按日拆月 + 未宣告按 TTM 历史月份预估，1 笔提交，未出包）
 

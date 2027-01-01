@@ -526,7 +526,24 @@
   3. **后台补抓文案是否清晰**：进页面后进度行应显示「后台补抓中 · 已补 X/Y，剩余 N 只稍后继续（点刷新可接着补）」，能看出还在后台补而不是卡住；补完前缀消失。
   4. 进入态有少量过期时最多补 5 只，剩余留到下次进入或手动刷新；后台补抓中点刷新应取消旧轮并正常按 15 只/轮刷新（不残留「代理权重获取中…」）。
 
-## 当前状态（2027-01-01 13:22）
+## 当前状态（2027-01-01 19:38）
+
+- **出包基线 `fdfffd3a`**（2027-01-01 19:38，当日第三包）：`releases/GoldVault-1.0.0-release-arm64-v8a-fdfffd3a.apk`，**21,495,812 B**（⚠️ 较上包 `939d7664` 的 27,115,930 B **减少 5,620,118 B / -20.7%**，见下方体积说明），SHA-256 `9a4e2765458faea96955107c98bf26268c3566b26845114337ea1bdd8de942cf`。含 `939d7664` 之后 **24 笔**（23 笔 + 门禁修复 1 笔；均已 push，出包时 ahead=0），112 个生产文件（+2,222 / -1,201）：
+  - 历史页复查 HST-01~HST-06 修复 2 笔（弹窗/草稿旋屏不丢、在途禁关窗、保存入口按加载态禁用、周期 chip 自适应、脏日期兜底、空快照保留等）。
+  - 数据库质量 4 条不升版本优化 3 笔（恢复备份前事务外清洗、启动只读体检、去重口径、新增 `validate_sql_semantics.py`）。
+  - 架构与实现现状全面复审（30 条）实施 15 笔：P1-1 data 层循环依赖单向化、**P1-2 proguard 死配置清洗**、P2-1 utils 红线、P2-3 三 VM 窄依赖、P2-9 UA 归集、P3 系列归位/改名/注释/死分支等。
+  - 门禁修复 1 笔 `fdfffd3a`：`AssetSyncManagerTest` 预算接线用例竞态（Worker 起点由 12345L 改当前时刻）。
+  - 另 3 笔审查/交接文档。
+- **体积骤降说明（重要）**：`c3b5d8e1`（复审 P1-2）删除 proguard 整库 keep（`androidx.compose.**` / `androidx.lifecycle.**` / `androidx.navigation.**` / `com.google.gson.**` / `okhttp3.**`），R8 恢复真实裁剪与混淆（classes.dex+classes2.dex 的 classes 19584+16531→32873+2346，strings 总量 162588→101074），另少 6 个条目（compose M2 material 版本标记、material kotlin_module、4 个 res xml）。该提交自注「需 release 构建对照验证，真机冒烟留待下次出包后」。
+- 门禁：**第一次红**（`3080 tests completed, 1 failed`，`AssetSyncManagerTest.手动刷新套 90 秒默认预算_Worker 用调用方传入的上限` 断言 `isExceeded(..., eq(540000), ...)` 未命中——测试用远古 `startTime=12345L`，看门狗 `remaining<=0` 短路并取消刚创建的 job）；修复测试后重跑 **3080 例 / 0 失败 / 0 错误 / 0 跳过 / 283 XML**（19:32 本轮实跑，283 个 XML 全部本轮生成；比 13:22 的 939d7664 多 18 例 / 2 XML，新增 `validate_sql_semantics.py` 步骤）。工具侧 failed 为第三十五次误报（`GATE_EXIT=0` + `GATE PASSED`）。
+- 构建：一次成功（5m35s，`BUILD SUCCESSFUL`，14 tasks executed）。
+- 校验：v3 签名 / `zipalign -c -P 4 4` / 仅 arm64-v8a / 两 dex DEFLATED / `resources.arsc` STORED 全过。
+- **进包证据**：SHA `4fe2996e…` → `9a4e2765…`；classes2.dex 独有 `数据库体检发现异常` / `数据库体检通过` / `快照脏日期` / `恢复备份时清洗无效记录` / `分红发放日非法`（旧包全 MISSING）。
+- **推送口径**：出包前两次授权——先推 23 笔（ahead 23 → 0），后因门禁红灯修测试 `fdfffd3a` 再获授权推 1 笔（ahead 1 → 0）；`git ls-remote origin refs/heads/main` 与本地 HEAD 同为 `fdfffd3a` —— 包/远端/本地三方一致。协作护栏 `check_collab.py --all` 全 PASS，AI-B 无出包活动。
+- `releases/` 只留此包，旧 `939d7664` 与 `*.idsig` 已删（已授权）。
+- **待确认**（本批首次进包）：HST-01~06 修复、数据库体检与恢复清洗、架构复审 15 笔重构、proguard 清理后的 R8 新产物（体积 -5.6MB，建议重点验证网络解析/导出/反射路径）。已知边界不变：熔断策略 3 次进程级粘死未改、QA 备注 `bj` 分支缺测试。
+
+## 历史状态（2027-01-01 13:22）
 
 - **出包基线 `939d7664`**（2027-01-01 13:22，当日第二包）：`releases/GoldVault-1.0.0-release-arm64-v8a-939d7664.apk`，**27,115,930 B**（⚠️ 与凌晨 `8dbae876` 包体积完全相同），SHA-256 `4fe2996ed7a4b1b7edef1474844ebd3239c8ceab18b202ef157cd6d40038cd1f`。含 `8dbae876` 之后 **3 笔**（均已 push，出包时 ahead=0）：
   - `8053c7d9` 全年收息节奏月柱与年度预计对账：存款/货基按日拆月计提，已宣告按除息日计入，未宣告按近 12 个月同期月份预估；12 个月合计对齐「今年预计」；月柱区分「已除息」与「待收（含预估）」（3 个生产文件 +114 / -38）。

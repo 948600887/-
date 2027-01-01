@@ -138,6 +138,7 @@ class HistoryViewModelTest {
         every { snapshotRepository.getSnapshotCountFlow() } returns flowOf(1)
 
         val vm = HistoryViewModel(assetRepository, snapshotRepository, preferencesManager)
+        vm.setSnapshotManagerVisible(true)
         vm.updateManagedSnapshot("2026-11-01", SnapshotAmountInput())
 
         val state = withTimeout(5_000) {
@@ -157,6 +158,7 @@ class HistoryViewModelTest {
             RuntimeException("db locked")
 
         val vm = HistoryViewModel(assetRepository, snapshotRepository, preferencesManager)
+        vm.setSnapshotManagerVisible(true)
         vm.deleteManagedSnapshot("2026-11-01")
 
         val state = withTimeout(5_000) { vm.uiState.first { it.managerError != null } }
@@ -174,6 +176,7 @@ class HistoryViewModelTest {
         coEvery { assetRepository.updateSnapshotAmounts("2026-11-01", input) } returns false
 
         val vm = HistoryViewModel(assetRepository, snapshotRepository, preferencesManager)
+        vm.setSnapshotManagerVisible(true)
         vm.updateManagedSnapshot("2026-11-01", input)
 
         val state = withTimeout(5_000) { vm.uiState.first { it.managerError != null } }
@@ -194,6 +197,7 @@ class HistoryViewModelTest {
         coEvery { snapshotRepository.deleteSnapshotsByDate("2026-11-01") } coAnswers { gate.await() }
 
         val vm = HistoryViewModel(assetRepository, snapshotRepository, preferencesManager)
+        vm.setSnapshotManagerVisible(true)
         vm.deleteManagedSnapshot("2026-11-01")
         assertTrue("第一个动作在途时应处于操作态", vm.uiState.value.isManagerOperating)
         vm.deleteManagedSnapshot("2026-11-01")
@@ -452,5 +456,125 @@ class HistoryViewModelTest {
         }
         assertNull(ok.errorMessage)
         assertEquals(today.minusDays(2), ok.customStartDate)
+    }
+
+    // ---------- 2027-01-01 复查 P3 修复回归（HST-02/03/04/05） ----------
+
+    @Test
+    fun `HST02 管理弹窗关闭后在途操作完成不写旧回执_重新打开也干净`() = runBlocking {
+        stubPreferences()
+        every { assetRepository.getAllAssets() } returns flowOf(listOf(asset))
+        every { snapshotRepository.getAllSnapshots() } returns flowOf(emptyList())
+        stubEmptySnapshotFlows()
+        val gate = CompletableDeferred<Unit>()
+        coEvery { snapshotRepository.deleteSnapshotsByDate("2026-11-01") } coAnswers { gate.await() }
+
+        val vm = HistoryViewModel(assetRepository, snapshotRepository, preferencesManager)
+        vm.setSnapshotManagerVisible(true)
+        vm.deleteManagedSnapshot("2026-11-01")
+        assertTrue("操作应先进入在途态", vm.uiState.value.isManagerOperating)
+
+        // 模拟弹窗被系统取消/关闭（UI 已禁关，这里兜底）：完成时不应把回执写给已关闭的弹窗
+        vm.setSnapshotManagerVisible(false)
+        gate.complete(Unit)
+        val closed = withTimeout(5_000) { vm.uiState.first { !it.isManagerOperating } }
+        assertNull("弹窗已关，成功回执不得写回：${closed.managerNotice}", closed.managerNotice)
+        assertNull(closed.managerError)
+
+        vm.setSnapshotManagerVisible(true)
+        val reopened = vm.uiState.value
+        assertNull("重新打开时不应带出上一次的旧回执", reopened.managerNotice)
+        assertNull(reopened.managerError)
+    }
+
+    @Test
+    fun `HST03 SQL初筛结果与脏日期列表都按timestamp复验_日历非法日期不漏不误收`() = runBlocking {
+        stubPreferences()
+        val today = MarketClock.today()
+        every { assetRepository.getAllAssets() } returns flowOf(listOf(asset))
+        val valid = snap(today.minusDays(1), 120.0)
+        // SQL 按 date 字符串范围把「2026-13-01」初筛进来，但 timestamp 在 1 月窗口外 → 必须剔除
+        val excludedByTimestamp = AssetSnapshot(
+            date = "2026-13-01",
+            timestamp = today.minusDays(90).toTimestampForHistoryTest(),
+            totalAssets = 200.0, totalLiabilities = 0.0, netAssets = 200.0
+        )
+        // 日历非法日期（GLOB 通过但 toLocalDate 解析失败，如月份 00），timestamp 在窗口内
+        // → 脏列表兜底按创建时刻纳入
+        val includedByTimestamp = AssetSnapshot(
+            date = "2026-00-15",
+            timestamp = today.toTimestampForHistoryTest(),
+            totalAssets = 80.0, totalLiabilities = 0.0, netAssets = 80.0
+        )
+        every { snapshotRepository.getSnapshotsInDateRange(any(), any()) } returns
+            flowOf(listOf(excludedByTimestamp, valid))
+        every { snapshotRepository.getInvalidDateSnapshots() } returns
+            flowOf(listOf(excludedByTimestamp, includedByTimestamp))
+        every { snapshotRepository.getSnapshotBeforeDate(any()) } returns flowOf(null)
+        every { snapshotRepository.getSnapshotCountFlow() } returns flowOf(3)
+
+        val vm = HistoryViewModel(assetRepository, snapshotRepository, preferencesManager)
+        val state = withTimeout(5_000) {
+            vm.uiState.first { it.snapshotsFrameReady && !it.isLoading }
+        }
+
+        val dates = state.filteredSnapshots.map { it.date }
+        assertFalse(
+            "SQL 初筛误收但 timestamp 在窗口外的日历非法行必须剔除：$dates",
+            excludedByTimestamp.date in dates
+        )
+        assertTrue(
+            "timestamp 在窗口内的日历非法行应由脏列表兜底纳入：$dates",
+            includedByTimestamp.date in dates
+        )
+        assertTrue("正常行应保留：$dates", valid.date in dates)
+        assertEquals("同一行同时出现在两条查询里也只能出现一次", dates.size, dates.distinct().size)
+    }
+
+    @Test
+    fun `HST04 保存快照在途时重复触发被忽略_只创建一次`() = runBlocking {
+        stubPreferences()
+        every { assetRepository.getAllAssets() } returns flowOf(listOf(asset))
+        stubEmptySnapshotFlows()
+        val gate = CompletableDeferred<Unit>()
+        val created = snap(MarketClock.today(), 150.0)
+        coEvery { assetRepository.createSnapshot(any()) } coAnswers {
+            gate.await()
+            created
+        }
+
+        val vm = HistoryViewModel(assetRepository, snapshotRepository, preferencesManager)
+        vm.saveSnapshot()
+        assertTrue("第一次保存应进入保存态", vm.uiState.value.isSaving)
+        vm.saveSnapshot()
+        gate.complete(Unit)
+        val done = withTimeout(5_000) { vm.uiState.first { !it.isSaving && it.saveResult != null } }
+        assertTrue("保存应成功：${done.saveResult}", done.saveResult!!.isSuccess)
+        coVerify(exactly = 1) { assetRepository.createSnapshot(any()) }
+    }
+
+    @Test
+    fun `HST05 快照管理列表保留前导零资产快照_展示口径仍剔除`() = runBlocking {
+        stubPreferences()
+        every { assetRepository.getAllAssets() } returns flowOf(listOf(asset))
+        stubEmptySnapshotFlows()
+        val zero = AssetSnapshot(
+            date = "2026-10-01",
+            timestamp = LocalDate.of(2026, 10, 1).toTimestampForHistoryTest(),
+            totalAssets = 0.0, totalLiabilities = 0.0, netAssets = 0.0
+        )
+        val a = snap(LocalDate.of(2026, 10, 2), 100.0)
+        val b = snap(LocalDate.of(2026, 10, 3), 110.0)
+        every { snapshotRepository.getAllSnapshots() } returns flowOf(listOf(b, zero, a))
+
+        val vm = HistoryViewModel(assetRepository, snapshotRepository, preferencesManager)
+        vm.setSnapshotManagerVisible(true)
+        val list = withTimeout(5_000) { vm.managerSnapshots.first { it.isNotEmpty() } }
+
+        assertEquals(
+            "前导零资产快照也应在快照管理可见（升序，供用户删除）：${list.map { it.date }}",
+            listOf("2026-10-01", "2026-10-02", "2026-10-03"),
+            list.map { it.date }
+        )
     }
 }

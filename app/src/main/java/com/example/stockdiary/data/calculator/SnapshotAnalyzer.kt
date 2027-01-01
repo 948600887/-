@@ -207,6 +207,20 @@ object SnapshotAnalyzer {
             .let { dropLeadingEmptySnapshots(it) }
 
     /**
+     * 快照管理列表口径（HST-05）：同日去重（保留创建时刻最新一条）→ 按日期升序，
+     * **不丢前导零资产空快照**。
+     *
+     * 与 [normalizeForDisplay] 的唯一区别：展示页把开头「正资产为 0」的自动补空点当假点隐藏，
+     * 但这些行真实占着库、也占用备份/统计的原始数据，快照管理必须能看见并删除它们，
+     * 否则用户永远清不掉。排序/去重仍与展示页同源，保证管理里看到的同一日期对应展示口径。
+     */
+    fun normalizeForManager(snapshots: List<AssetSnapshot>): List<AssetSnapshot> =
+        snapshots
+            .sortedByDescending { it.timestamp }
+            .distinctBy { it.date }
+            .sortedWith(SNAPSHOT_ORDER)
+
+    /**
      * 按「每月最后一条快照」算环比收益。
      *
      * 缺月时（如 3 月无快照）4 月那一根跨了 2 个月，用 [MonthlyReturn.monthsSpanned]

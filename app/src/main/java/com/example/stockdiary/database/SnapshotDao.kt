@@ -25,8 +25,17 @@ interface SnapshotDao {
     /**
      * date 无法解析成 yyyy-MM-dd 的历史脏行。按周期查询用 date 做范围，脏行会被范围条件
      * 漏掉；单独取出来在内存里按 timestamp 兜底纳入（不静默丢数据）。
+     *
+     * HST-03：只查 `NOT GLOB` 会漏掉「格式像日期、日历非法」的行（如 `2026-13-01`、
+     * `2026-02-30` —— 都是数字+横线，GLOB 通过但 `LocalDate.parse` 失败）。这里追加
+     * SQLite `date()` 规范化校验：解析失败（NULL）或规范化后与原串不相等（`2026-02-30`
+     * 会被归一成 `2026-03-02`）都按脏行捞出，交由 ViewModel 用 timestamp 兜底判断。
      */
-    @Query("SELECT * FROM asset_snapshots WHERE date NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' ORDER BY timestamp ASC")
+    @Query(
+        "SELECT * FROM asset_snapshots WHERE date IS NULL " +
+            "OR date NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' " +
+            "OR date(date) IS NULL OR date(date) <> date ORDER BY timestamp ASC"
+    )
     fun getInvalidDateSnapshots(): Flow<List<AssetSnapshot>>
 
     /** 「全部」周期分页读取的失效信号：新增/删除会改变行数 */

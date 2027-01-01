@@ -398,4 +398,29 @@ class SnapshotAnalyzerTest {
         assertEquals(2, stats.coveredDays)
         assertEquals(121.0, stats.maxValue, 1e-6)
     }
+
+    @Test
+    fun `管理列表口径保留前导零资产快照_展示口径仍剔除`() {
+        val zero = AssetSnapshot(
+            date = "2026-10-01",
+            timestamp = "2026-10-01".toTimestamp(),
+            totalAssets = 0.0, totalLiabilities = 0.0, netAssets = 0.0
+        )
+        val a = snapshot("2026-10-02", 100.0)
+        val b = snapshot("2026-10-03", 110.0)
+        // 同日重复行：较早 timestamp 的应被去重（保留最新一条）
+        val dupOld = a.copy(timestamp = a.timestamp - 1000, totalAssets = 90.0, netAssets = 90.0)
+        val input = listOf(b, zero, a, dupOld)
+
+        val managed = SnapshotAnalyzer.normalizeForManager(input)
+        assertEquals(listOf("2026-10-01", "2026-10-02", "2026-10-03"), managed.map { it.date })
+        assertEquals("同日去重应保留 timestamp 最新的那条", 100.0, managed[1].netAssets, 1e-9)
+
+        val displayed = SnapshotAnalyzer.normalizeForDisplay(input)
+        assertEquals(
+            "展示口径仍剔除前导零资产空快照",
+            listOf("2026-10-02", "2026-10-03"),
+            displayed.map { it.date }
+        )
+    }
 }

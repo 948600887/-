@@ -163,7 +163,7 @@ class HistoryViewModel(
             if (!visible) {
                 flowOf(emptyList())
             } else {
-                snapshotRepository.getAllSnapshots().map { SnapshotAnalyzer.normalizeForDisplay(it) }
+                snapshotRepository.getAllSnapshots().map { SnapshotAnalyzer.normalizeForManager(it) }
             }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -309,6 +309,8 @@ class HistoryViewModel(
     }
 
     fun saveSnapshot() {
+        // HST-04：重复触发/连点直接忽略（界面也会在加载未就绪时禁用入口）
+        if (_uiState.value.isSaving) return
         viewModelScope.launch {
             _uiState.update { it.copy(isSaving = true, saveResult = null, errorMessage = null) }
             val result = runCatching {
@@ -409,10 +411,14 @@ class HistoryViewModel(
             snapshotRepository.getSnapshotBeforeDate(start),
             snapshotRepository.getSnapshotCountFlow()
         ) { inRange, invalidDate, baseline, totalCount ->
+            // SQL 只按 date 字符串做范围初筛：日历非法日期（2026-13-01 / 2026-02-30）的
+            // 字符串可能落进范围，也可能在范围外但 timestamp 在窗口内。统一用同一口径复验
+            // （HST-03），否则脏行会绕过 timestamp 兜底或漏掉。
+            val checkedInRange = inRange.filter { isSnapshotInWindow(it, period, today) }
             val dirtyInWindow = invalidDate.filter { isSnapshotInWindow(it, period, today) }
             SnapshotWindow(
                 // 只展示窗口内的行；基准点单独放 base，避免「1周」放出窗口外那一天
-                rows = SnapshotAnalyzer.normalizeForDisplay(inRange + dirtyInWindow),
+                rows = SnapshotAnalyzer.normalizeForDisplay(checkedInRange + dirtyInWindow),
                 base = baseline,
                 totalCount = totalCount
             )
@@ -429,11 +435,13 @@ class HistoryViewModel(
             snapshotRepository.getSnapshotBeforeDate(startText),
             snapshotRepository.getSnapshotCountFlow()
         ) { inRange, invalidDate, baseline, totalCount ->
+            // 同固定周期：SQL 结果按 date 口径复验，日历非法日期走 timestamp 兜底（HST-03）
+            val checkedInRange = inRange.filter { isSnapshotInDateRange(it, range.start, range.end) }
             val dirtyInWindow = invalidDate.filter {
                 isSnapshotInDateRange(it, range.start, range.end)
             }
             SnapshotWindow(
-                rows = SnapshotAnalyzer.normalizeForDisplay(inRange + dirtyInWindow),
+                rows = SnapshotAnalyzer.normalizeForDisplay(checkedInRange + dirtyInWindow),
                 base = baseline,
                 totalCount = totalCount
             )
@@ -574,8 +582,9 @@ class HistoryViewModel(
     /** 打开/关闭快照管理列表（弹窗自身不做数据加载，交给 [managerSnapshots] 按需订阅） */
     fun setSnapshotManagerVisible(visible: Boolean) {
         _snapshotManagerVisible.value = visible
-        // 关闭弹窗时清掉上一次的弹窗内错误/回执，下次打开是干净状态
-        if (!visible) clearManagerMessage()
+        // HST-02：打开与关闭都清一次。关闭后若在途操作才完成，旧回执可能晚到写回；
+        // 下次打开必须从干净状态开始，不能把上一轮的「已删除/失败」带出来。
+        clearManagerMessage()
     }
 
     /** 清掉快照管理弹窗内的错误/成功回执（用户关弹窗或开始下一个动作时） */
@@ -605,11 +614,15 @@ class HistoryViewModel(
                 if (e is CancellationException) throw e
                 AppLogger.e("删除快照失败: ${e.message}", e, "HistoryVM")
             }
+            // 弹窗已关时不写回执：否则下次打开会看到上一轮的旧消息（HST-02）
+            val visible = _snapshotManagerVisible.value
             _uiState.update { current ->
                 current.copy(
                     isManagerOperating = false,
-                    managerError = result.exceptionOrNull()?.let { e -> "删除快照失败：${e.message}" },
-                    managerNotice = if (result.isSuccess) "已删除 $date 的快照" else null
+                    managerError = if (visible) {
+                        result.exceptionOrNull()?.let { e -> "删除快照失败：${e.message}" }
+                    } else null,
+                    managerNotice = if (visible && result.isSuccess) "已删除 $date 的快照" else null
                 )
             }
         }
@@ -631,11 +644,14 @@ class HistoryViewModel(
                 if (e is CancellationException) throw e
                 AppLogger.e("重存快照失败: ${e.message}", e, "HistoryVM")
             }
+            val visible = _snapshotManagerVisible.value
             _uiState.update { current ->
                 current.copy(
                     isManagerOperating = false,
-                    managerError = result.exceptionOrNull()?.let { e -> "重存快照失败：${e.message}" },
-                    managerNotice = if (result.isSuccess) "已用当前持仓重存 $date 的快照" else null
+                    managerError = if (visible) {
+                        result.exceptionOrNull()?.let { e -> "重存快照失败：${e.message}" }
+                    } else null,
+                    managerNotice = if (visible && result.isSuccess) "已用当前持仓重存 $date 的快照" else null
                 )
             }
         }
@@ -665,11 +681,14 @@ class HistoryViewModel(
                 if (e is CancellationException) throw e
                 AppLogger.e("编辑快照失败: ${e.message}", e, "HistoryVM")
             }
+            val visible = _snapshotManagerVisible.value
             _uiState.update { current ->
                 current.copy(
                     isManagerOperating = false,
-                    managerError = result.exceptionOrNull()?.let { e -> "编辑快照失败：${e.message}" },
-                    managerNotice = if (result.isSuccess) "已保存 $date 的金额修改" else null
+                    managerError = if (visible) {
+                        result.exceptionOrNull()?.let { e -> "编辑快照失败：${e.message}" }
+                    } else null,
+                    managerNotice = if (visible && result.isSuccess) "已保存 $date 的金额修改" else null
                 )
             }
         }

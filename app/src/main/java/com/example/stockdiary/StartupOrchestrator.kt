@@ -247,6 +247,11 @@ class StartupOrchestrator(
                     attemptCount = prefs.getCloseRefreshAttemptCount(),
                     lastCloseRefreshTimeMillis = prefs.getLastCloseRefreshTimeMillis()
                 )
+            }.onFailure {
+                // 回落不能是无声的：静默退回 2 小时阈值口径时，昨日缺口可能被
+                // 「昨晚推进过的 lastSyncTime」掩盖，诊断时只能靠这条日志知道
+                // 「强制补判定没有跑成、为什么当天没补昨日」。
+                AppLogger.e("读取收盘补偿状态失败，跳过次日强制补判定", it, "StockDiaryApplication")
             }.getOrDefault(false)
             if (forceForYesterday) {
                 AppLogger.i(
@@ -320,7 +325,26 @@ class StartupOrchestrator(
                     // （514 风险）。attemptDate==昨天意味着昨晚重试链已死
                     // （shouldAttemptCloseRefresh 是同日口径），清掉不影响任何调度；
                     // 只删 attempt 日期/计数，不动 lastCloseRefreshTime 与补偿链本身。
-                    prefs.clearCloseRefreshAttempts()
+                    //
+                    // 清除前必须**重读** AttemptDate（防跨日误清）：补刷收尾可能跨过
+                    // 21:30——竞态场景：21:20 冷启动触发补昨日，网络补刷 70 秒级收尾
+                    // 已到 21:31，今晚 Worker 的 21:30 补偿轮可能刚写入
+                    // AttemptDate=今天 的新一轮尝试。启动时读出的 forceForYesterday
+                    // 只是那个时点的快照，按它直接清会把今晚的尝试记录误删（计数/日期
+                    // 凭据丢失，今晚补偿语义被破坏）。因此与触发判定
+                    // shouldForceRefreshForYesterday 保持同源的**自然日语义**：
+                    // 仍==昨天才清；已变成今天（或已清空/更旧）说明今晚补偿链已接管，
+                    // 不清、留一条日志便于诊断。
+                    val attemptDateNow = prefs.getCloseRefreshAttemptDate()
+                    if (attemptDateNow == nowShanghai().toLocalDate().minusDays(1).toString()) {
+                        prefs.clearCloseRefreshAttempts()
+                    } else {
+                        AppLogger.i(
+                            "AttemptDate 已不是昨天（今晚补偿轮刚记录或已被清），" +
+                                "跳过清理昨晚残留的补偿尝试记录",
+                            "StockDiaryApplication"
+                        )
+                    }
                 }
             } else {
                 AppLogger.i(

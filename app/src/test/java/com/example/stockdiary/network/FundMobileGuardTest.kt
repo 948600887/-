@@ -8,6 +8,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 东财移动端限流串号防护的契约（2027-01-01 真机事故）：
@@ -61,10 +62,43 @@ class FundMobileGuardTest {
     }
 
     @Test
-    fun `窗口内再次身份不符会顺延静默窗但只打一次开启日志`() {
+    fun `窗口内再次身份不符不刷新窗口_不后滑且只打一次开启日志`() {
         assertTrue(FundMobileGuard.markIdentityMismatch("fund_nav", "016718", "161226", now = base))
         assertFalse(FundMobileGuard.markIdentityMismatch("fund_nav", "016481", "161226", now = base + 1000))
-        assertTrue(FundMobileGuard.isQuarantined(base + 1000 + FundMobileGuard.QUARANTINE_MS - 1))
+        // 不后滑：静默窗仍以首次开窗时刻（base）起算，窗内重复上报不延长/不重置窗口
+        assertTrue(FundMobileGuard.isQuarantined(base + FundMobileGuard.QUARANTINE_MS - 1))
+        assertFalse(FundMobileGuard.isQuarantined(base + FundMobileGuard.QUARANTINE_MS))
+        assertEquals(0L, FundMobileGuard.quarantineRemainingMs(base + FundMobileGuard.QUARANTINE_MS))
+    }
+
+    @Test
+    fun `并发首撞只开一个静默窗_恰好一个线程返回true`() {
+        // 回归钉死：isQuarantined 判断与窗口写入必须在同一临界区，否则并发的多个
+        // 首撞线程都读到「未在窗内」、各自刷新 mismatchAt，窗口起点被反复向后滑。
+        val opened = AtomicInteger(0)
+        val threads = (0 until 8).map { i ->
+            Thread {
+                // 并发首撞用同一时刻：真实调用都取 System.currentTimeMillis()，
+                // 若各线程传入递增但乱序到达的 now，后到线程会算出 now < mismatchAt
+                // （时钟回拨语义）而被误判为窗外，测的就不是临界区原子性了。
+                if (FundMobileGuard.markIdentityMismatch(
+                        "fund_nav", "01671$i", "161226", now = base
+                    )
+                ) {
+                    opened.incrementAndGet()
+                }
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join() }
+        assertEquals("并发首撞只能有一个线程开新窗（返回 true）", 1, opened.get())
+        // 窗口起点是并发竞争的胜者（落在 [base, base+7] 内），窗尾起点 + QUARANTINE_MS：
+        // 在 base+7 处无论谁是胜者都必须仍在窗内，且窗口长度不小于 QUARANTINE_MS - 7
+        assertTrue(FundMobileGuard.isQuarantined(base + 7))
+        assertTrue(
+            "窗口至少要开满 QUARANTINE_MS - 7",
+            FundMobileGuard.quarantineRemainingMs(base) >= FundMobileGuard.QUARANTINE_MS - 7
+        )
     }
 
     @Test

@@ -767,15 +767,22 @@ class ColdStartRefreshPolicyTest {
      * 此时冷启动必须无视阈值强制补一轮。
      */
 
-    /** 补偿重试耗尽的残留状态：AttemptDate=昨晚，AttemptCount>=MAX，成功时间戳停在更早 */
-    private fun exhaustedYesterdayAttempt(lastCloseRefreshMillis: Long): Triple<String?, Int, Long> =
+    /**
+     * 「≥2 轮尝试且未成功」的残留状态：AttemptDate=昨晚，AttemptCount>=MAX，
+     * 成功时间戳停在更早。
+     * 措辞说明（与 shouldForceRefreshForYesterday 的 KDoc 同步）：MAX=2、一夜最多 3 轮，
+     * count=MAX 既可能是「重试链按上限放弃」，也可能是「第 3 轮被 Doze 压掉」——
+     * 本用例钉的是「达上限未成功就触发」，不承诺成因可区分。
+     */
+    private fun maxedOutYesterdayAttempt(lastCloseRefreshMillis: Long): Triple<String?, Int, Long> =
         Triple("2026-12-24", MAX_CLOSE_REFRESH_RETRIES, lastCloseRefreshMillis)
 
     @Test
-    fun `昨日交易日补偿耗尽_次日任意时间打开返回强制补`() {
-        // 2026-12-24（周四，交易日）补偿耗尽，次日（12-25 周五）凌晨/早上/晚上打开都触发
+    fun `昨日交易日补偿达上限未成功_次日任意时间打开返回强制补`() {
+        // 2026-12-24（周四，交易日）补偿达上限且未成功，次日（12-25 周五）
+        // 凌晨/早上/晚上打开都触发
         val (attemptDate, count, lastClose) =
-            exhaustedYesterdayAttempt(shanghaiMillis("2026-12-23", 21, 35))
+            maxedOutYesterdayAttempt(shanghaiMillis("2026-12-23", 21, 35))
         for (now in listOf(
             at("2026-12-25", 2, 0),   // 凌晨：2 小时阈值放宽档（hour>=20）不满足，强制分支兜住
             at("2026-12-25", 8, 30),  // 早高峰
@@ -851,8 +858,9 @@ class ColdStartRefreshPolicyTest {
 
     @Test
     fun `昨晚只尝试一次_按口径不触发_口径局限钉住`() {
-        // AttemptCount < MAX：无法区分「源限流按上限放弃」与「第一次就被 Doze 压掉」，
-        // 取保守侧不强制（避免把正常失败升级成次日强制全量）。这是有意的口径局限，
+        // 口径是「≥2 轮尝试且未成功」（AttemptCount >= MAX=2）：count=1 落在口径外。
+        // 无法区分「源限流按上限放弃」与「第一次就被 Doze 压掉」，取保守侧不强制
+        // （避免把正常失败升级成次日强制全量）。这是有意的口径局限，
         // KDoc 有写；若要覆盖，需要新增显式「补偿完成日」字段。
         assertFalse(
             shouldForceRefreshForYesterday(

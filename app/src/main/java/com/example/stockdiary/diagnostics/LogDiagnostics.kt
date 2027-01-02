@@ -187,8 +187,9 @@ object LogDiagnostics {
      */
     fun collect(context: Context): Report {
         // 2027-01-02 诊断包：报告头 verbose 字节数（2357700）比 zip 实际条目（2357863）少 163，
-        // 因为生成头时队里还有未落盘记录、随后 zip 打包前才 flush。先强制落盘再取长度/读正文，
-        // 保证报告里的「共 N 字节」与同一时刻磁盘文件一致。
+        // 因为生成头时队里还有未落盘记录、随后 zip 打包前才 flush。先强制落盘再取长度/读正文。
+        // 准一致：flush 后采样，采样到打包之间新落盘的日志不保证纳入（不对齐到零偏差，
+        // 只保证同一来源同一时刻，不引入新的时序假设）。
         AppLogger.forceFlush()
         // crashReportsDir 在外部存储不可用时返 null：此时「读不到崩溃报告」，
         // 与「真的没有崩溃报告」是两件事，但报告里都只能如实呈现为空列表
@@ -920,16 +921,38 @@ object LogDiagnostics {
             val target = File(dir, name)
             file = target
             // 先 flush 再取实际长度与文件列表：UI 的 collect() 与用户点「导出 zip」之间可能又
-            // 落盘了日志；若沿用旧 report 的长度，头部「共 N 字节」会与 zip 条目实际字节数不符。
+            // 落盘了日志；若沿用旧 report 的字节统计，头部「共 N 字节」会偏差。
+            // 准一致：flush 后采样，采样到打包之间新落盘的日志不保证纳入（不对齐到零偏差，
+            // 只保证字节统计与实际打包文件同源同刻，不引入新的时序假设）。
             AppLogger.forceFlush()
-            val zipLogFiles = collectZipLogFiles()
-            val freshVerboseFiles = AppLogger.getVerboseLogFiles().orEmpty()
+            // 两条日志通道只在这里枚举一次：zip 条目与报告头的 verbose 字节数/份数
+            // 都来自这一份列表，保证同源同刻
+            val mainFiles = AppLogger.getLogFiles().orEmpty()
+            val verboseFiles = AppLogger.getVerboseLogFiles().orEmpty()
+            val zipLogFiles = mainFiles + verboseFiles
+            // flush 后从磁盘长度一次性重算全部字节统计（omitted 与 verbose 同源同刻），
+            // 而不是只刷 verbose 两字段：omittedLogBytes 是 collect() 时按当时的文件长度
+            // 模拟出来的，日志在 collect→export 之间增长后旧值已经过期。
             val freshReport = report.copy(
-                verboseLogFileCount = freshVerboseFiles.size,
-                verboseLogBytes = freshVerboseFiles.sumOf {
+                omittedLogBytes = omittedBytesOf(mainFiles),
+                verboseLogFileCount = verboseFiles.size,
+                verboseLogBytes = verboseFiles.sumOf {
                     runCatching { it.length() }.getOrDefault(0L)
                 }
             )
+            // 一致性自检（不闭环重试）：打包前对同一份列表再 stat 一次，若 verbose 字节数
+            // 与刚写入报告头的值已不一致，只记一条 WARN——说明采样到打包之间有新日志落盘，
+            // 头部偏差在「准一致」承诺之内，观察用
+            val preZipVerboseBytes = verboseFiles.sumOf {
+                runCatching { it.length() }.getOrDefault(0L)
+            }
+            if (preZipVerboseBytes != freshReport.verboseLogBytes) {
+                AppLogger.w(
+                    "诊断包自检：打包前 verbose 字节已从 ${freshReport.verboseLogBytes} " +
+                        "变为 $preZipVerboseBytes（采样到打包之间有新日志落盘）",
+                    "LogDiagnostics"
+                )
+            }
             writeZipReport(
                 target = target,
                 header = buildZipHeader(
@@ -951,9 +974,32 @@ object LogDiagnostics {
         }
     }
 
-    /** zip 包要带的日志：主线 `app.log*` + 独立通道 `app.verbose.log*`（都是磁盘文件）。 */
-    private fun collectZipLogFiles(): List<File> =
-        (AppLogger.getLogFiles().orEmpty()) + (AppLogger.getVerboseLogFiles().orEmpty())
+    /**
+     * 按文本导出的同一口径，从磁盘文件长度实算「文本导出会省略的字节数」。
+     *
+     * 只 stat 长度、不读正文，预算逻辑与 [collectLogFiles] 一致（新的在前、
+     * 超 [EXPORT_MAX_BYTES] 预算后整份计入省略）。与 [collectLogFiles] 的唯一偏差：
+     * 后者对读正文失败的文件不计省略，这里按长度口径仍然计入——仅在 IO 异常时
+     * 出现个位数差异，换来的是省略量可以不读文件就重算（exportZip 在 flush 后
+     * 调用它，让报告头与磁盘现状同源同刻）。
+     */
+    private fun omittedBytesOf(files: List<File>): Long {
+        var budget = EXPORT_MAX_BYTES
+        var omitted = 0L
+        for (file in files) {
+            val length = runCatching { file.length() }.getOrDefault(0L)
+            if (length <= 0L) continue
+            if (budget <= 0L) {
+                omitted += length
+            } else if (length <= budget) {
+                budget -= length
+            } else {
+                omitted += length - budget
+                budget = 0L
+            }
+        }
+        return omitted
+    }
 
     /** zip 包要带的崩溃报告（磁盘上最多 50 份，由 pruneCrashFiles 控制，新的在前）。 */
     private fun collectZipCrashFiles(context: Context): List<File> {

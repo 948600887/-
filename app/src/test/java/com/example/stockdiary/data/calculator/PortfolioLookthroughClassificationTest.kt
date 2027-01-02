@@ -130,6 +130,20 @@ class PortfolioLookthroughClassificationTest {
     }
 
     @Test
+    fun `REIT代码带交易所后缀仍按代码段识别_非REIT段不受影响`() {
+        // 券商导入常见 `508080.SH` 后缀形态：剥掉 .SH 后仍须按 508 段判成 REIT。
+        val shSuffix = calc("508080.SH", "北京亦庄", snapshot("508080", reportDate = ""))
+        assertEquals(PortfolioLookthroughCalculator.LookthroughStatus.REIT, shSuffix.status)
+
+        // 513180（沪市恒生科技 ETF）不是 REIT 号段：即使带 .SH 后缀也不得误判成 REIT。
+        val nonReitSuffix = calc("513180.SH", "恒生科技ETF", snapshot("513180", reportDate = ""))
+        assertEquals(
+            PortfolioLookthroughCalculator.LookthroughStatus.NO_STOCK_HOLDINGS,
+            nonReitSuffix.status
+        )
+    }
+
+    @Test
     fun `债券占比低于15的债券型基金按类型归纯债`() {
         val typed = calc(
             "fund_400030",

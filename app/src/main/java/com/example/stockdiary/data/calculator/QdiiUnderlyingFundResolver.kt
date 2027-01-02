@@ -1,6 +1,7 @@
 package com.example.stockdiary.data.calculator
 
 import com.example.stockdiary.utils.NameMatchText
+import java.util.Locale
 
 /**
  * QDII-FOF 境内底层基金的**首批人工核验映射**（名称 → 6 位基金代码）。
@@ -34,7 +35,7 @@ object QdiiUnderlyingFundResolver {
      * 版本号：映射表变更时 +1，让缓存里的旧解析结果重新读取（目前由调用方即时解析，
      * 保留常量供磁盘缓存/诊断记录追溯口径）。
      */
-    const val RESOLVER_VERSION = 1
+    const val RESOLVER_VERSION = 2
 
     /**
      * 按季报里的基金全称解析境内 ETF 代码；不是已核验名单返回 null。
@@ -54,5 +55,7 @@ object QdiiUnderlyingFundResolver {
         .replace("（", "(")
         .replace("）", ")")
         .filterNot { it.isWhitespace() }
-        .uppercase()
+        // Locale.ROOT：默认 locale 的 uppercase 在土耳其语等环境下对 i/I 有特殊规则，
+        // 会让同一输入在不同设备上归一出不同的键。
+        .uppercase(Locale.ROOT)
 }

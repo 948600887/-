@@ -1171,6 +1171,73 @@ class FundHoldingAPITest {
     }
 
     @Test
+    fun `移动端host熔断期闸门短路不计熔断`() = runBlocking {
+        // 与 fetchFromMobile 的 HostTrafficGate.isBlocked 短路点对应：fundmobapi 同域
+        // host 级熔断期内，移动端回落入口直接抛 gateShortCircuited=true 的 SOURCE 异常，
+        // 这类「闸门自己拦的」失败不得喂整源熔断（否则熔断里再熔断，档案可用的基金也被挡）。
+        FundHoldingAPI.archiveFetcher = { _, _, _, _ ->
+            throw java.net.SocketTimeoutException("模拟档案超时")
+        }
+        // 用 setUp 注入的假时钟把 fundmobapi 置为熔断态（45 分钟窗口内）
+        HostTrafficGate.markThrottled(
+            HostTrafficGate.HOST_FUND_MOBILE, "mobile:fund_400000", 514
+        )
+        assertTrue(
+            "前置：fundmobapi 应处于熔断态",
+            HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_MOBILE)
+        )
+        try {
+            repeat(5) { index ->
+                val r = FundHoldingAPI.getHoldings("fund_40000$index", forceRefresh = true)
+                assertTrue("host 熔断短路应失败", r.isError)
+            }
+            assertEquals("闸门短路不得累计连续失败", 0, FundHoldingAPI.failureCount())
+            assertFalse("闸门短路不得开熔断", FundHoldingAPI.isDisabled())
+        } finally {
+            HostTrafficGate.resetForTesting()
+        }
+    }
+
+    @Test
+    fun `排队期间同域撞限流acquire抛Throttled短路不计熔断`() = runBlocking {
+        // 与 fetchFromMobile 的 acquire→ThrottledException 短路点对应：进入移动端回落时
+        // host 尚未熔断（isBlocked=false），排队等令牌期间同域其他请求撞上 514 →
+        // acquire 复查发现熔断抛 ThrottledException → 转成 gateShortCircuited=true 的
+        // SOURCE 异常，同样不得喂整源熔断。
+        FundHoldingAPI.archiveFetcher = { _, _, _, _ ->
+            throw java.net.SocketTimeoutException("模拟档案超时")
+        }
+        // 先抽干 fundmobapi 令牌桶（burst 4），让移动端 acquire 真的进入等待
+        repeat(4) { HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_MOBILE) }
+        var armed = false
+        FundArchiveTrafficGate.sleeper = { ms ->
+            if (!armed) {
+                armed = true
+                // 模拟「排队等令牌期间，同域别的请求撞上 514」：等待中被标限流，
+                // acquire 下一轮复查发现熔断，抛 ThrottledException。
+                HostTrafficGate.markThrottled(
+                    HostTrafficGate.HOST_FUND_MOBILE, "mobile:fund_400000", 514
+                )
+            }
+            gateNow += ms
+        }
+        try {
+            repeat(5) { index ->
+                val r = FundHoldingAPI.getHoldings("fund_40000$index", forceRefresh = true)
+                assertTrue("排队撞限流短路应失败", r.isError)
+            }
+            assertTrue(
+                "前置：等待期间应已被标熔断",
+                HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_MOBILE)
+            )
+            assertEquals("闸门短路不得累计连续失败", 0, FundHoldingAPI.failureCount())
+            assertFalse("闸门短路不得开熔断", FundHoldingAPI.isDisabled())
+        } finally {
+            HostTrafficGate.resetForTesting()
+        }
+    }
+
+    @Test
     fun `档案空表且移动端静默窗短路_降级缓存并保留基金投资占比`() = runBlocking {
         // 2027-01-02 真机 501312 / 501225 / 013402：档案 jjcc/zqcc 都是空 content，
         // 移动端在 161226 串号静默窗里被闸门短路。旧实现失败不缓存 → 每次进页面重抓；

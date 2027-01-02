@@ -12,6 +12,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -1198,6 +1200,14 @@ object FundHoldingAPI : FundHoldingLoader {
         return try {
             withTimeout(remaining) { fetcher(fcode, year, month, bond) }
         } catch (e: TimeoutCancellationException) {
+            // 区分两类 TimeoutCancellationException（它是 CancellationException 的子类）：
+            // 1. 本函数自己的 withTimeout 到点（注入假源的兜底墙钟）→ 转成 SocketTimeoutException
+            //    走「硬截止」语义，调用方据此不再试下一个候选；
+            // 2. 外层协程取消（上级 withTimeout 先到 / cancel）→ 此时当前 Job 已不活跃，
+            //    必须原样重抛，否则结构化取消被吞、外层超时被误报成硬截止并继续走移动端回落。
+            // 判据：自身超时只取消 withTimeout 的子协程，外层 Job 仍活跃；外层取消时
+            // 当前协程的 Job 已取消（isActive=false）。
+            if (!currentCoroutineContext().isActive) throw e
             AppLogger.w(
                 "请求硬截止触发 档案取数点 code=$fcode type=${if (bond) "zqcc" else "jjcc"} " +
                     "period=$year/$month timeout=${remaining}ms " +
@@ -1523,7 +1533,8 @@ object FundHoldingAPI : FundHoldingLoader {
                 }
                 if (!it.isSuccessful) return null
                 val body = ResponseBodyLimits.readTextLimited(it.body) ?: return null
-                FundHoldingParser.parseFundInvestmentRatio(body)
+                // 带请求码做行级身份自检：行 FCODE 与请求码不符的行直接丢弃（2027-01-02 复核）。
+                FundHoldingParser.parseFundInvestmentRatio(body, fcode)
             }
         } catch (e: CancellationException) {
             throw e

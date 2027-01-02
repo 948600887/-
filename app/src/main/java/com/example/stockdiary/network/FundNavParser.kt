@@ -153,8 +153,9 @@ object FundNavParser {
                 status = SourceIdentity.MISMATCH,
                 detail = "净值响应属于其他基金"
             )
-            // 源端配额耗尽后任意 FCODE 都回 161226：解析层直接打开同域静默窗，
-            // 健康检查等旁路调用也会立刻停止后续无效请求。
+            // 任何 FCODE 身份不符都会打开移动端全链路静默窗，不限于 161226 串号这种
+            // 已知形态：身份对不上本身就说明该出口 IP 此刻不可信。健康检查等旁路调用
+            // 也会因静默窗生效而立刻停止后续无效请求。
             FundMobileGuard.markIdentityMismatch("fund_nav", fundCode, observedCode)
             return ParseOutcome.IdentityMismatch
         }

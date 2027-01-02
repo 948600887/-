@@ -1327,6 +1327,9 @@ object PortfolioLookthroughCalculator {
         val raw = fundSymbol?.trim()?.lowercase(Locale.ROOT) ?: return false
         val code = raw.removePrefix("fund_")
             .removePrefix("sh").removePrefix("sz").removePrefix("bj")
+            // 交易所**后缀**形态（`508080.SH`，大小写不敏感——已先 lowercase）：券商
+            // 导入常见这种写法，不剥后缀会因带点落到 6 位数字校验失败。
+            .removeSuffix(".sh").removeSuffix(".sz")
         if (code.length != 6 || !code.all { it.isDigit() }) return false
         return code.startsWith("508") || code.startsWith("180")
     }

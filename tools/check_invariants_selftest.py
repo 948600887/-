@@ -24,6 +24,7 @@ VALIDATION PASSED —— 一个会假绿的防线比没有防线更危险。本�
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -95,6 +96,27 @@ def mutate(root: str, rel: str, old: str, new: str) -> None:
         handle.write(text.replace(old, new, 1))
 
 
+def _read_call_ms_now() -> str:
+    """A6 锚点加固（2027-01-02 复查）：启动时从真实 APIConfig.kt 读出 CALL_MS 实值。
+
+    旧锚点把 `const val CALL_MS = 35000` 写死成字面量：实值一旦随硬截止调整漂移，
+    mutate 要么找不到片段直接 RuntimeError，要么更糟——改的是旧字面量而校验器读的
+    是新实值，负向反证悄悄失效。mutate 只支持字面量替换，所以在这里先多一步
+    grep，把实值读出来再构造 old/new。
+    """
+    path = os.path.join(ROOT, API_CONFIG)
+    with open(path, encoding="utf-8") as handle:
+        match = re.search(r"const\s+val\s+CALL_MS\s*=\s*(\d+)", handle.read())
+    if match is None:
+        raise RuntimeError(f"APIConfig.kt 里读不到 const val CALL_MS，A6 锚点失效：{path}")
+    return match.group(1)
+
+
+_CALL_MS_NOW = _read_call_ms_now()
+# 写坏值必须与实值不同（且 < 20000 才会被 A6 拦下）；实值恰好等于写坏值时退一档。
+_CALL_MS_BAD = "5000" if _CALL_MS_NOW != "5000" else "4999"
+
+
 # 每个坏样本：rule 为期望 FAIL 的规则；mutations 为（文件, 原文, 写坏后）列表；
 # add_files 为（源相对路径, 目标相对路径）列表（在副本内复制，用于构造「完美一致却危险」的 v20）。
 # 目录名带序号：同名规则有多个用例时（A1/A2）不带序号会撞目录。
@@ -108,16 +130,22 @@ BAD_CASES = [
                     '                .addHeader("Referer", "https://finance.sina.com.cn")',
                     '                .addHeader("Referer", "https://finance.sina.com.cn")\n'
                     '                .addHeader("Accept-Encoding", "gzip")')]},
-    {"rule": "A6", "label": "CALL_MS 从 35000 下调到 5000（锚点随 2027-01-02 硬截止调整同步）",
-     "mutations": [(API_CONFIG, "const val CALL_MS = 35000", "const val CALL_MS = 5000")]},
+    {"rule": "A6", "label": f"CALL_MS 实值 {_CALL_MS_NOW} 下调到 {_CALL_MS_BAD}（锚点运行时从 APIConfig.kt 读实值，不写死字面量）",
+     "mutations": [(API_CONFIG,
+                    f"const val CALL_MS = {_CALL_MS_NOW}",
+                    f"const val CALL_MS = {_CALL_MS_BAD}")]},
     {"rule": "A4", "label": "compose-bom 从 2024.02.00 漂到 2024.03.00",
      "mutations": [(BUILD_GRADLE,
                     'implementation(platform("androidx.compose:compose-bom:2024.02.00"))',
                     'implementation(platform("androidx.compose:compose-bom:2024.03.00"))')]},
+    # A3/A8/A11 锚点加固（2027-01-02 复查）：锚点从 `) : ViewModel() {` 换成
+    # `class PortfolioViewModel(`。类声明行不太会消失（构造参数怎么改都仍在它下面），
+    # 而注入内容随 mutation 定义不变——校验器只按行 grep 调用形态，注入行落在
+    # 构造参数区不影响负向反证的成立。
     {"rule": "A3", "label": "在 PortfolioViewModel 里加整块 savePreferences(...) 直接写入",
      "mutations": [(PORTFOLIO_VM,
-                    ") : ViewModel() {",
-                    ") : ViewModel() {\n"
+                    "class PortfolioViewModel(",
+                    "class PortfolioViewModel(\n"
                     "    private val _invariantProbe = container.dashboardPreferencesManager"
                     ".savePreferences(com.example.stockdiary.data.prefs.DashboardPreferences())")]},
     {"rule": "A1", "label": "QA 实验 D：去掉 const，把并发度字面量 16 复制回 AssetSyncManager",
@@ -138,8 +166,8 @@ BAD_CASES = [
      "add_files": [(SCHEMA_19, SCHEMA_20)]},
     {"rule": "A8", "label": "在 PortfolioViewModel 里直调 AssetSyncManager.syncAllAssets（绕过 Coordinator）",
      "mutations": [(PORTFOLIO_VM,
-                    ") : ViewModel() {",
-                    ") : ViewModel() {\n"
+                    "class PortfolioViewModel(",
+                    "class PortfolioViewModel(\n"
                     "    private val _a8Probe = AssetSyncManager.syncAllAssets(")]},
     # 2026-12-11 启动编排外提后，A10 的判据载体从 StockDiaryApplication.kt
     # 换成 data/sync/StartupSteps.kt：删掉起第二阶段那个 launch 块里的 join 行，
@@ -158,8 +186,8 @@ BAD_CASES = [
     # 调用点，校验器照样打印 11/11 PASSED，等于没检查。
     {"rule": "A11", "label": "在 PortfolioViewModel 里插入第二个 fillMissingSnapshots( 调用点",
      "mutations": [(PORTFOLIO_VM,
-                    ") : ViewModel() {",
-                    ") : ViewModel() {\n"
+                    "class PortfolioViewModel(",
+                    "class PortfolioViewModel(\n"
                     "    private suspend fun _a11Probe() = fillMissingSnapshots("
                     "ColdStartRefreshOutcome.Fresh)")]},
 ]

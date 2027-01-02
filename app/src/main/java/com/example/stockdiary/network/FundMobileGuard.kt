@@ -50,6 +50,12 @@ internal object FundMobileGuard {
     /**
      * 记录一次「响应属于其他基金」（净值 / 画像 / 档案存在性任一基金码接口）。
      *
+     * 原子语义：`isQuarantined` 判断与窗口写入在同一个锁临界区内完成——并发首撞时
+     * 恰好只有一个线程开新窗（返回 true），不会各自刷新把窗口起点向后滑。
+     *
+     * **窗内不后滑**：已处于静默窗内时**不刷新** [mismatchAt]（窗口仍以首次开窗时刻
+     * 起算，不延长、不重置），也**不再打 WARN**——只有窗口状态由关转开的那一次才记。
+     *
      * 返回 true 表示本次新进入静默窗（只在窗口状态由关转开时打一行 WARN，避免刷屏）。
      */
     fun markIdentityMismatch(
@@ -58,17 +64,21 @@ internal object FundMobileGuard {
         observedCode: String?,
         now: Long = System.currentTimeMillis()
     ): Boolean {
-        val wasQuarantined = isQuarantined(now)
-        mismatchAt = now
-        if (!wasQuarantined) {
-            AppLogger.w(
-                "东财移动端限流串号（$source requested=$requestedCode " +
-                    "observed=${observedCode ?: "-"}），进入 ${QUARANTINE_MS / 1000}s " +
-                    "移动端持仓静默窗：窗口内的移动端回落响应一律丢弃",
-                TAG
-            )
+        synchronized(lock) {
+            val wasQuarantined = isQuarantined(now)
+            if (!wasQuarantined) {
+                // 只有开新窗才写时间戳：窗内重复上报不后滑（窗口不向后延长），
+                // 且只在由关转开时打一次 WARN。
+                mismatchAt = now
+                AppLogger.w(
+                    "东财移动端限流串号（$source requested=$requestedCode " +
+                        "observed=${observedCode ?: "-"}），进入 ${QUARANTINE_MS / 1000}s " +
+                        "移动端持仓静默窗：窗口内的移动端回落响应一律丢弃",
+                    TAG
+                )
+            }
+            return !wasQuarantined
         }
-        return !wasQuarantined
     }
 
     /** 当前是否处于串号静默窗。 */
@@ -122,7 +132,8 @@ internal object FundMobileGuard {
     }
 
     internal fun resetForTesting() {
-        mismatchAt = Long.MIN_VALUE
+        // mismatchAt 的读写都已纳入 lock 临界区，复位也走同一把锁，保持内存可见性一致
+        synchronized(lock) { mismatchAt = Long.MIN_VALUE }
         synchronized(lock) { recent.clear() }
     }
 

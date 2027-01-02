@@ -1,5 +1,6 @@
 package com.example.stockdiary.network
 
+import com.example.stockdiary.utils.AppLogger
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -466,8 +467,12 @@ object FundHoldingParser {
      * 取 `FSRQ`（报告期）最新的一行；字段缺失 / 非数字 / 越界（≤0 或 >100）一律返回 null，
      * 由调用方按「未取得」处理并标注，绝不默默按 100% 计。纯解析、不抛异常：
      * 这只是展示精度的增强，不能因为它把整份持仓快照打挂。
+     *
+     * @param fundCode 请求码（6 位数字），用于行级身份自检：实测该接口行里带 `FCODE`
+     * 字段（2027-01-02 复核），与请求码不符的行直接丢弃并 WARN——不参考持仓链路的
+     * 串号静默窗（该接口无历史串号记录），只防单行错配。null = 不校验（兼容旧调用）。
      */
-    fun parseFundInvestmentRatio(json: String): Double? {
+    fun parseFundInvestmentRatio(json: String, fundCode: String? = null): Double? {
         if (json.isBlank()) return null
         val root = try {
             JSONObject(json)
@@ -481,6 +486,16 @@ object FundHoldingParser {
             val row = rows.optJSONObject(index) ?: continue
             val date = row.optString("FSRQ", "").trim()
             if (latestRatio != null && date <= latestDate) continue
+            // 行级身份自检：接口行里带 FCODE（该接口无历史串号记录，不开静默窗），
+            // 只做「不符则丢弃该行并 WARN」——行里没带 FCODE 时不拦截，保持宽容解析。
+            val rowFcode = row.optString("FCODE", "").trim()
+            if (fundCode != null && rowFcode.isNotEmpty() && rowFcode != fundCode) {
+                AppLogger.w(
+                    "资产配置行 FCODE=$rowFcode 与请求码 $fundCode 不符，丢弃该行 JJ",
+                    TAG
+                )
+                continue
+            }
             val value = readPercent(row, "JJ") ?: continue
             if (!value.isFinite() || value <= 0.0 || value > MAX_RATIO_PERCENT) continue
             latestDate = date

@@ -57,6 +57,11 @@ internal const val STALE_FUND_NAV_RETRY_MS = 10 * 60 * 1000L
  * @param thresholdMs 过期阈值，默认 [STALE_ON_COLD_START_MS]
  * @param lastSyncFundNavStale 上一轮全量同步结束时是否仍有基金停在 T-1
  *        （读 `PriceSyncPreferencesManager.getLastFullSyncResult()`）
+ * @param forceForYesterdayCloseCatchUp 「昨晚收盘补偿未成功完成」的强制补刷标记
+ *        （判定见 [shouldForceRefreshForYesterday]，由调用方读 prefs 后传入——
+ *        本函数保持纯函数，不直接读存储）。true 时**无视 2 小时阈值**返回 true：
+ *        只豁免「要不要刷新」，不改变刷新什么（仍走既有 ColdStartCatchUpChain
+ *        补昨日/补缺失逻辑），跨天后的净值缺口由既有落点口径处理。
  *
  * 口径：
  * - **从未同步过 → true**：没有任何可用的新数据，打开就该补；
@@ -84,8 +89,13 @@ internal fun shouldRefreshOnColdStart(
     lastSyncMillis: Long,
     nowMillis: Long = System.currentTimeMillis(),
     thresholdMs: Long = STALE_ON_COLD_START_MS,
-    lastSyncFundNavStale: Boolean = false
+    lastSyncFundNavStale: Boolean = false,
+    forceForYesterdayCloseCatchUp: Boolean = false
 ): Boolean {
+    // 昨晚收盘补偿未成功完成（如被 Doze 整段压掉且当晚用户没再打开 App）：
+    // 次日打开时 2 小时阈值可能因昨晚推进过 lastSyncTime 而判「新鲜」，但这层新鲜
+    // 掩盖的是「昨日净值从未落进来」。此处只豁免刷新门槛，取价/落点仍走既有口径。
+    if (forceForYesterdayCloseCatchUp) return true
     if (lastSyncMillis <= 0L) return true
     if (thresholdMs <= 0L) return true
     val elapsed = nowMillis - lastSyncMillis
@@ -107,6 +117,60 @@ internal fun shouldRefreshOnColdStart(
         }
     }
     return false
+}
+
+/**
+ * 「昨天（上一个**自然日**，不是交易日口径的上一交易日）收盘补偿未成功完成」的判定。
+ *
+ * 解决的边缘：21:30 补偿被 Doze/OEM 后台管理整段压掉 → 15 分钟重试链同样被压 →
+ * 当晚用户完全没打开 App → 次日打开时 [shouldRefreshOnColdStart] 的 2 小时阈值
+ * 可能因昨晚推进过 `lastSyncTimeMillis` 而判「数据新鲜」，昨日净值缺口被永远跳过
+ * （`shouldAttemptCloseRefresh` 是同日口径，跨天后昨晚的补偿**再也不会发生**）。
+ * 此时冷启动应无视阈值强制补一轮。纯函数，JVM 单测可直接钉死边界。
+ *
+ * ## 「未成功完成」的判定口径（从现有字段语义反推）
+ *
+ * 补偿**成功**时 `PriceSyncPreferencesManager.applySyncRoundFinish(Completed)` 会
+ * **同时**写 `lastCloseRefreshTimeMillis` 并**清空** attempt 日期/计数
+ * （[PriceSyncPreferencesManager.clearCloseRefreshAttempts] 同款）；补偿**尝试**时
+ * `recordCloseRefreshAttempt` 记 `AttemptDate=当天, AttemptCount+1`。因此：
+ *
+ * - **`AttemptDate == 昨天` 本身就蕴含「昨晚没有成功完成」**（成功会清掉它）；
+ * - 防御分支：`lastCloseRefreshTimeMillis` 已落在昨天 15:00 之后 → 视为已完成，
+ *   不强制（兼容异常/旧版本残留数据）；
+ * - **`AttemptCount >= [MAX_CLOSE_REFRESH_RETRIES]` 才触发**（「重试已耗尽」口径）。
+ *   **局限（有意的取舍，见单测）**：昨晚只跑了 1 次尝试就被 Doze 压掉
+ *   （count = 1，连 15 分钟重试都没起来）时不触发——无法区分「源限流后按上限放弃」
+ *   与「第一次就被压掉」，取保守侧避免把正常失败也升级成次日强制全量。
+ *   若后续要覆盖这一档，需要新增显式「补偿完成日」字段，不在本函数范围内。
+ * - **`AttemptDate == 今天` → 不触发**：当晚的 21:30/重试链还在跑，冷启动别抢跑
+ *   （否则会与 Worker 的补偿轮并发打全量，514 风险）。
+ * - **昨天不是交易日 → 不触发**：非交易日本来就没有 21:30 补偿
+ *   （`shouldAttemptCloseRefresh` 与 `shouldPreScheduleForCompensation` 都先判交易日），
+ *   没有「未完成的补偿」可言。注意这里判的是**自然日的昨天**是否交易日：
+ *   周六打开时昨天是周五（交易日，可触发）；周日打开时昨天是周六（不触发），
+ *   周五的缺口已由周六的触发覆盖过。
+ *
+ * @param attemptDate 补偿尝试日期（yyyy-MM-dd，北京时间语义），null = 无残留尝试
+ * @param attemptCount 与 [attemptDate] 配套的当晚尝试次数
+ * @param lastCloseRefreshTimeMillis 上一次**成功**收盘补偿的时间戳（0 = 从未成功过）
+ * @param isYesterdayTradingDay 昨天是否交易日，默认按 [TradingCalendar] 判定；
+ *        显式注入是为了单测钉死周末/节假日分支
+ */
+internal fun shouldForceRefreshForYesterday(
+    now: LocalDateTime,
+    attemptDate: String?,
+    attemptCount: Int,
+    lastCloseRefreshTimeMillis: Long,
+    isYesterdayTradingDay: Boolean = TradingCalendar.isTradingDay(now.toLocalDate().minusDays(1))
+): Boolean {
+    if (!isYesterdayTradingDay) return false
+    val yesterday = now.toLocalDate().minusDays(1)
+    if (attemptDate != yesterday.toString()) return false
+    // 已有昨天 15:00 之后的成功补偿时间戳 → 视为完成（正常路径下 attempt 已被清空，
+    // 这条是兼容残留数据的防御）
+    if (lastCloseRefreshTimeMillis >= closeTimeMillis(yesterday)) return false
+    return attemptCount >= MAX_CLOSE_REFRESH_RETRIES
 }
 
 /**

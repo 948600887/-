@@ -29,6 +29,7 @@ import com.example.stockdiary.data.sync.launchStartupPlans
 import com.example.stockdiary.data.sync.saveFloorSnapshotIfDayEmpty
 import com.example.stockdiary.data.sync.saveTodaySnapshotIfEligible
 import com.example.stockdiary.data.sync.shouldAdvanceLastSyncTimeAfterColdStart
+import com.example.stockdiary.data.sync.shouldForceRefreshForYesterday
 import com.example.stockdiary.data.sync.shouldRefreshOnColdStart
 import com.example.stockdiary.database.DatabaseAuditCache
 import com.example.stockdiary.database.DatabaseIntegrityAudit
@@ -235,10 +236,29 @@ class StartupOrchestrator(
             val lastSyncMillis = prefs.getLastSyncTimeMillis()
             val lastFundNavStale = (prefs.getLastFullSyncResult()?.staleFundNavCount ?: 0) > 0
             val nowMillis = System.currentTimeMillis()
+            // 昨晚收盘补偿未成功完成（Doze 压掉 21:30 补偿与 15 分钟重试、当晚没再打开
+            // App）→ 次日冷启动无视 2 小时阈值强制补一轮。判定口径见
+            // shouldForceRefreshForYesterday；只豁免「要不要刷新」，取价/落点仍走既有链。
+            // runCatching：偏好层异常回落到原阈值口径，不因兜底判定拖垮冷启动。
+            val forceForYesterday = runCatching {
+                shouldForceRefreshForYesterday(
+                    now = nowShanghai(),
+                    attemptDate = prefs.getCloseRefreshAttemptDate(),
+                    attemptCount = prefs.getCloseRefreshAttemptCount(),
+                    lastCloseRefreshTimeMillis = prefs.getLastCloseRefreshTimeMillis()
+                )
+            }.getOrDefault(false)
+            if (forceForYesterday) {
+                AppLogger.i(
+                    "昨日收盘补偿未完成，本次冷启动强制补昨日净值",
+                    "StockDiaryApplication"
+                )
+            }
             if (!shouldRefreshOnColdStart(
                     lastSyncMillis,
                     nowMillis,
-                    lastSyncFundNavStale = lastFundNavStale
+                    lastSyncFundNavStale = lastFundNavStale,
+                    forceForYesterdayCloseCatchUp = forceForYesterday
                 )
             ) {
                 AppLogger.i(
@@ -294,6 +314,14 @@ class StartupOrchestrator(
             // 直接压掉。判据见 shouldAdvanceLastSyncTimeAfterColdStart（含重复请求边界）。
             if (shouldAdvanceLastSyncTimeAfterColdStart(result, nowShanghai())) {
                 prefs.setLastSyncTimeMillis(System.currentTimeMillis())
+                if (forceForYesterday) {
+                    // 强制补昨日净值的成功收尾：清掉昨晚残留的补偿尝试记录。不清的话
+                    // AttemptDate 一直是昨天，当天**每次**冷启动都会无视阈值跑全量
+                    // （514 风险）。attemptDate==昨天意味着昨晚重试链已死
+                    // （shouldAttemptCloseRefresh 是同日口径），清掉不影响任何调度；
+                    // 只删 attempt 日期/计数，不动 lastCloseRefreshTime 与补偿链本身。
+                    prefs.clearCloseRefreshAttempts()
+                }
             } else {
                 AppLogger.i(
                     "本轮补刷未完整（基金仍为 T-1 / 被截断），不推进 lastSyncTime，下次冷启动再补",

@@ -757,4 +757,108 @@ class ColdStartRefreshPolicyTest {
             )
         )
     }
+
+    // ---------- 昨晚收盘补偿未完成 → 次日冷启动强制补昨日净值 ----------
+
+    /**
+     * 场景：21:30 补偿被 Doze 整段压掉，15 分钟重试链同样被压，当晚用户没再打开 App。
+     * 次日打开时 2 小时阈值可能因昨晚推进过 lastSyncTime 而判「新鲜」，
+     * 但 shouldAttemptCloseRefresh 是同日口径——昨晚的补偿跨天后**再也不会发生**。
+     * 此时冷启动必须无视阈值强制补一轮。
+     */
+
+    /** 补偿重试耗尽的残留状态：AttemptDate=昨晚，AttemptCount>=MAX，成功时间戳停在更早 */
+    private fun exhaustedYesterdayAttempt(lastCloseRefreshMillis: Long): Triple<String?, Int, Long> =
+        Triple("2026-12-24", MAX_CLOSE_REFRESH_RETRIES, lastCloseRefreshMillis)
+
+    @Test
+    fun `昨日交易日补偿耗尽_次日任意时间打开返回强制补`() {
+        // 2026-12-24（周四，交易日）补偿耗尽，次日（12-25 周五）凌晨/早上/晚上打开都触发
+        val (attemptDate, count, lastClose) =
+            exhaustedYesterdayAttempt(shanghaiMillis("2026-12-23", 21, 35))
+        for (now in listOf(
+            at("2026-12-25", 2, 0),   // 凌晨：2 小时阈值放宽档（hour>=20）不满足，强制分支兜住
+            at("2026-12-25", 8, 30),  // 早高峰
+            at("2026-12-25", 21, 40)  // 当天晚上仍未打开过 App
+        )) {
+            assertTrue(
+                "now=$now 应触发强制补",
+                shouldForceRefreshForYesterday(now, attemptDate, count, lastClose)
+            )
+        }
+    }
+
+    @Test
+    fun `强制标记_无视2小时阈值返回补`() {
+        // 只豁免「要不要刷新」：昨晚 23:00 推进过 lastSyncTime，次日 8 点（距上次 9 小时
+        // 不到阈值内更典型的是 30 分钟）打开，原判定 false，带强制标记必须 true
+        val nowMillis = shanghaiMillis("2026-12-25", 8, 0)
+        val lastSync = nowMillis - 30 * 60_000L
+        assertFalse(
+            shouldRefreshOnColdStart(lastSync, nowMillis, threshold)
+        )
+        assertTrue(
+            shouldRefreshOnColdStart(
+                lastSync, nowMillis, threshold,
+                forceForYesterdayCloseCatchUp = true
+            )
+        )
+    }
+
+    @Test
+    fun `昨日补偿成功完成_不触发强制补`() {
+        // 成功时 applySyncRoundFinish(Completed) 清空 attempt 日期/计数并写成功时间戳
+        val successAt = shanghaiMillis("2026-12-24", 21, 35)
+        assertFalse(
+            shouldForceRefreshForYesterday(
+                at("2026-12-25", 8, 30), attemptDate = null, attemptCount = 0,
+                lastCloseRefreshTimeMillis = successAt
+            )
+        )
+        // 防御分支：attempt 残留未清（异常/旧版本数据）但成功时间戳已落在昨天 15:00 后
+        // → 仍视为已完成，不强制
+        assertFalse(
+            shouldForceRefreshForYesterday(
+                at("2026-12-25", 8, 30), attemptDate = "2026-12-24",
+                attemptCount = MAX_CLOSE_REFRESH_RETRIES, lastCloseRefreshTimeMillis = successAt
+            )
+        )
+    }
+
+    @Test
+    fun `昨日非交易日_不触发强制补`() {
+        // 12-26 是周六：非交易日本来就没有 21:30 补偿，没有「未完成的补偿」可言。
+        // 周日（12-27）打开时昨天的缺口已由周六的触发覆盖过（判自然日的昨天）。
+        assertFalse(
+            shouldForceRefreshForYesterday(
+                at("2026-12-27", 9, 0), attemptDate = "2026-12-26",
+                attemptCount = 3, lastCloseRefreshTimeMillis = 0L
+            )
+        )
+    }
+
+    @Test
+    fun `尝试日期是今天_不触发_当晚重试链还在跑别抢跑`() {
+        // AttemptDate==今天：今晚 21:30/15 分钟重试还在跑，冷启动强制补会与 Worker
+        // 的补偿轮并发打全量（514 风险）
+        assertFalse(
+            shouldForceRefreshForYesterday(
+                at("2026-12-25", 22, 0), attemptDate = "2026-12-25",
+                attemptCount = MAX_CLOSE_REFRESH_RETRIES, lastCloseRefreshTimeMillis = 0L
+            )
+        )
+    }
+
+    @Test
+    fun `昨晚只尝试一次_按口径不触发_口径局限钉住`() {
+        // AttemptCount < MAX：无法区分「源限流按上限放弃」与「第一次就被 Doze 压掉」，
+        // 取保守侧不强制（避免把正常失败升级成次日强制全量）。这是有意的口径局限，
+        // KDoc 有写；若要覆盖，需要新增显式「补偿完成日」字段。
+        assertFalse(
+            shouldForceRefreshForYesterday(
+                at("2026-12-25", 8, 30), attemptDate = "2026-12-24",
+                attemptCount = 1, lastCloseRefreshTimeMillis = 0L
+            )
+        )
+    }
 }

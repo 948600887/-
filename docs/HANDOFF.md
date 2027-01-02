@@ -627,7 +627,22 @@
   3. **后台补抓文案是否清晰**：进页面后进度行应显示「后台补抓中 · 已补 X/Y，剩余 N 只稍后继续（点刷新可接着补）」，能看出还在后台补而不是卡住；补完前缀消失。
   4. 进入态有少量过期时最多补 5 只，剩余留到下次进入或手动刷新；后台补抓中点刷新应取消旧轮并正常按 15 只/轮刷新（不残留「代理权重获取中…」）。
 
-## 当前状态（2027-01-01 19:38）
+## 当前状态（2027-01-02 13:24）
+
+- **出包基线 `e63a8ec2`**（2027-01-02 13:24，当日唯一包）：`releases/GoldVault-1.0.0-release-arm64-v8a-e63a8ec2.apk`，**17,504,331 B**（⚠️ 较上包 `fdfffd3a` 的 21,495,812 B **减少 3,991,481 B / -18.6%**，见下方体积说明），SHA-256 `ce092607b35c9be7d118293fd24089cc0dc4a784d0c3b891518c343da498edf0`。含 `fdfffd3a` 之后 **14 笔**（12 笔代码 + 2 笔文档；均已 push，出包时 ahead=0），110 个生产文件（+4,211 / -1,431）：
+  - 数据库与升级：`286bfd73` **Room 升 v19**（索引 / 快照汇率列 / 分红唯一键扩容 + 升级前备份与高版本兜底），`a4b3f1a4` 多起点迁移校验 + androidTest schema 接线 + 88 条离线单测与备份格式契约，`d6dc7490` 数据库与后台数据处理审查落地，`e63a8ec2` 复查 8 项收口（流式导出、分红同日落库确定性、高版本库阻断页、备份原子化）。
+  - 产品与展示：`9cb71662` 产品方向 B（只做资产拍照，去掉成交价/成本/盈亏/收益率入口），`f57713fc` 详情页保留原展示并恢复股息率/年化收益/万份收益三行，`cfcf1473` 价格按场内/场外/股票分层取位与场内基金份额整数校验，`09ffb385` 数据正确性对账审查 9 项，`cca541f7` 分红统一估算口径标注（TTM/年度预计只算折算日之后记录）。
+  - 性能与网络：`2459355d` 启动性能/耗电 + 依赖构建审查 9 项（StartupTrace、分红补齐 4h 与对账 7 天、穿透计算切 Default、proguard 收紧），`b4bf3395` 币安批量无效交易对收口、日志队列扩容提速、全网络请求硬截止，`29946c1e` 东财移动端配额限流串号防护。
+- **体积再降说明（重要）**：`2459355d` 删除 `-keep class kotlin.**` / `-keep class kotlinx.coroutines.**` 整库 keep，并把原 `-keep class * { @androidx.room.* ... }`（实际匹配全仓）收紧为 `@Entity/@Dao/@TypeConverter` 注解范围与 RoomDatabase 子类、Converters、枚举常量名；同代码树对照 seeds 61,966→6,264、dex 未压缩 -76.2%、unsigned APK -28.6%。本包由两 dex 变单 dex（classes 32,873+2,346 → 7,478），条目 970→821，res 768→669；`lib/arm64-v8a/libmlkit_google_ocr_pipeline.so`、25 个 mlkit 资产、AndroidManifest 长度与 `META-INF/services/` 均保持一致。提交自注真机仍需验证 Room/枚举/WorkManager/ViewModel 运行时与 StartupTrace。
+- 门禁：**3253 例 / 0 失败 / 0 错误 / 0 跳过 / 304 XML**（13:16 本轮实跑，304 XML 全部本轮生成；含 `validate_migration.py`/`selftest`/`data.py` 与 `validate_sql_semantics.py`）。后台 `failed` 为第三十六次工具侧误报（`GATE_EXIT=0` + `GATE PASSED`）。
+- 构建：构建前预防性 `./gradlew.bat --stop`，随后一次构建成功（6m36s，`BUILD SUCCESSFUL`，15 tasks executed）。
+- 校验：v3 签名 / `zipalign -c -P 4 4` / 仅 arm64-v8a / 单 dex DEFLATED / `resources.arsc` STORED 全过。
+- **进包证据**：SHA `9a4e2765…` → `ce092607…`；dex 独有 `数据库版本过高，无法打开` / `本机数据由更新版本的应用创建，当前安装的版本过旧，无法读取。` / `画像响应属于其他基金` / `v18→v19 迁移完成（索引/快照汇率列/分红唯一键扩容）` / `自动同步已关闭：已取消价格同步与分红补齐周期任务` / `按当前持仓估算（当前`（旧包全 MISSING）。
+- **推送口径**：出包前 ahead 1，经梦瑶授权先 push `e63a8ec2`，`git ls-remote origin refs/heads/main` 与本地 HEAD 同为 `e63a8ec2` —— 包/远端/本地三方一致。协作护栏 `check_collab.py --all` 全 PASS，AI-B 无出包活动。
+- `releases/` 只留此包，旧 `fdfffd3a` 与 `*.idsig` 已删（已授权）。
+- **待确认**（本批首次进包，建议真机重点冒烟）：Room v19 迁移与升级前备份/高版本阻断页、proguard 二次收紧后的 Room/枚举/WorkManager/ViewModel/Gson/OkHttp 反射路径、StartupTrace 日志与关闭自动同步后的实际唤醒、`9cb71662` 产品方向 B 拍照流程、`e63a8ec2` 流式导出与备份原子化。已知边界不变：熔断策略 3 次进程级粘死未改、QA 备注 `bj` 分支缺测试。
+
+## 历史状态（2027-01-01 19:38）
 
 - **出包基线 `fdfffd3a`**（2027-01-01 19:38，当日第三包）：`releases/GoldVault-1.0.0-release-arm64-v8a-fdfffd3a.apk`，**21,495,812 B**（⚠️ 较上包 `939d7664` 的 27,115,930 B **减少 5,620,118 B / -20.7%**，见下方体积说明），SHA-256 `9a4e2765458faea96955107c98bf26268c3566b26845114337ea1bdd8de942cf`。含 `939d7664` 之后 **24 笔**（23 笔 + 门禁修复 1 笔；均已 push，出包时 ahead=0），112 个生产文件（+2,222 / -1,201）：
   - 历史页复查 HST-01~HST-06 修复 2 笔（弹窗/草稿旋屏不丢、在途禁关窗、保存入口按加载态禁用、周期 chip 自适应、脏日期兜底、空快照保留等）。

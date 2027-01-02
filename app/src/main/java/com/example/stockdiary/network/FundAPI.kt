@@ -189,6 +189,29 @@ object FundAPI {
     internal val lightweightHostCooldown = HostCooldown(HOST_BACKOFF_MS)
     internal val legacyHostCooldown = HostCooldown(HOST_BACKOFF_MS)
 
+    /**
+     * 静默窗豁免日志的去重表：`"护栏名:基金码" → 上次打日志的时刻`。
+     *
+     * 豁免本身是逐请求判定的，但确认日志不能逐请求刷屏 —— 以
+     * [FundMobileGuard.QUARANTINE_MS]（一个静默窗的长度）为间隔去重，
+     * 同一静默窗内同一基金对同一护栏只记一行。
+     */
+    private val quarantineExemptLoggedAt = ConcurrentHashMap<String, Long>()
+
+    /**
+     * 静默窗内豁免 legacy 护栏时打一行 AppLogger.i（含基金码），便于线上确认豁免生效。
+     * 见 [quarantineExemptLoggedAt] 的去重口径。
+     */
+    private fun logQuarantineExemptionOnce(fundCode: String, guard: String) {
+        val nowMs = System.currentTimeMillis()
+        val key = "$guard:$fundCode"
+        val last = quarantineExemptLoggedAt[key] ?: 0L
+        if (nowMs - last >= FundMobileGuard.QUARANTINE_MS) {
+            quarantineExemptLoggedAt[key] = nowMs
+            AppLogger.i("移动端串号静默窗中，豁免 legacy $guard: $fundCode", TAG)
+        }
+    }
+
     /** 兼容签名：清掉 roundId=0 的统计（非同步路径 / 既有单测） */
     internal fun resetSourceStats() = resetSourceStats(0)
 
@@ -391,8 +414,23 @@ object FundAPI {
             // 两者的区别很关键：节流是「少下载几次」，返回的数据一律是库里最近
             // 一次拿到的净值，与刷新失败回退旧值是同一套语义（isFromCache=true）；
             // 复用是「认定它已经是最新的」。混为一谈就会把昨天的净值当成今天的展示。
+            // ---- 静默窗内豁免 per-fund 30min 下载节流（2027-01-02） ----
+            //
+            // fundmobapi 串号静默窗内轻量源被整体跳过，legacy 是唯一的新鲜净值来源；
+            // legacy（fund.eastmoney.com）与 fundmobapi（fundmobapi.eastmoney.com）
+            // 不同域名、不同出口配额，静默窗内放宽 legacy 节流不会加剧移动端配额消耗。
+            // 若仍按 30min 节流顶回去，净值会在 15min 静默窗里停在旧值 —— 净值延迟是
+            // 数据正确性问题，下载次数是成本问题，成本让位于正确性。
+            // HostTrafficGate（2/s + 45min 熔断）不受豁免影响，仍是防封号底线。
+            // 豁免只跳过这次拦截，不跳过记录：走下面的正常下载流程后 persistNav
+            // 照常推进 fetchedAt，静默窗结束后的第一次正常请求不会被旧时间戳顶掉。
+            val quarantinedNow = FundMobileGuard.isQuarantined(now)
+            if (quarantinedNow) {
+                logQuarantineExemptionOnce(fundCode, "30min 下载节流")
+            }
             if (persisted != null &&
-                shouldThrottleNavDownload(
+                shouldThrottleNavDownloadUnlessQuarantined(
+                    quarantined = quarantinedNow,
                     today = todayStr,
                     dayOfWeek = dayOfWeek,
                     hourOfDay = hourOfDay,
@@ -953,9 +991,22 @@ object FundAPI {
                     val runtime = Runtime.getRuntime()
                     val heapUsed = runtime.totalMemory() - runtime.freeMemory()
                     val heapMax = runtime.maxMemory()
-                    if (heapMax > 0L &&
+                    // ---- 静默窗内豁免堆水位拒绝（2027-01-02） ----
+                    //
+                    // fundmobapi 串号静默窗内 legacy 是唯一的新鲜净值来源，堆水位偏高就
+                    // 拒绝会让净值在静默窗里停在旧值 —— 延迟是数据正确性问题，内存是
+                    // 成本问题，成本让位于正确性。豁免的只是这次「直接拒绝（return null）」：
+                    // legacyDownloadGate（Semaphore(2)，排队等待）照常生效 —— 它是
+                    // LEGACY=2 并发红线的载体，跳过等待就会突破并发上限，故不动；
+                    // 在途大文件仍最多 2 份，不放大 LMK 风险。HostTrafficGate 熔断
+                    // 与堆护栏常量 3/4 本体都不改；非静默期行为与现状完全一致。
+                    val heapOverWatermark = heapMax > 0L &&
                         heapUsed * LEGACY_HEAP_GUARD_DENOMINATOR > heapMax * LEGACY_HEAP_GUARD_NUMERATOR
-                    ) {
+                    val quarantinedHere = FundMobileGuard.isQuarantined()
+                    if (heapOverWatermark && quarantinedHere) {
+                        logQuarantineExemptionOnce(fundCode, "堆水位护栏")
+                    }
+                    if (heapOverWatermark && !quarantinedHere) {
                         legacyStats.recordSkip(roundId, "内存水位偏高，暂缓 legacy 下载")
                         AppLogger.w(
                             "内存水位偏高（已用 ${heapUsed / (1024 * 1024)}MB / 上限 " +
@@ -1413,6 +1464,26 @@ internal fun shouldThrottleNavDownload(
     val fetchedDay = dayOfEpochMillis(fetchedAt) ?: return false
     return fetchedDay == today
 }
+
+/**
+ * 节流判定 + 静默窗豁免的**纯函数**形态（[getFundInfoWithCache] 调用点用的同一逻辑）。
+ *
+ * fundmobapi 串号静默窗内 legacy（不同域名、不同出口配额）是唯一的新鲜净值来源，
+ * 此时 30min 下载节流会把净值按在旧值上 —— 延迟是数据正确性问题，节流是成本问题，
+ * 成本让位于正确性，故静默窗内一律不节流。非静默期与 [shouldThrottleNavDownload]
+ * 完全一致（现状不变）。
+ *
+ * 抽成纯函数是为了让 JVM 单测能用假时间钉死这两条口径。
+ */
+internal fun shouldThrottleNavDownloadUnlessQuarantined(
+    quarantined: Boolean,
+    today: String,
+    dayOfWeek: DayOfWeek,
+    hourOfDay: Int,
+    fetchedAt: Long,
+    nowMillis: Long
+): Boolean = !quarantined &&
+    shouldThrottleNavDownload(today, dayOfWeek, hourOfDay, fetchedAt, nowMillis)
 
 /**
  * 时间戳 → `yyyy-MM-dd`（系统时区）。任何异常都返回 null，交给上层当「不可判定」。

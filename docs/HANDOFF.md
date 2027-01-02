@@ -12,6 +12,8 @@
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
+- **2027-01-02 17:05** 依据用户五条指令原话（交易日历/折算日备份/分红漏抓/161226 配额/21:30 补偿与日志落盘），用户已授权（2027-01-02）：本机实施 ① 折算日（`split_date_*`/`split_*`）纳入备份（BackupCodec v3 + 恢复顺序修正 + 旧格式警告）；② 分红瀑布改条件并集（主源少于库内时继续问兜底源合并）；③ FundMobileGuard 静默窗内豁免 legacy 节流/堆护栏；④ ColdStartRefreshPolicy 增补「昨晚补偿未完成次日强制补」。范围：`data/backup/*`、`data/repository/{DividendFetchStateStore,DividendRepository,DividendRepositoryPolicy,DividendWriter}.kt`、`network/FundAPI.kt`、`ui/viewmodels/SettingsViewModel.kt`、`data/sync/ColdStartRefreshPolicy.kt`、`StartupOrchestrator.kt` 及对应测试；技术红线不变（Room v18 schema、OkHttp 头发送值、并发常量与熔断阈值）。
+
 - **2027-01-02 03:44** 依据用户已拍板的两项分红口径调整（经并行会话转达原话「所有按当前持仓回算出来的分红数字……统一措辞用『按当前持仓估算』」「TTM 与年度预计的计算只使用折算日之后的记录」「只算折算日后的」「不改动分红抓取与存储口径」「不碰数据库结构」），本机实施：① 估算口径标注统一到 `ESTIMATED_BY_CURRENT_HOLDINGS`，只在汇总区/标题行/通知正文/导出合计列名标一次；② 从既有新浪 `cf[]` 与天天基金拆分详情表解析最近一次拆分/份额折算日，存入 `DividendFetchStateStore`（SharedPreferences，只前进不回退），TTM/年度预计/今年已收/每十份分红按折算日过滤记录。范围：`data/dividend/*`、`data/export/DataExporter.kt`、`data/repository/{DividendFetchStateStore,DividendIncomeLoader,DividendRepository}.kt`、`data/sync/DividendNotificationAssets.kt`、`diagnostics/NotificationHelper.kt`、`network/{SinaFundDividendApiService,FundDividendApiService}.kt`、`ui/components/*`、`ui/screens/{AssetDetailScreen,CalendarScreen,calendar/components/CalendarCard}.kt`、`ui/viewmodels/{AssetDetailViewModel,DashboardViewModel}.kt` 及对应测试。**不碰** Room v19 版本/schema/迁移、分红抓取与存储口径、历史页布局、并发常量与熔断阈值、OkHttp 头、AI-B 单主清单、出包脚本。
 
 - **2027-01-02 04:10** 依据本机诊断包日志三条问题与用户原话「本轮处理诊断包日志里查出的三条问题，都不涉及数据库结构……验证按分层规则：编译 + 针对性测试，完成后提交推送（C3 三段）」，用户已授权（2027-01-02）：本机实施 ① 币安批量前过滤无效/未知交易对（含代币化美股永续形态、候选跳过黑名单、批内 400 逐对隔离并拉黑坏交易对）；② 日志队列容量 1000→20000、落盘窗口 2000ms→500ms、半满高水位立即落盘，保留溢出 WARN；③ 全网络层请求统一收口到 `OkHttpCallExt.awaitResponse`（硬截止 + 取消 `Call.cancel()`），清除调用点 `withContext(Dispatchers.IO){ execute() }` 阻塞写法。范围：`network/*` 请求调用点、`utils/LogFileWriter.kt`、`common/APIConfig.kt`（注释）、`data/sync/AssetSyncManager.kt`（注释）及对应测试；**不碰** Room 版本/schema、OkHttp 请求头、并发常量与熔断阈值、AI-B 单主清单、出包脚本。
@@ -2037,3 +2039,15 @@ QA 回归结论 IS_PASS: YES，无源码 Bug。四条要收的已收完，**其�
 - **改法**：新增 `utils/NameMatchText.kt`（繁→简查表，只用于匹配）；`PortfolioLookthroughCalculator` 商品判定接入 `FTYPE=商品/QDII-商品` 并补「上海金」、REIT 接入 `FTYPE=REIT` 与代码段 508xxx/180xxx、`profileOf` 在债券占比 >0 时优先用 `FTYPE=债券型`/名称债类词/可转债归因（占比仍兜底，且 0 占比条数分支文案不变）、指数型海外股票放宽到不再限定 NDX100/HSTECH 白名单；`FundHoldingParseException` 加 `gateShortCircuited` 标记（静默窗/同域熔断短路），`noteFailure` 不计入熔断；`QdiiUnderlyingFundResolver.normalize` 与 `AmbiguousSymbolProbe.hasBondNameEvidence` 接入繁简归一。
 - **坑**：`isCommodity` 先看 `fundType` 再看名称（静默窗拿不到画像时靠繁简归一）；`typedBond` 只认「债券」不认「债」（避免「混合型-偏债」被当纯债）；REIT 代码段深市 180xxx 与老封基 184xxx 不冲突；「配债混合」类名称含「混合/股票/权益/偏股」一律不按名称归纯债；新增熔断豁免只作用于 `gateShortCircuited=true` 的 4 处闸门短路，未改 514/网络失败计熔断口径。
 - **验证**：`compileDebugKotlin` 通过；针对性单测 `data.calculator.*`（含新增 `PortfolioLookthroughClassificationTest` 11 例）、`utils.NameMatchTextTest` 3 例、`FundHoldingAPITest`（+1 熔断豁免）、`AmbiguousSymbolProbeDecisionTest`、`PortfolioLookthrough*` 全绿；变异 1 点（`isCommodity` 去掉繁简归一 → 2 例转红，已还原）。未跑完整门禁、未出包、未 push（出包/推送等梦瑶发话）。
+
+### 2027-01-02 17:55 · 小伍（本机）— 梦瑶五条指令全清（5 笔提交，未 push 未出包）
+
+- **为什么**：用户五条（交易日历 2027 / 折算日备份 / 分红漏抓 / 161226 配额 / 21:30 补偿与日志落盘），授权见本页 01-02 17:05 行。提交：`78784c16`(分红条件并集)→`8941c963`(折算日入备份 v3)→`235bedab`(静默窗豁免 legacy)→`744971d7`(次日强制补昨日)→`7b49bcb9`(自测锚点)。
+- **坑（给下一个人）**：
+  1. **交易日历 2027 不缺**：`TradingCalendar.kt:75-82` 已含全年官方休市表（12-10 `2fc8c46d` 进的），e63a8ec2 包已带。用户报告「只到 2026」大概率装的旧包——先核版本再排查。表外年份回退=只认周末，只会把节假日当交易日，周六判定永远正确。
+  2. **备份现在是 formatVersion 3**：parseHeader 拒 >3；v1/v2 旧备份可恢复但无折算日节（恢复后 WARN「折算口径待重建」）；`readAllSplitFlags` 只导出 true 且排除 `split_date_` 前缀重叠。
+  3. **静默窗豁免只豁「直接拒绝」型**：`FundAPI.kt` 的 30min 节流(:417-444)与堆水位(:994-1017)在 `FundMobileGuard.isQuarantined` 时放行；Semaphore(2) 排队**保留**（跳过等待=突破 LEGACY=2），HostTrafficGate 2/s+45min 熔断原样。
+  4. **分红 shortfall 并集**：判定 `shouldCascadeFallbackOnShortfall`（fetched>0 且 storedAuto>fetched），正常路径零额外请求；合并键复用 `mergeDividendRecords`（别再发明第二套去重口径）。
+  5. **check_invariants_selftest 锚点两处随实现漂移**：A3/A8/A11 用 `) : ViewModel() {`（PortfolioViewModel），A6 用 `const val CALL_MS = 35000`——改这些文件/常量时同步换锚点，否则自测直接抛「找不到待替换片段」。
+  6. **日志 flush 无需动**：LogFileWriter 500ms 是进程内 daemon 定时器，无 WakeLock 不唤醒设备，Doze 下停摆——与省电无交互路径；回退 2000ms 会伤昨天诊断包修复（报告头先 flush）。
+- **验证边界**：完整门禁 GATE PASSED（3326 例 / 0 失败 / 0 跳过 / 310 XML）；invariants 11/11 + 自测 15/15。**未出包未 push**（用户选择先都不做）：包基线仍 e63a8ec2，未包含本页之上 10 笔；真机验证点=恢复备份后折算口径不回退（日志「折算日回填」）、shortfall 合并日志「基金分红并集兜底」、静默窗豁免日志。

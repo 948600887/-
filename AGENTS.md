@@ -117,13 +117,14 @@ python tools/check_collab.py --all       # 手动全量检查
 - **不要并发跑构建**：两个进程同时 `gradlew` 会抢 `app/build/`，容易出 `Unable to delete ...kotlin-classes` 假失败。
 - **出包（APK）**：产物落 `releases/`，文件名带 commit hash，用 debug keystore 签名，默认只留最新 1 个包。
   多 AI 环境下**先确认对方没在出包**；清理时只删「明确早于自己刚出的包」的旧包，**别误删对方刚出的包**。
-  **只在 `git status -sb` 无 `ahead` 时出包**；出包后在 `docs/HANDOFF.md` 写
-  `包基线 = <hash>，未包含 N 笔`（N = 基线之后的本地提交数），别让包和远端各说各话。
+  **出包前默认先推送再出包**（2027-01-02 梦瑶定）：若 `git status -sb` 有 `ahead`，直接 `git push` 并核实
+  `git ls-remote origin refs/heads/main` 等于 HEAD、无 `ahead` 后才构建，不必逐次征询；
+  出包后在 `docs/HANDOFF.md` 写 `包基线 = <hash>，未包含 N 笔`（N = 基线之后的本地提交数），别让包和远端各说各话。
   门禁用退出码透传命令跑（`...; rc=$?; echo "GATE_EXIT=$rc"; tail -30 <log>; exit $rc`），
   放行判据只看 `python tools/gate_status.py`（读 `build_gate_result.json`，核 HEAD/测试数/过期 XML/新鲜度），
-  **不看后台任务通知的 passed/failed 标签**（工具侧曾 36 次误报 `failed with exit code 0`）。
+  **不看后台任务通知的 passed/failed 标签**（工具侧曾 39 次误报 `failed with exit code 0`）。
 - **提交信息**：中文，标题 `type(scope): 简述`，正文写清「为什么改 + 已知取舍 + 验证结果」。
-- 用户偏好：改动做完**默认只 commit、不 push**（2026-11-23 改；此前是"直接 commit + push"）。要推时等用户明确说，或交付时问一句；推前门禁必须全绿、按主题分批提交，推后用 `git status -sb` 核实无 `ahead`。
+- 用户偏好（2027-01-02 梦瑶更新）：**出包默认先推送再出包**；非出包的日常改动仍默认只 commit、不 push（2026-11-23 定），要推时等用户明确说，或交付时问一句。推前门禁必须全绿、按主题分批提交，推后用 `git status -sb` 核实无 `ahead`。
 
 ## 身份标识
 

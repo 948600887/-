@@ -34,6 +34,22 @@ import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
 /**
+ * legacy 下载的堆水位护栏判定（纯函数）：堆超水位时是否拒绝本次下载。
+ *
+ * ## 静默窗豁免语义
+ *
+ * fundmobapi 串号静默窗内 legacy 是唯一的新鲜净值来源：堆水位偏高就拒绝，会让净值在
+ * 静默窗里停在旧值——延迟是**数据正确性**问题，内存是成本问题，成本让位于正确性。
+ * 因此「堆超水位 && 静默窗中」**放行**（只豁免「直接拒绝」这一次；并发闸、熔断、
+ * 堆护栏常量 3/4 本体都不动）；非静默期维持原护栏——堆超水位一律拒绝。
+ * 抽成纯函数便于单测钉死这条真值表（FundAPIHeapExemptionTest）。
+ */
+internal fun shouldRejectLegacyDownloadForHeap(
+    heapOverWatermark: Boolean,
+    quarantined: Boolean
+): Boolean = heapOverWatermark && !quarantined
+
+/**
  * 基金数据 API：获取场外基金最新净值。
  *
  * ## 数据源
@@ -205,9 +221,19 @@ object FundAPI {
     private fun logQuarantineExemptionOnce(fundCode: String, guard: String) {
         val nowMs = System.currentTimeMillis()
         val key = "$guard:$fundCode"
-        val last = quarantineExemptLoggedAt[key] ?: 0L
-        if (nowMs - last >= FundMobileGuard.QUARANTINE_MS) {
-            quarantineExemptLoggedAt[key] = nowMs
+        // compute 原子写：「读上次时刻 → 判断是否到期 → 回写」必须在一个桶锁内完成；
+        // 旧的 get+put 写法是 check-then-act，并发两个豁免请求可能同时读到 0L、双双放行，
+        // 去重失效刷屏。日志在 compute 之外打，避免持锁做 IO。
+        var shouldLog = false
+        quarantineExemptLoggedAt.compute(key) { _, last ->
+            if (nowMs - (last ?: 0L) >= FundMobileGuard.QUARANTINE_MS) {
+                shouldLog = true
+                nowMs
+            } else {
+                last
+            }
+        }
+        if (shouldLog) {
             AppLogger.i("移动端串号静默窗中，豁免 legacy $guard: $fundCode", TAG)
         }
     }
@@ -287,6 +313,9 @@ object FundAPI {
         HostTrafficGate.resetHostForTesting(HostTrafficGate.HOST_FUND_LEGACY)
         // 串号静默窗会短路轻量源：进程级状态，测试之间必须复位
         FundMobileGuard.resetForTesting()
+        // 静默窗豁免日志的去重表也是进程级状态：不清的话上一个用例记下的
+        // 「上次豁免日志时刻」会让下一个用例的豁免日志被去重吞掉
+        quarantineExemptLoggedAt.clear()
         // 统计计数器同样是进程级单例，测试之间必须清零
         resetSourceStats()
         // 内存缓存也是进程级单例：测试之间必须清掉，否则上一个用例写入的
@@ -1006,7 +1035,8 @@ object FundAPI {
                     if (heapOverWatermark && quarantinedHere) {
                         logQuarantineExemptionOnce(fundCode, "堆水位护栏")
                     }
-                    if (heapOverWatermark && !quarantinedHere) {
+                    // 拒绝判定抽成纯函数（见其 KDoc 的静默窗豁免真值表），便于单测钉死
+                    if (shouldRejectLegacyDownloadForHeap(heapOverWatermark, quarantinedHere)) {
                         legacyStats.recordSkip(roundId, "内存水位偏高，暂缓 legacy 下载")
                         AppLogger.w(
                             "内存水位偏高（已用 ${heapUsed / (1024 * 1024)}MB / 上限 " +

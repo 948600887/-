@@ -472,10 +472,14 @@ class UnifiedPriceServiceCryptoPrewarmTest {
     }
 
     /**
-     * 代价闸门：剩余预算连一次调用（callTimeout）都凑不出时，**不**为超时切小。
+     * 代价闸门（不切的一侧）：剩余预算 < 20s 本地闸门时，**不**为超时切小。
      *
-     * 超时型的切小是投机的——拿 20s 去赌会把整轮推过时间预算线（真机 70s 手动预算，
+     * 超时型的切小是投机的——拿剩余预算去赌会把整轮推过时间预算线（真机 70s 手动预算，
      * 越过 ~83s 会被系统 LMK 静默击毙）。预算不够就直接回落逐标的，那里有逐标的预算闸门。
+     *
+     * 回归（2027-01-02）：闸门曾用 [com.example.stockdiary.common.Timeouts.CALL_MS]，
+     * 该值上调到 35s（> 30s 硬截止）后闸门恒假、超时切小永久死亡；现钉独立常量
+     * [UnifiedPriceService.CRYPTO_SPLIT_MIN_BUDGET_MS] = 20s，与硬截止解耦。
      */
     @Test
     fun `剩余预算不足一次调用时_整片超时不再切小`() = runBlocking {
@@ -490,6 +494,55 @@ class UnifiedPriceServiceCryptoPrewarmTest {
         ).getOrNull()!!
 
         assertEquals("预算不够切小：只发整片 1 次，直接回落逐标的", 1, requestCount.get())
+    }
+
+    /**
+     * 预算剩 15s（< 20s 闸门）：即便够「理论上一次调用」也不切——剩余预算要留出
+     * 逐标的回落与后续分片的余量，直接回落逐标的。
+     */
+    @Test
+    fun `剩余预算15秒低于20秒闸门_整片超时不切小`() = runBlocking {
+        val codes = (1..60).map { "TOK$it" }
+        val client = recordingClient { _ -> throw InterruptedIOException("timeout") }
+
+        UnifiedPriceService.prewarmCryptoPrices(
+            codes,
+            forceRefresh = true,
+            client = client,
+            deadlineMs = System.currentTimeMillis() + 15_000
+        ).getOrNull()!!
+
+        assertEquals("15s < 20s 闸门：只发整片 1 次，不切小", 1, requestCount.get())
+    }
+
+    /**
+     * 预算剩 25s（≥ 20s 闸门）：切小路径**必须仍然活着**。
+     *
+     * 回归（2027-01-02）：闸门用 Timeouts.CALL_MS 时，35s > 30s 轮预算颗粒度，
+     * 本场景（预算充足）也会被恒假闸门拦下、永久退化成逐标的。钉死：预算够就切，
+     * 6 个子片救回的价照常进 map。
+     */
+    @Test
+    fun `剩余预算25秒达到20秒闸门_整片超时照常切小`() = runBlocking {
+        val codes = (1..60).map { "TOK$it" }
+        val retrySize = UnifiedPriceService.CRYPTO_BATCH_RETRY_SYMBOLS
+        val client = recordingClient { req ->
+            val asked = symbolsOf(req.url.toString())
+            if (asked.size > retrySize) {
+                throw InterruptedIOException("timeout")
+            }
+            respond(200, tickers(*asked.map { it to "100" }.toTypedArray()), req)
+        }
+
+        val map = UnifiedPriceService.prewarmCryptoPrices(
+            codes,
+            forceRefresh = true,
+            client = client,
+            deadlineMs = System.currentTimeMillis() + 25_000
+        ).getOrNull()!!
+
+        assertEquals("25s ≥ 20s 闸门：应切小并救回全部 60 个标的", 60, map.size)
+        assertEquals("请求数应为 1 次整片 + 6 个子片", 1 + 60 / retrySize, requestCount.get())
     }
 
     @Test

@@ -508,6 +508,18 @@ object UnifiedPriceService {
     internal const val CRYPTO_BATCH_ISOLATION_MAX_PROBES = 12
 
     /**
+     * 整片超时切小重试的**本地剩余预算闸门**（毫秒）：剩余预算 ≥ 本值才值得切小，否则直接回落逐标的。
+     *
+     * 为什么不用 [Timeouts.CALL_MS]：CALL_MS 是「单次网络调用的最长等待」——2027-01-02 起
+     * 它被上调到 35s，作为 30s 请求硬截止之后的最终保险；而这里要的是「剩余时间预算还够不够
+     * **赌一把**切小重试」的语义，两者只是数值上相近、含义完全不同。若直接引用 CALL_MS，
+     * 它随硬截止一起上调后会超过 30s 的轮预算颗粒度，闸门条件恒假，「币安整片超时 → 切小
+     * 救回」的路径就**永久死亡**（2027-01-02 出包复查坐实的回归）。故钉独立常量：60 片切成
+     * 6 个子片后大概率秒级返回，剩余 20s 是充分余量；不足就不拿整轮预算去赌。
+     */
+    private const val CRYPTO_SPLIT_MIN_BUDGET_MS = 20_000L
+
+    /**
      * 批量预取加密货币行情（走币安批量端点，N 个标的 ≈ ⌈N/[CRYPTO_BATCH_SYMBOLS]⌉ 次请求）。
      *
      * ## 为什么要有它
@@ -542,8 +554,9 @@ object UnifiedPriceService {
      *   **每轮**都被打回逐标的、长期吃掉批量收益；
      * - **超时**（[isBatchTimeoutWorthSplitting]）：一片 60 个交易对的 24hr 统计本身就重，
      *   真机形态是「60 的两片 timeout 20s、25 的那片成功」。切小重试同时受两条闸门约束：
-     *   剩余预算不足一次 [Timeouts.CALL_MS] 时不切（不拿 20s 去赌），
-     *   子片也超时时**立即收手**（主机真慢时不再把剩下 5 个子片各烧 20s）。
+     *   剩余预算不足 [CRYPTO_SPLIT_MIN_BUDGET_MS]（20s，本地独立常量）时不切（不拿剩下的
+     *   预算去赌；刻意不用 [Timeouts.CALL_MS]，原因见该常量的 KDoc），
+     *   子片也超时时**立即收手**（主机真慢时不再把剩下 5 个子片各烧一次硬截止）。
      *
      * 5xx / 451 / 429 / 解析为空 / 非超时网络异常一律不重试——那是源或网络层面的问题，
      * 切小救不回来，重试只会把 1 次 20s 放大成 6 次 20s。
@@ -838,10 +851,13 @@ object UnifiedPriceService {
                 //   25 片正常——病根是片大而不是主机不可达，切小后大概率能拿到价。
                 // 5xx/451/429/解析为空/非超时网络异常不重试：切小救不回来，只会放大请求量。
                 //
-                // 超时型的切小是**投机**的：剩余预算连一次调用（callTimeout）都凑不出时就
-                // 干脆别切（拿 20s 去赌会把整轮推过时间预算线），直接回落逐标的——那里有
-                // 逐标的的预算闸门兜着。400 那种是确定性拆雷（坏码必然被隔离），不受此闸。
-                val timeoutSplitAffordable = System.currentTimeMillis() + Timeouts.CALL_MS <= deadlineMs
+                // 超时型的切小是**投机**的：剩余预算不足 [CRYPTO_SPLIT_MIN_BUDGET_MS]（20s，
+                // 本地独立常量）时就干脆别切——拿整轮预算去赌会把同步推过时间预算线，直接回落
+                // 逐标的——那里有逐标的的预算闸门兜着。刻意不用 [Timeouts.CALL_MS]：它已上调
+                // 到 35s（> 30s 硬截止），引用它会让本闸门恒假、超时切小永久死亡。
+                // 400 那种是确定性拆雷（坏码必然被隔离），不受此闸。
+                val timeoutSplitAffordable =
+                    System.currentTimeMillis() + CRYPTO_SPLIT_MIN_BUDGET_MS <= deadlineMs
                 // 片本身已不大于子片大小（≤10）时再「切小」等于原样重发同一请求，白烧一次 400；
                 // 直接走下方失败回落，由逐只路径确认无效符号并登记黑名单。
                 val canSplit = shard.size > CRYPTO_BATCH_RETRY_SYMBOLS

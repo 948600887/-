@@ -145,6 +145,15 @@ object FundHoldingAPI : FundHoldingLoader {
      */
     private const val LOW_COVERAGE_FEEDER_PROBE = 20.0
 
+    /**
+     * 降级空快照若拿到 ≥ 该值的「基金投资占比」，即视为 QDII 基金中基金（501312 /
+     * 501225 / 013402 形态）而不是临时失败：清掉限流标记让它按 QDII 长周期落盘缓存。
+     *
+     * 60.0 与 `PortfolioLookthroughCalculator.QDII_FOF_MIN_FUND_INVESTMENT_PERCENT`、
+     * `FundHoldingTtlPolicy` 同口径；此处不复用常量避免 network 层依赖 calculator 层。
+     */
+    private const val QDII_FOF_MIN_FUND_INVESTMENT_PERCENT = 60.0
+
     private val client = NetworkClient.fundClient
     private val cache = BoundedTtlCache<String, FundHoldingParser.Snapshot>(MAX_ENTRIES)
     private val failureWindow = ConsecutiveFailureWindow(
@@ -314,7 +323,14 @@ object FundHoldingAPI : FundHoldingLoader {
             }
         }
         if (!forceRefresh && fresh) {
-            return@withContext Result.success(cached!!.value.copy(isFromCache = true))
+            // 逐只的命中/回源在 verbose 留一行；首屏汇总行在 LookthroughVM（INFO 可见）。
+            val hit = cached!!
+            AppLogger.v(
+                "持仓缓存命中 code=$code source=${hit.value.source} " +
+                    "fetchedAt=${hit.value.fetchedAt}（命中缓存，不回源）",
+                TAG
+            )
+            return@withContext Result.success(hit.value.copy(isFromCache = true))
         }
 
         // 并发去重：多账户持有同一只基金（或刷新与首抓撞车）只发一次请求。
@@ -386,10 +402,16 @@ object FundHoldingAPI : FundHoldingLoader {
 
         return try {
             // 游标推进与成败无关：抓过就记，失败的那只下一轮排到后面，不卡住整轮（2026-12-21）。
-            val snapshot = try {
+            val fetched = try {
                 holdingSource(code)
             } finally {
                 attemptLedger?.record(code, now)
+            }
+            // 新抓到的快照统一盖当前补全版本（旧磁盘文件读回为 0，只影响旧空档案快照自愈）。
+            val snapshot = if (fetched.enrichmentVersion >= FundHoldingParser.ENRICHMENT_VERSION) {
+                fetched
+            } else {
+                fetched.copy(enrichmentVersion = FundHoldingParser.ENRICHMENT_VERSION)
             }
             // 任一成功即闭路：熔断只在「连续源级失败」时维持。
             resetBreaker()
@@ -864,6 +886,16 @@ object FundHoldingAPI : FundHoldingLoader {
         } catch (e: CancellationException) {
             throw e
         } catch (e: FundHoldingParser.FundHoldingParseException) {
+            // 2027-01-02：移动端被闸门短路（161226 串号静默窗 / 同域限流）或判为限流固定包时，
+            // 若档案侧本身没有可用明细（空表 / 只回了报告期块但无合法行）或被 514 限流，
+            // 不要整只抛失败——失败不入缓存，每次进穿透页都会重新回源同一批基金。
+            // 降级成「空档案快照 + 画像 + 基金投资占比（资产配置接口不跟随静默窗）」返回并缓存：
+            // 501312 / 501225 / 013402 因此仍能拿到 94%+ 的基金投资占比并进入 QDII 季报穿透。
+            if ((e.gateShortCircuited || FundMobileGuard.isQuarantined(nowProvider())) &&
+                (archiveThrottled || archiveError == null)
+            ) {
+                return degradedWithoutMobile(code, archiveThrottled)
+            }
             // 档案接口与移动端都失败时，把档案侧的真实原因抛出去（通常是网络 / 反爬），
             // 而不是移动端那句「缺少报告期」——后者会把人往「这只基金没披露」上带。
             val cause = archiveError
@@ -885,6 +917,46 @@ object FundHoldingAPI : FundHoldingLoader {
         // 移动端快照自己已经带 ETFCODE，不能再走 withFeederInfo——那会重复请求一次移动端。
         val withRatio = withFeederRatio(mobileSnapshot, code)
         return withFundInvestment(withFundProfile(withRatio, code), code)
+    }
+
+    /**
+     * 移动端被闸门短路（161226 静默窗 / 同域熔断 / 限流固定包判伪）而档案侧也没有
+     * 可用明细时的降级快照（2027-01-02）。
+     *
+     * 以前这里直接抛失败：失败不写缓存，每次进穿透页都会重新回源同一批基金；
+     * 501312 / 501225 / 013402 的档案 jjcc/zqcc 都是空 content，于是永远拿不到数据。
+     * 现在统一落成与「档案空表分支」同形的空快照，并继续补画像与基金投资占比：
+     * - 占比 ≥ [QDII_FOF_MIN_FUND_INVESTMENT_PERCENT] → 判定为 QDII-FOF 的完整形态，
+     *   清掉限流标记让它落盘并按 30 天缓存，随后走证监会季报底层基金穿透；
+     * - 其余保守标记 `archiveThrottled=true`（3 小时短 TTL、不落盘），避免把这次
+     *   没取到固化成整天无数据；3 小时后再自动重试移动端。
+     */
+    private suspend fun degradedWithoutMobile(
+        code: String,
+        archiveThrottled: Boolean
+    ): FundHoldingParser.Snapshot {
+        val base = FundHoldingParser.Snapshot(
+            fundCode = code,
+            reportDate = "",
+            stocks = emptyList(),
+            bondCount = 0,
+            fofCount = 0,
+            coveragePercent = 0.0,
+            source = FundHoldingParser.SOURCE_ARCHIVE_FULL
+        )
+        val enriched = withFundInvestment(
+            withFundProfile(withFeederRatio(base, code), code),
+            code
+        )
+        val isQdiiFof = enriched.fundInvestmentPercent >= QDII_FOF_MIN_FUND_INVESTMENT_PERCENT
+        val snapshot = enriched.copy(archiveThrottled = !isQdiiFof)
+        AppLogger.i(
+            "档案无可用明细且移动端被闸门短路，降级缓存空快照: code=$code " +
+                "archiveThrottled=$archiveThrottled fundType=${snapshot.fundType.ifBlank { "-" }} " +
+                "fundInvestment=${snapshot.fundInvestmentPercent} qdiiFof=$isQdiiFof",
+            TAG
+        )
+        return snapshot
     }
 
     /**

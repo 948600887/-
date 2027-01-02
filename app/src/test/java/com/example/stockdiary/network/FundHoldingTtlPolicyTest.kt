@@ -398,4 +398,69 @@ class FundHoldingTtlPolicyTest {
             FundHoldingTtlPolicy.isFresh(annual, fetchedAt, at("2027-01-21T10:00:00+08:00"))
         )
     }
+
+    @Test
+    fun `旧口径空档案快照按过期处理_新口径恢复24小时`() {
+        // 2027-01-02：501312 / 501225 / 013402 旧包留下的空快照（无画像、无基金投资占比）
+        // 曾按 24 小时锁住，装新包后不点强刷就一直无数据；enrichmentVersion=0 的旧空快照
+        // 必须直接判过期，让进入态静默补抓一次自愈。
+        val fetchedAt = at("2027-01-02T14:06:00+08:00")
+        val legacy = snapshot(
+            FundHoldingParser.SOURCE_ARCHIVE_FULL,
+            reportDate = "",
+            stocks = emptyList()
+        ).copy(enrichmentVersion = 0, fetchedAt = fetchedAt)
+
+        assertFalse(
+            "旧口径空快照必须判过期（进入态补抓一次）",
+            FundHoldingTtlPolicy.isFresh(legacy, fetchedAt, fetchedAt + 60_000L)
+        )
+
+        val current = legacy.copy(enrichmentVersion = FundHoldingParser.ENRICHMENT_VERSION)
+        assertTrue(
+            FundHoldingTtlPolicy.isFresh(current, fetchedAt, fetchedAt + 23 * 60 * 60 * 1000L)
+        )
+        assertFalse(
+            FundHoldingTtlPolicy.isFresh(current, fetchedAt, fetchedAt + 25 * 60 * 60 * 1000L)
+        )
+        // 新口径的快照即使没有投资占比也按 24h，不会每次进入都重抓。
+        assertEquals(
+            FundHoldingTtlPolicy.INCOMPLETE_TTL_MS,
+            FundHoldingTtlPolicy.validUntil(current, fetchedAt) - fetchedAt
+        )
+    }
+
+    @Test
+    fun `QDII_FOF空档案快照按30天缓存_限流降级空快照按3小时`() {
+        val fetchedAt = at("2027-01-02T20:10:00+08:00")
+        // 501312 / 501225 / 013402：档案本来就只有基金投资、占比 94%+，不是「没取到」。
+        val qdiiFof = snapshot(
+            FundHoldingParser.SOURCE_ARCHIVE_FULL,
+            reportDate = "",
+            stocks = emptyList()
+        ).copy(fundInvestmentPercent = 94.67)
+
+        assertEquals(
+            FundHoldingTtlPolicy.MAX_ARCHIVE_TTL_MS,
+            FundHoldingTtlPolicy.validUntil(qdiiFof, fetchedAt) - fetchedAt
+        )
+        assertTrue(
+            FundHoldingTtlPolicy.isFresh(qdiiFof, fetchedAt, fetchedAt + 29 * 24 * 60 * 60 * 1000L)
+        )
+        assertFalse(
+            FundHoldingTtlPolicy.isFresh(qdiiFof, fetchedAt, fetchedAt + 31 * 24 * 60 * 60 * 1000L)
+        )
+
+        // 非 QDII 的限流降级空快照：archiveThrottled=true 优先按 3 小时短 TTL，
+        // 不能被空档案的 24 小时规则抢走。
+        val throttled = snapshot(
+            FundHoldingParser.SOURCE_ARCHIVE_FULL,
+            reportDate = "",
+            stocks = emptyList()
+        ).copy(archiveThrottled = true)
+        assertEquals(
+            FundHoldingTtlPolicy.THROTTLED_TTL_MS,
+            FundHoldingTtlPolicy.validUntil(throttled, fetchedAt) - fetchedAt
+        )
+    }
 }

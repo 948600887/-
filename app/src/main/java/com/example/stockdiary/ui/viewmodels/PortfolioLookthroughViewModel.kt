@@ -158,6 +158,15 @@ class PortfolioLookthroughViewModel(
      */
     private val enterBatchSize = 5
 
+    /**
+     * 进入态「刚回源失败、仍无缓存」基金的冷却窗（2027-01-02）。
+     *
+     * 失败结果不写持仓缓存，旧实现每次切回穿透页都会把同一批失败基金当「未命中」重新回源，
+     * 真机表现为「明明刚抓过、每次进入又重抓」。最近 [enterRetryCooldownMs] 内已尝试过的
+     * 缺失基金在进入态先跳过（仍在 pending 里，到期后或手动刷新会接着补），不再每次进入都打。
+     */
+    private val enterRetryCooldownMs = 5 * 60 * 1000L
+
     /** 补抓之间的固定间隔：与档案流量闸的 1 次/秒同量级，杜绝批脉冲。 */
     private val fetchIntervalMs = 900L
 
@@ -600,7 +609,7 @@ class PortfolioLookthroughViewModel(
             val missingKeys = missing.map { keyOf.getValue(it) }.toSet()
             AppLogger.i(
                 "缓存命中 ${snapshots.size}/${ordered.size}，未命中 ${missing.size}" +
-                    "（只读命中不上网，未命中的按游标补）",
+                    "（命中直接出、不回源；未命中的按游标补）",
                 "LookthroughVM"
             )
 
@@ -643,10 +652,15 @@ class PortfolioLookthroughViewModel(
             //   最多 [roundBatchSize] 只，15 只/轮与 [fetchIntervalMs] 间隔保持不变。
             val cursorOrder = compareBy<Asset> { fund -> cursorOf(fund) }
                 .thenByDescending { it.totalValueCny }
+            fun isRecentAttempt(fund: Asset): Boolean {
+                val attemptAt = holdingLoader.lastAttemptAt(keyOf.getValue(fund))
+                if (attemptAt <= 0L) return false
+                return System.currentTimeMillis() - attemptAt in 0..enterRetryCooldownMs
+            }
             fun enterCandidates(excluded: Set<String>): List<Asset> = ordered
                 .filter { fund ->
                     val key = keyOf.getValue(fund)
-                    !snapshots.containsKey(key) && key !in excluded
+                    !snapshots.containsKey(key) && key !in excluded && !isRecentAttempt(fund)
                 }
                 .sortedWith(cursorOrder)
                 .take(enterBatchSize)
@@ -659,6 +673,19 @@ class PortfolioLookthroughViewModel(
                     }.then(cursorOrder)
                 ).take(roundBatchSize)
             } else {
+                val skippedRecent = ordered.filter { fund ->
+                    val key = keyOf.getValue(fund)
+                    !snapshots.containsKey(key) && isRecentAttempt(fund)
+                }
+                if (skippedRecent.isNotEmpty()) {
+                    AppLogger.i(
+                        "进入态跳过 ${skippedRecent.size} 只最近回源仍未缓存的基金" +
+                            "（${enterRetryCooldownMs / 60_000} 分钟内不重复回源）：" +
+                            skippedRecent.take(8).joinToString("、") { it.symbol.orEmpty() } +
+                            if (skippedRecent.size > 8) " 等" else "",
+                        "LookthroughVM"
+                    )
+                }
                 enterCandidates(emptySet())
             }
             if (forceRefresh) forceRoundTotal = initialBatch.size
@@ -716,7 +743,8 @@ class PortfolioLookthroughViewModel(
                             // 每只基金一条 INFO：release 包也落盘（AppLogger.i 不按 debug 过滤），
                             // 复盘中「这只为什么只有前十大 / 为什么慢」只看这一行。
                             AppLogger.i(
-                                "持仓 ${fund.symbol} key=$key source=${snapshot.source} " +
+                                "持仓 ${fund.symbol} key=$key 来源=${if (snapshot.isFromCache) "缓存" else "回源"} " +
+                                    "source=${snapshot.source} " +
                                     "reportDate=${snapshot.reportDate.ifEmpty { "-" }} " +
                                     "coverage=${String.format(Locale.US, "%.1f", snapshot.coveragePercent)}% " +
                                     "costMs=${System.currentTimeMillis() - startedAt} " +

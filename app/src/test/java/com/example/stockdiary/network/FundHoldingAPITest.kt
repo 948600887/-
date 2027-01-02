@@ -1170,7 +1170,160 @@ class FundHoldingAPITest {
         }
     }
 
+    @Test
+    fun `档案空表且移动端静默窗短路_降级缓存并保留基金投资占比`() = runBlocking {
+        // 2027-01-02 真机 501312 / 501225 / 013402：档案 jjcc/zqcc 都是空 content，
+        // 移动端在 161226 串号静默窗里被闸门短路。旧实现失败不缓存 → 每次进页面重抓；
+        // 现在应落成「空档案快照 + 基金投资占比（资产配置接口不跟静默窗）」并命中缓存。
+        FundMobileGuard.resetForTesting()
+        FundMobileGuard.markIdentityMismatch(
+            "fund_nav", "016718", "161226", now = System.currentTimeMillis()
+        )
+        try {
+            var archiveCalls = 0
+            var mobileCalls = 0
+            FundHoldingAPI.archiveFetcher = { _, _, _, _ ->
+                archiveCalls++
+                EMPTY_ARCHIVE_BODY
+            }
+            FundHoldingAPI.mobileFetcher = {
+                mobileCalls++
+                throw FundHoldingParser.FundHoldingParseException(
+                    "161226 静默窗短路",
+                    FundHoldingParser.FailureKind.SOURCE,
+                    gateShortCircuited = true
+                )
+            }
+            FundHoldingAPI.allocationFetcher = { 94.67 }
+            FundHoldingAPI.profileFetcher = { null }
+            val now = System.currentTimeMillis()
+            FundHoldingAPI.nowProvider = { now }
+
+            val result = FundHoldingAPI.getHoldings("sh501312")
+
+            assertTrue("静默窗下空档案基金不得再判失败", result.isSuccess)
+            val snap = result.getOrNull()!!
+            assertFalse(snap.isFromCache)
+            assertTrue(snap.isEmptyArchive)
+            assertEquals(94.67, snap.fundInvestmentPercent, 1e-6)
+            assertFalse("QDII-FOF 空快照应按完整形态缓存", snap.archiveThrottled)
+            assertEquals("档案两期 jjcc + 一期 zqcc", 3, archiveCalls)
+            assertEquals("空表分支问过一次移动端", 1, mobileCalls)
+
+            val hit = FundHoldingAPI.getHoldings("sh501312", cacheOnly = true)
+            assertTrue("第二次进入必须直接命中缓存", hit.isSuccess)
+            assertTrue(hit.getOrNull()!!.isFromCache)
+            assertEquals("命中缓存不得再回源档案", 3, archiveCalls)
+            assertEquals("命中缓存不得再请求移动端", 1, mobileCalls)
+            assertEquals(
+                "QDII-FOF 空档案快照按 30 天缓存，不能每天重抓",
+                FundHoldingTtlPolicy.MAX_ARCHIVE_TTL_MS,
+                FundHoldingTtlPolicy.validUntil(snap, snap.fetchedAt) - snap.fetchedAt
+            )
+        } finally {
+            FundMobileGuard.resetForTesting()
+        }
+    }
+
+    @Test
+    fun `档案限流且移动端静默窗短路_降级为可缓存QDII快照不每次重抓`() = runBlocking {
+        // 档案撞 514（或闸门已关）+ 移动端静默窗：旧实现整只抛失败、不入缓存，
+        // 每次进穿透页都重打同一批。现在应拿到资产配置占比并缓存为 QDII-FOF。
+        FundMobileGuard.resetForTesting()
+        FundMobileGuard.markIdentityMismatch(
+            "fund_nav", "016718", "161226", now = System.currentTimeMillis()
+        )
+        try {
+            var archiveCalls = 0
+            FundHoldingAPI.archiveFetcher = { _, _, _, _ ->
+                archiveCalls++
+                throw FundArchiveTrafficGate.ThrottledException("模拟 HTTP 514")
+            }
+            FundHoldingAPI.mobileFetcher = {
+                throw FundHoldingParser.FundHoldingParseException(
+                    "161226 静默窗短路",
+                    FundHoldingParser.FailureKind.SOURCE,
+                    gateShortCircuited = true
+                )
+            }
+            FundHoldingAPI.allocationFetcher = { 93.72 }
+            FundHoldingAPI.profileFetcher = { null }
+            val now = System.currentTimeMillis()
+            FundHoldingAPI.nowProvider = { now }
+
+            val result = FundHoldingAPI.getHoldings("sh501225")
+
+            assertTrue("档案 514 + 静默窗应降级成功而不是整只失败", result.isSuccess)
+            val snap = result.getOrNull()!!
+            assertTrue(snap.isEmptyArchive)
+            assertEquals(93.72, snap.fundInvestmentPercent, 1e-6)
+            assertFalse("拿到 QDII 占比后按完整形态缓存", snap.archiveThrottled)
+
+            val hit = FundHoldingAPI.getHoldings("sh501225", cacheOnly = true)
+            assertTrue("下次进入直接命中缓存", hit.isSuccess && hit.getOrNull()!!.isFromCache)
+            assertEquals("命中缓存不得重打档案", 1, archiveCalls)
+        } finally {
+            FundMobileGuard.resetForTesting()
+        }
+    }
+
+    @Test
+    fun `档案限流且移动端短路_非QDII空快照按限流短TTL且不落盘`() = runBlocking {
+        // 非 QDII 拿不到占比时只能保守降级：archiveThrottled=true → 3 小时短 TTL、不落盘，
+        // 避免把「这次没取到」固化成整天无数据；但仍写内存缓存，本轮内不再反复回源。
+        FundMobileGuard.resetForTesting()
+        FundMobileGuard.markIdentityMismatch(
+            "fund_nav", "016718", "161226", now = System.currentTimeMillis()
+        )
+        val root = Files.createTempDirectory("fund-holdings-degraded").toFile()
+        try {
+            var archiveCalls = 0
+            FundHoldingAPI.archiveFetcher = { _, _, _, _ ->
+                archiveCalls++
+                throw FundArchiveTrafficGate.ThrottledException("模拟 HTTP 514")
+            }
+            FundHoldingAPI.mobileFetcher = {
+                throw FundHoldingParser.FundHoldingParseException(
+                    "161226 静默窗短路",
+                    FundHoldingParser.FailureKind.SOURCE,
+                    gateShortCircuited = true
+                )
+            }
+            FundHoldingAPI.allocationFetcher = { null }
+            FundHoldingAPI.profileFetcher = { null }
+            val now = System.currentTimeMillis()
+            FundHoldingAPI.nowProvider = { now }
+            FundHoldingAPI.init(FundHoldingDiskStore(root))
+
+            val result = FundHoldingAPI.getHoldings("sh508080")
+
+            assertTrue(result.isSuccess)
+            val snap = result.getOrNull()!!
+            assertTrue("非 QDII 降级空快照应保留限流标记", snap.archiveThrottled)
+            assertEquals(
+                FundHoldingTtlPolicy.THROTTLED_TTL_MS,
+                FundHoldingTtlPolicy.validUntil(snap, now) - now
+            )
+            assertEquals("限流降级空快照不落盘", 0, FundHoldingDiskStore(root).fileCount())
+
+            val hit = FundHoldingAPI.getHoldings("sh508080", cacheOnly = true)
+            assertTrue("3 小时内同进程直接命中内存缓存", hit.isSuccess)
+            assertEquals("命中缓存不再回源档案", 1, archiveCalls)
+
+            FundHoldingAPI.nowProvider = { now + FundHoldingTtlPolicy.THROTTLED_TTL_MS + 1 }
+            assertTrue(
+                "3 小时后应过期重试",
+                FundHoldingAPI.getHoldings("sh508080", cacheOnly = true).isError
+            )
+        } finally {
+            FundMobileGuard.resetForTesting()
+            FundHoldingAPI.init(null)
+            root.deleteRecursively()
+        }
+    }
+
     private companion object {
+        const val EMPTY_ARCHIVE_BODY = "var apidata={ content:\"\",arryear:[],curyear:2026};"
         const val ARCHIVE_BODY = "var apidata={ content:\"<div class='box'><div class='boxitem w790'>" +
             "<h4 class='t'><label class='left'>沪深300ETF</label>" +
             "<label class='right lab2 xq505'>截止至：<font class='px12'>2026-06-30</font></label></h4>" +

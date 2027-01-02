@@ -333,6 +333,29 @@ class PortfolioLookthroughEnterRefreshTest {
     }
 
     @Test
+    fun `进入态跳过刚回源失败仍未缓存的基金_不每次进入都重抓同一批`() = runTest {
+        // 2027-01-02 真机：失败结果不写缓存，旧每次切回穿透页都把同一批未命中基金重抓一遍。
+        // 最近 5 分钟内尝试过且仍无缓存的，进入态先跳过（仍留在 pending 里，稍后自动再补）。
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val assets = (1..10).map { index -> fund(index.toLong(), code(index)) }
+        val loader = FakeHoldingLoader()
+        val justNow = System.currentTimeMillis()
+        loader.attemptedAt = (1..5).associate { index -> code(index) to justNow - 10_000L }
+        val vm = viewModel(assets = assets, loader = loader)
+
+        vm.onEnter()
+        advanceUntilIdle()
+
+        assertEquals(
+            "跳过刚失败的 1~5，只补从未尝试的 6~10（同刻按市值降序）",
+            (10 downTo 6).map { code(it) },
+            loader.fetchCodes()
+        )
+        assertEquals("被跳过的 5 只仍留在待补清单", 5, vm.progress.value?.pending)
+        assertEquals("补抓收尾后不保持后台补抓态", false, vm.uiState.value.backgroundFetching)
+    }
+
+    @Test
     fun `一轮内同一只不会被抓两次`() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val assets = (1..20).map { index -> fund(index.toLong(), code(index)) }

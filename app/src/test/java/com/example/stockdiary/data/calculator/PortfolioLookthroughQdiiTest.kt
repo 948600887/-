@@ -304,4 +304,71 @@ class PortfolioLookthroughQdiiTest {
             base.copy(fundType = "指数型-股票", indexCode = "000300")
         ))
     }
+
+    @Test
+    fun `静默窗缺画像时三只基金仍按高基金投资占比识别QDII_FOF`() {
+        // 2027-01-02 真机：161226 静默窗让 fetchFundProfile 拿不到 FTYPE/INDEXCODE，
+        // 501312 / 501225 / 013402 的快照 fundType/indexCode 为空、reportDate 为空（档案空表）。
+        // 只要资产配置接口的基金投资占比（94%+）拿到了，仍必须识别为 QDII-FOF。
+        listOf("501312" to 94.67, "501225" to 93.72, "013402" to 94.39).forEach { (code, ratio) ->
+            val snap = FundHoldingParser.Snapshot(
+                fundCode = code,
+                reportDate = "",
+                stocks = emptyList(),
+                bondCount = 0,
+                fofCount = 0,
+                fundType = "",
+                indexCode = "",
+                fundInvestmentPercent = ratio,
+                source = FundHoldingParser.SOURCE_ARCHIVE_FULL,
+                fetchedAt = 0L
+            )
+            assertTrue(
+                "$code 缺画像也应识别为 QDII_FOF",
+                PortfolioLookthroughCalculator.isQdiiFundOfFunds(snap)
+            )
+        }
+    }
+
+    @Test
+    fun `缺画像的013402空快照拿到季报后仍走513180境内ETF穿透`() {
+        val feeder = fund(5, "fund_013402", "华夏恒生科技ETF发起式联接(QDII)A", 100.0, 1.0)
+        val degraded = FundHoldingParser.Snapshot(
+            fundCode = "013402",
+            reportDate = "",
+            stocks = emptyList(),
+            bondCount = 0,
+            fofCount = 0,
+            fundType = "",
+            indexCode = "",
+            fundInvestmentPercent = 94.39,
+            source = FundHoldingParser.SOURCE_ARCHIVE_FULL,
+            fetchedAt = 0L
+        )
+        val holdings = QdiiFundHoldings(
+            fundCode = "013402",
+            reportDate = "2026-09-30",
+            funds = listOf(
+                QdiiUnderlyingFund("华夏恒生科技ETF（QDII）", 94.39, "指数基金", "华夏基金")
+            )
+        )
+        val domesticEtf = etfSnapshot(
+            "513180",
+            Triple("600519", "贵州茅台", 10.0)
+        )
+
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(feeder),
+            snapshots = mapOf("fund_013402" to degraded),
+            qdiiHoldings = mapOf("fund_013402" to holdings),
+            qdiiUnderlyingSnapshots = mapOf("513180" to domesticEtf)
+        )
+
+        val lookthrough = result.qdiiLookthroughs.single()
+        assertEquals(1, lookthrough.domesticPenetratedCount)
+        assertEquals("513180", lookthrough.funds.single().resolvedDomesticCode)
+        assertTrue(lookthrough.funds.single().penetratedToStocks)
+        assertTrue("缺画像快照也应产出股票敞口", result.exposures.isNotEmpty())
+        assertEquals(100.0 * 0.9439 * 0.10, lookthrough.stockExposureCny, 1e-6)
+    }
 }

@@ -106,6 +106,13 @@ internal object FundHoldingTtlPolicy {
     }
 
     /**
+     * 基金投资占比达到该值且档案无股票/债券表 → 识别为 QDII 基金中基金（与
+     * `PortfolioLookthroughCalculator.QDII_FOF_MIN_FUND_INVESTMENT_PERCENT` 同口径，
+     * 此处不复用常量避免 network 层反向依赖 calculator 层；漂移由单测钉住）。
+     */
+    private const val QDII_FOF_MIN_FUND_INVESTMENT_PERCENT = 60.0
+
+    /**
      * 这份快照的有效截止时刻（epoch ms，**不含**该时刻本身）。
      *
      * 永远返回一个有限值：移动端是 `fetchedAt + 7 天`（限流回落 3 小时），档案类是
@@ -114,10 +121,30 @@ internal object FundHoldingTtlPolicy {
      * 不再截断 30 天（见 KDoc 顶部）；报告期不可解析时回落到旧的 7 天 / 1 天。
      */
     fun validUntil(snapshot: FundHoldingParser.Snapshot, fetchedAt: Long): Long {
+        // 限流回落（514 闸门短路 / 静默窗降级）只留短 TTL，且不跨进程落盘。
+        // 必须在空档案判断之前：降级空快照同样带 archiveThrottled=true，不能按 24 小时锁住。
+        if (snapshot.archiveThrottled) {
+            return fetchedAt + THROTTLED_TTL_MS
+        }
+        // 旧口径的「空档案且无 ETFCODE」快照（enrichmentVersion=0）在旧实现里可能是
+        // 静默窗把画像 / 基金投资占比全丢了：装新包后仍命中 24 小时缓存，501312 /
+        // 501225 / 013402 就会一直显示无数据。这里直接判过期，让进入态静默补抓一次自愈；
+        // 新快照由 FundHoldingAPI 盖上 ENRICHMENT_VERSION 后恢复正常 TTL。
+        if (snapshot.isEmptyArchive && snapshot.etfCode.isBlank() &&
+            snapshot.enrichmentVersion < FundHoldingParser.ENRICHMENT_VERSION
+        ) {
+            return fetchedAt
+        }
         // 空档案（档案两表都没回报告期、移动端也没有明细）且**没补到 ETFCODE**：
         // 既没有明细、又无法二次穿透，只能按天重试。按全量口径锁 30 天会把
         // 「这次没取到」固化很久（2026-12-21：真机 7 只一直刷不到即此类）。
         if (snapshot.isEmptyArchive && snapshot.etfCode.isBlank()) {
+            // 但若基金投资占比确认是 QDII-FOF（501312 / 501225 / 013402），档案本来就
+            // 只有基金投资、没有股票/债券表，不是「没取到」：按 30 天缓存，避免每天
+            // 进页面都重新回源一次；底层基金列表另有 QdiiFundHoldingsApi 的 30 天缓存。
+            if (snapshot.fundInvestmentPercent >= QDII_FOF_MIN_FUND_INVESTMENT_PERCENT) {
+                return fetchedAt + MAX_ARCHIVE_TTL_MS
+            }
             return fetchedAt + INCOMPLETE_TTL_MS
         }
         // 有股票行、只是**补不到 ETFCODE** 的低覆盖快照：联接基金自己的前十大只有

@@ -1031,7 +1031,7 @@ object PortfolioLookthroughCalculator {
         // 用户会以为「再等等档案就有」，实际两条路都走过了。
         if (snapshot.source != FundHoldingParser.SOURCE_MOBILE && !snapshot.hasHoldings) {
             return if (snapshot.isEmptyArchive) {
-                LookthroughStatus.NO_STOCK_HOLDINGS to "档案与移动端均无明细"
+                LookthroughStatus.NO_STOCK_HOLDINGS to "源端本身无披露（档案与移动端均无明细）"
             } else {
                 LookthroughStatus.NO_STOCK_HOLDINGS to
                     "档案无股票 / 债券明细（报告期 ${snapshot.reportDate}）"

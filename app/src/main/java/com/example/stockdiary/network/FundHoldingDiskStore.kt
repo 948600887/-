@@ -133,6 +133,7 @@ internal class FundHoldingDiskStore(filesDir: File) {
             .put("source", snapshot.source)
             // 字段保留只为兼容旧文件；新写入不会来自限流回落快照（API 层已跳过）。
             .put("archiveThrottled", snapshot.archiveThrottled)
+            .put("enrichmentVersion", snapshot.enrichmentVersion)
     }
 
     private fun fromJson(body: JSONObject): FundHoldingParser.Snapshot {
@@ -169,7 +170,10 @@ internal class FundHoldingDiskStore(filesDir: File) {
             fetchedAt = body.optLong("fetchedAt", 0L),
             coveragePercent = body.optDouble("coveragePercent", 0.0),
             source = body.optString("source").ifBlank { FundHoldingParser.SOURCE_MOBILE },
-            archiveThrottled = body.optBoolean("archiveThrottled", false)
+            archiveThrottled = body.optBoolean("archiveThrottled", false),
+            // 旧磁盘文件没有该可选字段：缺省为 0，只有旧「空档案」快照会据此判一次过期自愈
+            //（见 FundHoldingTtlPolicy / FundHoldingParser.ENRICHMENT_VERSION），其它旧快照不受影响。
+            enrichmentVersion = body.optInt("enrichmentVersion", 0)
         )
     }
 

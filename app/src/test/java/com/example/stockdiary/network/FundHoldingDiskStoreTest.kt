@@ -81,6 +81,26 @@ class FundHoldingDiskStoreTest {
         assertEquals(1_766_000_000_000L, full.fetchedAt)
         assertEquals(6.65, full.coveragePercent, 1e-6)
         assertEquals(FundHoldingParser.SOURCE_ARCHIVE_FULL, full.source)
+        assertEquals(FundHoldingParser.ENRICHMENT_VERSION, full.enrichmentVersion)
+    }
+
+    @Test
+    fun `旧磁盘文件缺enrichmentVersion读成0_其余字段照常兼容`() {
+        // 旧版本写出的 v3 文件没有 enrichmentVersion 字段：读回必须为 0（交给 TTL 策略
+        // 判断旧空档案快照自愈），其它字段（fundTypeCode 等）保持兼容。
+        store.save("fund_013402", snapshot("013402").copy(fundTypeCode = "QDII", enrichmentVersion = 1))
+        val file = File(root, "lookthrough/holdings/fund_013402.json")
+        val legacyJson = file.readText()
+            .replace("\"enrichmentVersion\":1,", "")
+            .replace(",\"enrichmentVersion\":1", "")
+        assertFalse("前置：夹具应已移除 enrichmentVersion 字段", legacyJson.contains("enrichmentVersion"))
+        file.writeText(legacyJson)
+
+        val loaded = store.loadAll().getValue("fund_013402")
+
+        assertEquals(0, loaded.enrichmentVersion)
+        assertEquals("QDII", loaded.fundTypeCode)
+        assertEquals(94.67, loaded.fundInvestmentPercent, 1e-6)
     }
 
     @Test

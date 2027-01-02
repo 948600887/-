@@ -48,6 +48,20 @@ object FundHoldingParser {
     const val MAX_RATIO_PERCENT = 100.0
 
     /**
+     * 快照补全口径版本（2027-01-02）。
+     *
+     * 旧版本在「档案空表 + 移动端静默窗」时会把画像 / 基金投资占比全丢掉，留下
+     * `isEmptyArchive` 且 `etfCode` 为空、`fundInvestmentPercent=0` 的空快照并按 24 小时
+     * 缓存——501312 / 501225 / 013402 因此一直显示无数据，且装新包后旧快照仍命中缓存、
+     * 不点强刷就永远不重抓。磁盘 JSON 里没有 `enrichmentVersion` 字段的旧文件读回为 0，
+     * 由 [FundHoldingTtlPolicy] 视作已过期，让进入态静默补抓一次自愈；新抓到的快照由
+     * [FundHoldingAPI] 统一盖成当前版本。
+     */
+    const val ENRICHMENT_VERSION = 1
+
+    private const val TAG = "FundHoldingParser"
+
+    /**
      * 快照的来源标识：决定缓存 TTL、覆盖率卡文案与「数据来源」汇总。
      *
      * - [SOURCE_ARCHIVE_FULL]：网页端档案接口的半年报 / 年报**全部持仓**（覆盖率 90%+，
@@ -147,7 +161,12 @@ object FundHoldingParser {
          * **不跨进程**（2026-12-20 修正）：它对应 3 小时短 TTL，[FundHoldingAPI] 不把这类
          * 快照写盘、启动读回时也直接跳过；覆盖率卡据此显示「档案限流回落，预计 X 后重试」。
          */
-        val archiveThrottled: Boolean = false
+        val archiveThrottled: Boolean = false,
+        /**
+         * 补全口径版本：默认当前版本（新构造的快照都算新口径）；磁盘旧文件没有该字段时
+         * 由 [FundHoldingDiskStore] 显式读成 0，交给 TTL 策略判定为需要补抓的旧快照。
+         */
+        val enrichmentVersion: Int = ENRICHMENT_VERSION
     ) {
         /** 参与敞口计算的股票行：占比必须落在 `(0, 100]`。 */
         val validStocks: List<StockHolding>

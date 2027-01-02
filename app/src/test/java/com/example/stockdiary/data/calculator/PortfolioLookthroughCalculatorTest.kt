@@ -902,7 +902,7 @@ class PortfolioLookthroughCalculatorTest {
             PortfolioLookthroughCalculator.LookthroughStatus.NO_STOCK_HOLDINGS,
             row.status
         )
-        assertEquals("档案与移动端均无明细", row.reason)
+        assertEquals("源端本身无披露（档案与移动端均无明细）", row.reason)
         // 覆盖率卡：空表单列「无股票持仓」，不能再被算进「全量」
         assertEquals("无股票持仓 1 只", result.sourceSummary)
         assertEquals(0, result.fullHoldingsFundCount)

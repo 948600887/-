@@ -9,12 +9,15 @@
 
 | AI（git user.name） | 开始时间 | 正在改的文件 / 模块 | 备注 |
 |---|---|---|---|
+| 小伍 | 01-02 19:45 | 复查 6 P2+P3 批量整改：UnifiedPriceService/FundAPI/BackupCodec/DividendRepository/StartupOrchestrator/LogDiagnostics/tools（依据 reviews/2027-01-02-出包393bf5d7改动全量复查.md） | 逐笔见 git log |
 
 ### 跨链路授权记录（AGENTS.md 要求：实施前必须写）
 
 - **2027-01-02 20:52** 依据用户 2027-01-02 20:52 agent inbox 指令原文（范围变更：第 3 条 161226 降依赖取消、不碰 FundMobileGuard / 静默窗 / 数据源依赖相关代码、不写建议方案文档；只做前两条：折算日纳入备份（formatVersion 升版 + 向后兼容 + 往返用例）、分红漏抓根治（抓不到就报失败，不许返回比库内更少的记录），做完提交推送），用户已授权（2027-01-02）：本机复核折算日入备份 v3（8941c963）已含升版/向后兼容/恢复回填/往返用例；补齐分红 shortfall 收口不变量——合并后仍少于库内时抛 `DividendIncompleteFetchException` 失败、保留旧值，绝不返回比库内更少的记录。范围：`data/repository/{DividendRepository,DividendRepositoryPolicy,DividendSourceFetcher}.kt` 及对应测试；**不碰** FundMobileGuard/静默窗/数据源依赖代码、Room 版本/schema、OkHttp 请求头、并发常量与熔断阈值、AI-B 单主清单、出包脚本。
 
 - **2027-01-02 20:04** 依据用户 2027-01-02 20:04 agent inbox 指令原文（持仓穿透页每次进入都要重新抓取、501312/013402/501225 三只基金无法穿透，要求修到「有缓存就直接出、不重复请求网络」并在日志区分命中缓存 vs 回源、逐只查清原因并明确「本身无披露」语义、保持首屏缓存立即出/isLoading=false/backgroundFetching 静默补/单轮 ≤5 只、编译+针对性测试后 C3 三段提交推送），用户已授权（2027-01-02）：本机实施持仓穿透缓存命中与三只基金穿透修复。范围：`network/{FundHoldingParser,FundHoldingDiskStore,FundHoldingTtlPolicy,FundHoldingAPI}.kt`、`ui/viewmodels/PortfolioLookthroughViewModel.kt`、`data/calculator/PortfolioLookthroughCalculator.kt` 及对应测试；**不碰** Room 版本/schema、OkHttp 请求头、并发常量与熔断阈值、AI-B 单主清单、出包脚本。
+
+- **2027-01-02 19:45** 依据 `docs/reviews/2027-01-02-出包393bf5d7改动全量复查.md` 6 条 P2 与可落地 P3 与用户原话「全部优化」，用户已授权（2027-01-02）：本机实施全部整改——①CALL_MS 副作用（币安切小闸门独立 20s 常量+注释+用例）；②堆水位豁免抽纯函数补测；③countSplitDates 与 decode 口径对齐（含非法条目 identity 死循环修复）；④分红 shortfall 防抖（TTL 穷尽标记）+cache-bust 同轮去重+首抓残留 KDoc；⑤股票同日金额差异 WARN；⑥诊断包/冷启动/穿透/工具的全部可落地 P3（注释、日志、原子化、Locale、isReitCode 后缀、自测锚点加固等）。红线不变：Room schema、OkHttp 头发送值、并发常量与熔断阈值、QUARANTINE_MS。
 
 - **2027-01-02 17:05** 依据用户五条指令原话（交易日历/折算日备份/分红漏抓/161226 配额/21:30 补偿与日志落盘），用户已授权（2027-01-02）：本机实施 ① 折算日（`split_date_*`/`split_*`）纳入备份（BackupCodec v3 + 恢复顺序修正 + 旧格式警告）；② 分红瀑布改条件并集（主源少于库内时继续问兜底源合并）；③ FundMobileGuard 静默窗内豁免 legacy 节流/堆护栏；④ ColdStartRefreshPolicy 增补「昨晚补偿未完成次日强制补」。范围：`data/backup/*`、`data/repository/{DividendFetchStateStore,DividendRepository,DividendRepositoryPolicy,DividendWriter}.kt`、`network/FundAPI.kt`、`ui/viewmodels/SettingsViewModel.kt`、`data/sync/ColdStartRefreshPolicy.kt`、`StartupOrchestrator.kt` 及对应测试；技术红线不变（Room v18 schema、OkHttp 头发送值、并发常量与熔断阈值）。
 

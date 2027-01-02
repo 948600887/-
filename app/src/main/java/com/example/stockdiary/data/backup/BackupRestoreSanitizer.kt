@@ -7,6 +7,28 @@ import com.example.stockdiary.database.Transaction
 import java.time.LocalDate
 import java.time.format.DateTimeParseException
 
+private val ISO_DATE = Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+/**
+ * 严格校验 `yyyy-MM-dd` 且日历合法（`LocalDate.parse` 使用 ISO_LOCAL_DATE，STRICT，
+ * `2026-02-30` 会被拒——不用 SMART 解析，避免宽松归一后把 2 月 30 号吞成 2 月 28 号）。
+ *
+ * 刻意提为**包内顶层函数**而不是留在 [BackupRestoreSanitizer] 里：[BackupCodec.decodePrefs] /
+ * [BackupCodec.countSplitDates] 的折算日过滤必须与恢复清洗（[BackupRestoreSanitizer.cleanSplitDates]）
+ * 逐条同口径——「decode 收下的条数 = 清洗后条数 = summaryOf 条数」三点一致，
+ * 含日历非法日期的条目才不会出现「decode 收下、恢复回填时被丢」。抽成共享函数
+ * 保证两处永远同步，同时 BackupCodec 不反向依赖 sanitizer object（不引入编码器→清洗器的方向）。
+ */
+internal fun isValidIsoDate(raw: String): Boolean {
+    if (!ISO_DATE.matches(raw)) return false
+    return try {
+        LocalDate.parse(raw)
+        true
+    } catch (e: DateTimeParseException) {
+        false
+    }
+}
+
 /**
  * 备份恢复前的**事务外**数据清洗（纯内存映射，不碰 DAO）。
  *
@@ -47,19 +69,6 @@ import java.time.format.DateTimeParseException
  * 交给调用方写日志，不静默。
  */
 internal object BackupRestoreSanitizer {
-
-    private val ISO_DATE = Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}")
-
-    /** 严格校验 `yyyy-MM-dd` 且日历合法（`LocalDate.parse` 使用 ISO_LOCAL_DATE，STRICT）。 */
-    fun isValidIsoDate(raw: String): Boolean {
-        if (!ISO_DATE.matches(raw)) return false
-        return try {
-            LocalDate.parse(raw)
-            true
-        } catch (e: DateTimeParseException) {
-            false
-        }
-    }
 
     /** 折算日清洗结果：保留下来的 symbol → 日期，以及被丢弃的非法条数。 */
     data class CleanedSplitDates(

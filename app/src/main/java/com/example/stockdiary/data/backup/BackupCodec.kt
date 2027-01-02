@@ -264,9 +264,35 @@ object BackupCodec {
         )
     }
 
+    /**
+     * splitDates 条目的键合法性：非 blank（与 [BackupRestoreSanitizer.cleanSplitDates] 的
+     * `!symbol.isBlank()` 同口径）。
+     *
+     * 必须与值校验一起作为 [decodePrefs] / [countSplitDates] 的**共享过滤条件**：
+     * 两处口径一旦不同步，含一条非法条目的备份就会「确认框摘要条数 ≠ 恢复前 summaryOf 条数」，
+     * hasSameIdentity 恒 false → 恢复死循环报「备份文件在确认期间发生变化」。
+     */
+    private fun isLegalSplitDateKey(key: String): Boolean = key.isNotBlank()
+
+    /**
+     * 折算日条数（scan 摘要侧）。
+     *
+     * 逐条遍历 splitDates 节并**复用 [decodePrefs] 同款过滤条件**（[isLegalSplitDateKey] +
+     * 非字符串值丢弃 + 包级 [isValidIsoDate] 严格日历校验）再计数——不能直接
+     * `.length()`：decode 侧会丢弃非法条目，含一条非法条目的文件两侧条数必然不等，
+     * 恢复确认会恒报「备份文件在确认期间发生变化」。保持与原实现同款的宽容语义：
+     * 节缺失 / 类型不对按 0 条计（decode 侧告警并回退空节），不阻断摘要。
+     */
     private fun countSplitDates(scan: RootScan): Int {
         val section = scan.metadata[KEY_PREFS] as? JSONObject ?: return 0
-        return section.optJSONObject(KEY_PREFS_SPLIT_DATES)?.length() ?: 0
+        val dates = section.optJSONObject(KEY_PREFS_SPLIT_DATES) ?: return 0
+        var count = 0
+        for (key in dates.keys()) {
+            val date = dates.opt(key) as? String
+            // 与 decodePrefs 的逐条过滤完全同款（键非 blank + 字符串值 + 严格日历合法）
+            if (isLegalSplitDateKey(key) && date != null && isValidIsoDate(date)) count++
+        }
+        return count
     }
 
     private fun scanCount(scan: RootScan, key: String): Int {
@@ -385,7 +411,12 @@ object BackupCodec {
      *
      * - formatVersion < 3：没有该节是旧版本的常态，静默回退空节、不告警；
      * - formatVersion >= 3 但缺节 / 节类型不对：按旧工具生成的文件处理，WARN 一条、不拒绝；
-     * - 节内类型错的条目（非字符串键值 / 非布尔标记）：逐条丢弃并计数，不整节作废。
+     * - 节内类型错的条目（非字符串键值 / 非布尔标记）：逐条丢弃并计数，不整节作废；
+     * - 折算日日期用包级 [isValidIsoDate] 严格校验（形状 + 真实日历），与
+     *   [BackupRestoreSanitizer.cleanSplitDates] 的恢复清洗同口径——否则
+     *   `2026-02-30` 这类条目会被 decode 收下、恢复回填时又被清洗丢掉，
+     *   「decode 收下条数 = 清洗后条数 = summaryOf 条数」三点不一致。
+     *   保持 lenient 丢弃 + 计数、不拒包的既有语义。
      */
     private fun decodePrefs(scan: RootScan, formatVersion: Int): PrefsSection {
         val raw = scan.metadata[KEY_PREFS]
@@ -415,7 +446,9 @@ object BackupCodec {
             for (key in rawDates.keys()) {
                 val value = rawDates.opt(key)
                 val date = value as? String
-                if (key.isBlank() || date == null) {
+                // 与 [countSplitDates] 的逐条过滤完全同款（键非 blank + 字符串值 +
+                // isValidIsoDate 严格日历合法），保证两侧条数永远同步
+                if (!isLegalSplitDateKey(key) || date == null || !isValidIsoDate(date)) {
                     dropped++
                 } else {
                     dates[key] = date

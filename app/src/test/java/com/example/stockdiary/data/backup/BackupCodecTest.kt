@@ -356,6 +356,69 @@ class BackupCodecTest {
     }
 
     @Test
+    fun `summary与decode_含非法splitDates条目_两侧条数同口径_身份判定不误报`() {
+        // P2：countSplitDates 原先用原始 JSON 节 .length() 计数，而 decodePrefs 会丢弃
+        // blank key 与非字符串值——含一条非法条目的文件，确认框摘要（scan 侧）与
+        // 恢复前 summaryOf（decode 后 size）必然不等 → hasSameIdentity 恒 false →
+        // 恒报「备份文件在确认期间发生变化」死循环。这里钉死两侧同口径。
+        val root = JSONObject(BackupCodec.encode(samplePayload()))
+        root.put(
+            "prefs",
+            JSONObject().apply {
+                put(
+                    "splitDates",
+                    JSONObject().apply {
+                        put("sz161226", "2025-05-13")
+                        put("fund_160719", "2024-01-31")
+                        put("bad_type", 20_250_513) // 非字符串值：decode 丢弃
+                        put("", "2025-05-13")       // blank key：decode 丢弃
+                    }
+                )
+            }
+        )
+        val json = root.toString()
+        val decoded = BackupCodec.decode(json)
+
+        assertEquals(
+            mapOf("sz161226" to "2025-05-13", "fund_160719" to "2024-01-31"),
+            decoded.prefs.splitDates
+        )
+        // scan 摘要条数 == decode 后 size（identity 一致性）
+        assertEquals(decoded.prefs.splitDates.size, BackupCodec.summary(json).splitDateCount)
+        // 恢复前重算摘要与确认时缓存的摘要一致：不再死循环
+        assertTrue(BackupCodec.hasSameIdentity(decoded, BackupCodec.summary(json)))
+    }
+
+    @Test
+    fun `decode与summary_日历非法的折算日_两侧一致丢弃`() {
+        // 口径对齐：decode 原先只做形状校验（\d{4}-\d{2}-\d{2}），而恢复回填前的
+        // sanitizer.cleanSplitDates 用严格日历校验——2026-02-30 会被 decode 收下、
+        // 回填时被丢。现在 decodePrefs / countSplitDates 均用包级 isValidIsoDate，
+        // 「decode 收下条数 = 清洗后条数 = summaryOf 条数」三点一致，仍为 lenient 丢弃不拒包。
+        val root = JSONObject(BackupCodec.encode(samplePayload()))
+        root.put(
+            "prefs",
+            JSONObject().apply {
+                put(
+                    "splitDates",
+                    JSONObject().apply {
+                        put("sz161226", "2025-05-13")
+                        put("fund_160719", "2026-02-30") // 形状合法、日历非法
+                    }
+                )
+            }
+        )
+        val json = root.toString()
+        val decoded = BackupCodec.decode(json)
+
+        assertEquals(mapOf("sz161226" to "2025-05-13"), decoded.prefs.splitDates)
+        assertEquals(1, BackupCodec.summary(json).splitDateCount)
+        assertEquals(decoded.prefs.splitDates.size, BackupCodec.summary(json).splitDateCount)
+        // 其余 7 张表照常解码，不因折算日条目非法拒绝整包
+        assertEquals(samplePayload().dividends, decoded.dividends)
+    }
+
+    @Test
     fun `缺数据表_拒绝恢复并指明缺的是哪张表`() {
         // P2-1：formatVersion>=1 的文件缺少某张表时，旧实现会按空表恢复 → 静默清库。
         // 现在必须在解析阶段拒绝，不能再走「清空 7 张表再写回」。

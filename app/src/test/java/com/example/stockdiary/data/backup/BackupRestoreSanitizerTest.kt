@@ -65,18 +65,20 @@ class BackupRestoreSanitizerTest {
 
     // ---------- 日期严格校验 ----------
 
+    // isValidIsoDate 已提为 data/backup 包内顶层共享函数（decodePrefs / countSplitDates /
+    // sanitizer 三处同口径），断言原样保留
     @Test
     fun `isValidIsoDate 只接受真实日历日的 yyyy-MM-dd`() {
-        assertTrue(BackupRestoreSanitizer.isValidIsoDate("2026-10-08"))
-        assertTrue("闰年 2 月 29 日合法", BackupRestoreSanitizer.isValidIsoDate("2024-02-29"))
-        assertFalse("平年 2 月 29 日非法", BackupRestoreSanitizer.isValidIsoDate("2025-02-29"))
-        assertFalse("2 月 30 日非法（不得 SMART 归一到 2/28）", BackupRestoreSanitizer.isValidIsoDate("2026-02-30"))
-        assertFalse(BackupRestoreSanitizer.isValidIsoDate("2026-13-01"))
-        assertFalse(BackupRestoreSanitizer.isValidIsoDate("2026-00-15"))
-        assertFalse("不补零的月日不接受", BackupRestoreSanitizer.isValidIsoDate("2026-1-5"))
-        assertFalse("带时间部分不接受", BackupRestoreSanitizer.isValidIsoDate("2026-10-08 12:00:00"))
-        assertFalse(BackupRestoreSanitizer.isValidIsoDate(""))
-        assertFalse(BackupRestoreSanitizer.isValidIsoDate("坏数据"))
+        assertTrue(isValidIsoDate("2026-10-08"))
+        assertTrue("闰年 2 月 29 日合法", isValidIsoDate("2024-02-29"))
+        assertFalse("平年 2 月 29 日非法", isValidIsoDate("2025-02-29"))
+        assertFalse("2 月 30 日非法（不得 SMART 归一到 2/28）", isValidIsoDate("2026-02-30"))
+        assertFalse(isValidIsoDate("2026-13-01"))
+        assertFalse(isValidIsoDate("2026-00-15"))
+        assertFalse("不补零的月日不接受", isValidIsoDate("2026-1-5"))
+        assertFalse("带时间部分不接受", isValidIsoDate("2026-10-08 12:00:00"))
+        assertFalse(isValidIsoDate(""))
+        assertFalse(isValidIsoDate("坏数据"))
     }
 
     // ---------- 合法输入无操作 ----------

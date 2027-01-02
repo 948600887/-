@@ -108,8 +108,8 @@ BAD_CASES = [
                     '                .addHeader("Referer", "https://finance.sina.com.cn")',
                     '                .addHeader("Referer", "https://finance.sina.com.cn")\n'
                     '                .addHeader("Accept-Encoding", "gzip")')]},
-    {"rule": "A6", "label": "CALL_MS 从 20000 下调到 5000",
-     "mutations": [(API_CONFIG, "const val CALL_MS = 20000", "const val CALL_MS = 5000")]},
+    {"rule": "A6", "label": "CALL_MS 从 35000 下调到 5000（锚点随 2027-01-02 硬截止调整同步）",
+     "mutations": [(API_CONFIG, "const val CALL_MS = 35000", "const val CALL_MS = 5000")]},
     {"rule": "A4", "label": "compose-bom 从 2024.02.00 漂到 2024.03.00",
      "mutations": [(BUILD_GRADLE,
                     'implementation(platform("androidx.compose:compose-bom:2024.02.00"))',

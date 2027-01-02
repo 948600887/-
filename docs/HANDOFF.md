@@ -1218,6 +1218,8 @@
   - 判断：**取消时序类断言对调度时序敏感**，与被测改动无关（走的是导入向导的取消路径，本轮没碰 `ImportWizard*` 的任何文件）。
   - 处置：本轮**不修**，单独立项。**不要**用「重跑到绿」当成已修；谁改了它要在提交正文写清是「修时序」还是「放宽断言」。
 
+- **2027-01-02 16:50** 依据用户原话「再检查一下有没有其他类似的问题，并且把所有检查出的问题全部优化」，用户已授权（2027-01-02）：本机修复穿透未穿透归因与熔断的同类问题；其中涉 AI-B 链路仅 `AmbiguousSymbolProbe.kt` 的 `hasBondNameEvidence` 接入繁简归一（繁体「轉債」同样算转债名称证据，不改探测逻辑与既有口径）。其余改动范围：`PortfolioLookthroughCalculator.kt`、`QdiiUnderlyingFundResolver.kt`、`NameMatchText.kt`、`FundHoldingAPI.kt`、`FundHoldingParser.kt` 与对应单测；不碰单主清单其它文件、不碰数据库结构与出包脚本。
+
 ## 最近交接
 
 ### 2026-12-22 · 小伍（本机）— 穿透：首屏不再丢二次穿透 + 缺 ETFCODE 的快照降级 20 分钟
@@ -2028,3 +2030,10 @@ QA 回归结论 IS_PASS: YES，无源码 Bug。四条要收的已收完，**其�
   5. **P2-3 只完成 VM 侧**：四个 Repository 的 getInstance 过渡入口仍在（sync Worker 无 container 入口，收口波及 12 main+13 test），单独排期。
   6. **SettingsViewModel 按域拆分（P3-3 另一半）未做**：1181 行+大量测试桩，风险不配本轮收益，待单独授权。
 - **验证边界**：完整门禁 GATE PASSED（3080 例 / 0 失败 / 0 跳过 / 283 XML，10 步全 PASS）；check_invariants 11/11 + 自测 15/15；静态红线 grep 全部归零（repository→sync、dividend→repository、common 下游、viewmodels container）。未跑真机、未出包、未 push。
+
+### 2027-01-02 16:50 · 小伍（本机）— 穿透分类健壮性：繁简归一 + REIT 代码段 + 类型优先 + 静默窗不计熔断
+
+- **为什么**：14:45 真机「未穿透基金」逐条核查发现 4 类误判（外加 1 条熔断连坐）：① 资产名用繁体「白銀/黃金」（`国投白銀LOF` 161226、`嘉实黃金LOF` 160719），而分类关键词只匹配简体「白银/黄金」→ 161226 掉到债券占比兜底被判「纯债基金」（真实 FTYPE=商品）、160719 判「无法判断」（真实 QDII-商品）；② REIT 只认名称含 `REIT`，`508080 北京亦庄`（中金亦庄产业园REIT）与 `508085 恒泰租住`（华泰苏州恒泰租赁住房REIT）落「无股票持仓·档案与移动端均无明细」；③ 债券画像只看占比 ≥15%，9 只债券型（8.2%~14.2%）一律「无法判断」；④ 上海金 ETF 联接（018392/014662）名称不在商品关键词、FTYPE「指数型-其他」也不命中 QDII → 仍「无法判断」；⑤ 静默窗内移动端回落被闸门短路却计进连续失败，3 连败熔断 60s 连坐 003545。
+- **改法**：新增 `utils/NameMatchText.kt`（繁→简查表，只用于匹配）；`PortfolioLookthroughCalculator` 商品判定接入 `FTYPE=商品/QDII-商品` 并补「上海金」、REIT 接入 `FTYPE=REIT` 与代码段 508xxx/180xxx、`profileOf` 在债券占比 >0 时优先用 `FTYPE=债券型`/名称债类词/可转债归因（占比仍兜底，且 0 占比条数分支文案不变）、指数型海外股票放宽到不再限定 NDX100/HSTECH 白名单；`FundHoldingParseException` 加 `gateShortCircuited` 标记（静默窗/同域熔断短路），`noteFailure` 不计入熔断；`QdiiUnderlyingFundResolver.normalize` 与 `AmbiguousSymbolProbe.hasBondNameEvidence` 接入繁简归一。
+- **坑**：`isCommodity` 先看 `fundType` 再看名称（静默窗拿不到画像时靠繁简归一）；`typedBond` 只认「债券」不认「债」（避免「混合型-偏债」被当纯债）；REIT 代码段深市 180xxx 与老封基 184xxx 不冲突；「配债混合」类名称含「混合/股票/权益/偏股」一律不按名称归纯债；新增熔断豁免只作用于 `gateShortCircuited=true` 的 4 处闸门短路，未改 514/网络失败计熔断口径。
+- **验证**：`compileDebugKotlin` 通过；针对性单测 `data.calculator.*`（含新增 `PortfolioLookthroughClassificationTest` 11 例）、`utils.NameMatchTextTest` 3 例、`FundHoldingAPITest`（+1 熔断豁免）、`AmbiguousSymbolProbeDecisionTest`、`PortfolioLookthrough*` 全绿；变异 1 点（`isCommodity` 去掉繁简归一 → 2 例转红，已还原）。未跑完整门禁、未出包、未 push（出包/推送等梦瑶发话）。

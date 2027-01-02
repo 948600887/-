@@ -1146,6 +1146,30 @@ class FundHoldingAPITest {
         }
     }
 
+    @Test
+    fun `限流静默窗内移动端闸门短路不计熔断`() = runBlocking {
+        // 2027-01-02 真机：静默窗里每只无档案明细的基金回落移动端都被闸门短路，
+        // 3 连败就把整条持仓源熔断 60s（003545 显示「冷却中」），连档案可用的基金也被挡。
+        // 档案阶段失败后走移动端回落 → 被串号静默窗闸门短路（gateShortCircuited）
+        FundHoldingAPI.archiveFetcher = { _, _, _, _ ->
+            throw java.net.SocketTimeoutException("模拟档案超时")
+        }
+        FundMobileGuard.resetForTesting()
+        FundMobileGuard.markIdentityMismatch(
+            "fund_nav", "016718", "161226", now = System.currentTimeMillis()
+        )
+        try {
+            repeat(5) { index ->
+                val r = FundHoldingAPI.getHoldings("fund_40000$index", forceRefresh = true)
+                assertTrue("静默窗内应失败", r.isError)
+            }
+            assertEquals("闸门短路不得累计连续失败", 0, FundHoldingAPI.failureCount())
+            assertFalse("闸门短路不得开熔断", FundHoldingAPI.isDisabled())
+        } finally {
+            FundMobileGuard.resetForTesting()
+        }
+    }
+
     private companion object {
         const val ARCHIVE_BODY = "var apidata={ content:\"<div class='box'><div class='boxitem w790'>" +
             "<h4 class='t'><label class='left'>沪深300ETF</label>" +

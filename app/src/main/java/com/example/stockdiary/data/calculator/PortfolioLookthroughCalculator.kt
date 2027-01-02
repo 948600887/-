@@ -7,6 +7,7 @@ import com.example.stockdiary.network.FundHoldingTtlPolicy
 import com.example.stockdiary.network.FundNavParser
 import com.example.stockdiary.network.QdiiFundHoldings
 import com.example.stockdiary.network.Sp500ProxyApi
+import com.example.stockdiary.utils.NameMatchText
 import com.example.stockdiary.utils.totalValueCny
 import java.util.Locale
 
@@ -434,8 +435,13 @@ object PortfolioLookthroughCalculator {
      */
     private const val MAX_TOTAL_RATIO_PERCENT = 100.0
 
+    /**
+     * 商品类基金名称关键词（匹配前先用 [NameMatchText.simplify] 做繁→简归一，
+     * 否则用户资产名里的繁体「白銀 / 黃金」全部不命中，2027-01-02 真机 161226 被误标成纯债）。
+     * 「上海金」覆盖 018392 / 014662 这类上海金 ETF 联接。
+     */
     private val COMMODITY_NAME_KEYWORDS = listOf(
-        "黄金", "白银", "原油", "商品", "豆粕", "天然气", "能源化工"
+        "黄金", "白银", "原油", "商品", "豆粕", "天然气", "能源化工", "上海金"
     )
 
     /** 来源标签：用户自己直接持有的部分。 */
@@ -990,12 +996,12 @@ object PortfolioLookthroughCalculator {
 
         // 名称已经能确认是 REIT / 商品 QDII 的，先按名称归因：
         // 它们的 `FTYPE` 也可能含 QDII 且没有跟踪指数代码，不能因此被 QDII-FOF 抢走。
-        if (isReit(fundName)) {
+        if (isReit(fundName, fundSymbol, snapshot)) {
             // 不能只写「无股票前十大」：REIT 的底层是基础设施项目（不是股票），
             // 东财股票持仓表本来就没有它，写清楚才不会被当成「数据没抓到」。
             return LookthroughStatus.REIT to "东财无股票持仓表（REIT 底层为基础设施项目）"
         }
-        if (isCommodity(fundName)) {
+        if (isCommodity(fundName, snapshot)) {
             return LookthroughStatus.COMMODITY_QDII to "无股票前十大"
         }
 
@@ -1014,8 +1020,9 @@ object PortfolioLookthroughCalculator {
             } else {
                 "股票前十大未披露"
             }
+            val tracking = snapshot.indexCode.takeIf { it.isNotBlank() }?.let { " · 跟踪 $it" }.orEmpty()
             return LookthroughStatus.INDEX_FEEDER to
-                "${snapshot.fundType} · 跟踪 ${snapshot.indexCode}，$targetBit（底层未公开）"
+                "${snapshot.fundType}$tracking，$targetBit（底层未公开）"
         }
 
         // 档案侧没有可用明细（见 FundHoldingAPI.fetchFromNetwork 的空档案分支）：
@@ -1036,7 +1043,7 @@ object PortfolioLookthroughCalculator {
         }
         val bondRatio = snapshot.bondRatioPercent
         val fofRatio = snapshot.fofRatioPercent
-        val profile = profileOf(fundName, stockRatio, bondRatio, fofRatio)
+        val profile = profileOf(fundName, snapshot.fundType, stockRatio, bondRatio, fofRatio)
         val composition = compositionText(stockRatio, bondRatio, fofRatio)
 
         when (profile) {
@@ -1133,40 +1140,64 @@ object PortfolioLookthroughCalculator {
     }
 
     /**
-     * 是否「指数型海外股票」且能确认是境外指数（`NDX100` / `HSTECH`）。
+     * 是否「指数型海外股票」：`FTYPE` 已明确「指数型 + 海外」即境外指数产品。
      *
-     * 用净值链路本来就返回的 `FTYPE` / `INDEXCODE`，不再靠名称里有没有「指数」猜。
+     * 用净值链路本来就返回的 `FTYPE`，不再靠名称里有没有「指数」猜。
+     * 2027-01-02 起不再要求 `INDEXCODE` 必须落在 `NDX100 / HSTECH` 白名单里
+     * （其它海外指数代码 / 代码缺失同样是指数联接，落「无法判断」反而误导）；
      * 命中后即使是零股票行也不落到债券档，而是归「指数/联接」。
      */
     private fun isOverseasIndexFeeder(snapshot: FundHoldingParser.Snapshot): Boolean {
         val type = snapshot.fundType
-        if (!type.contains("指数型") || !type.contains("海外")) return false
-        return snapshot.indexCode.uppercase(Locale.ROOT) in OVERSEAS_INDEX_CODES
+        return type.contains("指数型") && type.contains("海外")
     }
 
     /**
      * 构成画像：全部是**启发式**，只用「位」不用「量」——宁可归到「股票/混合」或
      * 「无法判断」，也不把一只混合基金硬标成纯债。
+     *
+     * 2027-01-02：债券占比阈值只作兜底。占比 <15% 的纯债基金（真机 9 只，8.2%~14.2%）
+     * 以前一律「无法判断」，与同页 ≥15% 的同类「纯债基金」割裂；现在只要快照确有债券占比，
+     * `FTYPE` 含「债券」或名称（繁简归一后）像债券基金即可归债类。`FTYPE` 缺失（静默窗）
+     * 时名称兜底仍生效；「可转债」认名称（含繁体「轉債」）或 `FTYPE` 含可转债/可转换。
      */
     private fun profileOf(
         fundName: String,
+        fundType: String,
         stockRatio: Double,
         bondRatio: Double,
         fofRatio: Double
     ): FundProfile {
         if (stockRatio >= STOCK_PROFILE_MIN_PERCENT) return FundProfile.EQUITY
         if (fofRatio >= FOF_PROFILE_MIN_PERCENT) return FundProfile.FOF
-        if (bondRatio >= BOND_PROFILE_MIN_PERCENT) {
-            if (fundName.contains("转债")) return FundProfile.CONVERTIBLE_BOND
-            return if (stockRatio > SECONDARY_BOND_STOCK_MIN_PERCENT) {
-                FundProfile.SECONDARY_BOND
-            } else {
-                FundProfile.PURE_BOND
-            }
+        val name = NameMatchText.simplify(fundName)
+        val convertible = name.contains("转债") ||
+            fundType.contains("可转债") || fundType.contains("可转换")
+        // 只认「债券型-…」这类权威类型；「混合型-偏债」不算（不该被归成纯债）
+        val typedBond = fundType.contains("债券")
+        val namedBond = looksLikeBondName(name)
+        val bondLike = bondRatio >= BOND_PROFILE_MIN_PERCENT ||
+            (bondRatio > 0.0 && (typedBond || namedBond || convertible))
+        if (bondLike) {
+            if (convertible) return FundProfile.CONVERTIBLE_BOND
+            val secondary = stockRatio > SECONDARY_BOND_STOCK_MIN_PERCENT ||
+                fundType.contains("二级")
+            return if (secondary) FundProfile.SECONDARY_BOND else FundProfile.PURE_BOND
         }
         if (stockRatio > 0.0) return FundProfile.EQUITY
         if (fofRatio > 0.0) return FundProfile.FOF
         return FundProfile.UNKNOWN
+    }
+
+    /**
+     * 名称（已繁简归一）像不像债券基金：含「债」、不是可转债、也不是混合/股票/权益类。
+     * 只作为 `FTYPE` 缺失时的兜底，且调用方仍要求快照确有债券占比（>0）。
+     */
+    private fun looksLikeBondName(simplifiedName: String): Boolean {
+        if (!simplifiedName.contains("债")) return false
+        if (simplifiedName.contains("转债")) return false
+        return !(simplifiedName.contains("混合") || simplifiedName.contains("股票") ||
+            simplifiedName.contains("权益") || simplifiedName.contains("偏股"))
     }
 
     /** 债券 / FOF 占比有值的基金才进「基金构成」卡，避免把全部未披露基金都塞进去。 */
@@ -1183,7 +1214,7 @@ object PortfolioLookthroughCalculator {
         val bondRatio = snapshot.bondRatioPercent
         val fofRatio = snapshot.fofRatioPercent
         if (status == LookthroughStatus.MONEY_FUND) return
-        val profile = profileOf(fundName, stockRatio, bondRatio, fofRatio)
+        val profile = profileOf(fundName, snapshot.fundType, stockRatio, bondRatio, fofRatio)
         if (profile == FundProfile.EQUITY) return
         val bondLike = status == LookthroughStatus.PURE_BOND ||
             status == LookthroughStatus.SECONDARY_BOND ||
@@ -1275,10 +1306,45 @@ object PortfolioLookthroughCalculator {
         return snapshot.fundType.contains("货币")
     }
 
-    private fun isReit(fundName: String): Boolean = fundName.contains("REIT", ignoreCase = true)
+    /**
+     * 是否公募 REITs：名称含 REIT（拉丁字母，无繁简问题）/ `FTYPE` 含 REIT / 代码段 508xxx、180xxx。
+     *
+     * 2027-01-02：只认名称里的「REIT」会漏掉用户用自己的短名命名的 REIT
+     * （真机「北京亦庄」508080、「恒泰租住」508085 落到「无股票持仓·档案与移动端均无明细」）。
+     */
+    private fun isReit(
+        fundName: String,
+        fundSymbol: String?,
+        snapshot: FundHoldingParser.Snapshot
+    ): Boolean {
+        if (NameMatchText.simplify(fundName).contains("REIT", ignoreCase = true)) return true
+        if (snapshot.fundType.contains("REIT", ignoreCase = true)) return true
+        return isReitCode(fundSymbol)
+    }
 
-    private fun isCommodity(fundName: String): Boolean =
-        COMMODITY_NAME_KEYWORDS.any { fundName.contains(it) }
+    /** REITs 代码段：沪市 508xxx、深市 180xxx（带 sh/sz/bj 或 fund_ 前缀均可）。 */
+    private fun isReitCode(fundSymbol: String?): Boolean {
+        val raw = fundSymbol?.trim()?.lowercase(Locale.ROOT) ?: return false
+        val code = raw.removePrefix("fund_")
+            .removePrefix("sh").removePrefix("sz").removePrefix("bj")
+        if (code.length != 6 || !code.all { it.isDigit() }) return false
+        return code.startsWith("508") || code.startsWith("180")
+    }
+
+    /**
+     * 是否商品类基金：`FTYPE` 含「商品」（商品 / QDII-商品）优先，其次名称关键词（繁简归一后）。
+     *
+     * 2027-01-02：不再只靠简体名称关键词——161226 资产名是「国投白銀LOF」（繁体銀）时
+     * 会被误归到债券占比兜底的「纯债基金」。
+     */
+    private fun isCommodity(
+        fundName: String,
+        snapshot: FundHoldingParser.Snapshot
+    ): Boolean {
+        if (snapshot.fundType.contains("商品")) return true
+        val name = NameMatchText.simplify(fundName)
+        return COMMODITY_NAME_KEYWORDS.any { name.contains(it) }
+    }
 
     private fun compositionText(stock: Double, bond: Double, fof: Double): String {
         val parts = ArrayList<String>(3)

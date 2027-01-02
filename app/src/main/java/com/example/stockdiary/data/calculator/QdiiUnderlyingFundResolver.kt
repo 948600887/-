@@ -1,5 +1,7 @@
 package com.example.stockdiary.data.calculator
 
+import com.example.stockdiary.utils.NameMatchText
+
 /**
  * QDII-FOF 境内底层基金的**首批人工核验映射**（名称 → 6 位基金代码）。
  *
@@ -48,7 +50,7 @@ object QdiiUnderlyingFundResolver {
             ?.value
     }
 
-    private fun normalize(name: String): String = name
+    private fun normalize(name: String): String = NameMatchText.simplify(name)
         .replace("（", "(")
         .replace("）", ")")
         .filterNot { it.isWhitespace() }

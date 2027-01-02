@@ -497,6 +497,12 @@ object FundHoldingAPI : FundHoldingLoader {
             AppLogger.w("抓取基金持仓失败（单只标的，不计熔断）: $code ${e.message}", TAG)
             return
         }
+        // 限流闸门短路（静默窗 / 同域熔断中）不是这只基金取数失败：不计熔断，
+        // 否则静默窗里 8 只无档案明细的基金连着回落就会把整条持仓源熔断 60s。
+        if (e is FundHoldingParser.FundHoldingParseException && e.gateShortCircuited) {
+            AppLogger.w("抓取基金持仓失败（限流闸门短路，不计熔断）: $code ${e.message}", TAG)
+            return
+        }
         val failures = failureWindow.recordFailure()
         if (failures >= FAILURE_THRESHOLD) {
             gate.tryOpenIfClosed(nowProvider())
@@ -1204,13 +1210,15 @@ object FundHoldingAPI : FundHoldingLoader {
             throw FundHoldingParser.FundHoldingParseException(
                 "移动端持仓处于限流串号静默窗（剩余 " +
                     "${FundMobileGuard.quarantineRemainingMs(guardNow) / 1000}s）: fundCode=$code",
-                FundHoldingParser.FailureKind.SOURCE
+                FundHoldingParser.FailureKind.SOURCE,
+                gateShortCircuited = true
             )
         }
         if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_MOBILE)) {
             throw FundHoldingParser.FundHoldingParseException(
                 "移动端持仓接口同域限流熔断中: fundCode=$code",
-                FundHoldingParser.FailureKind.SOURCE
+                FundHoldingParser.FailureKind.SOURCE,
+                gateShortCircuited = true
             )
         }
         try {
@@ -1218,7 +1226,8 @@ object FundHoldingAPI : FundHoldingLoader {
         } catch (e: HostTrafficGate.ThrottledException) {
             throw FundHoldingParser.FundHoldingParseException(
                 "移动端持仓接口同域限流熔断中: fundCode=$code",
-                FundHoldingParser.FailureKind.SOURCE
+                FundHoldingParser.FailureKind.SOURCE,
+                gateShortCircuited = true
             )
         }
         val fcode = requestFcode(code)
@@ -1292,7 +1301,8 @@ object FundHoldingAPI : FundHoldingLoader {
             throw FundHoldingParser.FundHoldingParseException(
                 "移动端持仓处于限流串号静默窗（剩余 " +
                     "${FundMobileGuard.quarantineRemainingMs(now) / 1000}s）: fundCode=$code",
-                FundHoldingParser.FailureKind.SOURCE
+                FundHoldingParser.FailureKind.SOURCE,
+                gateShortCircuited = true
             )
         }
         val duplicateOf = FundMobileGuard.recordAndFindDuplicate(fcode, snapshot, now)

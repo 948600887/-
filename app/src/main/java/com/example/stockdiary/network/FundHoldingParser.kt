@@ -198,7 +198,15 @@ object FundHoldingParser {
     /** 明确的解析/业务失败；message 已含基金码与原因，可直接展示或记日志。 */
     class FundHoldingParseException(
         message: String,
-        val kind: FailureKind = FailureKind.SYMBOL
+        val kind: FailureKind = FailureKind.SYMBOL,
+        /**
+         * true = 客户端限流闸门短路（串号静默窗 / 同域限流熔断中），**不是**真的源级失败。
+         *
+         * 2027-01-02：静默窗内每只无档案明细的基金都会走移动端回落并被闸门短路，
+         * 若计进连续失败 8 次就把整条持仓源熔断 60s（真机 003545 显示「冷却中」），
+         * 连档案明明可用的基金也一起挡住。这类闸门短路只记日志、不喂熔断。
+         */
+        val gateShortCircuited: Boolean = false
     ) : Exception(message)
 
     /**

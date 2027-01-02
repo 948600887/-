@@ -1,5 +1,6 @@
 package com.example.stockdiary.data.repository
 
+import com.example.stockdiary.utils.NameMatchText
 import android.content.Context
 import android.content.SharedPreferences
 import com.example.stockdiary.common.FailureClassifier
@@ -165,8 +166,9 @@ internal fun decideAmbiguousProbe(
     }
 }
 
-/** 名称里是否带「转债」证据。只用于**否决**股票源改写，见 [decideAmbiguousProbe] 的说明。 */
-internal fun hasBondNameEvidence(name: String): Boolean = name.contains("转债")
+/** 名称里是否带「转债」证据（繁简归一后匹配，繁体「轉債」同样算证据）。只用于**否决**股票源改写，见 [decideAmbiguousProbe] 的说明。 */
+internal fun hasBondNameEvidence(name: String): Boolean =
+    NameMatchText.simplify(name).contains("转债")
 
 /** 探测结论。 */
 internal sealed interface AmbiguousProbeDecision {

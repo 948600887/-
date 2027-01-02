@@ -340,6 +340,24 @@ class DividendRepository private constructor(
         return out
     }
 
+    // ---- 备份 / 恢复：折算日与拆分标记（委托 DividendFetchStateStore） ----
+    // 折算日存在 SharedPreferences，不在 Room 7 表里；不随备份走的话，恢复后
+    // splitDate 缺失会让 DividendYieldCalculator 按前后相加的旧口径静默算年度预计。
+
+    /** 备份导出用：全部已记录的折算日（归一化 symbol → yyyy-MM-dd）。 */
+    fun readAllSplitDates(): Map<String, String> = fetchStateStore.readAllSplitDates()
+
+    /** 备份导出用：全部置为 true 的拆分/折算标记（归一化 symbol → true）。 */
+    fun readAllSplitFlags(): Map<String, Boolean> = fetchStateStore.readAllSplitFlags()
+
+    /**
+     * 恢复备份后回填折算日与拆分标记。**必须在 [clearFetchState] 之后调用**——
+     * clear 会清掉整个 prefs，顺序反了刚回填的折算日就被抹掉。
+     */
+    fun restoreSplitDates(dates: Map<String, String>, flags: Map<String, Boolean>) {
+        fetchStateStore.restoreSplitDates(dates, flags)
+    }
+
     suspend fun getDividendsBySymbol(
         symbol: String,
         forceRefresh: Boolean = false,
@@ -377,7 +395,12 @@ class DividendRepository private constructor(
             // 场外基金本轮返回的空结论（若页面真的被问到）。只有带「明确无分红 + 属于本基金」
             // 标记的结论才允许清空旧自动记录，其余空结果一律保留旧值。
             val fundOutcome = AtomicReference<FundDividendFetchOutcome?>(null)
-            var data = fetchDividendData(normalizedSymbol, batchResults, fundOutcome)
+            // 库内自动记录数（与 DividendWriter 全量刷新判定同口径：非手动且 amount>0），
+            // 供 fetchDividendData 的 shortfall 并集判定使用。fetchDividendData 刻意不碰 Room
+            // （ConvertibleBondRoutingTest 既有契约：它本身不读写 Room），所以在这里读好传下去。
+            val storedAutoCount = dividendDao.getBySymbol(normalizedSymbol)
+                .count { !it.isManual && it.amount > 0 }
+            var data = fetchDividendData(normalizedSymbol, batchResults, fundOutcome, storedAutoCount)
 
             // 诊断暴露的「有效记录(5) 远少于库里(38)」「空结果但库里有 10 条」：
             // 页面可能只返回了前几行，或 CDN 把残缺页缓存住了。此处按库里自动记录数
@@ -657,7 +680,13 @@ class DividendRepository private constructor(
     internal suspend fun fetchDividendData(
         normalizedSymbol: String,
         batchResults: Map<String, List<DividendRecord>>?,
-        fundOutcomeOut: AtomicReference<FundDividendFetchOutcome?>? = null
+        fundOutcomeOut: AtomicReference<FundDividendFetchOutcome?>? = null,
+        /**
+         * 库内该标的自动记录数（DividendWriter 同口径：非手动且 amount>0）。
+         * 由调用方读好传进来（本函数刻意不碰 Room）。默认 0 时 shortfall 判定恒不命中，
+         * 行为与从前一字不差 —— 既有测试与单标的调用无需改动。
+         */
+        storedAutoCount: Int = 0
     ): List<DividendRecord> {
         // 批量预取优先。[prefetchDividendsBatch] 已经用少量请求把这批标的问完了，
         // 命中就直接用，省掉逐条的级联（ETF 空手还要顺序试三种代码格式，再 3 个请求）
@@ -693,8 +722,22 @@ class DividendRepository private constructor(
         // 批量结果只对**股票**短路：场内基金的批量来自东财股票分红报告，而基金分红
         // 主源已经改成新浪基金 JSON（覆盖 ETF/REIT/LOF），不能被一份覆盖面更窄的
         // 批量结果抢先返回。场外基金本来就不进批量。
+        //
+        // shortfall 并集兜底（2027-01-02）：批量答案非空但**少于库内自动记录**（东财分红
+        // 报告只覆盖部分年份/行级丢行）时不再整批短路，落下去走东财逐条 + 新浪股票
+        // 补抓合并 —— 否则「批量抓 N 条 vs 库内 M 条」会与基金瀑布同款地长期漏抓。
+        // 判定不命中时照旧短路，零额外请求。每源只问一次，不做循环补抓。
+        var shortfallPrefetched: List<DividendRecord>? = null
         if (prefetched != null && prefetched.isNotEmpty() && !isOTCFund && !isExchangeFund) {
-            return prefetched
+            if (!shouldCascadeFallbackOnShortfall(prefetched.size, storedAutoCount)) {
+                return prefetched
+            }
+            shortfallPrefetched = prefetched
+            AppLogger.i(
+                "批量预取记录(${prefetched.size})少于库内自动记录($storedAutoCount)，" +
+                    "触发单标的兜底补抓: $normalizedSymbol",
+                "DividendRepository"
+            )
         }
 
         // 「本轮有没有任何一个数据源应答过」。只要有一个应答，空结果就是有效结论
@@ -710,13 +753,32 @@ class DividendRepository private constructor(
             // 基金（场外 + ETF/REIT/LOF/封基）：新浪基金 JSON → 东财年度库 → fhsp。
             // 两条链路的分工见 [fetchFundDividendCascade]。
             isOTCFund || isExchangeFund ->
-                fetchFundDividendCascade(stockCode, isExchangeFund, fundOutcomeOut)
+                fetchFundDividendCascade(stockCode, isExchangeFund, fundOutcomeOut, storedAutoCount)
                     .also { answered.set(true) }
-            eastmoneyAnswered -> emptyList()  // 批量已经问过东财了，答案是空，别再逐条重问
+            // shortfall 模式下批量答案只是「部分正确」，不能当空结论用 —— 必须逐条重问东财
+            eastmoneyAnswered && shortfallPrefetched == null -> emptyList()
             else -> fetchSource("东方财富", stockCode, answered) { fetchFromEastmoney(stockCode) }
         }
 
-        if (data.isEmpty() && !isOTCFund && !isExchangeFund) {
+        if (shortfallPrefetched != null) {
+            // shortfall 并集（股票路径）：东财逐条（上一步）→（仍不足再）新浪股票，
+            // 每源只问一次；凑够库内数即跳过后续源。合并走 mergeDividendRecords
+            // （同 symbol+除息日收敛为一条，与批量 distinctBy{exDividendDate}、
+            // writer 同日合并同一口径）。合并结果仍少于库内时由 writer 现有的
+            // 「只 upsert 不删库」路径兜底 —— 缺的行至少能被并集补进来。
+            var merged = mergeDividendRecords(shortfallPrefetched, data)
+            if (merged.size < storedAutoCount && !isOTCFund && !isExchangeFund) {
+                val market = StockCodeManager.getMarketPrefix(pureSymbol)
+                val sina = fetchSource("新浪", stockCode, answered) { fetchFromSina(stockCode, market) }
+                if (sina.isNotEmpty()) merged = mergeDividendRecords(merged, sina)
+            }
+            AppLogger.i(
+                "批量预取 shortfall 合并完成：主源 ${shortfallPrefetched.size} 条 → " +
+                    "合并 ${merged.size} 条: $normalizedSymbol",
+                "DividendRepository"
+            )
+            data = merged
+        } else if (data.isEmpty() && !isOTCFund && !isExchangeFund) {
             val market = StockCodeManager.getMarketPrefix(pureSymbol)
             data = fetchSource("新浪", stockCode, answered) { fetchFromSina(stockCode, market) }
         }
@@ -746,32 +808,70 @@ class DividendRepository private constructor(
     private suspend fun fetchFundDividendCascade(
         fundCode: String,
         onExchange: Boolean,
-        fundOutcomeOut: AtomicReference<FundDividendFetchOutcome?>?
+        fundOutcomeOut: AtomicReference<FundDividendFetchOutcome?>?,
+        /**
+         * 库内该基金自动记录数（DividendWriter 同口径）。>主源条数时启用 shortfall
+         * 并集兜底；默认 0 时判定恒不命中，瀑布短路行为与从前一字不差。
+         */
+        storedAutoCount: Int = 0
     ): List<DividendRecord> {
         // 1. 新浪基金分红（主源）
         var sinaAnsweredEmpty = false
         var sinaHasSplit = false
         var sinaSplitDate: String? = null
+        //
+        // shortfall 并集累积器（2027-01-02，结构性根因修复）：主源非空但少于库内自动
+        // 记录时（新浪 JSON 行级静默丢行 vs 库内全量多来自 fhsp 年代），不再逐源短路
+        // return，而是把后续每个非空源按既有同日收敛口径并入（mergeDividendRecords，
+        // 与批量 distinctBy{exDividendDate} / writer 同日合并同一口径），凑够库内数即
+        // 提前收口（shouldStopShortfallMerge）。每源只问一次，不做循环补抓。
+        // 合并结果仍少于库内时照常返回并集，由 writer 现有的「只 upsert 不删库」防线兜底
+        // —— 漏掉的行至少能被并集补进来。
+        var shortfallMerged: List<DividendRecord>? = null
+        var shortfallPrimaryCount = 0
+
+        fun mergedOutcome(records: List<DividendRecord>): FundDividendFetchOutcome =
+            FundDividendFetchOutcome(
+                records = records,
+                verdict = FundDividendPageVerdict.HAS_RECORDS,
+                identity = SourceIdentity.MATCH,
+                observedCode = fundCode,
+                source = SOURCE_SINA_FUND,
+                hasSplit = sinaHasSplit,
+                splitDate = sinaSplitDate
+            )
+
         try {
             recordSourceSegment("新浪基金")
             val sina = fetchFromSinaFund(fundCode, onExchange)
             sinaHasSplit = sina.hasSplit
             sinaSplitDate = sina.splitDate
             if (sina.records.isNotEmpty()) {
-                fundOutcomeOut?.set(
-                    FundDividendFetchOutcome(
-                        records = sina.records,
-                        verdict = FundDividendPageVerdict.HAS_RECORDS,
-                        identity = SourceIdentity.MATCH,
-                        observedCode = fundCode,
-                        source = SOURCE_SINA_FUND,
-                        hasSplit = sina.hasSplit,
-                        splitDate = sina.splitDate
+                if (shouldCascadeFallbackOnShortfall(sina.records.size, storedAutoCount)) {
+                    AppLogger.i(
+                        "基金分红主源记录(${sina.records.size})少于库内自动记录($storedAutoCount)，" +
+                            "触发多源并集兜底: $fundCode",
+                        "DividendRepository"
                     )
-                )
-                return sina.records
+                    shortfallPrimaryCount = sina.records.size
+                    shortfallMerged = sina.records
+                } else {
+                    fundOutcomeOut?.set(
+                        FundDividendFetchOutcome(
+                            records = sina.records,
+                            verdict = FundDividendPageVerdict.HAS_RECORDS,
+                            identity = SourceIdentity.MATCH,
+                            observedCode = fundCode,
+                            source = SOURCE_SINA_FUND,
+                            hasSplit = sina.hasSplit,
+                            splitDate = sina.splitDate
+                        )
+                    )
+                    return sina.records
+                }
+            } else {
+                sinaAnsweredEmpty = true
             }
-            sinaAnsweredEmpty = true
         } catch (e: CancellationException) {
             throw e
         } catch (e: DividendSourceUnavailableException) {
@@ -786,18 +886,33 @@ class DividendRepository private constructor(
             val annual = fetchFromEastmoneyAnnual(fundCode)
             annualAnswered = true
             if (annual.records.isNotEmpty()) {
-                fundOutcomeOut?.set(
-                    FundDividendFetchOutcome(
-                        records = annual.records,
-                        verdict = FundDividendPageVerdict.HAS_RECORDS,
-                        identity = SourceIdentity.MATCH,
-                        observedCode = fundCode,
-                        source = SOURCE_ANNUAL,
-                        hasSplit = sinaHasSplit,
-                        splitDate = sinaSplitDate
+                val merged = shortfallMerged
+                if (merged == null) {
+                    fundOutcomeOut?.set(
+                        FundDividendFetchOutcome(
+                            records = annual.records,
+                            verdict = FundDividendPageVerdict.HAS_RECORDS,
+                            identity = SourceIdentity.MATCH,
+                            observedCode = fundCode,
+                            source = SOURCE_ANNUAL,
+                            hasSplit = sinaHasSplit,
+                            splitDate = sinaSplitDate
+                        )
                     )
+                    return annual.records
+                }
+                // shortfall 并集：并入年度库继续，不短路
+                val union = mergeDividendRecords(merged, annual.records)
+                shortfallMerged = union
+                AppLogger.i(
+                    "基金分红并集兜底：并入东财年度库 ${annual.records.size} 条 → " +
+                        "合并 ${union.size} 条: $fundCode",
+                    "DividendRepository"
                 )
-                return annual.records
+                if (shouldStopShortfallMerge(union.size, storedAutoCount)) {
+                    fundOutcomeOut?.set(mergedOutcome(union))
+                    return union
+                }
             }
             annualNoRecord = !annual.codeFound
         } catch (e: CancellationException) {
@@ -815,18 +930,33 @@ class DividendRepository private constructor(
             when (val fuyao = fetchFromFuyao(fundCode, onExchange)) {
                 is FuyaoFetchOutcome.Success -> {
                     if (fuyao.records.isNotEmpty()) {
-                        fundOutcomeOut?.set(
-                            FundDividendFetchOutcome(
-                                records = fuyao.records,
-                                verdict = FundDividendPageVerdict.HAS_RECORDS,
-                                identity = SourceIdentity.MATCH,
-                                observedCode = fundCode,
-                                source = SOURCE_FUYAO,
-                                hasSplit = sinaHasSplit,
-                                splitDate = sinaSplitDate
+                        val merged = shortfallMerged
+                        if (merged == null) {
+                            fundOutcomeOut?.set(
+                                FundDividendFetchOutcome(
+                                    records = fuyao.records,
+                                    verdict = FundDividendPageVerdict.HAS_RECORDS,
+                                    identity = SourceIdentity.MATCH,
+                                    observedCode = fundCode,
+                                    source = SOURCE_FUYAO,
+                                    hasSplit = sinaHasSplit,
+                                    splitDate = sinaSplitDate
+                                )
                             )
+                            return fuyao.records
+                        }
+                        // shortfall 并集：并入扶摇继续，不短路
+                        val union = mergeDividendRecords(merged, fuyao.records)
+                        shortfallMerged = union
+                        AppLogger.i(
+                            "基金分红并集兜底：并入扶摇 ${fuyao.records.size} 条 → " +
+                                "合并 ${union.size} 条: $fundCode",
+                            "DividendRepository"
                         )
-                        return fuyao.records
+                        if (shouldStopShortfallMerge(union.size, storedAutoCount)) {
+                            fundOutcomeOut?.set(mergedOutcome(union))
+                            return union
+                        }
                     }
                 }
                 FuyaoFetchOutcome.RateLimited -> Unit  // 已进入被动退避，本轮静默回落
@@ -838,6 +968,9 @@ class DividendRepository private constructor(
         }
 
         // 4. 可信空：三条同时成立
+        //
+        // shortfall 并集模式下（shortfallMerged != null ⇒ 新浪非空 ⇒ sinaAnsweredEmpty=false）
+        // 本分支天然不可达，无需额外守卫。
         var profileExists: Boolean? = null
         if (sinaAnsweredEmpty && annualAnswered && annualNoRecord) {
             profileExists = try {
@@ -891,6 +1024,31 @@ class DividendRepository private constructor(
             } else {
                 fetchFromFundApi(fundCode)
             }
+            val merged = shortfallMerged
+            if (merged != null) {
+                // shortfall 并集：fhsp 是最后一个源，问完即收口
+                val union = if (outcome.records.isNotEmpty()) {
+                    val u = mergeDividendRecords(merged, outcome.records)
+                    AppLogger.i(
+                        "基金分红并集兜底：并入 fhsp ${outcome.records.size} 条 → " +
+                            "合并 ${u.size} 条: $fundCode",
+                        "DividendRepository"
+                    )
+                    u
+                } else {
+                    merged
+                }
+                // fhsp 真有应答时保留它的页面指纹/溯源（records 换成并集），否则回挂主源结论
+                fundOutcomeOut?.set(
+                    if (outcome.records.isNotEmpty()) outcome.copy(records = union)
+                    else mergedOutcome(union)
+                )
+                AppLogger.i(
+                    "基金分红并集兜底完成：主源 $shortfallPrimaryCount 条 → 合并 ${union.size} 条: $fundCode",
+                    "DividendRepository"
+                )
+                return union
+            }
             fundOutcomeOut?.set(outcome)
             if (outcome.records.isNotEmpty() || outcome.isTrustworthyEmpty) {
                 return outcome.records
@@ -905,7 +1063,18 @@ class DividendRepository private constructor(
             AppLogger.w("天天基金分红源未应答[$fundCode]: ${e.message}", "DividendRepository")
         }
 
-        // 5. 没有一个可信结论：抛未应答，绝不能把空结果固化成「确实没分红」
+        // 5→6. shortfall 并集的最终收口：fhsp 未应答（限流/熔断/异常）时也必须把已合并的
+        // 并集返回 —— 不能落到下面的「无任何可信结论」把主源结果整个丢掉重抓。
+        shortfallMerged?.let { union ->
+            fundOutcomeOut?.set(mergedOutcome(union))
+            AppLogger.i(
+                "基金分红并集兜底完成：主源 $shortfallPrimaryCount 条 → 合并 ${union.size} 条: $fundCode",
+                "DividendRepository"
+            )
+            return union
+        }
+
+        // 6. 没有一个可信结论：抛未应答，绝不能把空结果固化成「确实没分红」
         throw DividendSourceUnavailableException(
             "基金分红无任何可信结论[$fundCode]（新浪空=$sinaAnsweredEmpty 年度库空=$annualNoRecord 档案=$profileExists 场内=$onExchange）"
         )
@@ -913,7 +1082,9 @@ class DividendRepository private constructor(
 
     // 数据源访问保留为成员方法：既有单测用 spyk 桩掉 fetchFromSina / fetchFromFundApiForETF
     // 来验证路由，成员方法委托给 DividendSourceFetcher，公开与 internal 权限不变。
-    private suspend fun fetchFromEastmoney(stockCode: String): List<DividendRecord> =
+    // internal（与同文件其它源访问方法一致，仅测试可见）：shortfall 股票补抓的单标的
+    // 路由回归要用 spyk 桩掉它来断言「批量 shortfall → 逐条东财兜底」的调用次数。
+    internal suspend fun fetchFromEastmoney(stockCode: String): List<DividendRecord> =
         sourceFetcher.fetchFromEastmoney(stockCode)
 
     internal suspend fun fetchFromSinaFund(

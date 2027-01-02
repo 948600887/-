@@ -227,6 +227,51 @@ internal fun shouldCacheBustRefetch(
 }
 
 /**
+ * 瀑布/批量预取的 **shortfall 并集兜底** 判定（2027-01-02，「分红漏抓」结构性根因修复）。
+ *
+ * ## 为什么需要（结构性根因）
+ *
+ * 分红瀑布（[DividendRepository.fetchFundDividendCascade]）与股票批量预取都是
+ * 「首个非空源直接 return」的瀑布短路：库内全量多来自 fhsp 年代，而新浪基金 JSON
+ * 存在行级静默丢行（金额缺失/≤0 被解析层 continue 丢弃），于是「每次抓 5 条 vs
+ * 库内 38 条」长期重演 —— writer 的防线只防删不补（少于库内 → 只 upsert 不删，
+ * 缺的行永远没人去问）。
+ *
+ * 修法是**条件并集**：主源非空但少于库内自动记录时，不短路，继续问兜底源并把
+ * 结果按既有同日收敛口径合并（[com.example.stockdiary.data.repository.mergeDividendRecords]
+ * / writer 同日合并 / 批量 distinctBy{exDividendDate} 同一口径）。
+ *
+ * **请求成本严格受控**：
+ * - 判定不命中（fetched ≥ stored）时行为与从前完全一致 —— 瀑布短路照旧，**零额外请求**；
+ * - 命中后每个兜底源**只问一次**，不做循环补抓；并集凑够库内数即提前收口
+ *   （见 [shouldStopShortfallMerge]），通常只多 1 个请求。
+ *
+ * **纯函数**，不碰 Context / Room / 网络，可独立 JVM 单测。
+ *
+ * @param fetchedCount 主源本次抓到的记录数（≤0 视为「主源空」，走原有瀑布语义，不触发）
+ * @param storedAutoCount 库内该标的自动记录数（与 DividendWriter 全量刷新判定同口径：
+ *        非手动且 amount>0；见 DividendWriter.saveInternal 的 existingAutoCount）
+ */
+internal fun shouldCascadeFallbackOnShortfall(fetchedCount: Int, storedAutoCount: Int): Boolean {
+    if (fetchedCount <= 0 || storedAutoCount < 0) return false
+    return storedAutoCount > fetchedCount
+}
+
+/**
+ * shortfall 并集的**提前收口**判定：并集条数已凑够库内自动记录数时，不再问后续兜底源。
+ *
+ * 与 [shouldCascadeFallbackOnShortfall] 配套，同样只在 shortfall 模式下被调用，
+ * 因此 storedAutoCount <= 0 的分支实际不可达，这里只做防御。
+ *
+ * @param mergedCount 目前并集的条数
+ * @param storedAutoCount 库内自动记录数（口径同上）
+ */
+internal fun shouldStopShortfallMerge(mergedCount: Int, storedAutoCount: Int): Boolean {
+    if (mergedCount < 0 || storedAutoCount < 0) return false
+    return mergedCount >= storedAutoCount
+}
+
+/**
  * 单个批量请求最多带多少个 SECURITY_CODE。
  *
  * 50 个代码的 filter 编码后约 2KB，离服务端/代理常见的 8KB 上限有足够余量；

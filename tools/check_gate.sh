@@ -30,6 +30,11 @@
 #
 # 用法（Windows / Git Bash）：
 #   bash tools/check_gate.sh
+# 后台跑时务必让最终退出码等于门禁退出码（别用 `;` 直接接 tail 把真红吞成 0）：
+#   bash tools/check_gate.sh > /d/主人的任务/build_gate.log 2>&1; \
+#       rc=$?; echo "GATE_EXIT=$rc"; tail -30 /d/主人的任务/build_gate.log; exit $rc
+# 结束时落盘 build_gate_result.json；出包放行只认 `python tools/gate_status.py`，
+# 不认后台任务通知的 passed/failed 标签。
 # 也可以跳过单测（改文档/改脚本时的快速通道）：
 #   bash tools/check_gate.sh --skip-unit-test
 #
@@ -148,6 +153,58 @@ PY
     return 0
 }
 
+# 落盘机器可读的门禁结果，供出包流程判定（不依赖后台任务通知的 passed/failed 标签）。
+# 背景：后台复合命令（门禁重定向 + echo/tail）曾被工具侧标成 `failed with exit code 0`
+# 累计 36 次，而门禁脚本自身退出码严格 0/1。出包判据一律以本文件 + 日志 `GATE PASSED`
+# 为准：python tools/gate_status.py 会核 passed/gate_exit/测试计数/过期 XML/HEAD/新鲜度。
+GATE_RESULT_FILE="build_gate_result.json"
+
+write_gate_result() {
+    local gate_exit="$1"
+    local passed="false"
+    [[ "$gate_exit" -eq 0 ]] && passed="true"
+    local head
+    head=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+    if ! "$PY_CMD" - "$GATE_RESULT_FILE" "$gate_exit" "$passed" "${GATE_START_EPOCH:-0}" "$SKIP_UNIT_TEST" "$head" <<'PY'
+import glob, json, os, sys, time, xml.etree.ElementTree as ET
+out, gate_exit, passed, start, skip_ut, head = sys.argv[1:]
+files = tot = fail = err = skip = stale = 0
+if skip_ut == "0":
+    for p in glob.glob('app/build/test-results/testDebugUnitTest/*.xml'):
+        files += 1
+        r = ET.parse(p).getroot()
+        tot += int(r.get('tests', 0))
+        fail += int(r.get('failures', 0))
+        err += int(r.get('errors', 0))
+        skip += int(r.get('skipped', 0))
+        if os.path.getmtime(p) < int(start):
+            stale += 1
+data = {
+    "gate_exit": int(gate_exit),
+    "passed": passed == "true",
+    "ts": int(time.time()),
+    "ts_iso": time.strftime('%Y-%m-%dT%H:%M:%S%z'),
+    "start_epoch": int(start),
+    "head": head,
+    "skip_unit_test": int(skip_ut),
+    "tests": tot,
+    "failures": fail,
+    "errors": err,
+    "skipped": skip,
+    "xml_files": files,
+    "stale_xml": stale,
+}
+with open(out, 'w', encoding='utf-8') as f:
+    json.dump(data, f, ensure_ascii=False, indent=2)
+    f.write('\n')
+PY
+    then
+        echo "    FAIL: 无法写入门禁结果文件 $GATE_RESULT_FILE"
+        return 1
+    fi
+    return 0
+}
+
 FAILED=0
 
 # 本轮开始的 epoch 秒：verify_test_count 用它判断结果 XML 是不是本轮真跑出来的。
@@ -198,6 +255,13 @@ if [[ "$SKIP_UNIT_TEST" -eq 0 ]]; then
 fi
 
 if [[ "$FAILED" -ne 0 ]]; then
+    write_gate_result 1 || true
+    echo ""
+    echo "GATE FAILED"
+    exit 1
+fi
+
+if ! write_gate_result 0; then
     echo ""
     echo "GATE FAILED"
     exit 1

@@ -11,6 +11,8 @@ local.properties
 
 # Logs
 *.log
+# 门禁落盘的机器可读结果（由 tools/check_gate.sh 写出，tools/gate_status.py 读取）
+build_gate_result.json
 
 # Local gradle distribution (project-local, huge)
 gradle-8.13/

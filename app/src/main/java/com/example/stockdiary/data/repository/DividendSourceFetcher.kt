@@ -26,7 +26,26 @@ import kotlinx.coroutines.CancellationException
  * 所以每个数据源失败时抛本异常而不是返回 emptyList，由调用方汇总后决定
  * 这是不是真的「没有分红」。
  */
-internal class DividendSourceUnavailableException(message: String) : IOException(message)
+internal open class DividendSourceUnavailableException(message: String) : IOException(message)
+
+/**
+ * 分红抓取「不完整」的失败信号：数据源有应答，但最终有效记录数**少于库内已有自动记录数**。
+ *
+ * 2027-01-02 口径（用户拍板）：抓不到就报失败，绝不返回比库内更少的记录。
+ * 残缺结果若当成功返回，上层会写 `markFetched` 把「这只已经抓过」固化 24h，
+ * 并把残缺集合当成基线，漏掉的行永远补不回来；所以统一抛本异常，由
+ * [DividendRepository.getDividendsBySymbol] 按失败处理（记失败退避、不写库、不写负缓存、保留旧值）。
+ *
+ * 继承 [DividendSourceUnavailableException] 使既有「失败 → markFailed + 保留旧值」路径
+ * 原样复用，同时让测试与日志能区分「源全没应答」与「应答了但结果残缺」。
+ */
+internal class DividendIncompleteFetchException(
+    val symbol: String,
+    val fetchedCount: Int,
+    val storedCount: Int
+) : DividendSourceUnavailableException(
+    "分红抓取不完整[$symbol]: 有效记录($fetchedCount)少于库内已有自动记录($storedCount)，按失败处理并保留旧值"
+)
 
 /**
  * 三个分红数据源的适配层（东财 / 新浪 / 天天基金）。

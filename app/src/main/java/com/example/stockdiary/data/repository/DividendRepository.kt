@@ -559,6 +559,17 @@ class DividendRepository private constructor(
             mergedData
         } catch (e: CancellationException) {
             throw e
+        } catch (e: DividendIncompleteFetchException) {
+            // 抓到了但比库内少：按失败处理（记失败退避、不写库、不 markFetched、不返回残缺结果），
+            // 保留内存/库里的旧记录 —— 绝不把「残缺集合」当成功结论固化
+            AppLogger.w(
+                "分红抓取不完整[$normalizedSymbol]（有效 ${e.fetchedCount} 条 < 库内 ${e.storedCount} 条），" +
+                    "按失败处理并保留旧值",
+                "DividendRepository"
+            )
+            fetchStateStore.markFailed(normalizedSymbol)
+            memoryCache.get(normalizedSymbol)?.data
+                ?: dividendRecordsFromDb(dividendDao.getBySymbol(normalizedSymbol))
         } catch (e: DividendSourceUnavailableException) {
             // 所有数据源都没应答：只记失败退避，**不写** markFetched —— 那会把一次
             // 网络抖动固化成「这只没有分红」最长 7 天，界面还一声不吭
@@ -764,8 +775,8 @@ class DividendRepository private constructor(
             // shortfall 并集（股票路径）：东财逐条（上一步）→（仍不足再）新浪股票，
             // 每源只问一次；凑够库内数即跳过后续源。合并走 mergeDividendRecords
             // （同 symbol+除息日收敛为一条，与批量 distinctBy{exDividendDate}、
-            // writer 同日合并同一口径）。合并结果仍少于库内时由 writer 现有的
-            // 「只 upsert 不删库」路径兜底 —— 缺的行至少能被并集补进来。
+            // writer 同日合并同一口径）。合并结果仍少于库内时在收口处统一抛
+            // DividendIncompleteFetchException（抓不到就报失败，绝不返回比库内更少）。
             var merged = mergeDividendRecords(shortfallPrefetched, data)
             if (merged.size < storedAutoCount && !isOTCFund && !isExchangeFund) {
                 val market = StockCodeManager.getMarketPrefix(pureSymbol)
@@ -786,6 +797,18 @@ class DividendRepository private constructor(
         if (!answered.get()) {
             throw DividendSourceUnavailableException(
                 "分红数据源全部未应答[$normalizedSymbol]（场外=$isOTCFund ETF=$isEtf 场内=$isExchangeFund 批量=$eastmoneyAnswered）"
+            )
+        }
+
+        // 抓不到就报失败，绝不返回比库内更少的记录（2027-01-02 口径）：
+        // 有库内自动记录时，非可信空的「结果少于库内」一律抛失败 —— 上层保留旧值并记失败退避，
+        // 不 markFetched、不写残缺结果、不把残缺集合当成下一轮基线。
+        val trustworthyEmpty = fundOutcomeOut?.get()?.isTrustworthyEmpty == true
+        if (shouldFailIncompleteFetch(data.size, storedAutoCount, trustworthyEmpty)) {
+            throw DividendIncompleteFetchException(
+                symbol = normalizedSymbol,
+                fetchedCount = data.size,
+                storedCount = storedAutoCount
             )
         }
 
@@ -825,8 +848,8 @@ class DividendRepository private constructor(
         // return，而是把后续每个非空源按既有同日收敛口径并入（mergeDividendRecords，
         // 与批量 distinctBy{exDividendDate} / writer 同日合并同一口径），凑够库内数即
         // 提前收口（shouldStopShortfallMerge）。每源只问一次，不做循环补抓。
-        // 合并结果仍少于库内时照常返回并集，由 writer 现有的「只 upsert 不删库」防线兜底
-        // —— 漏掉的行至少能被并集补进来。
+        // 合并结果仍少于库内时在 fetchDividendData 收口处统一抛失败（抓不到就报失败，
+        // 绝不返回比库内更少）；writer 的「只 upsert 不删库」仍作为纵深防御保留。
         var shortfallMerged: List<DividendRecord>? = null
         var shortfallPrimaryCount = 0
 

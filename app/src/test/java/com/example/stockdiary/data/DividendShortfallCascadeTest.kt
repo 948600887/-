@@ -2,6 +2,7 @@ package com.example.stockdiary.data
 
 import android.content.Context
 import com.example.stockdiary.data.dividend.DividendRecord
+import com.example.stockdiary.data.repository.DividendIncompleteFetchException
 import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.data.repository.DividendSourceUnavailableException
 import com.example.stockdiary.data.repository.mergeDividendRecords
@@ -21,6 +22,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicReference
 
@@ -33,8 +35,8 @@ import java.util.concurrent.atomic.AtomicReference
  *   distinctBy{exDividendDate} / writer 同日合并同一口径）；
  * - 主源 ≥ 库内 → 行为与从前一字不差：瀑布短路照旧，**零额外请求**（用可数的
  *   spyk 桩断言调用次数）；
- * - 兜底源也拿不到更多 → 并集照常返回，且条数 < 库内时 writer 走既有
- *   「只 upsert 不删库」防线（shouldReplaceRecordsOnFullRefresh == false）。
+ * - 兜底源也拿不到更多 → 抛 DividendIncompleteFetchException（抓不到就报失败，
+ *   绝不返回比库内更少的记录）；可信空结论例外，writer 的「只 upsert 不删库」保留为纵深防御。
  *
  * 仿 ConvertibleBondRoutingTest 的 spyk 桩法：不碰 Room（storedAutoCount 直接传参）。
  */
@@ -106,7 +108,7 @@ class DividendShortfallCascadeTest {
     }
 
     @Test
-    fun `基金兜底源也拿不到更多_返回并集且writer保持只补不删`() = runBlocking {
+    fun `基金兜底源也拿不到更多_抛抓取不完整失败_绝不返回比库内更少`() = runBlocking {
         val sina = (1..5).map { record("202$it-01-06", "$it.0") }
         coEvery { repository.fetchFromSinaFund("110011", false) } returns
             SinaFundDividendResult(sina, hasSplit = false)
@@ -114,19 +116,24 @@ class DividendShortfallCascadeTest {
             AnnualDividendLookup(emptyList(), codeFound = true)
         coEvery { repository.fetchFromFundApi("110011") } returns outcome(sina)
 
-        val result = repository.fetchDividendData("fund_110011", null, null, storedAutoCount = 38)
-
-        // 兜底源没有新增 → 并集 = 主源 5 条，照常返回（不抛未应答）
-        assertEquals(5, result.size)
+        try {
+            repository.fetchDividendData("fund_110011", null, null, storedAutoCount = 38)
+            fail("兜底源也凑不够库内数（5 < 38）时必须报失败，不能返回残缺的 5 条")
+        } catch (e: DividendIncompleteFetchException) {
+            // 异常带上两侧条数，便于日志/测试核对
+            assertEquals(5, e.fetchedCount)
+            assertEquals(38, e.storedCount)
+            assertTrue("必须继承 DividendSourceUnavailableException 走既有失败保留旧值路径",
+                e is DividendSourceUnavailableException)
+        }
         coVerify(exactly = 1) { repository.fetchFromEastmoneyAnnual("110011") }
         coVerify(exactly = 1) { repository.fetchFromFundApi("110011") }
-        // writer 防线核对：并集仍少于库内 → 只 upsert 不删库（漏掉的行至少被并集补进来，
-        // 剩余差额留待后续源完整应答纠正，绝不会被残缺结果洗库）
-        assertFalse(shouldReplaceRecordsOnFullRefresh(existingAutoRecordCount = 38, incomingValidRecordCount = result.size))
+        // 纵深防御仍在：writer 层「只 upsert 不删库」判定不因上层报失败而改变
+        assertFalse(shouldReplaceRecordsOnFullRefresh(existingAutoRecordCount = 38, incomingValidRecordCount = 5))
     }
 
     @Test
-    fun `基金fhsp未应答_已合并的并集仍须返回而非抛未应答`() = runBlocking {
+    fun `基金fhsp未应答且并集仍少于库内_抛抓取不完整失败`() = runBlocking {
         val sina = (1..3).map { record("202$it-01-06", "$it.0") }
         val annual = listOf(record("2024-01-06", "4.0"))
         coEvery { repository.fetchFromSinaFund("110011", false) } returns
@@ -136,10 +143,91 @@ class DividendShortfallCascadeTest {
         coEvery { repository.fetchFromFundApi("110011") } throws
             DividendSourceUnavailableException("fhsp 限流")
 
-        val result = repository.fetchDividendData("fund_110011", null, null, storedAutoCount = 38)
+        try {
+            repository.fetchDividendData("fund_110011", null, null, storedAutoCount = 38)
+            fail("并集 4 条仍少于库内 38 条，必须报失败")
+        } catch (e: DividendIncompleteFetchException) {
+            assertEquals(4, e.fetchedCount)
+            assertEquals(38, e.storedCount)
+        }
+        coVerify(exactly = 1) { repository.fetchFromSinaFund("110011", false) }
+        coVerify(exactly = 1) { repository.fetchFromEastmoneyAnnual("110011") }
+        coVerify(exactly = 1) { repository.fetchFromFundApi("110011") }
+    }
 
-        // 最后一道源未应答时，不能把主源+年度库的并集整个丢掉重抓
-        assertEquals(4, result.size)
+    @Test
+    fun `基金主源空_年度库非空但少于库内_抛抓取不完整失败`() = runBlocking {
+        val annual = (1..5).map { record("202$it-01-06", "$it.0") }
+        coEvery { repository.fetchFromSinaFund("110011", false) } returns
+            SinaFundDividendResult(emptyList(), hasSplit = false)
+        coEvery { repository.fetchFromEastmoneyAnnual("110011") } returns
+            AnnualDividendLookup(annual, codeFound = true)
+
+        try {
+            // 非 shortfall 路径（主源空 → 年度库首个非空源）同样不能返回少于库内的结果
+            repository.fetchDividendData("fund_110011", null, null, storedAutoCount = 38)
+            fail("年度库 5 条 < 库内 38 条，必须报失败")
+        } catch (e: DividendIncompleteFetchException) {
+            assertEquals(5, e.fetchedCount)
+            assertEquals(38, e.storedCount)
+        }
+    }
+
+    @Test
+    fun `基金可信空结论_库内有记录仍允许返回空_不按残缺失败`() = runBlocking {
+        coEvery { repository.fetchFromSinaFund("110011", false) } returns
+            SinaFundDividendResult(emptyList(), hasSplit = false)
+        coEvery { repository.fetchFromEastmoneyAnnual("110011") } returns
+            AnnualDividendLookup(emptyList(), codeFound = false)
+        coEvery { repository.fundProfileExists("110011") } returns true
+        val outcomeRef = AtomicReference<FundDividendFetchOutcome?>(null)
+
+        val result = repository.fetchDividendData("fund_110011", null, outcomeRef, storedAutoCount = 38)
+
+        // 页面明确无分红 + 确属本基金 = 可信空结论，仍走既有清空旧记录语义，不按失败处理
+        assertTrue(result.isEmpty())
+        assertEquals(FundDividendPageVerdict.NO_DIVIDEND_DECLARED, outcomeRef.get()?.verdict)
+        assertTrue(outcomeRef.get()?.isTrustworthyEmpty == true)
+    }
+
+    @Test
+    fun `股票兜底源也拿不到更多_抛抓取不完整失败`() = runBlocking {
+        val prefetched = listOf(record("2020-06-01", "1.0"), record("2021-06-01", "2.0"))
+        coEvery { repository.fetchFromEastmoney("000001") } returns prefetched
+        coEvery { repository.fetchFromSina("000001", "sz") } returns emptyList()
+
+        try {
+            repository.fetchDividendData("sz000001", mapOf("sz000001" to prefetched), storedAutoCount = 10)
+            fail("股票并集 2 条 < 库内 10 条，必须报失败")
+        } catch (e: DividendIncompleteFetchException) {
+            assertEquals(2, e.fetchedCount)
+            assertEquals(10, e.storedCount)
+        }
+        coVerify(exactly = 1) { repository.fetchFromEastmoney("000001") }
+        coVerify(exactly = 1) { repository.fetchFromSina("000001", "sz") }
+    }
+
+    @Test
+    fun `股票东财逐条未应答_兜底后仍不足库内_按抓取不完整失败`() = runBlocking {
+        val prefetched = listOf(record("2020-06-01", "1.0"), record("2021-06-01", "2.0"))
+        coEvery { repository.fetchFromEastmoney("000001") } throws
+            DividendSourceUnavailableException("东财限流")
+        // 逐条东财挂了之后仍不足 → 照常问新浪（返回空 = 没有新增）
+        coEvery { repository.fetchFromSina("000001", "sz") } returns emptyList()
+
+        try {
+            repository.fetchDividendData(
+                "sz000001",
+                mapOf("sz000001" to prefetched),
+                storedAutoCount = 10
+            )
+            fail("兜底后仍 2 条 < 库内 10 条，必须报失败而不是返回残缺结果")
+        } catch (e: DividendIncompleteFetchException) {
+            assertEquals(2, e.fetchedCount)
+            assertEquals(10, e.storedCount)
+        }
+        coVerify(exactly = 1) { repository.fetchFromEastmoney("000001") }
+        coVerify(exactly = 1) { repository.fetchFromSina("000001", "sz") }
     }
 
     @Test

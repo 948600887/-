@@ -272,6 +272,38 @@ internal fun shouldStopShortfallMerge(mergedCount: Int, storedAutoCount: Int): B
 }
 
 /**
+ * 分红抓取收口的**不变量**（2027-01-02 用户口径）：有库内自动记录时，抓取结果绝不能
+ * 「非可信空且比库内少」；抓不到就报失败，绝不返回比库内更少的记录。
+ *
+ * 判定：
+ * - `storedAutoCount <= 0`：库内没有可比基线（首抓 / 清库后），不触发；
+ * - `fetchedCount > 0`：有效记录数 < 库内 → 触发失败（残缺解析 / 兜底源也没凑够）；
+ * - `fetchedCount <= 0`：只有「可信空结论」（页面明确无分红且确属本基金）才允许返回空
+ *   （按既有语义清空旧自动记录）；其余空结果一律按失败处理，绝不当成功固化 24h。
+ *
+ * 为什么必须报失败而不是「交给 writer 保留旧值」：返回残缺集合会让
+ * [com.example.stockdiary.data.repository.DividendRepository.getDividendsBySymbol]
+ * 走成功分支写 `markFetched`，把这只基金的抓取结论固化 24h，且内存缓存/下次 shortfall
+ * 基线仍停在残缺状态；抛失败才能让上层记失败退避、不写负缓存、保留旧值，并把问题
+ * 暴露在日志与「上次抓取失败」状态里。
+ *
+ * **纯函数**，不碰 Context / Room / 网络，可独立 JVM 单测。
+ *
+ * @param fetchedCount 本次抓取最终得到的有效记录数
+ * @param storedAutoCount 库内该标的自动记录数（与 DividendWriter 同一口径：非手动且 amount>0）
+ * @param trustworthyEmpty 本次空结论是否来自可信页面结论（仅空结果时可能有意义）
+ */
+internal fun shouldFailIncompleteFetch(
+    fetchedCount: Int,
+    storedAutoCount: Int,
+    trustworthyEmpty: Boolean
+): Boolean {
+    if (storedAutoCount <= 0) return false
+    if (fetchedCount <= 0) return !trustworthyEmpty
+    return fetchedCount < storedAutoCount
+}
+
+/**
  * 单个批量请求最多带多少个 SECURITY_CODE。
  *
  * 50 个代码的 filter 编码后约 2KB，离服务端/代理常见的 8KB 上限有足够余量；

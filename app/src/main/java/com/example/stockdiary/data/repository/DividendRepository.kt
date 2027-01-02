@@ -400,7 +400,15 @@ class DividendRepository private constructor(
             // （ConvertibleBondRoutingTest 既有契约：它本身不读写 Room），所以在这里读好传下去。
             val storedAutoCount = dividendDao.getBySymbol(normalizedSymbol)
                 .count { !it.isManual && it.amount > 0 }
-            var data = fetchDividendData(normalizedSymbol, batchResults, fundOutcome, storedAutoCount)
+            // shortfall 兜底穷尽防抖标记（P2-5a）：上一次兜底穷尽且合并仍少于库内的时间戳。
+            // 由这里读好传下去（fetchDividendData 本身不碰存储的读侧口径由调用方注入，
+            // 与 storedAutoCount 同一模式），既给瀑布兜底做跳过判定，也是下面 cache-bust
+            // 同轮去重（P2-5b）的依据。
+            val shortfallExhaustedAt = fetchStateStore.lastShortfallExhaustedAt(normalizedSymbol)
+            var data = fetchDividendData(
+                normalizedSymbol, batchResults, fundOutcome, storedAutoCount,
+                shortfallExhaustedAt = shortfallExhaustedAt
+            )
 
             // 诊断暴露的「有效记录(5) 远少于库里(38)」「空结果但库里有 10 条」：
             // 页面可能只返回了前几行，或 CDN 把残缺页缓存住了。此处按库里自动记录数
@@ -418,12 +426,21 @@ class DividendRepository private constructor(
             } else {
                 0
             }
+            // P2-5b（同轮/近轮 fhsp 双问去重）：若级联 shortfall 刚问过 fhsp 且合并仍少于
+            // 库内（24h 防抖窗内），这里**不再** cache-bust 重问同一个 fhsp —— 同源自问
+            // 自答没有新信息，只白花 1 个请求。标记要在 fetchDividendData **之后**重读：
+            // 同一轮级联里刚写下的穷尽标记（或刚因凑够被清除）必须立即可见。
+            // 窗外（>24h）或从未穷尽过时保持原有判定，一字不改。
+            val shortfallExhaustedRecently = isShortfallExhaustedWithinBackoff(
+                lastExhaustedAt = fetchStateStore.lastShortfallExhaustedAt(normalizedSymbol),
+                now = System.currentTimeMillis()
+            )
             if (shouldCacheBustRefetch(
                     isOtcFund = isOtcFund,
                     fetchedCount = data.size,
                     existingAutoCount = existingAutoCount,
                     emptyConclusionSource = fundOutcome.get()?.source
-                )
+                ) && !shortfallExhaustedRecently
             ) {
                 val pureCode = StockCodeManager.fundRequestCode(normalizedSymbol)
                 AppLogger.w(
@@ -697,7 +714,14 @@ class DividendRepository private constructor(
          * 由调用方读好传进来（本函数刻意不碰 Room）。默认 0 时 shortfall 判定恒不命中，
          * 行为与从前一字不差 —— 既有测试与单标的调用无需改动。
          */
-        storedAutoCount: Int = 0
+        storedAutoCount: Int = 0,
+        /**
+         * 最近一次「shortfall 兜底穷尽且合并仍少于库内」的时间戳（P2-5a 防抖）。
+         * 由调用方从 [DividendFetchStateStore] 读好传进来；null 表示从未穷尽过。
+         * 24h 防抖窗内再 shortfall 时直接按「不 shortfall」处理（瀑布短路照旧），
+         * 不再重发兜底请求。
+         */
+        shortfallExhaustedAt: Long? = null
     ): List<DividendRecord> {
         // 批量预取优先。[prefetchDividendsBatch] 已经用少量请求把这批标的问完了，
         // 命中就直接用，省掉逐条的级联（ETF 空手还要顺序试三种代码格式，再 3 个请求）
@@ -743,6 +767,15 @@ class DividendRepository private constructor(
             if (!shouldCascadeFallbackOnShortfall(prefetched.size, storedAutoCount)) {
                 return prefetched
             }
+            // P2-5a 防抖：24h 内兜底已穷尽（每源问过一遍也没凑够库内数）→ 不再重发兜底请求；
+            // 但也不能把残缺的批量答案当成功返回（抓不到就报失败，绝不返回比库内更少）
+            if (isShortfallExhaustedWithinBackoff(shortfallExhaustedAt, System.currentTimeMillis())) {
+                throw DividendIncompleteFetchException(
+                    symbol = normalizedSymbol,
+                    fetchedCount = prefetched.size,
+                    storedCount = storedAutoCount
+                )
+            }
             shortfallPrefetched = prefetched
             AppLogger.i(
                 "批量预取记录(${prefetched.size})少于库内自动记录($storedAutoCount)，" +
@@ -764,7 +797,11 @@ class DividendRepository private constructor(
             // 基金（场外 + ETF/REIT/LOF/封基）：新浪基金 JSON → 东财年度库 → fhsp。
             // 两条链路的分工见 [fetchFundDividendCascade]。
             isOTCFund || isExchangeFund ->
-                fetchFundDividendCascade(stockCode, isExchangeFund, fundOutcomeOut, storedAutoCount)
+                fetchFundDividendCascade(
+                    stockCode, isExchangeFund, fundOutcomeOut, storedAutoCount,
+                    bookkeepingSymbol = normalizedSymbol,
+                    shortfallExhaustedAt = shortfallExhaustedAt
+                )
                     .also { answered.set(true) }
             // shortfall 模式下批量答案只是「部分正确」，不能当空结论用 —— 必须逐条重问东财
             eastmoneyAnswered && shortfallPrefetched == null -> emptyList()
@@ -778,16 +815,39 @@ class DividendRepository private constructor(
             // writer 同日合并同一口径）。合并结果仍少于库内时在收口处统一抛
             // DividendIncompleteFetchException（抓不到就报失败，绝不返回比库内更少）。
             var merged = mergeDividendRecords(shortfallPrefetched, data)
+            // P2-6 可观测性：同日金额两侧都非空且相对差 >1% 时告警（含 symbol/日期/两值）。
+            // 只告警不改值——同日收敛语义仍是「并入源为准」。
+            findAmountConflicts(shortfallPrefetched, data).forEach { conflict ->
+                AppLogger.w(
+                    "股票分红 shortfall 同日金额差异（保留并入源为准）: $normalizedSymbol $conflict",
+                    "DividendRepository"
+                )
+            }
             if (merged.size < storedAutoCount && !isOTCFund && !isExchangeFund) {
                 val market = StockCodeManager.getMarketPrefix(pureSymbol)
                 val sina = fetchSource("新浪", stockCode, answered) { fetchFromSina(stockCode, market) }
-                if (sina.isNotEmpty()) merged = mergeDividendRecords(merged, sina)
+                if (sina.isNotEmpty()) {
+                    findAmountConflicts(merged, sina).forEach { conflict ->
+                        AppLogger.w(
+                            "股票分红 shortfall 同日金额差异（保留并入源为准）: $normalizedSymbol $conflict",
+                            "DividendRepository"
+                        )
+                    }
+                    merged = mergeDividendRecords(merged, sina)
+                }
             }
             AppLogger.i(
                 "批量预取 shortfall 合并完成：主源 ${shortfallPrefetched.size} 条 → " +
                     "合并 ${merged.size} 条: $normalizedSymbol",
                 "DividendRepository"
             )
+            // P2-5a 防抖簿记：凑够库内数 → 清除标记（下次 shortfall 立即恢复兜底）；
+            // 仍少于库内 → 记穷尽时间戳（24h 内不再重发兜底请求）
+            if (merged.size >= storedAutoCount) {
+                fetchStateStore.clearShortfallExhausted(normalizedSymbol)
+            } else {
+                fetchStateStore.markShortfallExhausted(normalizedSymbol)
+            }
             data = merged
         } else if (data.isEmpty() && !isOTCFund && !isExchangeFund) {
             val market = StockCodeManager.getMarketPrefix(pureSymbol)
@@ -826,7 +886,18 @@ class DividendRepository private constructor(
      * 任一不成立就继续落 fhsp；最终仍无可信结论时抛 [DividendSourceUnavailableException]，
      * 让仓库层保留旧值、不写负缓存、不清库。
      *
+     * ## 同日金额的「位置性语义」（P2-4 复查已明说，当前接受）
+     *
+     * shortfall 并集的同日收敛是「金额以并入源为准」，而并入顺序就是瀑布顺位 —— 这是
+     * **位置性**而非权威性语义：fhsp 排在最后并入，所以它给出的金额不会被后续源覆盖
+     * （权威值安全）；但年度库 / 扶摇排在新浪之后，它们会把新浪的同日金额覆盖掉。
+     * 若上游确认某源金额更权威，应显式声明优先级而不是依赖现在的排列顺序。
+     *
      * @param onExchange 场内份额（ETF/REIT/LOF）：新浪日期优先取 `*_cn`；场外取 `*_cw`。
+     * @param bookkeepingSymbol shortfall 防抖标记（P2-5a）的簿记键：必须是**规范化 symbol**
+     *        （与 [DividendFetchStateStore] 其它键同口径），不是这里的请求码 fundCode。
+     * @param shortfallExhaustedAt 最近一次兜底穷尽的时间戳（调用方读好传入；null=从未穷尽），
+     *        24h 防抖窗内再 shortfall 时按「不 shortfall」处理。
      */
     private suspend fun fetchFundDividendCascade(
         fundCode: String,
@@ -836,7 +907,9 @@ class DividendRepository private constructor(
          * 库内该基金自动记录数（DividendWriter 同口径）。>主源条数时启用 shortfall
          * 并集兜底；默认 0 时判定恒不命中，瀑布短路行为与从前一字不差。
          */
-        storedAutoCount: Int = 0
+        storedAutoCount: Int = 0,
+        bookkeepingSymbol: String = fundCode,
+        shortfallExhaustedAt: Long? = null
     ): List<DividendRecord> {
         // 1. 新浪基金分红（主源）
         var sinaAnsweredEmpty = false
@@ -864,6 +937,19 @@ class DividendRepository private constructor(
                 splitDate = sinaSplitDate
             )
 
+        /**
+         * P2-5a 防抖簿记：shortfall 并集收口时结算防抖标记。
+         * 凑够库内数 → 清除标记（下次 shortfall 立即恢复兜底）；
+         * 仍少于库内 → 记穷尽时间戳（[SHORTFALL_RETRY_BACKOFF_MS] 内不再重发兜底请求）。
+         */
+        fun settleShortfallBookkeeping(union: List<DividendRecord>) {
+            if (union.size >= storedAutoCount) {
+                fetchStateStore.clearShortfallExhausted(bookkeepingSymbol)
+            } else {
+                fetchStateStore.markShortfallExhausted(bookkeepingSymbol)
+            }
+        }
+
         try {
             recordSourceSegment("新浪基金")
             val sina = fetchFromSinaFund(fundCode, onExchange)
@@ -871,6 +957,22 @@ class DividendRepository private constructor(
             sinaSplitDate = sina.splitDate
             if (sina.records.isNotEmpty()) {
                 if (shouldCascadeFallbackOnShortfall(sina.records.size, storedAutoCount)) {
+                    // P2-5a 防抖：24h 内兜底已穷尽 → 不再重发兜底请求（只回主源，零额外请求）；
+                    // 少于库内的残缺结果会在 fetchDividendData 收口处统一按失败抛出
+                    if (isShortfallExhaustedWithinBackoff(shortfallExhaustedAt, System.currentTimeMillis())) {
+                        fundOutcomeOut?.set(
+                            FundDividendFetchOutcome(
+                                records = sina.records,
+                                verdict = FundDividendPageVerdict.HAS_RECORDS,
+                                identity = SourceIdentity.MATCH,
+                                observedCode = fundCode,
+                                source = SOURCE_SINA_FUND,
+                                hasSplit = sina.hasSplit,
+                                splitDate = sina.splitDate
+                            )
+                        )
+                        return sina.records
+                    }
                     AppLogger.i(
                         "基金分红主源记录(${sina.records.size})少于库内自动记录($storedAutoCount)，" +
                             "触发多源并集兜底: $fundCode",
@@ -924,15 +1026,18 @@ class DividendRepository private constructor(
                     )
                     return annual.records
                 }
-                // shortfall 并集：并入年度库继续，不短路
+                // shortfall 并集：并入年度库继续，不短路。
+                // 每源明细日志降 DEBUG（降噪，2027-01-02 复查 P3）：触发与收口各留一条 INFO
+                // 已足以还原一轮兜底，中间每源一条 INFO 会让每基金每轮 4-5 条、整轮刷屏。
                 val union = mergeDividendRecords(merged, annual.records)
                 shortfallMerged = union
-                AppLogger.i(
+                AppLogger.d(
                     "基金分红并集兜底：并入东财年度库 ${annual.records.size} 条 → " +
                         "合并 ${union.size} 条: $fundCode",
                     "DividendRepository"
                 )
                 if (shouldStopShortfallMerge(union.size, storedAutoCount)) {
+                    settleShortfallBookkeeping(union)
                     fundOutcomeOut?.set(mergedOutcome(union))
                     return union
                 }
@@ -968,15 +1073,16 @@ class DividendRepository private constructor(
                             )
                             return fuyao.records
                         }
-                        // shortfall 并集：并入扶摇继续，不短路
+                        // shortfall 并集：并入扶摇继续，不短路（每源明细日志降 DEBUG，同年度库）
                         val union = mergeDividendRecords(merged, fuyao.records)
                         shortfallMerged = union
-                        AppLogger.i(
+                        AppLogger.d(
                             "基金分红并集兜底：并入扶摇 ${fuyao.records.size} 条 → " +
                                 "合并 ${union.size} 条: $fundCode",
                             "DividendRepository"
                         )
                         if (shouldStopShortfallMerge(union.size, storedAutoCount)) {
+                            settleShortfallBookkeeping(union)
                             fundOutcomeOut?.set(mergedOutcome(union))
                             return union
                         }
@@ -1049,10 +1155,10 @@ class DividendRepository private constructor(
             }
             val merged = shortfallMerged
             if (merged != null) {
-                // shortfall 并集：fhsp 是最后一个源，问完即收口
+                // shortfall 并集：fhsp 是最后一个源，问完即收口（每源明细日志降 DEBUG）
                 val union = if (outcome.records.isNotEmpty()) {
                     val u = mergeDividendRecords(merged, outcome.records)
-                    AppLogger.i(
+                    AppLogger.d(
                         "基金分红并集兜底：并入 fhsp ${outcome.records.size} 条 → " +
                             "合并 ${u.size} 条: $fundCode",
                         "DividendRepository"
@@ -1062,6 +1168,7 @@ class DividendRepository private constructor(
                     merged
                 }
                 // fhsp 真有应答时保留它的页面指纹/溯源（records 换成并集），否则回挂主源结论
+                settleShortfallBookkeeping(union)
                 fundOutcomeOut?.set(
                     if (outcome.records.isNotEmpty()) outcome.copy(records = union)
                     else mergedOutcome(union)
@@ -1089,6 +1196,7 @@ class DividendRepository private constructor(
         // 5→6. shortfall 并集的最终收口：fhsp 未应答（限流/熔断/异常）时也必须把已合并的
         // 并集返回 —— 不能落到下面的「无任何可信结论」把主源结果整个丢掉重抓。
         shortfallMerged?.let { union ->
+            settleShortfallBookkeeping(union)
             fundOutcomeOut?.set(mergedOutcome(union))
             AppLogger.i(
                 "基金分红并集兜底完成：主源 $shortfallPrimaryCount 条 → 合并 ${union.size} 条: $fundCode",

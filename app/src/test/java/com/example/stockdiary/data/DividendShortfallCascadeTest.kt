@@ -5,15 +5,18 @@ import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.data.repository.DividendIncompleteFetchException
 import com.example.stockdiary.data.repository.DividendRepository
 import com.example.stockdiary.data.repository.DividendSourceUnavailableException
+import com.example.stockdiary.data.repository.SHORTFALL_RETRY_BACKOFF_MS
 import com.example.stockdiary.data.repository.mergeDividendRecords
 import com.example.stockdiary.data.repository.shouldReplaceRecordsOnFullRefresh
 import com.example.stockdiary.network.AnnualDividendLookup
 import com.example.stockdiary.network.FundDividendFetchOutcome
 import com.example.stockdiary.network.FundDividendPageVerdict
+import com.example.stockdiary.network.FuyaoFetchOutcome
 import com.example.stockdiary.network.SinaFundDividendResult
 import com.example.stockdiary.network.SourceIdentity
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.every
 import io.mockk.mockk
 import io.mockk.spyk
 import io.mockk.unmockkAll
@@ -206,6 +209,130 @@ class DividendShortfallCascadeTest {
         coVerify(exactly = 1) { repository.fetchFromEastmoney("000001") }
         coVerify(exactly = 1) { repository.fetchFromSina("000001", "sz") }
     }
+
+    // ------------------------------------------------------------------
+    // P3 复查补缺：扶摇并入分支（此前零覆盖）
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `基金新浪少_年度库空_并入扶摇凑够即提前收口不再问fhsp`() = runBlocking {
+        val sina = listOf(record("2020-01-06", "1.0"), record("2021-01-08", "2.0"))
+        val fuyaoRecords = listOf(
+            record("2022-01-10", "3.0"),
+            record("2023-01-12", "4.0"),
+            record("2024-01-15", "5.0")
+        )
+        coEvery { repository.fetchFromSinaFund("110011", false) } returns
+            SinaFundDividendResult(sina, hasSplit = false)
+        coEvery { repository.fetchFromEastmoneyAnnual("110011") } returns
+            AnnualDividendLookup(emptyList(), codeFound = true)
+        every { repository.isFuyaoConfigured() } returns true
+        coEvery { repository.fetchFromFuyao("110011", false) } returns
+            FuyaoFetchOutcome.Success(fuyaoRecords)
+        val outcomeRef = AtomicReference<FundDividendFetchOutcome?>(null)
+
+        val result = repository.fetchDividendData("fund_110011", null, outcomeRef, storedAutoCount = 5)
+
+        // 新浪 2 条 + 扶摇 3 个新日期 = 5 条，凑够库内数提前收口：fhsp 一个请求都不发
+        assertEquals(5, result.size)
+        assertEquals(
+            listOf("2020-01-06", "2021-01-08", "2022-01-10", "2023-01-12", "2024-01-15"),
+            result.map { it.exDividendDate }
+        )
+        coVerify(exactly = 1) { repository.fetchFromFuyao("110011", false) }
+        coVerify(exactly = 0) { repository.fetchFromFundApi(any()) }
+        // 提前收口走 mergedOutcome：回挂主源 verdict，记录数 = 并集
+        assertEquals(FundDividendPageVerdict.HAS_RECORDS, outcomeRef.get()?.verdict)
+        assertEquals(5, outcomeRef.get()?.records?.size)
+    }
+
+    // ------------------------------------------------------------------
+    // P3 复查补缺：early-stop 时 mergedOutcome 的拆分标记传播
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `基金early_stop时mergedOutcome传播hasSplit与splitDate`() = runBlocking {
+        val sina = listOf(
+            record("2020-01-06", "1.0"),
+            record("2021-01-08", "2.0"),
+            record("2022-01-10", "3.0")
+        )
+        val annual = listOf(
+            record("2022-01-10", "3.5"),  // 同日 → 并集只多 1 个新日期
+            record("2023-01-12", "4.0")
+        )
+        coEvery { repository.fetchFromSinaFund("110011", false) } returns
+            SinaFundDividendResult(sina, hasSplit = true, splitDate = "2021-06-01")
+        coEvery { repository.fetchFromEastmoneyAnnual("110011") } returns
+            AnnualDividendLookup(annual, codeFound = true)
+        val outcomeRef = AtomicReference<FundDividendFetchOutcome?>(null)
+
+        // 并集 = 3 + 2 - 1 同日 = 4 条，凑够 storedAutoCount=4 提前收口（不问 fhsp/扶摇）
+        repository.fetchDividendData("fund_110011", null, outcomeRef, storedAutoCount = 4)
+
+        // mergedOutcome 必须带上主源（新浪）的拆分事实：置位标记与折算日簿记全靠它
+        assertEquals(true, outcomeRef.get()?.hasSplit)
+        assertEquals("2021-06-01", outcomeRef.get()?.splitDate)
+        coVerify(exactly = 0) { repository.fetchFromFundApi(any()) }
+        coVerify(exactly = 0) { repository.fetchFromFuyao(any(), any()) }
+    }
+
+    // ------------------------------------------------------------------
+    // P2-5a：兜底穷尽防抖标记
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `基金穷尽后24h内再shortfall_按不shortfall处理零兜底请求`() = runBlocking {
+        val sina = listOf(record("2020-01-06", "1.0"), record("2021-01-08", "2.0"))
+        coEvery { repository.fetchFromSinaFund("110011", false) } returns
+            SinaFundDividendResult(sina, hasSplit = false)
+
+        // fake 时间：1 小时前刚穷尽过（24h 防抖窗内）
+        try {
+            repository.fetchDividendData(
+                "fund_110011", null, null, storedAutoCount = 38,
+                shortfallExhaustedAt = System.currentTimeMillis() - 3_600_000L
+            )
+            fail("防抖窗内跳过兜底后主源 2 条仍少于库内 38 条，必须报失败而不是返回残缺结果")
+        } catch (e: DividendIncompleteFetchException) {
+            assertEquals(2, e.fetchedCount)
+            assertEquals(38, e.storedCount)
+        }
+
+        // 窗内不再重发兜底请求：年度库/扶摇/fhsp 一个都不问
+        coVerify(exactly = 0) { repository.fetchFromEastmoneyAnnual(any()) }
+        coVerify(exactly = 0) { repository.fetchFromFuyao(any(), any()) }
+        coVerify(exactly = 0) { repository.fetchFromFundApi(any()) }
+    }
+
+    @Test
+    fun `基金防抖窗过期_兜底恢复发起`() = runBlocking {
+        val sina = listOf(record("2020-01-06", "1.0"), record("2021-01-08", "2.0"))
+        coEvery { repository.fetchFromSinaFund("110011", false) } returns
+            SinaFundDividendResult(sina, hasSplit = false)
+        coEvery { repository.fetchFromEastmoneyAnnual("110011") } returns
+            AnnualDividendLookup(emptyList(), codeFound = true)
+        coEvery { repository.fetchFromFundApi("110011") } returns outcome(sina)
+
+        try {
+            repository.fetchDividendData(
+                "fund_110011", null, null, storedAutoCount = 38,
+                // fake 时间：刚好越过 24h 窗（或时钟回拨导致的未来时间戳同理）→ 窗过期
+                shortfallExhaustedAt = System.currentTimeMillis() - SHORTFALL_RETRY_BACKOFF_MS - 1
+            )
+            fail("兜底问完仍 2 条 < 库内 38 条，必须报失败")
+        } catch (e: DividendIncompleteFetchException) {
+            assertEquals(2, e.fetchedCount)
+            assertEquals(38, e.storedCount)
+        }
+
+        // 过期后允许再试：年度库兜底重新发起
+        coVerify(exactly = 1) { repository.fetchFromEastmoneyAnnual("110011") }
+    }
+
+    // ------------------------------------------------------------------
+    // P3 复查补缺：股票路径东财逐条异常
+    // ------------------------------------------------------------------
 
     @Test
     fun `股票东财逐条未应答_兜底后仍不足库内_按抓取不完整失败`() = runBlocking {

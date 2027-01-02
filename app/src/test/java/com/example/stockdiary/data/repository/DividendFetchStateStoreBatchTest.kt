@@ -150,6 +150,49 @@ class DividendFetchStateStoreBatchTest {
         assertNotNull(prefs.values["missAt_sh600519"])
     }
 
+    // ---------------------------------------------------------------- //
+    // P2-5a：shortfall 兜底穷尽防抖标记（直写 apply，不走批次待落盘）
+    // ---------------------------------------------------------------- //
+
+    @Test
+    fun `shortfall防抖标记写入可读_键名为shortfall_exhausted前缀`() {
+        assertNull("从未穷尽过必须读到 null", store.lastShortfallExhaustedAt("sh600519"))
+
+        store.markShortfallExhausted("sh600519")
+        // 直写走 apply（非批次路径，与 markHasSplit 同口径）：先入队，flush 后落地
+        assertEquals(1, prefs.applyCount)
+        assertEquals(0, prefs.commitCount)
+        prefs.flushQueued()
+
+        assertEquals(now, store.lastShortfallExhaustedAt("sh600519"))
+        assertEquals(now, prefs.values["shortfall_exhausted_sh600519"])
+    }
+
+    @Test
+    fun `shortfall防抖标记清除后读不到`() {
+        store.markShortfallExhausted("sh600519")
+        prefs.flushQueued()
+        assertNotNull(store.lastShortfallExhaustedAt("sh600519"))
+
+        store.clearShortfallExhausted("sh600519")
+        prefs.flushQueued()
+
+        assertNull(store.lastShortfallExhaustedAt("sh600519"))
+        assertFalse(prefs.values.containsKey("shortfall_exhausted_sh600519"))
+    }
+
+    @Test
+    fun `clearForSymbol同时清掉shortfall防抖标记`() {
+        store.markShortfallExhausted("sh600519")
+        prefs.flushQueued()
+        assertNotNull(store.lastShortfallExhaustedAt("sh600519"))
+
+        // clearForSymbol 走同步 commit，立即可见
+        store.clearForSymbol("sh600519")
+
+        assertNull("脏数据清理后按首抓重建，防抖标记必须一并清掉", store.lastShortfallExhaustedAt("sh600519"))
+    }
+
     @Test
     fun `commit写入失败不抛出且待落盘表被清空_磁盘值不变`() {
         prefs.nextCommitResult = false

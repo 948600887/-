@@ -137,11 +137,25 @@ internal class DividendFetchStateStore(
         }
     }
 
-    /** 清空全部簿记（「清除所有数据」时调用）。同步 commit：调用点都在 IO 协程，避免异步落盘来不及。 */
+    /**
+     * 清空全部簿记（「清除所有数据」时调用）。同步 commit：调用点都在 IO 协程，避免异步落盘来不及。
+     *
+     * commit 返回 false 说明没写进磁盘：旧簿记（含折算日）残留后，随后的 [restoreSplitDates]
+     * 直写会用备份值覆盖本机较新的折算日。只 ERROR 留痕、不改行为——清理失败不该阻断恢复流程。
+     */
     fun clear() {
         synchronized(lock) {
             clearPendingLocked()
             runCatching { prefs.edit().clear().commit() }
+                .onSuccess { committed ->
+                    if (!committed) {
+                        AppLogger.e(
+                            "折算簿记清理可能未落盘(commit=false)：旧抓取/失败/折算日簿记可能残留，" +
+                                "恢复回填可能覆盖较新折算日",
+                            tag = TAG
+                        )
+                    }
+                }
         }
     }
 
@@ -177,6 +191,8 @@ internal class DividendFetchStateStore(
                 .remove(MISS_AT_PREFIX + normalized)
                 .remove(PREFETCH_AT_PREFIX + normalized)
                 .remove(PROVENANCE_KEY_PREFIX + normalized)
+                // 防抖标记也要清：脏数据清理后该标的按首抓重建，shortfall 应立即恢复兜底能力
+                .remove(SHORTFALL_EXHAUSTED_PREFIX + normalized)
                 .commit()
         }
     }
@@ -313,6 +329,43 @@ internal class DividendFetchStateStore(
     /** 记录一次「源返回空结果、沿用库内旧记录」。只做展示簿记，不参与清库 / 负缓存 / 退避判定 */
     fun markEmptyResult(symbol: String) {
         writeAuxTimestamp(symbol, MISS_AT_PREFIX, pendingMissAt)
+    }
+
+    /**
+     * 记一次「shortfall 兜底已穷尽且合并结果仍少于库内」的时间戳（P2-5a 防抖标记）。
+     *
+     * 语义：这一天兜底源（年度库 / fhsp / 扶摇 / 新浪）全部问过一遍也没凑够库内数，
+     * 在 [com.example.stockdiary.data.repository.SHORTFALL_RETRY_BACKOFF_MS]（24h）内
+     * 再 shortfall 时不再重发兜底请求 —— 兜底源覆盖面一天内不会有实质变化，重发只是
+     * 把同样的请求打一遍。过期后由 [lastShortfallExhaustedAt] 的调用方按
+     * isShortfallExhaustedWithinBackoff 判过期、再试并刷新本标记。
+     *
+     * **刻意不走批次待落盘机制**（与 [markDataFetched] 等不同，直写 apply）：防抖标记
+     * 只影响「要不要多花几个兜底请求」，丢了无害（下一轮多兜底一次）、进程被杀丢了也
+     * 无须检查点保真，不值得为它扩检查点计数与 flush 管道。既有行为基准 markHasSplit
+     * / markSplitDate 同样直写，这里对齐。
+     */
+    fun markShortfallExhausted(symbol: String) {
+        if (DataMaintenanceGate.isActive()) return
+        val now = clock()
+        runCatching {
+            prefs.edit().putLong(SHORTFALL_EXHAUSTED_PREFIX + symbol, now).apply()
+        }
+    }
+
+    /** 最近一次 shortfall 兜底穷尽的时间戳；从未穷尽过返回 null。 */
+    fun lastShortfallExhaustedAt(symbol: String): Long? =
+        runCatching {
+            prefs.getLong(SHORTFALL_EXHAUSTED_PREFIX + symbol, 0L)
+        }.getOrDefault(0L).takeIf { it > 0L }
+
+    /**
+     * 清除 shortfall 防抖标记：合并成功凑够库内数（或同日收敛后并集已达库内）时调用，
+     * 让下次 shortfall 立即恢复兜底能力。
+     */
+    fun clearShortfallExhausted(symbol: String) {
+        if (DataMaintenanceGate.isActive()) return
+        runCatching { prefs.edit().remove(SHORTFALL_EXHAUSTED_PREFIX + symbol).apply() }
     }
 
     /**
@@ -754,6 +807,9 @@ internal class DividendFetchStateStore(
 
         /** 预取轮次接续进度：symbol → 最近一次进入逐条抓取尝试的时间 */
         const val PREFETCH_AT_PREFIX = "prefetchAt_"
+
+        /** shortfall 兜底穷尽防抖标记：symbol → 最近一次「兜底穷尽且合并仍少于库内」的时间 */
+        const val SHORTFALL_EXHAUSTED_PREFIX = "shortfall_exhausted_"
 
         /** 侧车溯源键前缀：symbol → 抓取来源 / 页面指纹 / 当次记录（JSON） */
         const val PROVENANCE_KEY_PREFIX = "prov_"

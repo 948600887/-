@@ -1,6 +1,8 @@
 package com.example.stockdiary.data.repository
 
+import com.example.stockdiary.data.dividend.DividendRecord
 import com.example.stockdiary.network.SOURCE_EASTMONEY_FHSP
+import kotlin.math.abs
 
 /**
  * 分红抓取策略的纯函数与常量（退避窗 / 空结果复用 / 批量切块），从 [DividendRepository]
@@ -246,6 +248,14 @@ internal fun shouldCacheBustRefetch(
  * - 命中后每个兜底源**只问一次**，不做循环补抓；并集凑够库内数即提前收口
  *   （见 [shouldStopShortfallMerge]），通常只多 1 个请求。
  *
+ * ## 已声明取舍：首抓 / 清库后残缺成为基线（当前接受）
+ *
+ * 判定以库内自动记录数为基准，而 storedAutoCount == fetchedCount（相等）**不触发**兜底。
+ * 这意味着「首抓 / 清库重建」那一次如果抓回来的是残缺结果，残缺就被写进库里、成为下一轮
+ * 的判定基线 —— 之后的 shortfall 兜底永远以残缺基线为「已凑够」，补不到应然全量。
+ * 目前接受该场景：它只出现在首次入库或用户清库后的一轮，属低频路径；要纠正只能人工
+ * 清库重建（清库会同时清掉抓取状态簿记，下次按首抓重建）。
+ *
  * **纯函数**，不碰 Context / Room / 网络，可独立 JVM 单测。
  *
  * @param fetchedCount 主源本次抓到的记录数（≤0 视为「主源空」，走原有瀑布语义，不触发）
@@ -262,6 +272,13 @@ internal fun shouldCascadeFallbackOnShortfall(fetchedCount: Int, storedAutoCount
  *
  * 与 [shouldCascadeFallbackOnShortfall] 配套，同样只在 shortfall 模式下被调用，
  * 因此 storedAutoCount <= 0 的分支实际不可达，这里只做防御。
+ *
+ * ## 已声明取舍：以库内为上限（当前接受）
+ *
+ * 「凑够」的分母是**库内**自动记录数，不是应然全量：如果库内基线本身就残缺
+ * （见 [shouldCascadeFallbackOnShortfall] 的取舍说明），提前收口会以残缺基线
+ * 收口，永远补不到应然全量。这是把请求成本压在「通常只多 1 个请求」上的代价
+ * —— 修法（重新估算应然全量）需要改库结构或引入第三口径，超出本次范围。
  *
  * @param mergedCount 目前并集的条数
  * @param storedAutoCount 库内自动记录数（口径同上）
@@ -301,6 +318,76 @@ internal fun shouldFailIncompleteFetch(
     if (storedAutoCount <= 0) return false
     if (fetchedCount <= 0) return !trustworthyEmpty
     return fetchedCount < storedAutoCount
+}
+
+/**
+ * shortfall 兜底的**穷尽防抖窗**：合并结果仍少于库内后，多久之内不再重发兜底请求。
+ *
+ * 24h 的量级对齐 markFetched 的负缓存 TTL：一天以内兜底源（年度库 / fhsp / 扶摇 / 新浪）
+ * 的覆盖面不会有实质变化，反复兜底只会把同样的请求打一遍；一天后上游可能补齐了缺口，
+ * 值得再试一次（并刷新标记）。
+ */
+internal const val SHORTFALL_RETRY_BACKOFF_MS = 24L * 60 * 60 * 1000
+
+/**
+ * shortfall 兜底穷尽后，是否还在防抖窗内（窗内跳过兜底，行为与「不 shortfall」一致）。
+ *
+ * **纯函数**，不碰 Context / Room / 网络，可独立 JVM 单测。
+ *
+ * @param lastExhaustedAt 最近一次「兜底穷尽且合并仍少于库内」的时间戳；null / ≤0 表示从未穷尽过
+ * @param now 当前时间戳
+ * @param backoffMs 防抖窗长度（默认 [SHORTFALL_RETRY_BACKOFF_MS]）
+ */
+internal fun isShortfallExhaustedWithinBackoff(
+    lastExhaustedAt: Long?,
+    now: Long,
+    backoffMs: Long = SHORTFALL_RETRY_BACKOFF_MS
+): Boolean {
+    val exhausted = lastExhaustedAt ?: return false
+    if (exhausted <= 0L) return false
+    // 时间戳来自未来（改过系统时间 / 时钟回拨）：不认，宁可多兜底一轮也别无限期压住
+    if (exhausted > now) return false
+    return now - exhausted < backoffMs
+}
+
+/**
+ * 股票 shortfall 合并前，找出「既有记录 vs 并入源」**同日金额差异超过容差**的条目（P2-6）。
+ *
+ * ## 为什么只告警不改值
+ *
+ * shortfall 并集的同日收敛语义是「金额以并入源为准」（mergeDividendRecords）。当两个源
+ * 对同一除息日给出差得远的金额（>1%）时，多半有一边是错的（单位口径 / 行错位 / 上游错数），
+ * 直接静默覆盖会把这些差异埋掉。这里只产出**告警文本**供调用点打 WARN，值语义一字不改
+ * —— 该信哪个源属于业务判断，观测层不擅自裁决。
+ *
+ * 1% 容差是为了放过浮点舍入与「1.00 vs 1.001」级别的表示差异，只抓真正的口径冲突。
+ *
+ * **纯函数**，不碰 Context / Room / 网络，可独立 JVM 单测。
+ *
+ * @param existing 既有记录（合并的左操作数）
+ * @param incoming 并入源记录（合并的右操作数，同日冲突时它是保留方）
+ * @param toleranceRatio 相对差容差（默认 1%）
+ * @return 冲突描述列表（含日期与两侧金额）；无冲突返回空列表
+ */
+internal fun findAmountConflicts(
+    existing: List<DividendRecord>,
+    incoming: List<DividendRecord>,
+    toleranceRatio: Double = 0.01
+): List<String> {
+    val existingByDate = existing.associateBy { it.exDividendDate }
+    val conflicts = mutableListOf<String>()
+    for (incomingRecord in incoming) {
+        val old = existingByDate[incomingRecord.exDividendDate] ?: continue
+        val oldAmount = old.dividendPerShare.toDoubleOrNull() ?: continue
+        val newAmount = incomingRecord.dividendPerShare.toDoubleOrNull() ?: continue
+        // 两侧都非空才有「差异」可言；基数为 0（两侧都是 0）不存在相对差
+        val base = maxOf(abs(oldAmount), abs(newAmount))
+        if (base <= 0.0) continue
+        if (abs(oldAmount - newAmount) / base > toleranceRatio) {
+            conflicts += "${old.exDividendDate}: 既有=${old.dividendPerShare} 并入=${incomingRecord.dividendPerShare}"
+        }
+    }
+    return conflicts
 }
 
 /**

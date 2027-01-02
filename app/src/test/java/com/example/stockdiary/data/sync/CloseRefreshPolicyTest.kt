@@ -715,6 +715,66 @@ class CloseRefreshPolicyTest {
         )
     }
 
+    // ---------- 表过期（表外年份）保守兜底：宁可不出点 ----------
+
+    @Test
+    fun `表过期_as-of达到今天也不放行收盘点`() {
+        // 2028-03-06 周一，表外年份：即使 as-of 是当天，也不得生成快照点
+        val expiredNow = at("2028-03-06", 21, 30)
+        assertFalse(
+            hasPriceAfterMarketClose(
+                listOf(asset(lastSyncTime = millisAt("2028-03-06", 15, 1))),
+                expiredNow,
+                mapOf("sh600519" to "2028-03-06")
+            )
+        )
+        assertFalse(
+            shouldCreateCloseFallbackSnapshot(
+                listOf(asset(lastSyncTime = millisAt("2028-03-06", 15, 5))),
+                closeSnapshotExistsToday = false,
+                now = at("2028-03-06", 15, 10)
+            )
+        )
+        assertFalse(
+            shouldCreateColdStartSnapshot(
+                listOf(asset(lastSyncTime = millisAt("2028-03-06", 15, 5))),
+                closeSnapshotExistsToday = false,
+                now = at("2028-03-06", 15, 10)
+            )
+        )
+        // 纯存款组合同样保守不落点
+        assertFalse(
+            shouldCreateCloseFallbackSnapshot(
+                listOf(asset(AssetType.BANK_DEPOSIT)),
+                closeSnapshotExistsToday = false,
+                now = at("2028-03-06", 15, 10)
+            )
+        )
+    }
+
+    @Test
+    fun `表过期_冷启动跳过原因明确归因为CALENDAR_EXPIRED`() {
+        val assets = listOf(asset(lastSyncTime = millisAt("2028-03-06", 15, 5)))
+        assertEquals(
+            ColdStartSnapshotSkipReason.CALENDAR_EXPIRED,
+            coldStartSnapshotSkipReason(assets, false, at("2028-03-06", 21, 40))
+        )
+        assertFalse(shouldCreateColdStartSnapshot(assets, false, at("2028-03-06", 21, 40)))
+    }
+
+    @Test
+    fun `表过期_不触发21点30收盘补偿`() {
+        // 2028-03-06 周一（表外年份）：保守视为非交易日，不触发补偿也不预排
+        val expiredEvening = at("2028-03-06", 21, 30)
+        assertFalse(shouldAttemptCloseRefresh(expiredEvening, 0L, 0))
+        assertFalse(
+            shouldPreScheduleCloseCompensation(
+                now = at("2028-03-06", 18, 0),
+                lastSuccessMillis = 0L
+            )
+        )
+    }
+
     // ---------- P2-03：调度器侧的「收盘补偿重试窗口」 ----------
     //
     // 现场：21:30 补偿失败 → scheduleCloseRefreshRetry 以同一个 unique name 排 15 分钟周期；

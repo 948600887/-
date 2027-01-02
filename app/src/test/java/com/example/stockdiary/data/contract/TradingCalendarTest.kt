@@ -9,10 +9,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * A 股交易日历单测：周末、调休上班日、长假日历边界、表外年份兜底。
+ * A 股交易日历单测：周末、调休上班日、长假日历边界、表外年份保守兜底。
  *
- * 日期全部取自官方休市公告（2024–2026 上交所公告，2027 为国务院办公厅
- * 国办发明电〔2026〕10 号，2026-11-05 发布），纯函数不碰时钟。
+ * 日期全部取自官方休市公告（2024–2027 上交所公告，2027 为国务院办公厅
+ * 国办发明电〔2026〕10 号，2026-11-05 发布；2028 仅元旦桥接日），纯函数不碰时钟。
  */
 class TradingCalendarTest {
 
@@ -51,9 +51,14 @@ class TradingCalendarTest {
     }
 
     @Test
-    fun `表外年份只按周末判断`() {
-        assertTrue(TradingCalendar.isTradingDay(day("2030-01-02"))) // 周三
+    fun `表外年份保守视为非交易日_不猜交易日`() {
+        // 表过期/表外年份：工作日也一律返回 false，宁可当天不出点，也不把未知日期当交易日
+        assertFalse(TradingCalendar.isTradingDay(day("2030-01-02"))) // 周三
         assertFalse(TradingCalendar.isTradingDay(day("2030-01-05"))) // 周六
+        assertFalse(TradingCalendar.isTradingDay(day("2028-03-01"))) // 表外年份工作日
+        assertTrue(TradingCalendar.isCalendarExpired(day("2028-03-01")))
+        assertTrue(TradingCalendar.isCalendarExpired(day("2030-01-02")))
+        assertFalse(TradingCalendar.isCalendarExpired(day("2027-12-31")))
     }
 
     @Test
@@ -64,6 +69,16 @@ class TradingCalendarTest {
         assertTrue(TradingCalendar.coversYear(2027))
         assertFalse(TradingCalendar.coversYear(2028))
         assertTrue(TradingCalendar.latestCoveredYear == 2027)
+        assertEquals(day("2027-12-31"), TradingCalendar.coverageEndDate)
+    }
+
+    @Test
+    fun `2028元旦桥接日休市_但2028仍算未覆盖并持续提示补表`() {
+        // 2028-01-01 是周六且显式登记为跨年桥接休市日，避免表尾切换时断档
+        assertFalse(TradingCalendar.isTradingDay(day("2028-01-01")))
+        assertFalse(TradingCalendar.coversYear(2028))
+        assertTrue(TradingCalendar.needsRenewalNotice(day("2028-01-01")))
+        assertTrue(TradingCalendar.needsRenewalNotice(day("2028-01-04")))
     }
 
     @Test
@@ -71,11 +86,43 @@ class TradingCalendarTest {
         // 2027-01-01 是周五：不补表就会被当成普通交易日（P0 成因）
         assertFalse(TradingCalendar.isTradingDay(day("2027-01-01")))
         assertFalse(TradingCalendar.isTradingDay(day("2027-01-02")))
+        assertFalse(TradingCalendar.isTradingDay(day("2027-01-03"))) // 周日（假期最后一天）
+        assertTrue(TradingCalendar.isTradingDay(day("2027-01-04"))) // 节后周一恢复
         // 2027 春节：除夕 02-05（周五）、初一 02-06（周六）；官方假期 02-05~02-13
         assertFalse(TradingCalendar.isTradingDay(day("2027-02-08"))) // 周一
         assertFalse(TradingCalendar.isTradingDay(day("2027-02-12"))) // 周五
         assertFalse(TradingCalendar.isTradingDay(day("2027-02-13"))) // 周六（官方假期最后一天）
         assertTrue(TradingCalendar.isTradingDay(day("2027-02-15"))) // 节后周一恢复
+    }
+
+    @Test
+    fun `2027周末不是交易日`() {
+        assertFalse(TradingCalendar.isTradingDay(day("2027-01-09"))) // 周六
+        assertFalse(TradingCalendar.isTradingDay(day("2027-01-10"))) // 周日
+        assertFalse(TradingCalendar.isTradingDay(day("2027-12-25"))) // 周六
+        assertFalse(TradingCalendar.isTradingDay(day("2027-12-26"))) // 周日
+    }
+
+    @Test
+    fun `2027调休上班日都是周末_按调休安排上班但A股仍休市`() {
+        // 国办发明电〔2026〕10 号：春节 01-31、02-14 上班；劳动节 05-08 上班；
+        // 国庆节 09-26、10-09 上班。五天全部落在周末，A 股周末从不开市。
+        val makeupWorkdays = listOf(
+            "2027-01-31", // 周日（春节调休）
+            "2027-02-14", // 周日（春节调休）
+            "2027-05-08", // 周六（劳动节调休）
+            "2027-09-26", // 周日（国庆节调休）
+            "2027-10-09"  // 周六（国庆节调休）
+        )
+        makeupWorkdays.forEach { text ->
+            val date = day(text)
+            assertTrue("$text 应为周末（调休上班日）", TradingCalendar.isWeekend(date))
+            assertFalse("$text 虽调休上班，但 A 股周末休市", TradingCalendar.isTradingDay(date))
+        }
+        // 调休日相邻的真实交易日不能被误闭
+        assertTrue(TradingCalendar.isTradingDay(day("2027-02-15"))) // 春节后首日
+        assertTrue(TradingCalendar.isTradingDay(day("2027-05-07"))) // 劳动节后周五
+        assertTrue(TradingCalendar.isTradingDay(day("2027-10-08"))) // 国庆节后首日
     }
 
     @Test
@@ -148,11 +195,13 @@ class TradingCalendarTest {
     }
 
     @Test
-    fun `上一交易日_表外年份按周末回退`() {
-        // 2030-01-01 周二、表外年份按工作日 → 2030-01-02 的上一交易日就是 01-01
-        assertEquals(day("2030-01-01"), TradingCalendar.previousTradingDay(day("2030-01-02")))
-        // 2030-01-07 周一 → 上一个交易日跳过周末回到 01-04（周五）
-        assertEquals(day("2030-01-04"), TradingCalendar.previousTradingDay(day("2030-01-07")))
+    fun `上一交易日_表外年份返回null_不猜日期`() {
+        // 表过期/表外年份：上一交易日不猜日期，返回 null 由调用方保守处理
+        assertNull(TradingCalendar.previousTradingDay(day("2030-01-02")))
+        assertNull(TradingCalendar.previousTradingDay(day("2030-01-07")))
+        assertNull(TradingCalendar.previousTradingDay(day("2028-01-04")))
+        // 表内最后一天仍能正常回退
+        assertEquals(day("2027-12-30"), TradingCalendar.previousTradingDay(day("2027-12-31")))
     }
 
     @Test

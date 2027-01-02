@@ -151,6 +151,20 @@ class SnapshotRepositoryAssetChangeGuardTest {
     }
 
     @Test
+    fun `表过期_资产变更后保守不写快照`() = runBlocking {
+        // 2028-03-06 周一（表外年份）：即便没有当日快照，也不拿未知日期的旧价造点
+        coEvery { snapshotDao.getSnapshotByDate(any()) } returns null
+
+        repository().refreshTodayAfterAssetChange(
+            modifiedAtMillis = 2_000L,
+            now = LocalDateTime.of(2028, 3, 6, 10, 30)
+        )
+
+        coVerify(exactly = 0) { snapshotDao.deleteSnapshotsByDate(any()) }
+        coVerify(exactly = 0) { snapshotDao.insertSnapshot(any()) }
+    }
+
+    @Test
     fun `快照早于本次修改_重新保存`() = runBlocking {
         // 旧点没有反映这次持仓变更，必须重算
         coEvery { snapshotDao.getSnapshotByDate(today) } returns snapshotAt(1_000L)

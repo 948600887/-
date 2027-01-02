@@ -2,7 +2,8 @@
 
 - 适用：`common/TradingCalendar.kt` 的内置休市表
 - 维护频率：**每年 12 月补下一年**
-- 现在最后一次补齐：2027 年（`CLOSED_RANGES` 到 `2027-10-01 ~ 2027-10-07`）
+- 现在最后一次补齐：2027 年（`CLOSED_RANGES` 到 `2027-10-01 ~ 2027-10-07`；另含
+  `BRIDGE_CLOSED_RANGES` 的 2028-01-01 元旦跨年桥接日，不把 2028 算作完整覆盖）
 - 谁需要读：每年 11 月看到启动 WARN「内置节假日表仅剩 N 天」的人；以及忘了为什么必须每年补的人
 
 > 这份文档是**操作手册**，不是设计说明。设计取舍见
@@ -12,24 +13,21 @@
 
 ## 1. 为什么必须每年补（漏补的代价）
 
-`TradingCalendar.isTradingDay` 的判据是「**周末** + **内置休市表**」。表里没有的年份，
-**只按周末判断**（`TradingCalendar.kt:137` —— `!isWeekend(date) && date !in CLOSED_DATES`）。
-也就是说漏补一年，那一年的**法定节假日会被当成交易日**。具体会坏在四处：
+`TradingCalendar.isTradingDay` 的判据是「**周末** + **内置休市表** + **年份完整覆盖**」。
+表外年份（表过期）自 2027-01-02 起走**保守兜底**：
 
-1. **调度空转（体检第 6a 条那份修复随之失效）**：`SyncStrategy.isInTradingHours`（`data/contract/SyncStrategy.kt:64`）
-   会认节假日为交易时段 → 开了「盘中同步」的用户按 15 分钟档空转一整天，
-   `MarketStatus.isOpen` 还会把休市日显示成「开市」。
-2. **长假重复下载（第 6c 条那份修复随之失效）**：`TradingCalendar.previousTradingDay` 退回只按周末回退，
-   长假里算出的「上一交易日」偏新 → `FundAPI.shouldReusePersistentNav` 的 T2/T3 不命中 →
-   每轮回源、重下那份 0.5~2MB 的基金历史净值文件。
-3. **价格缓存口径分叉（第 6b 条那份修复随之失效）**：`PriceFreshnessPolicy.isTradingDay`（`PriceFreshnessPolicy.kt:98`）
-   的兜底分支回落到只认周末 → 节假日被判成交易日 → TTL 走 5 分钟档（多请求）、
-   收盘锚点每轮把缓存作废。
-4. **快照闸门**：`CloseRefreshPolicy` 的 21:30 补偿（`shouldAttemptCloseRefresh`）会认为当天是交易日，
-   节假日晚上白 force 刷一轮全部持仓。
+- `isTradingDay` 对表外年份一律返回 false（不猜交易日），`previousTradingDay` 返回 null；
+- 快照侧（`CloseRefreshPolicy` 的 as-of 准入/收盘点/保底点/冷启动原因
+  `CALENDAR_EXPIRED`、`SyncSnapshotPolicy` 的刷新落点与 `shouldSaveFloorSnapshot`、
+  `SnapshotRepository.refreshTodayAfterAssetChange`）**直接不落点**——宁可当天缺点，
+  也不拿未知日期的旧价造错误点；
+- 行情刷新侧（`PriceFreshnessPolicy.stockPriceTtl`）仍按「只认周末」保持活跃刷新，
+  避免 TTL=MAX 永久不刷新；`SyncStrategy` 表外退回 4 小时非交易时段档，不再 15 分钟空转；
+- 净值复用侧（`FundAPI.shouldReusePersistentNav`）`previousTradingDay` 为 null，
+  T2/T3 不命中，退化为下载（宁可多下一次，也不把旧净值当最新值复用）。
 
-**结论：漏补不会让金额算错，但会让「节假日」这一整类日子退回到 2026-12-14 之前的行为。**
-这四处都是 2026-12-14 那批修复换来的，别让它们一年后悄悄失效。
+**结论：漏补不会再生成错误交易日，但该年快照会整体停更、盘中调度退化为非交易档。**
+补全年表仍然是唯一主手段，别让 WARN 响了一整年还没补。
 
 ---
 
@@ -52,7 +50,8 @@
 ## 3. 改哪里
 
 文件：`app/src/main/java/com/example/stockdiary/common/TradingCalendar.kt`
-位置：`CLOSED_RANGES` 列表（`TradingCalendar.kt:51-83`，最后一行现在是 `2027-10-01 ~ 2027-10-07`）
+位置：`CLOSED_RANGES` 列表（`TradingCalendar.kt`，最后一行现在是 `2027-10-01 ~ 2027-10-07`；
+跨年桥接日单独放 `BRIDGE_CLOSED_RANGES`，不参与 `COVERED_YEARS`，补齐全年后把桥接日并入新年块）
 
 1. **给上一行补逗号**（现在 `2027-10-01` 那行是全表最后一行、没有尾逗号），然后按年份加一个新块：
 
@@ -95,7 +94,8 @@
 | ② **相邻工作日** | 区间前一个工作日与区间后一个工作日都必须是 `true` | **2027 端午/中秋那次事故的唯一防线**：按「惯例 3 天」多闭的那 4 天，只有对「相邻工作日」断言才会红。先例见 `TradingCalendarTest.kt:82`（`2027端午与中秋各只放1天_相邻工作日必须是交易日`） |
 | ③ 覆盖年份 | `coversYear(新年份)` 为 `true`，且 `latestCoveredYear` 等于新年份 | 防「区间起点年份落在上一年」那种加了等于没加（第 3 节第 3 条） |
 
-写法参考现有用例：`TradingCalendarTest.kt:44`（国庆跨年）、`:70`（2027 元旦是周五但休市）、`:82`（端午/中秋各 1 天）、`:54`（表外年份只按周末）、`:95`（表尾 45 天提示）。
+写法参考现有用例：`TradingCalendarTest.kt` 里的国庆跨年、2027 元旦/春节、端午/中秋各 1 天、
+2027 调休上班日（周末 A 股仍休市）、表外年份保守兜底、表尾 45 天提示。
 
 ---
 
@@ -124,6 +124,6 @@
 - [ ] 跑一次全量门禁 `env -u CODEBUDDY_MCP_CONFIG bash tools/check_gate.sh`
 - [ ] 顺手确认 `needsRenewalNotice` 已经不再对 `today` 报警（表补完 WARN 自然消失）
 
-> 注：拿不到公告原文时**不要猜**。宁可让那一年继续走「只认周末」并留着 WARN，
-> 也不要在真实交易日上多闭一天——「多闭一天」的代价是那天全天不刷新、快照落不了点，
-> 而「没补」只是多刷几次。两者的危害不对称。
+> 注：拿不到公告原文时**不要猜**。宁可让那一年继续走保守兜底（不视为交易日、快照不落点）
+> 并留着 WARN，也不要在真实交易日上多闭一天。表外年份的保守兜底已保证不会把节假日误当
+> 交易日造错误点；但补全年公告仍必须做，否则该年快照整体停更。

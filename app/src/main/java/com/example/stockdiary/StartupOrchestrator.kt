@@ -619,8 +619,9 @@ class StartupOrchestrator(
     }
 
     /**
-     * 内置节假日表覆盖到 2027 年底；表外的年份会静默退化成「只判断周末」，
-     * 节假日会被当成交易日。启动时打一条明确 WARN，避免无声失效。
+     * 内置节假日表完整覆盖到 2027 年底（另含 2028 元旦桥接休市日）；表外年份保守按
+     * 非交易日处理，快照落点侧会直接跳过（宁可不出点，也不拿旧价造错误点）。
+     * 启动时打一条明确 WARN，避免无声失效。
      *
      * 2026-12-10 起告警提前：原来只在「当年未被覆盖」时才会报，等于 12-31 装旧包、1-2 才更新时
      * 用户要先过一个错的元旦才知道。现在**每次冷启动**都检查，距表尾不足
@@ -635,8 +636,8 @@ class StartupOrchestrator(
         val latest = TradingCalendar.latestCoveredYear
         if (!TradingCalendar.coversYear(today.year)) {
             AppLogger.w(
-                "交易日历内置节假日表未覆盖 ${today.year} 年（最新 $latest），" +
-                    "当前只会按周末判断，节假日可能被误当交易日；" +
+                "交易日历内置节假日表未完整覆盖 ${today.year} 年（最新完整覆盖 $latest 年），" +
+                    "当前按保守兜底：该年不视为交易日、快照落点会跳过（宁可不出点）；" +
                     "请到 common/TradingCalendar.kt 的 CLOSED_RANGES 补 ${today.year} 年上交所休市公告",
                 "TradingCalendar"
             )
@@ -644,8 +645,8 @@ class StartupOrchestrator(
         }
         AppLogger.w(
             "交易日历内置节假日表仅剩 ${TradingCalendar.daysUntilCoverageEnd(today)} 天" +
-                "（覆盖到 ${TradingCalendar.coverageEndDate}，最新 $latest 年）；" +
-                "过期后 $latest 年之后的节假日会被误当交易日，" +
+                "（完整覆盖到 ${TradingCalendar.coverageEndDate}，最新 $latest 年）；" +
+                "过期后 ${latest + 1} 年及以后按保守兜底：不视为交易日、快照落点跳过（宁可不出点），" +
                 "请提前到 common/TradingCalendar.kt 的 CLOSED_RANGES 补 ${latest + 1} 年上交所休市公告",
             "TradingCalendar"
         )

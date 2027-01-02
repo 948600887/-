@@ -16,10 +16,17 @@ import java.time.temporal.ChronoUnit
  *
  * ## 数据来源
  *
- * 内置表收录 **2024–2027** 四个完整年度，日期来自上交所「部分节假日休市安排」
- * 公告（含春节、国庆等长假区间）；表外的年份只按周末判断。跨年后需要补下一年的
- * 公告——这比「猜一个未来日期」安全：宁可把未知年份按普通工作日处理，也不要在
- * 真实交易日误挡快照。
+ * 内置表完整收录 **2024–2027** 四个年度，日期来自上交所「部分节假日休市安排」
+ * 公告（含春节、国庆等长假区间）；另显式登记 **2028 元旦**作为跨年桥接休市日，
+ * 但不把 2028 算作「完整覆盖」（[coversYear] 仍为 false，启动仍会 WARN 提醒补全年公告）。
+ *
+ * ## 表过期 / 表外年份的兜底（2027-01-02 起改为保守）
+ *
+ * 表外年份不再「只按周末判断」：工作日一律视为**未知**，[isTradingDay] 返回 false，
+ * 快照侧（收盘点 / as-of 准入 / 保底点 / 刷新落点）据此保守跳过——宁可当天不出点，
+ * 也不把未知日期当交易日、拿旧价造出错误数据点。行情刷新侧（PriceFreshnessPolicy）
+ * 仍按周末保持活跃刷新，避免表过期后退化成 TTL=MAX 永久不刷新；两边都不伪造交易日。
+ * [previousTradingDay] 对表外年份返回 null，不猜日期。
  *
  * 周末即使因调休变成上班日（如 2025-01-26 周日、2025-02-08 周六），A 股也不开市，
  * 所以 [isTradingDay] 一律先判周末。
@@ -37,8 +44,9 @@ import java.time.temporal.ChronoUnit
  * 2026-12-10 曾按 3 天惯例填过、被 QA 抓 gov.cn 原文纠正（见 TradingCalendarTest 的
  * 端午/中秋相邻工作日断言）。**以后补年份请务必对公告原文逐条抄，不要沿用惯例长度。**
  *
- * 调休上班日（周末被调成工作日）在 A 股同样不开市，仍由 [isWeekend] 挡掉，
- * 所以表里只写「休市区间」，不需要也不会因为调休而出现交易日。
+ * 2027 调休上班日（官方通知原文）：01-31（周日）、02-14（周日）、05-08（周六）、
+ * 09-26（周日）、10-09（周六）。这些日期都是周末，A 股周末从不开市，仍由
+ * [isWeekend] 挡掉，所以表里只写「休市区间」，不需要也不会因为调休而出现交易日。
  *
  * 纯函数、无时钟：调用方注入日期，JVM 单测可直接钉死节假日与调休边界。
  */
@@ -79,21 +87,33 @@ object TradingCalendar {
         "2027-05-01" to "2027-05-05", // 劳动节
         "2027-06-09" to "2027-06-09", // 端午节（官方只放 1 天；06-10/06-11 是交易日）
         "2027-09-15" to "2027-09-15", // 中秋节（官方只放 1 天；09-16/09-17 是交易日）
-        "2027-10-01" to "2027-10-07" // 国庆节
+        "2027-10-01" to "2027-10-07" // 国庆节（调休上班日 09-26、10-09 为周末，A 股仍休市）
+    )
+
+    /**
+     * 跨年桥接休市区间：只补表尾紧接着已明确的休市日（目前 2028 元旦），格式与
+     * [CLOSED_RANGES] 一致。**不参与** [COVERED_YEARS]：2028 不算完整覆盖，
+     * `coversYear(2028)` 仍为 false、启动仍 WARN，表外其余日期走保守兜底。
+     */
+    private val BRIDGE_CLOSED_RANGES: List<Pair<String, String>> = listOf(
+        // 2028 元旦（2028-01-01 周六，周末本就休市；显式登记避免跨年表尾切换时断档）
+        "2028-01-01" to "2028-01-01"
     )
 
     private val CLOSED_DATES: Set<LocalDate> =
-        CLOSED_RANGES.flatMap { (start, end) -> datesBetween(start, end) }.toSet()
+        (CLOSED_RANGES + BRIDGE_CLOSED_RANGES)
+            .flatMap { (start, end) -> datesBetween(start, end) }
+            .toSet()
 
-    /** 内置表实际覆盖的年份（取休市区间起点年份）。 */
+    /** 内置表**完整覆盖全年**的年份（取 CLOSED_RANGES 区间起点年份）。 */
     private val COVERED_YEARS: Set<Int> =
         CLOSED_RANGES.map { (start, _) -> LocalDate.parse(start).year }.toSet()
 
-    /** 内置表覆盖到的最晚年份；2028 起需要补公告。 */
+    /** 内置表完整覆盖到的最晚年份；2028 起需要补全年公告（2028 元旦只是桥接日）。 */
     val latestCoveredYear: Int
         get() = COVERED_YEARS.maxOrNull() ?: 0
 
-    /** 内置表覆盖的最后一天（最新覆盖年份的 12-31）：这一天之后就不再有该年的休市数据。 */
+    /** 内置表完整覆盖的最后一天（最新覆盖年份的 12-31）：这一天之后不再有完整年度休市数据。 */
     val coverageEndDate: LocalDate
         get() = LocalDate.of(latestCoveredYear, 12, 31)
 
@@ -118,8 +138,16 @@ object TradingCalendar {
     /** 提提示提前量（天）：距表尾不足这个数就提示补下一年休市公告。 */
     const val RENEWAL_LEAD_DAYS: Long = 45L
 
-    /** 当前年份是否已被内置节假日表覆盖；false 时调用方应打 WARN。 */
+    /** 当前年份是否已被内置节假日表完整覆盖；false 时调用方应打 WARN 并按保守兜底处理。 */
     fun coversYear(year: Int): Boolean = year in COVERED_YEARS
+
+    /**
+     * 内置表是否已过期 / 未覆盖 [date] 所在年份。
+     *
+     * true 表示这一天没有可靠的休市表可用：快照落点侧应保守跳过（宁可不出点），
+     * 行情刷新侧可按「只认周末」保持活跃，[previousTradingDay] 返回 null 不猜日期。
+     */
+    fun isCalendarExpired(date: LocalDate): Boolean = !coversYear(date.year)
 
     /** 是否周末（A 股周末从不开市，调休上班日也不开市） */
     fun isWeekend(date: LocalDate): Boolean =
@@ -128,13 +156,21 @@ object TradingCalendar {
     /**
      * [date] 是否为 A 股交易日。
      *
+     * **表外年份保守返回 false**（不猜交易日）：宁可当天快照不落点，也不要把未知日期
+     * 当交易日拿旧价生成错误数据点。2028 元旦桥接日虽在 [CLOSED_DATES] 中，也因整年
+     * 未覆盖而返回 false，与「表过期」语义一致。
+     *
      * @param extraClosedDates 额外休市日（如行情源明确返回的临时休市），与内置表取并集；
      *   内置表与额外日期冲突时以「休市」为准，宁可少落一个点，也不要拿旧价造点。
      */
     fun isTradingDay(
         date: LocalDate,
         extraClosedDates: Set<LocalDate> = emptySet()
-    ): Boolean = !isWeekend(date) && date !in CLOSED_DATES && date !in extraClosedDates
+    ): Boolean {
+        if (isWeekend(date)) return false
+        if (date in CLOSED_DATES || date in extraClosedDates) return false
+        return coversYear(date.year)
+    }
 
     /** [dateTime] 所在的自然日是否为 A 股交易日 */
     fun isTradingDay(
@@ -146,8 +182,9 @@ object TradingCalendar {
      * [date] 之前最近的一个交易日（**严格早于** [date]）：周一 → 上周五、周二~周五 → 昨天、
      * 长假期间 → 节前最后一个交易日。
      *
-     * 从 `date - 1` 起往回找，最多检查 [maxLookbackDays] 天；找不到（日历异常）返回 null，
-     * 由调用方决定放宽还是收紧——**不要在这里猜一个日期**。
+     * 从 `date - 1` 起往回找，最多检查 [maxLookbackDays] 天；找不到（日历异常）返回 null。
+     * **[date] 所在年份未被内置表覆盖时直接返回 null**（表过期保守兜底不猜日期），调用方
+     * 不得用宽松 fallback 补一个日期——宁可跳过落点 / 多下载一次，也不要伪造交易日。
      *
      * 为什么放在 common 而不是各层自己写一份：「上一交易日」有两处消费方——快照口径
      * [com.example.stockdiary.data.sync.hasPriceAfterMarketClose]（`data.sync`）与基金净值复用
@@ -162,6 +199,7 @@ object TradingCalendar {
         date: LocalDate,
         maxLookbackDays: Int = DEFAULT_PREVIOUS_LOOKBACK_DAYS
     ): LocalDate? {
+        if (isCalendarExpired(date)) return null
         var candidate = date.minusDays(1)
         repeat(maxLookbackDays) {
             if (isTradingDay(candidate)) return candidate

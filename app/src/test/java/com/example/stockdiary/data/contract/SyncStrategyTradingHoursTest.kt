@@ -49,9 +49,10 @@ class SyncStrategyTradingHoursTest {
     }
 
     @Test
-    fun `表外年份_交易日白天仍按时间窗判定`() {
-        // 2030 不在内置表内，fallback 只认周末：周三 10:00 仍是交易时段（不引入新行为）
-        assertTrue(SyncStrategy.isInTradingHours(at("2030-01-02T10:00")))
+    fun `表外年份_保守视为非交易时段_不按盘中档空转`() {
+        // 2030 不在内置表内：表过期保守返回 false（不猜交易日），退回非交易时段 4 小时档
+        assertFalse(SyncStrategy.isInTradingHours(at("2030-01-02T10:00")))
         assertFalse(SyncStrategy.isInTradingHours(at("2030-01-02T12:00")))
+        assertFalse(SyncStrategy.isInTradingHours(at("2028-03-06T10:00"))) // 2028 表外周一
     }
 }

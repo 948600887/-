@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.withTransaction
 import com.example.stockdiary.common.DataMaintenanceGate
 import com.example.stockdiary.common.MarketClock
+import com.example.stockdiary.common.TradingCalendar
 import com.example.stockdiary.data.calculator.SnapshotAmountEditor
 import com.example.stockdiary.data.calculator.SnapshotAmountInput
 import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
@@ -118,6 +119,14 @@ class SnapshotRepository private constructor(
             // 从注入的 [now] 推导而不是另取一次 todayKey()：日期与判定用的时刻必须是同一瞬间，
             // 否则跨零点那一刻可能出现「按今天判、写到昨天」的错位。
             val today = now.toLocalDate().format(DateTimeFormatter.ISO_LOCAL_DATE)
+            // 表过期保守兜底：内置休市表未覆盖当前年份时不写快照（宁可不出点，也不造错误点）。
+            if (TradingCalendar.isCalendarExpired(now.toLocalDate())) {
+                AppLogger.w(
+                    "交易日历内置表未覆盖 ${now.year} 年（表过期），资产变更后不写当日快照: $today",
+                    "SnapshotRepository"
+                )
+                return
+            }
             // 数据维护期（恢复备份 / 清空所有数据）内拒绝自动快照写入：否则在途刷新/导入收尾
             // 会把旧持仓的新快照写进刚替换/刚清空的库。
             if (DataMaintenanceGate.isActive()) {

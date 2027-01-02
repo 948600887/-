@@ -66,6 +66,7 @@ internal fun closeTimeMillis(date: LocalDate): Long = MarketClock.closeTimeMilli
  * 实现已上移到 [TradingCalendar.previousTradingDay]：network 层（`FundAPI` 的持久化净值复用）
  * 也要同一份「上一交易日」口径，而 `data.sync` 依赖 `network`，反向 import 会成环。
  * 这里只做转发，签名与语义保持不变，既有调用方零改动。
+ * 表外年份（表过期）上游直接返回 null，调用方必须按保守口径处理（不猜日期）。
  */
 internal fun previousTradingDay(
     date: LocalDate,
@@ -284,6 +285,10 @@ internal fun millisUntilCompensation(now: LocalDateTime): Long =
  * 只看有行情的类型（股票 / 基金 / 加密）；存款等静态资产没有价格时间，
  * 不能拿它们的 lastSyncTime（恒 0）把「没刷过价」误判成「已收盘」。
  *
+ * **表过期（表外年份）保守兜底**：直接返回 false（不落点）。`previousTradingDay` 表外返回
+ * null 时也按 false 处理，不再回落到宽松的 `lastSyncTime > 0`——宁可不出点，也不拿几个月前
+ * 的旧价造等值假点。
+ *
  * @param quoteAsOfDates symbol → yyyy-MM-dd，来自 [com.example.stockdiary.data.prefs.QuoteAsOfStore]
  * @param isTradingDay 可注入的交易日判定（纯函数测试可钉死周末/交易日两条分支）
  */
@@ -293,6 +298,7 @@ internal fun hasPriceAfterMarketClose(
     quoteAsOfDates: Map<String, String> = emptyMap(),
     isTradingDay: Boolean = TradingCalendar.isTradingDay(now)
 ): Boolean {
+    if (TradingCalendar.isCalendarExpired(now.toLocalDate())) return false
     val todayKey = now.toLocalDate().toString()
     val closeMillis = closeTimeMillis(now.toLocalDate())
     return assets
@@ -304,7 +310,9 @@ internal fun hasPriceAfterMarketClose(
                 // isSnapshotGateOpen 另行把守。
                 val lastTradingDay = previousTradingDay(now.toLocalDate())
                 if (lastTradingDay == null) {
-                    asset.lastSyncTime > 0L
+                    // 日历异常/表过期找不到上一交易日：保守判定没有可用收盘价，
+                    // 不再用 lastSyncTime > 0 的宽松 fallback 造点。
+                    false
                 } else {
                     val asOf = asset.symbol?.let { quoteAsOfDates[it] }
                     if (!asOf.isNullOrBlank() && !StockCodeManager.isUsSymbol(asset.symbol)) {
@@ -341,6 +349,8 @@ internal fun shouldCreateCloseFallbackSnapshot(
     now: LocalDateTime,
     quoteAsOfDates: Map<String, String> = emptyMap()
 ): Boolean {
+    // 表过期保守兜底：宁可当天不出点，也不拿未知日期的旧价造点（含纯存款组合）。
+    if (TradingCalendar.isCalendarExpired(now.toLocalDate())) return false
     if (closeSnapshotExistsToday) return false
     val holdings = assets.filter { !it.isDebt }
     if (holdings.isEmpty()) return false
@@ -383,6 +393,10 @@ internal fun coldStartSnapshotSkipReason(
     now: LocalDateTime,
     quoteAsOfDates: Map<String, String> = emptyMap()
 ): ColdStartSnapshotSkipReason {
+    // 表过期优先归因为 CALENDAR_EXPIRED：不论时刻/持仓都不落点（保守兜底）。
+    if (TradingCalendar.isCalendarExpired(now.toLocalDate())) {
+        return ColdStartSnapshotSkipReason.CALENDAR_EXPIRED
+    }
     if (!isSnapshotGateOpen(now)) return ColdStartSnapshotSkipReason.BEFORE_CLOSE_GATE
     if (closeSnapshotExistsToday) return ColdStartSnapshotSkipReason.CLOSE_SNAPSHOT_EXISTS
     val holdings = assets.filter { !it.isDebt }
@@ -401,6 +415,9 @@ internal enum class ColdStartSnapshotSkipReason {
     /** 允许落点。 */
     NONE,
 
+    /** 交易日历内置表未覆盖当前年份（表过期）：保守不落点，宁可不出点也不造错误点。 */
+    CALENDAR_EXPIRED,
+
     /** 北京时间还没到 15:00，午间价/隔夜价不能当收盘点。 */
     BEFORE_CLOSE_GATE,
 
@@ -417,6 +434,7 @@ internal enum class ColdStartSnapshotSkipReason {
 /** 跳过原因的排障文案（与枚举一一对应，保证日志只说一个原因）。 */
 internal fun describeColdStartSnapshotSkip(reason: ColdStartSnapshotSkipReason): String = when (reason) {
     ColdStartSnapshotSkipReason.NONE -> "允许落点"
+    ColdStartSnapshotSkipReason.CALENDAR_EXPIRED -> "交易日历内置表未覆盖当前年份（表过期，保守不落点）"
     ColdStartSnapshotSkipReason.BEFORE_CLOSE_GATE -> "未到 15:00（北京时间）"
     ColdStartSnapshotSkipReason.CLOSE_SNAPSHOT_EXISTS -> "今天已有 15:00 后的收盘点"
     ColdStartSnapshotSkipReason.NO_HOLDINGS -> "组合里没有非债务持仓"

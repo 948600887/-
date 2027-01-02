@@ -10,8 +10,9 @@ import org.junit.Test
  * 股票持久价动态 TTL 的交易日口径单测。
  *
  * 修的是：本文件原来自带一套「只数星期几」的判据，法定节假日的白天会被当成交易时段，
- * 于是 10-01 这样的日子每 5 分钟白请求一次。现在口径唯一来自
- * [com.example.stockdiary.data.contract.TradingCalendar]，同时保留「表外年份只认周末」的兜底。
+ * 于是 10-01 这样的日子每 5 分钟白请求一次。现在表内年份口径唯一来自
+ * [com.example.stockdiary.data.contract.TradingCalendar]；表外年份（表过期）在行情刷新侧
+ * 显式回落「只认周末」，避免 TTL=MAX 永久不刷新（快照落点侧另有保守闸门）。
  *
  * 纯函数：日期全部由入参注入，不碰时钟。
  */
@@ -70,8 +71,9 @@ class PriceFreshnessPolicyTtlTest {
     }
 
     @Test
-    fun `表外年份回落为只认周末_真交易日不会被永久锁死`() {
-        // 2028 年内置表覆盖不到：周一必须仍是交易时段 TTL（兜底生效，不能变成 MAX）
+    fun `表外年份回落为只认周末_行情保持刷新不会永久锁死`() {
+        // 2028 年内置表覆盖不到：行情刷新侧必须仍是交易时段 TTL（不能变成 MAX 永久不刷新；
+        // 快照落点侧有独立保守闸门，表过期不落点，不会因为刷新活跃而产出错误点）
         assertEquals(
             PriceFreshnessPolicy.STOCK_TRADING_TTL_MS,
             PriceFreshnessPolicy.stockPriceTtl(at("2028-03-06", 10, 0)) // 周一
@@ -79,6 +81,11 @@ class PriceFreshnessPolicyTtlTest {
         assertEquals(
             PriceFreshnessPolicy.STOCK_WEEKEND_TTL_MS,
             PriceFreshnessPolicy.stockPriceTtl(at("2028-03-04", 10, 0)) // 周六
+        )
+        // 2027-12-31（表内最后一天）仍按表内交易日口径
+        assertEquals(
+            PriceFreshnessPolicy.STOCK_TRADING_TTL_MS,
+            PriceFreshnessPolicy.stockPriceTtl(at("2027-12-31", 10, 0)) // 周五
         )
     }
 }

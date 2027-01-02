@@ -54,8 +54,8 @@ object SyncStrategy {
      * （如国庆 10-01 周四）会被当成交易时段，[com.example.stockdiary.data.sync.PriceSyncWorker]
      * 于是按 15 分钟档空转一整天——那一轮轮里 A 股根本没有行情可刷。
      *
-     * 表外年份（2028 起）[TradingCalendar.isTradingDay] 的 fallback 是「只认周末」，
-     * 与本函数修复前的行为完全一致：不会在未知年份误挡真实交易日。
+     * 表外年份（2028 起）[TradingCalendar.isTradingDay] 保守返回 false：不再按 15 分钟档
+     * 空转（行情刷新仍按非交易时段的 4 小时档正常进行），宁可少一次盘中轮询也不猜交易日。
      *
      * 这是热路径（Worker 每次调度、每次排期都调），但 [TradingCalendar.isTradingDay] 只是
      * 一次 `HashSet` 查找 + 一次枚举比较，无 I/O、无分配，量级与原来的 `dayOfWeek ==` 相当。

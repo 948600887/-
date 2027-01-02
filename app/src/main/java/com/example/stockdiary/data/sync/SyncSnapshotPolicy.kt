@@ -261,6 +261,14 @@ suspend fun saveTodaySnapshotIfEligible(
     // 午间 / 盘中价写进当日快照，15:00 后再刷会按同日覆盖变为收盘价（用户明确接受）。
     // 冷启动 / 15:10 兜底自己的闸门仍在各自入口，不在此处。
     val today = now.toLocalDate().format(SNAPSHOT_DATE_FORMATTER)
+    // 表过期保守兜底：内置休市表未覆盖当前年份时不写快照（宁可不出点，也不拿旧价造错误点）。
+    if (TradingCalendar.isCalendarExpired(now.toLocalDate())) {
+        AppLogger.w(
+            "交易日历内置表未覆盖 ${now.year} 年（表过期），保守跳过当日快照落点: $today",
+            tag
+        )
+        return false
+    }
     // F-01：清空数据/恢复备份期间不写当日快照（维护完由下一次刷新/兜底补）
     if (DataMaintenanceGate.isActive()) {
         AppLogger.i("数据维护中，跳过本次当日快照落点: $today", tag)
@@ -424,6 +432,13 @@ suspend fun refreshTodaySnapshotAfterImport(
     now: LocalDateTime = nowShanghai()
 ) {
     if (result.successCount <= 0) return
+    if (TradingCalendar.isCalendarExpired(now.toLocalDate())) {
+        AppLogger.w(
+            "交易日历内置表未覆盖 ${now.year} 年（表过期），保守跳过导入后的当日快照落点",
+            tag
+        )
+        return
+    }
     if (DataMaintenanceGate.isActive()) {
         AppLogger.i("数据维护中，跳过导入后的当日快照落点", tag)
         return
@@ -476,15 +491,19 @@ internal fun isFloorSnapshotWindow(now: LocalDateTime): Boolean =
     !now.toLocalTime().isBefore(FLOOR_SNAPSHOT_TIME)
 
 /**
- * 该不该补「保底点」。纯判定，只有两个条件：
+ * 该不该补「保底点」。纯判定，三个条件：
  * - 已过 [FLOOR_SNAPSHOT_TIME]；
- * - 今天**一个快照点都没有**（有任何一个点就不再补）。
+ * - 今天**一个快照点都没有**（有任何一个点就不再补）；
+ * - 交易日历内置表完整覆盖当前年份（表过期时保守返回 false：宁可当天缺点，
+ *   也不拿未知日期的旧价造错误点）。
  *
  * 「一天最多一次」由「当天已有任意点即不补」自然保证：补完当天就有点了，后续调用/重试
- * 全部返回 false。非交易日同样只会在整天无点时补一次，不会无节制造等值点。
+ * 全部返回 false。非交易日（表内年份）同样只会在整天无点时补一次，不会无节制造等值点。
  */
 internal fun shouldSaveFloorSnapshot(now: LocalDateTime, hasSnapshotToday: Boolean): Boolean =
-    !hasSnapshotToday && isFloorSnapshotWindow(now)
+    !hasSnapshotToday &&
+        isFloorSnapshotWindow(now) &&
+        !TradingCalendar.isCalendarExpired(now.toLocalDate())
 
 /**
  * 保底点是在什么场景下补的（只进日志，不影响判定）。
@@ -564,6 +583,13 @@ internal suspend fun saveFloorSnapshotAt(
     trigger: FloorSnapshotTrigger
 ): Boolean {
     val today = now.toLocalDate().format(SNAPSHOT_DATE_FORMATTER)
+    if (TradingCalendar.isCalendarExpired(now.toLocalDate())) {
+        AppLogger.w(
+            "交易日历内置表未覆盖 ${now.year} 年（表过期），保守跳过补保底点: $today",
+            tag
+        )
+        return false
+    }
     if (DataMaintenanceGate.isActive()) {
         AppLogger.i("数据维护中，跳过补保底点: $today", tag)
         return false

@@ -112,6 +112,12 @@
 - **保底点不加列表角标**：保底点身份只在详情页说明，不在列表加角标。
 - **明细表只增不减口径**：`asset_snapshot_details` 属快照从属明细，当前**没有保留策略**；正常运行不删历史明细，本次优化也不删除用户任何历史快照/明细/流水/分红行（只删掉无调用方的 `SnapshotDao.insertSnapshots` / `deleteOldSnapshots` 死方法）。若将来要清理旧快照或明细，必须先定出保留期限/容量策略并单独拍板，不得在后台维护里擅自删用户数据。
 
+## 本次交接（2027-01-02 · 交易日历表过期保守兜底 + 2027 调休核对 + 2028 元旦桥接）
+
+- **为什么**：2027 年主表此前已按国办发明电〔2026〕10 号补全（含端午/中秋各 1 天、2027 五个调休上班日均为周末 A 股照常休市）；本轮补齐跨年 2028 元旦桥接，并把「表过期/表外年份」从旧的「只按周末判断」改为明确保守兜底：快照侧宁可当天不出点，也不把未知日期当交易日造错误点。启动 WARN 与维护手册同步改口径。
+- **坑 / 取舍**：① `TradingCalendar` 新增 `isCalendarExpired`；`isTradingDay` 表外年份直接 false，`previousTradingDay` 表外直接 null；2028-01-01 放 `BRIDGE_CLOSED_RANGES` 不算 `COVERED_YEARS`（`coversYear(2028)` 仍 false，继续 WARN 补全年）。② 快照侧保守闸门覆盖：`CloseRefreshPolicy`（`hasPriceAfterMarketClose` 表过期直接 false；`previousTradingDay == null` 不再回落 `lastSyncTime > 0`；`shouldCreateCloseFallbackSnapshot` 含纯存款也 false；冷启动新增 `CALENDAR_EXPIRED`）、`SyncSnapshotPolicy`（刷新落点/导入落点/`shouldSaveFloorSnapshot`/`saveFloorSnapshotAt`）、`SnapshotRepository.refreshTodayAfterAssetChange`；历史页手动保存未拦（用户显式动作）。③ 行情刷新侧 `PriceFreshnessPolicy` 表过期仍按「只认周末」保持活跃，避免 TTL=MAX 永久不刷新（快照侧已挡错误点）；`SyncStrategy` 表外退回 4 小时非交易档；`FundAPI` 表外 `previousTradingDay=null` 退化为下载，避免旧净值永久复用。④ 其它年份硬编码扫描：生产代码无 2026/2027/2028 写死年份判断，只有 TradingCalendar 数据 + 注释/维护手册；维护手册落点/兜底段已同步。
+- **验证边界**：独立 `GRADLE_USER_HOME=D:\主人的任务\temp_20270102_04\gradle-home` + `GRADLE_RO_DEP_CACHE` 只读依赖缓存，独立本地 Gradle 8.13：`:app:compileDebugKotlin --rerun` 通过；针对性单测 181 例全绿：`TradingCalendarTest`(19)、`SyncStrategyTradingHoursTest`(5)、`PriceFreshnessPolicyTtlTest`(4)、`CloseRefreshPolicyTest`(61)、`SyncSnapshotPolicyTest`(25)、`FloorSnapshotPolicyTest`(10)、`SnapshotRepositoryAssetChangeGuardTest`(15)、`FundNavHolidayReuseTest`(8)、`FundNavCachePolicyTest`(34)；未跑全量 `check_gate.sh`、未出包真机。只暂存本任务改动（并行会话在 `StartupOrchestrator.kt`/`FundAPI.kt`/`HANDOFF.md` 的未提交改动未带入）。
+
 ## 本次交接（2027-01-02 · 新版诊断包 5 条：硬截止漏网/版本号/161226 串号/档案接口 null/报告头字节偏差）
 
 - **为什么**：真机诊断 ① `FundArchivesDatas` 13:54:20.032 发起、13:55:00.913 才 `SocketTimeoutException`（40.9s > 30s 硬截止），且日志搜不到「硬截止」字样；② 日志分不清 1.0.0(11) 版本；③ 27 分钟 26 次 `来源身份不符[fund_profile]` + 1 次 `fund_nav`，observed=161226；④ 59 次「档案接口=null」；⑤ 诊断包报告头 verbose 写 2357700 字节实际 2357863，差 163 字节。

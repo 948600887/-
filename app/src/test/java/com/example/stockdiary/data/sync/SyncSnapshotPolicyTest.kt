@@ -190,6 +190,13 @@ class SyncSnapshotPolicyTest {
     }
 
     @Test
+    fun `表过期_刷新落点入口保守不写快照`() {
+        // 2028-03-06 周一，表外年份：即便本轮 sync 有更新，也不落点（宁可不出点）
+        val expiredEvening = LocalDateTime.of(2028, 3, 6, 21, 30)
+        assertFalse(entryVerdict(result(success = 5, failed = 0), expiredEvening))
+    }
+
+    @Test
     fun `历史页手动保存提示_15点前一律出现_周末也一样`() {
         assertTrue(shouldWarnIntradaySnapshot(LocalDateTime.of(2026, 12, 3, 10, 12))) // 周四盘中
         assertTrue(shouldWarnIntradaySnapshot(LocalDateTime.of(2026, 12, 3, 9, 30)))

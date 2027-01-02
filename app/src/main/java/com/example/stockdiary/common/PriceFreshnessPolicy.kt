@@ -2,7 +2,6 @@ package com.example.stockdiary.common
 
 import com.example.stockdiary.common.TradingCalendar
 import com.example.stockdiary.common.MarketClock
-import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -36,8 +35,10 @@ private val MARKET_ZONE: ZoneId = MarketClock.zone
  * 各层仍自己判断「命中/过期后的动作」，这里只提供时间边界，避免同一个「5 分钟」
  * 在四个文件里各写一份、改一处漏三处。
  *
- * 2026-12-10：动态 TTL 的「今天是不是交易日」也收口到 [TradingCalendar]，
- * 本文件不再自带一套「数星期几」的判据（表外年份仍保留只认周末的兜底，见 [isTradingDay]）。
+ * 2026-12-10：动态 TTL 的「今天是不是交易日」收口到 [TradingCalendar]，
+ * 本文件不再自带一套「数星期几」的判据。
+ * 2027-01-02 起：表外年份（表过期）在**行情刷新侧**仍按「只认周末」保持活跃，
+ * 避免 TTL=MAX 永久不刷新；快照落点侧另有保守闸门（表过期不落点，见 TradingCalendar 头注释）。
  */
 object PriceFreshnessPolicy {
 
@@ -88,19 +89,20 @@ object PriceFreshnessPolicy {
  * 法定节假日的白天会被当成交易时段，于是 10-01 这样的日子每 5 分钟白请求一次
  * （违反 AGENTS.md「同一意图只此一处判定」）。2026-12-10 收口到 [TradingCalendar]。
  *
- * **兜底是刻意的**：真交易日被误判成非交易日 → 走 MAX TTL 永久不刷新，比多刷几次严重。
- * 所以表外年份（[TradingCalendar.coversYear] 为 false）回落到「只认周末」的原逻辑，
- * 不让内置表缺失变成「整个年份都不刷新」。
+ * **表过期（表外年份）兜底是刻意的**：`TradingCalendar.isTradingDay` 表外一律 false
+ * 用于快照侧保守不出点；但 TTL 侧若跟着判休市就会走 MAX TTL 永久不刷新，比多刷几次严重。
+ * 所以这里对表外年份（[TradingCalendar.isCalendarExpired] 为 true）显式回落「只认周末」，
+ * 让行情保持刷新；快照落点侧会挡住错误点，不会因为多刷几次产出错误数据。
  *
  * 2026-12-14（体检第 6b 条）：[shouldInvalidateForCloseAnchor] 原先自己裸判周末，与
  * [PriceFreshnessPolicy.stockPriceTtl] 的口径在同一个文件里打架（节假日 TTL=MAX 却仍按收盘锚
  * 作废，每轮回源一次）。现在两处都走这一个函数 —— 文件内**只有一个**「今天算不算交易日」。
  */
 private fun isTradingDay(date: LocalDate): Boolean =
-    if (TradingCalendar.coversYear(date.year)) {
-        TradingCalendar.isTradingDay(date)
+    if (TradingCalendar.isCalendarExpired(date)) {
+        !TradingCalendar.isWeekend(date)
     } else {
-        date.dayOfWeek != DayOfWeek.SATURDAY && date.dayOfWeek != DayOfWeek.SUNDAY
+        TradingCalendar.isTradingDay(date)
     }
 
 /**

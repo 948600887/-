@@ -184,6 +184,18 @@ class FloorSnapshotPolicyTest {
     }
 
     @Test
+    fun `表过期_保底点保守不补`() {
+        // 2028-03-06 周一（表外年份）：宁可当天缺点，也不拿未知日期的旧价造错误点
+        val expired = LocalDateTime.of(2028, 3, 6, 21, 40)
+        assertFalse(shouldSaveFloorSnapshot(expired, hasSnapshotToday = false))
+        val saved = floorAt(now = expired, existing = null)
+
+        assertFalse(saved)
+        coVerify(exactly = 0) { repository.createSnapshot(any()) }
+        verify(exactly = 0) { floorStore.mark(any()) }
+    }
+
+    @Test
     fun `补保底点_不写今晚已完成标记`() {
         // 保底点是「当天完全没点」的强补，不是收盘点：一旦顺手写了「今晚已完成」，
         // 21:30 补偿与次日冷启动的真实收盘价就再也补不进来（当天永久停在这个点）。

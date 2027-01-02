@@ -9,8 +9,11 @@ import androidx.lifecycle.viewModelScope
 import com.example.stockdiary.common.Result
 import com.example.stockdiary.data.backup.BackupCodec
 import com.example.stockdiary.data.backup.BackupManager
+import com.example.stockdiary.data.backup.BackupPayload
 import com.example.stockdiary.data.backup.BackupSummary
+import com.example.stockdiary.data.backup.BackupRestoreSanitizer
 import com.example.stockdiary.data.backup.InvalidBackupException
+import com.example.stockdiary.data.backup.PrefsSection
 import com.example.stockdiary.data.backup.UnsupportedBackupVersionException
 import com.example.stockdiary.database.SymbolCount
 import com.example.stockdiary.data.prefs.SnapshotFloorPointStore
@@ -514,7 +517,7 @@ class SettingsViewModel(
         }
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val payload = backupManager.buildPayload()
+                val payload = collectBackupPayload()
                 // 按当前可用堆动态下调上限，导出与恢复两侧共用同一口径：
                 // 太低的堆即使写出去也读不回来，而且大对象编码本身就可能 OOM。
                 val limit = effectiveBackupLimitBytes(availableHeapBytes())
@@ -709,7 +712,7 @@ class SettingsViewModel(
                 // 事务已提交、仍在维护闸内：按空闲页比例决定是否 VACUUM（事务外执行）
                 runMaintenanceVacuum("恢复备份后")
                 // 事务成功后才复位其余内存态：库回滚时旧缓存仍与旧库一致
-                resetInMemoryStateAfterRestore()
+                resetInMemoryStateAfterRestore(payload.prefs, payload.formatVersion)
                 val message = "已恢复 ${payload.assets.size} 项资产、" +
                     "${payload.snapshots.size} 条历史快照、${payload.transactions.size} 笔交易、" +
                     "${payload.dividends.size} 笔分红"
@@ -719,7 +722,8 @@ class SettingsViewModel(
                         "assets=${payload.assets.size}, snapshots=${payload.snapshots.size}, " +
                         "details=${payload.snapshotDetails.size}, dividends=${payload.dividends.size}, " +
                         "transactions=${payload.transactions.size}, stockBasics=${payload.stockBasics.size}, " +
-                        "fundNavCaches=${payload.fundNavCaches.size}, 耗时 ${elapsedMs}ms, " +
+                        "fundNavCaches=${payload.fundNavCaches.size}, splitDates=${payload.prefs.splitDates.size}, " +
+                        "耗时 ${elapsedMs}ms, " +
                         "heapBefore=$heapBefore, heapAfter=${heapSnapshot()}",
                     "SettingsVM"
                 )
@@ -863,6 +867,32 @@ class SettingsViewModel(
         }
 
     /**
+     * 导出用载荷：Room 7 表（[BackupManager.buildPayload]，只读事务）+ 折算日簿记。
+     *
+     * 折算日 / 拆分标记存 SharedPreferences，BackupManager 刻意不持有 Context 读不到；
+     * 由这里经 [DividendRepository] 收集后并入 [PrefsSection]。Room 快照与 prefs 不在同一
+     * 事务里，但折算日只前进不回退、且与账目无引用关系，导出期间多出一只基金的折算日
+     * 不构成撕裂。
+     *
+     * 读取失败不阻断导出：按空节写出（恢复侧会提示折算口径待重建），账目照常备份。
+     */
+    private suspend fun collectBackupPayload(): BackupPayload {
+        val payload = backupManager.buildPayload()
+        val prefs = try {
+            PrefsSection(
+                splitDates = dividendRepository.readAllSplitDates(),
+                splitFlags = dividendRepository.readAllSplitFlags()
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.w("导出备份时读取折算日失败，按空节写出: ${e.message}", "SettingsVM")
+            PrefsSection()
+        }
+        return if (prefs.isEmpty) payload else payload.copy(prefs = prefs)
+    }
+
+    /**
      * 恢复成功后复位进程内内存态（QA R06 / B6）。**派生行情缓存不在这里**——见 [restoreBackup]
      * 的 B1 说明，它必须在事务之前清，否则会把刚写回的第 7 张表删光。
      *
@@ -873,11 +903,18 @@ class SettingsViewModel(
      * 刻意不走「偏好整块回写」（A3 铁律）：这里只调
      * [DashboardPreferencesManager.invalidateAnnualDividendIncome] 让年度分红缓存失效，
      * 显示偏好与月度生活费等字段原样保留 —— 备份本就不含偏好，恢复也不该动它。
+     *
+     * @param prefs 备份里的折算日 / 拆分标记节（v1/v2 旧备份为空节）
+     * @param formatVersion 备份格式版本，只用于旧备份的告警文案
      */
-    private suspend fun resetInMemoryStateAfterRestore() {
+    private suspend fun resetInMemoryStateAfterRestore(prefs: PrefsSection, formatVersion: Int) {
         safelyReset("年度分红缓存") { dashboardPreferencesManager.invalidateAnnualDividendIncome() }
         safelyReset("分红内存缓存") { dividendRepository.clearCache() }
         safelyReset("分红抓取状态") { dividendRepository.clearFetchState() }
+        // 顺序钉死：折算日回填必须在 clearFetchState **之后**——clear 清的是整个
+        // dividend_fetch_state prefs，反过来刚回填的折算日就会被抹掉，恢复后静默退回
+        // 前后相加的旧口径（这正是折算日纳入备份前修复的那个缺陷）。
+        safelyReset("折算日回填") { restoreSplitDatesFromBackup(prefs, formatVersion) }
         safelyReset("汇率") { ExchangeRateManager.resetToDefaultRates() }
         safelyReset("同步失败集合") { AssetSyncFailureStore.getInstance(appContext).clear() }
         // 行情 as-of 日期（quote_as_of_prefs）不在 7 表备份里，恢复后旧「symbol → 今天」
@@ -904,6 +941,47 @@ class SettingsViewModel(
         } catch (e: Exception) {
             AppLogger.w("恢复后复位 $label 失败: ${e.message}", "SettingsVM")
         }
+    }
+
+    /**
+     * 把备份里的折算日 / 拆分标记写回抓取簿记。调用点保证已在 [DividendRepository.clearFetchState] 之后、
+     * 且仍在维护闸内（此时 [com.example.stockdiary.data.repository.DividendFetchStateStore.markSplitDate]
+     * 会早退，所以 store 侧走直写）。
+     *
+     * 清洗口径：日期非法的条目丢弃并计数（[BackupRestoreSanitizer.cleanSplitDates]），不整包拒绝。
+     * 没有可回填的折算日（v1/v2 旧包或空节）时 WARN 一条，说明恢复后的分红口径在下次抓取前是旧的。
+     */
+    private fun restoreSplitDatesFromBackup(prefs: PrefsSection, formatVersion: Int) {
+        val cleaned = BackupRestoreSanitizer.cleanSplitDates(prefs.splitDates)
+        if (cleaned.droppedInvalidSplitDates > 0) {
+            AppLogger.w(
+                "恢复备份时丢弃非法折算日 ${cleaned.droppedInvalidSplitDates} 条（symbol 日期格式不对），" +
+                    "对应基金按未折算处理，下次抓取时重建",
+                "SettingsVM"
+            )
+        }
+        if (cleaned.splitDates.isEmpty() && prefs.splitFlags.isEmpty()) {
+            warnNoSplitDates(formatVersion)
+            return
+        }
+        dividendRepository.restoreSplitDates(cleaned.splitDates, prefs.splitFlags)
+        if (cleaned.splitDates.isEmpty()) {
+            // 只带标记不带日期的旧包：标记照常回填，但口径仍按旧口径直到下次抓取
+            warnNoSplitDates(formatVersion)
+        } else {
+            AppLogger.i(
+                "已回填折算日 ${cleaned.splitDates.size} 条、拆分标记 ${prefs.splitFlags.size} 条",
+                "SettingsVM"
+            )
+        }
+    }
+
+    private fun warnNoSplitDates(formatVersion: Int) {
+        AppLogger.w(
+            "备份不含折算日（formatVersion=$formatVersion）：折算口径待下次抓取重建，" +
+                "期间年度预计/收息进度可能按前后相加旧口径",
+            "SettingsVM"
+        )
     }
 
     fun deleteAllData() {

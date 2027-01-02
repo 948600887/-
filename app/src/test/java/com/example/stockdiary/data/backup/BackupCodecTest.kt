@@ -229,6 +229,132 @@ class BackupCodecTest {
         assertTrue(decoded.fundNavCaches.isEmpty())
     }
 
+    // ------------------------------------------------------------------
+    // v3：折算日 / 拆分标记节（prefs）
+    // 折算日不在 Room 7 表里，缺了它恢复后年度预计 / 收息进度会静默退回前后相加的旧口径。
+    // ------------------------------------------------------------------
+
+    private fun splitPrefs() = PrefsSection(
+        splitDates = linkedMapOf("sz161226" to "2025-05-13", "fund_160719" to "2024-01-31"),
+        splitFlags = mapOf("sz161226" to true, "sz510300" to true)
+    )
+
+    @Test
+    fun `往返_v3折算日与拆分标记完整保留_encode与encodeTo一致`() {
+        val payload = samplePayload().copy(prefs = splitPrefs())
+        val json = BackupCodec.encode(payload)
+        val decoded = BackupCodec.decode(json)
+        assertEquals(BACKUP_FORMAT_VERSION, decoded.formatVersion)
+        assertEquals(payload, decoded)
+        assertEquals(
+            mapOf("sz161226" to "2025-05-13", "fund_160719" to "2024-01-31"),
+            decoded.prefs.splitDates
+        )
+        assertEquals(setOf("sz161226", "sz510300"), decoded.prefs.splitFlags.keys)
+        assertTrue(decoded.prefs.splitFlags.values.all { it })
+
+        // 流式路径（真实导出走的是 encodeTo）必须带着同一份节
+        val streamed = java.io.StringWriter().also { BackupCodec.encodeTo(payload, it) }.toString()
+        assertEquals(payload, BackupCodec.decode(streamed))
+        assertEquals(2, BackupCodec.summary(json).splitDateCount)
+        assertEquals(2, BackupCodec.summary(streamed).splitDateCount)
+    }
+
+    @Test
+    fun `往返_v3无折算日_prefs节仍无条件写出_解码为空节`() {
+        val payload = BackupPayload(formatVersion = BACKUP_FORMAT_VERSION, dbVersion = 19, exportedAt = 1L)
+        val json = BackupCodec.encode(payload)
+        val prefs = JSONObject(json).getJSONObject("prefs")
+        assertEquals(0, prefs.getJSONObject("splitDates").length())
+        assertEquals(0, prefs.getJSONObject("splitFlags").length())
+        assertEquals(payload, BackupCodec.decode(json))
+        assertEquals(0, BackupCodec.summary(json).splitDateCount)
+    }
+
+    @Test
+    fun `decode_旧v2备份无prefs节_安全回退空节且版本号保持2`() {
+        val root = JSONObject(BackupCodec.encode(samplePayload()))
+        root.put("formatVersion", 2)
+        root.remove("prefs")
+        val decoded = BackupCodec.decode(root.toString())
+        assertEquals(2, decoded.formatVersion)
+        assertEquals(PrefsSection(), decoded.prefs)
+        assertEquals(0, BackupCodec.summary(root.toString()).splitDateCount)
+    }
+
+    @Test
+    fun `decode_旧备份若带prefs节也照读_版本号只决定缺节是否告警`() {
+        val root = JSONObject(BackupCodec.encode(samplePayload().copy(prefs = splitPrefs())))
+        root.put("formatVersion", 2)
+        assertEquals(splitPrefs(), BackupCodec.decode(root.toString()).prefs)
+    }
+
+    @Test
+    fun `decode_v3缺prefs节_视为旧工具生成_不拒绝只回退空节`() {
+        val root = JSONObject(BackupCodec.encode(samplePayload()))
+        root.remove("prefs")
+        val decoded = BackupCodec.decode(root.toString())
+        assertEquals(BACKUP_FORMAT_VERSION, decoded.formatVersion)
+        assertEquals(PrefsSection(), decoded.prefs)
+        // 缺节后其余表照常解码
+        assertEquals(samplePayload().dividends, decoded.dividends)
+    }
+
+    @Test
+    fun `decode_prefs节或其条目类型错_逐条丢弃不整包拒绝`() {
+        // 节本身不是对象：整节按空处理，7 张表照常恢复
+        val root = JSONObject(BackupCodec.encode(samplePayload()))
+        root.put("prefs", "not-an-object")
+        val decoded = BackupCodec.decode(root.toString())
+        assertEquals(PrefsSection(), decoded.prefs)
+        assertEquals(samplePayload().assets, decoded.assets)
+
+        // 节内条目类型错：只丢那一条
+        val root2 = JSONObject(BackupCodec.encode(samplePayload()))
+        root2.put(
+            "prefs",
+            JSONObject().apply {
+                put(
+                    "splitDates",
+                    JSONObject().apply {
+                        put("sz161226", "2025-05-13")
+                        put("bad_date", 20_250_513)
+                        put("", "2025-05-13")
+                    }
+                )
+                put(
+                    "splitFlags",
+                    JSONObject().apply {
+                        put("sz161226", true)
+                        put("explicit_false", false)
+                        put("bad_flag", "yes")
+                    }
+                )
+            }
+        )
+        val prefs = BackupCodec.decode(root2.toString()).prefs
+        assertEquals(mapOf("sz161226" to "2025-05-13"), prefs.splitDates)
+        // false 与缺键等价，不进备份载荷
+        assertEquals(mapOf("sz161226" to true), prefs.splitFlags)
+    }
+
+    @Test
+    fun `summary与summaryOf_折算日条数一致_且纳入身份判定`() {
+        val payload = samplePayload().copy(prefs = splitPrefs())
+        assertEquals(BackupCodec.summary(BackupCodec.encode(payload)), BackupCodec.summaryOf(payload))
+
+        val cached = BackupCodec.summaryOf(payload)
+        assertTrue(BackupCodec.hasSameIdentity(payload, cached))
+        assertFalse(
+            "折算日条数变了必须拒绝",
+            BackupCodec.hasSameIdentity(payload, cached.copy(splitDateCount = cached.splitDateCount + 1))
+        )
+        assertFalse(
+            "同一摘要但载荷里的折算日被清空也必须拒绝",
+            BackupCodec.hasSameIdentity(payload.copy(prefs = PrefsSection()), cached)
+        )
+    }
+
     @Test
     fun `缺数据表_拒绝恢复并指明缺的是哪张表`() {
         // P2-1：formatVersion>=1 的文件缺少某张表时，旧实现会按空表恢复 → 静默清库。

@@ -26,8 +26,10 @@ import org.junit.Test
  */
 class BackupFormatContractTest {
 
-    private val expectedVersion = 2
+    private val expectedVersion = 3
 
+    // v3：新增顶层 `prefs` 节（折算日 / 拆分标记）。它不是表，不进 expectedTableFields，
+    // 但属于顶层键——再增删顶层键仍必须升版本。
     private val expectedRootKeys = setOf(
         "formatVersion",
         "dbVersion",
@@ -38,7 +40,8 @@ class BackupFormatContractTest {
         "dividends",
         "transactions",
         "stockBasics",
-        "fundNavCaches"
+        "fundNavCaches",
+        "prefs"
     )
 
     private val expectedTableFields = mapOf(
@@ -175,11 +178,18 @@ class BackupFormatContractTest {
                 millionCopiesIncome = 1.0,
                 fetchedAt = 100L
             )
+        ),
+        prefs = PrefsSection(
+            splitDates = mapOf("sz161226" to "2025-05-13"),
+            splitFlags = mapOf("sz161226" to true)
         )
     )
 
+    /** v3 的 `prefs` 节内部键集合：再增删子键同样意味着备份布局变更。 */
+    private val expectedPrefsKeys = setOf("splitDates", "splitFlags")
+
     @Test
-    fun `BACKUP_FORMAT_VERSION 锚定为 2_改动需同步更新契约与兼容逻辑`() {
+    fun `BACKUP_FORMAT_VERSION 锚定为 3_改动需同步更新契约与兼容逻辑`() {
         assertEquals(
             "备份布局变更必须显式升 BACKUP_FORMAT_VERSION 并更新本契约测试",
             expectedVersion,
@@ -228,6 +238,20 @@ class BackupFormatContractTest {
             val b = streamedRoot.getJSONArray(table).getJSONObject(0)
             assertEquals(table, a.keys().asSequence().toSet(), b.keys().asSequence().toSet())
         }
+        assertEquals(
+            "prefs 节在 encode 与 encodeTo 两条路径必须完全一致",
+            root.getJSONObject("prefs").toString(),
+            streamedRoot.getJSONObject("prefs").toString()
+        )
+    }
+
+    @Test
+    fun `prefs 节内部键集合固定_新增子键必须升 BACKUP_FORMAT_VERSION`() {
+        val root = JSONObject(BackupCodec.encode(oneRowPayload()))
+        val prefs = root.getJSONObject("prefs")
+        assertEquals(expectedPrefsKeys, prefs.keys().asSequence().toSet())
+        assertEquals("splitDates 应为 symbol→日期 的对象", "2025-05-13", prefs.getJSONObject("splitDates").getString("sz161226"))
+        assertEquals("splitFlags 应为 symbol→true 的对象", true, prefs.getJSONObject("splitFlags").getBoolean("sz161226"))
     }
 
     @Test

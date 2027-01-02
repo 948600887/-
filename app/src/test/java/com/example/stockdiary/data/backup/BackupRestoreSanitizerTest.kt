@@ -250,4 +250,37 @@ class BackupRestoreSanitizerTest {
             cleaned.summary()
         )
     }
+
+    // ---------- v3 折算日节 ----------
+
+    @Test
+    fun `cleanSplitDates_日期非法条目丢弃并计数_合法条目原样保留`() {
+        val cleaned = BackupRestoreSanitizer.cleanSplitDates(
+            mapOf(
+                "sz161226" to "2025-05-13",
+                "bad_calender" to "2026-02-30",
+                "bad_shape" to "2025/05/13",
+                "blank" to "",
+                "" to "2025-05-13"
+            )
+        )
+
+        assertEquals(mapOf("sz161226" to "2025-05-13"), cleaned.splitDates)
+        assertEquals(4, cleaned.droppedInvalidSplitDates)
+    }
+
+    @Test
+    fun `cleanSplitDates_空入参返回空结果且零丢弃`() {
+        val cleaned = BackupRestoreSanitizer.cleanSplitDates(emptyMap())
+        assertTrue(cleaned.splitDates.isEmpty())
+        assertEquals(0, cleaned.droppedInvalidSplitDates)
+    }
+
+    @Test
+    fun `cleanSplitDates_全部合法时零丢弃`() {
+        val input = mapOf("sz161226" to "2025-05-13", "fund_160719" to "2024-01-31")
+        val cleaned = BackupRestoreSanitizer.cleanSplitDates(input)
+        assertEquals(input, cleaned.splitDates)
+        assertEquals(0, cleaned.droppedInvalidSplitDates)
+    }
 }

@@ -370,6 +370,81 @@ internal class DividendFetchStateStore(
         return out
     }
 
+    /**
+     * 备份用：读出**全部**已记录的折算日（symbol → yyyy-MM-dd），只返回格式合法的条目。
+     *
+     * 与 [splitDates] 的区别：这里不按入参筛选，而是按 `split_date_` 前缀扫整个 prefs——
+     * 备份要的是「这台设备记过的所有折算日」，与当前库里还有哪些标的无关。
+     */
+    fun readAllSplitDates(): Map<String, String> {
+        val all = runCatching { prefs.all }.getOrNull() ?: return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for ((key, value) in all) {
+            if (!key.startsWith(SPLIT_DATE_KEY_PREFIX)) continue
+            val symbol = key.removePrefix(SPLIT_DATE_KEY_PREFIX)
+            val date = value as? String ?: continue
+            if (symbol.isBlank() || !SPLIT_DATE_FORMAT.matches(date)) continue
+            out[symbol] = date
+        }
+        return out
+    }
+
+    /**
+     * 备份用：读出全部置为 true 的拆分/折算标记（symbol → true）。
+     *
+     * 注意前缀重叠：`split_date_<symbol>` 也以 `split_` 开头，必须排除，否则每只
+     * 记过折算日的标的都会被误读成「标记 = 日期串」。只导出 true：false 与「没写过」
+     * 对 [hasSplit] 完全等价，没有备份价值。
+     */
+    fun readAllSplitFlags(): Map<String, Boolean> {
+        val all = runCatching { prefs.all }.getOrNull() ?: return emptyMap()
+        val out = LinkedHashMap<String, Boolean>()
+        for ((key, value) in all) {
+            if (!key.startsWith(SPLIT_KEY_PREFIX) || key.startsWith(SPLIT_DATE_KEY_PREFIX)) continue
+            if (value != true) continue
+            val symbol = key.removePrefix(SPLIT_KEY_PREFIX)
+            if (symbol.isBlank()) continue
+            out[symbol] = true
+        }
+        return out
+    }
+
+    /**
+     * 恢复备份后把折算日与拆分标记**直写**回 prefs（一次 edit 批量提交）。
+     *
+     * 刻意绕过 [markSplitDate]：它既受 [DataMaintenanceGate] 早退（而恢复流程正是在闸门
+     * **开着**时调用本方法），又只前进不回退（而 [clear] 刚把 prefs 清空，无「既有值」可比）。
+     * 入参来自本 store 自己导出的备份，格式不合法的条目直接跳过、不抛错。
+     *
+     * 同步 commit：调用点在恢复流程的 IO 协程里，且这是恢复后的最后一次簿记落盘，
+     * 异步 apply 的排队窗口里进程被杀会让「已恢复」的折算日整段丢失。
+     */
+    fun restoreSplitDates(dates: Map<String, String>, flags: Map<String, Boolean>) {
+        synchronized(lock) {
+            runCatching {
+                val editor = prefs.edit()
+                var count = 0
+                dates.forEach { (symbol, date) ->
+                    if (symbol.isBlank() || !SPLIT_DATE_FORMAT.matches(date)) return@forEach
+                    // 与 markSplitDate 同口径：记了折算日就同时置位拆分标记
+                    editor.putString(SPLIT_DATE_KEY_PREFIX + symbol, date)
+                    editor.putBoolean(SPLIT_KEY_PREFIX + symbol, true)
+                    count++
+                }
+                flags.forEach { (symbol, flagged) ->
+                    if (symbol.isBlank() || !flagged) return@forEach
+                    editor.putBoolean(SPLIT_KEY_PREFIX + symbol, true)
+                    count++
+                }
+                if (!editor.commit()) {
+                    AppLogger.w("折算日回填落盘失败(commit=false)：共 $count 条，重启后会丢失", TAG)
+                }
+            }.onFailure { e ->
+                AppLogger.w("折算日回填异常：共 ${dates.size} 个日期、${flags.size} 个标记未写入: ${e.message}", TAG)
+            }
+        }
+    }
+
     private fun writeAuxTimestamp(symbol: String, prefix: String, pending: MutableMap<String, Long>) {
         if (DataMaintenanceGate.isActive()) return
         val now = clock()
@@ -688,6 +763,9 @@ internal class DividendFetchStateStore(
 
         /** 拆分/份额折算日：symbol → yyyy-MM-dd（只前进不回退） */
         const val SPLIT_DATE_KEY_PREFIX = "split_date_"
+
+        /** 折算日格式（仅形状校验，与 [markSplitDate] / [splitDate] 同口径） */
+        val SPLIT_DATE_FORMAT = Regex("\\d{4}-\\d{2}-\\d{2}")
     }
 }
 

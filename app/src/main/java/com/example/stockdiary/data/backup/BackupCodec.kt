@@ -8,6 +8,7 @@ import com.example.stockdiary.database.Dividend
 import com.example.stockdiary.database.FundNavCache
 import com.example.stockdiary.database.StockBasic
 import com.example.stockdiary.database.Transaction
+import com.example.stockdiary.utils.AppLogger
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -24,8 +25,13 @@ import java.io.Writer
  * v2（DB v19）：snapshots 新增可空字段 `exchangeRate`。旧版 App 解码未知字段会静默忽略，
  * 因此升到 2 让旧版明确拒绝并提示升级，而不是无声丢掉汇率；新版仍接受 formatVersion=1，
  * 缺该字段按 null 处理（历史快照本来就没有汇率）。
+ *
+ * v3：新增顶层可选节 `prefs`（[PrefsSection]：基金拆分/份额折算日与拆分标记）。它们存在
+ * SharedPreferences，不在 Room 7 表里；v2 及之前的备份不含该节，恢复后折算日为空会让
+ * 年度预计 / 收息进度静默退回「前后相加」的旧口径。同样升版本让 v2 的 App 明确拒绝，
+ * 而不是忽略 `prefs` 节后无声降级。旧版 App（v1/v2）读不到该节属于常态，不告警。
  */
-const val BACKUP_FORMAT_VERSION = 2
+const val BACKUP_FORMAT_VERSION = 3
 
 /**
  * 备份文件损坏、缺关键结构、字段类型错或含非法枚举值。
@@ -47,7 +53,27 @@ class UnsupportedBackupVersionException(
 ) : Exception("备份格式版本 $foundVersion 高于当前支持的 $supportedVersion，请升级应用后再恢复")
 
 /**
- * 一次全量备份的完整内容：Room 7 张表的全部行 + 元信息。
+ * 备份里**唯一**随行的 SharedPreferences 数据（v3 起）：基金拆分 / 份额折算的簿记。
+ *
+ * 这些键不在 Room 7 表里，却是分红口径的输入：缺了折算日，TTM / 年度预计 / 收息进度
+ * 会按前后相加的旧口径算，且全程无提示。所以破例把它们带进备份。
+ *
+ * 仍然**不**带入其它 prefs：抓取时间戳 / 失败退避 / 来源指纹 / 行情 as-of 等都是「本机
+ * 何时抓过」的过程簿记，恢复到另一台设备上既不准也会被下一轮预取重建；显示偏好与
+ * 凭据按 [BackupPayload] 的说明继续排除。
+ *
+ * @param splitDates 归一化 symbol → 折算日（yyyy-MM-dd），只含有记录的标的
+ * @param splitFlags 归一化 symbol → true，只含置位过的标的；缺键即 false
+ */
+data class PrefsSection(
+    val splitDates: Map<String, String> = emptyMap(),
+    val splitFlags: Map<String, Boolean> = emptyMap()
+) {
+    val isEmpty: Boolean get() = splitDates.isEmpty() && splitFlags.isEmpty()
+}
+
+/**
+ * 一次全量备份的完整内容：Room 7 张表的全部行 + 元信息 + 折算日簿记（v3 起）。
  *
  * 刻意**不含**显示偏好（含 annualDividendCache / 指纹等派生缓存）、币安 API 凭据
  * （绑本机 Android Keystore，跨设备必解不开）、日志与崩溃报告。恢复旧缓存只会显示错值，
@@ -63,7 +89,9 @@ data class BackupPayload(
     val dividends: List<Dividend> = emptyList(),
     val transactions: List<Transaction> = emptyList(),
     val stockBasics: List<StockBasic> = emptyList(),
-    val fundNavCaches: List<FundNavCache> = emptyList()
+    val fundNavCaches: List<FundNavCache> = emptyList(),
+    /** v3 起写入；v1/v2 旧备份解码后为空节（无折算日） */
+    val prefs: PrefsSection = PrefsSection()
 )
 
 /** 只读解析出的备份摘要，供恢复前的二次确认框展示。不含任何账目明细。 */
@@ -77,7 +105,9 @@ data class BackupSummary(
     val dividendCount: Int = 0,
     val transactionCount: Int = 0,
     val stockBasicCount: Int = 0,
-    val fundNavCacheCount: Int = 0
+    val fundNavCacheCount: Int = 0,
+    /** 折算日条数（v1/v2 旧备份恒为 0） */
+    val splitDateCount: Int = 0
 )
 
 /**
@@ -118,6 +148,10 @@ object BackupCodec {
     private const val KEY_TRANSACTIONS = "transactions"
     private const val KEY_STOCK_BASICS = "stockBasics"
     private const val KEY_FUND_NAV_CACHES = "fundNavCaches"
+    private const val KEY_PREFS = "prefs"
+    private const val KEY_PREFS_SPLIT_DATES = "splitDates"
+    private const val KEY_PREFS_SPLIT_FLAGS = "splitFlags"
+    private const val TAG = "BackupCodec"
 
     /** 把 [payload] 编码成缩进 2 空格、UTF-8 可读的 JSON 文本。 */
     fun encode(payload: BackupPayload): String {
@@ -138,6 +172,9 @@ object BackupCodec {
         root.put(KEY_TRANSACTIONS, JSONArray().apply { payload.transactions.forEach { put(encodeTransaction(it)) } })
         root.put(KEY_STOCK_BASICS, JSONArray().apply { payload.stockBasics.forEach { put(encodeStockBasic(it)) } })
         root.put(KEY_FUND_NAV_CACHES, JSONArray().apply { payload.fundNavCaches.forEach { put(encodeFundNavCache(it)) } })
+        // 无条件 put（空节也写）：与各表同口径——「导出端一定写了」是读取端判断
+        // 「缺节 = 不是本版本导出的」的依据。
+        root.put(KEY_PREFS, encodePrefs(payload.prefs))
         return root.toString(2)
     }
 
@@ -160,8 +197,19 @@ object BackupCodec {
         writeTable(out, KEY_DIVIDENDS, payload.dividends, ::encodeDividend, hasFollowing = true)
         writeTable(out, KEY_TRANSACTIONS, payload.transactions, ::encodeTransaction, hasFollowing = true)
         writeTable(out, KEY_STOCK_BASICS, payload.stockBasics, ::encodeStockBasic, hasFollowing = true)
-        writeTable(out, KEY_FUND_NAV_CACHES, payload.fundNavCaches, ::encodeFundNavCache, hasFollowing = false)
+        writeTable(out, KEY_FUND_NAV_CACHES, payload.fundNavCaches, ::encodeFundNavCache, hasFollowing = true)
+        // 折算日节体量很小（标的数 × 一个日期串），整节一次写出；与 encode 一样无条件 put
+        out.write("  \"$KEY_PREFS\": ${encodePrefs(payload.prefs).toString()}\n")
         out.write("\n}\n")
+    }
+
+    private fun encodePrefs(prefs: PrefsSection): JSONObject = JSONObject().apply {
+        val dates = JSONObject()
+        prefs.splitDates.forEach { (symbol, date) -> dates.put(symbol, date) }
+        put(KEY_PREFS_SPLIT_DATES, dates)
+        val flags = JSONObject()
+        prefs.splitFlags.forEach { (symbol, flagged) -> if (flagged) flags.put(symbol, true) }
+        put(KEY_PREFS_SPLIT_FLAGS, flags)
     }
 
     private fun <T> writeTable(
@@ -210,8 +258,15 @@ object BackupCodec {
             dividendCount = scanCount(scan, KEY_DIVIDENDS),
             transactionCount = scanCount(scan, KEY_TRANSACTIONS),
             stockBasicCount = scanCount(scan, KEY_STOCK_BASICS),
-            fundNavCacheCount = scanCount(scan, KEY_FUND_NAV_CACHES)
+            fundNavCacheCount = scanCount(scan, KEY_FUND_NAV_CACHES),
+            // 折算日节是派生簿记：类型不对按 0 条计（decode 侧会告警并回退空节），不阻断摘要
+            splitDateCount = countSplitDates(scan)
         )
+    }
+
+    private fun countSplitDates(scan: RootScan): Int {
+        val section = scan.metadata[KEY_PREFS] as? JSONObject ?: return 0
+        return section.optJSONObject(KEY_PREFS_SPLIT_DATES)?.length() ?: 0
     }
 
     private fun scanCount(scan: RootScan, key: String): Int {
@@ -237,14 +292,16 @@ object BackupCodec {
         dividendCount = payload.dividends.size,
         transactionCount = payload.transactions.size,
         stockBasicCount = payload.stockBasics.size,
-        fundNavCacheCount = payload.fundNavCaches.size
+        fundNavCacheCount = payload.fundNavCaches.size,
+        splitDateCount = payload.prefs.splitDates.size
     )
 
     /**
      * 比对「二次 decode 重算的摘要」与「确认时缓存的摘要」是否为同一份备份。
      *
-     * 口径按 QA 规格钉死：exportedAt + formatVersion + 7 张表条数。dbVersion 只是排查元信息，
-     * 同一份文件它必然一致，不纳入身份判定；各表条数覆盖「换了另一份备份但导出时间恰好相同」。
+     * 口径按 QA 规格钉死：exportedAt + formatVersion + 7 张表条数 + 折算日条数。dbVersion 只是
+     * 排查元信息，同一份文件它必然一致，不纳入身份判定；各表条数覆盖「换了另一份备份但
+     * 导出时间恰好相同」。
      */
     fun hasSameIdentity(payload: BackupPayload, cached: BackupSummary): Boolean {
         val now = summaryOf(payload)
@@ -256,7 +313,8 @@ object BackupCodec {
             now.dividendCount == cached.dividendCount &&
             now.transactionCount == cached.transactionCount &&
             now.stockBasicCount == cached.stockBasicCount &&
-            now.fundNavCacheCount == cached.fundNavCacheCount
+            now.fundNavCacheCount == cached.fundNavCacheCount &&
+            now.splitDateCount == cached.splitDateCount
     }
 
     /** 把 JSON 文本完整解码成 [BackupPayload]；任何结构问题都抛可捕获的自定义异常。 */
@@ -306,7 +364,8 @@ object BackupCodec {
             dividends = dividends,
             transactions = transactions,
             stockBasics = stockBasics,
-            fundNavCaches = fundNavCaches
+            fundNavCaches = fundNavCaches,
+            prefs = decodePrefs(scan, header.formatVersion)
         )
         validatePayload(payload)
         // 放在行级校验之后：字段错误仍优先报字段错误；但缺表一定在返回 payload 前拦掉。
@@ -314,6 +373,83 @@ object BackupCodec {
         // 会把缺失的表演成空表，先清空再写 0 行，等于静默清库。
         requireAllTables(scan)
         return payload
+    }
+
+    /**
+     * 解码顶层 `prefs` 节（v3 起）。
+     *
+     * 口径与 7 张表**刻意不同**：这里任何异常都**不拒绝整包恢复**，一律回退空节 + WARN。
+     * 理由是代价不对称——折算日是可在下一轮抓取时重建的派生簿记（抓到拆分详情表就会重新
+     * 记下），而拒收会让用户真正的资产、流水、分红全都恢复不了。缺了它最多是「折算口径
+     * 待重建」（恢复侧另有 WARN 提示用户）。
+     *
+     * - formatVersion < 3：没有该节是旧版本的常态，静默回退空节、不告警；
+     * - formatVersion >= 3 但缺节 / 节类型不对：按旧工具生成的文件处理，WARN 一条、不拒绝；
+     * - 节内类型错的条目（非字符串键值 / 非布尔标记）：逐条丢弃并计数，不整节作废。
+     */
+    private fun decodePrefs(scan: RootScan, formatVersion: Int): PrefsSection {
+        val raw = scan.metadata[KEY_PREFS]
+        if (raw == null || raw == JSONObject.NULL) {
+            if (formatVersion >= 3) {
+                AppLogger.w(
+                    "备份（formatVersion=$formatVersion）缺少折算日节 prefs，按空节处理：旧工具生成的文件？" +
+                        "恢复后折算口径待下次抓取重建",
+                    TAG
+                )
+            }
+            return PrefsSection()
+        }
+        val section = raw as? JSONObject
+        if (section == null) {
+            AppLogger.w(
+                "备份折算日节 prefs 应为对象，实际 ${raw.javaClass.simpleName}；按空节处理，不拒绝恢复",
+                TAG
+            )
+            return PrefsSection()
+        }
+
+        val rawDates = section.opt(KEY_PREFS_SPLIT_DATES)
+        val dates = LinkedHashMap<String, String>()
+        var dropped = 0
+        if (rawDates is JSONObject) {
+            for (key in rawDates.keys()) {
+                val value = rawDates.opt(key)
+                val date = value as? String
+                if (key.isBlank() || date == null) {
+                    dropped++
+                } else {
+                    dates[key] = date
+                }
+            }
+        } else if (rawDates != null) {
+            AppLogger.w(
+                "备份折算日节 splitDates 应为对象，实际 ${rawDates.javaClass.simpleName}；按空处理",
+                TAG
+            )
+        }
+
+        val rawFlags = section.opt(KEY_PREFS_SPLIT_FLAGS)
+        val flags = LinkedHashMap<String, Boolean>()
+        if (rawFlags is JSONObject) {
+            for (key in rawFlags.keys()) {
+                val flagged = rawFlags.opt(key)
+                if (key.isBlank() || flagged !is Boolean) {
+                    dropped++
+                } else if (flagged) {
+                    // 只保留 true：false 与缺键对 hasSplit 等价
+                    flags[key] = true
+                }
+            }
+        } else if (rawFlags != null) {
+            AppLogger.w(
+                "备份折算日节 splitFlags 应为对象，实际 ${rawFlags.javaClass.simpleName}；按空处理",
+                TAG
+            )
+        }
+        if (dropped > 0) {
+            AppLogger.w("备份折算日节含 $dropped 条类型错误的条目，已逐条丢弃（不拒绝恢复）", TAG)
+        }
+        return PrefsSection(splitDates = dates, splitFlags = flags)
     }
 
     /**
@@ -586,7 +722,7 @@ object BackupCodec {
      *
      * 为什么可以要求必填（向后兼容依据，见 [decodeAsset] 的说明）：
      * [encodeAsset] 对这三个字段是**无条件** `put`，而 `BACKUP_FORMAT_VERSION` 自引入
-     * 备份起始终 >= 1（当前为 2，[parseRoot] 只拒绝 >2 与 <1），所以本 App 任何一版导出的备份都必然
+     * 备份起始终 >= 1（当前为 3，[parseHeaderFromScan] 只拒绝 >3 与 <1），所以本 App 任何一版导出的备份都必然
      * 带着它们。缺字段的文件不是本 App 导出的，拒绝才是正确反应。
      */
     private fun JSONObject.requiredDouble(key: String): Double {
@@ -835,8 +971,8 @@ object BackupCodec {
      *
      * 向后兼容的依据（不是猜的，可逐条核对）：
      * 1. [encodeAsset] 对这三个字段是**无条件** `put`（没有 `if`，也没有 `putXxxOrNull`）；
-     * 2. `BACKUP_FORMAT_VERSION` 自备份功能引入起始终 >= 1（当前为 2，[parseRoot] 接受 v1/v2、
-     *    拒绝 `>2` 与 `<1`（非法）及缺失），所以能走到本函数的文件必然是 v1 或 v2；
+     * 2. `BACKUP_FORMAT_VERSION` 自备份功能引入起始终 >= 1（当前为 3，[parseHeaderFromScan] 接受 v1/v2/v3、
+     *    拒绝 `>3` 与 `<1`（非法）及缺失），所以能走到本函数的文件必然是 v1、v2 或 v3；
      * 3. 所有版本的编码器只有 [encodeAsset] 这一处（导出侧只此一条写 JSON 的路径）。
      *
      * 因此「v1 但缺这三个字段」的文件不可能由本 App 导出 → 拒绝并指名缺哪个字段，
@@ -874,8 +1010,8 @@ object BackupCodec {
      * 1. 分类小计（`stockValue` / `fundValue` / `cryptoValue` / `bankDepositValue` 及对应的
      *    `*Cost`）：**注意，这不是「老备份可能没有」**——[encodeSnapshot] 自备份功能首版
      *    （`d3825c4`）起就无条件 `put` 了全部 17 个字段（没有 `if`、也没有 `putDoubleOrNull`），
-     *    而 `BACKUP_FORMAT_VERSION` 当前已是 2 且 [parseRoot] 拒绝 `>2` / `<1`，
-     *    v1/v2 的 [encodeSnapshot] 都无条件 put 这 17 个字段（v2 仅多一个可选的 exchangeRate），
+     *    而 `BACKUP_FORMAT_VERSION` 当前已是 3 且 [parseHeaderFromScan] 拒绝 `>3` / `<1`，
+     *    v1/v2/v3 的 [encodeSnapshot] 都无条件 put 这 17 个字段（v2 起多一个可选的 exchangeRate），
      *    所以本 App 任何一版导出的备份都必然带着它们；缺字段的文件不是本 App 导出的。
      *    这里保持宽容是**取舍而非兼容包袱**：能改变用户钱数的三个合计字段
      *    （`totalAssets` / `totalLiabilities` / `netAssets`）已经必填，历史曲线、区间收益、
@@ -943,8 +1079,8 @@ object BackupCodec {
      *
      * 向后兼容依据与 [decodeAsset] 是同一套链（已逐条核对）：
      * 1. [encodeDividend] 对 `amount` 是**无条件** `put`（没有 `if`，也没有 `putDoubleOrNull`）；
-     * 2. `BACKUP_FORMAT_VERSION` 自备份功能引入起始终 >= 1（当前为 2，[parseRoot] 接受 v1/v2、
-     *    拒绝 `>2` / `<1` / 缺失）；
+     * 2. `BACKUP_FORMAT_VERSION` 自备份功能引入起始终 >= 1（当前为 3，[parseHeaderFromScan] 接受 v1/v2/v3、
+     *    拒绝 `>3` 与 `<1` / 缺失）；
      * 3. 所有版本的编码器只有 [encodeDividend] 一处（导出侧只此一条写 JSON 的路径）。
      * 补充证据：BackupCodec.kt 的**全部历史版本**（首版 `d3825c4` 起，逐版核对过）都是无条件
      * `put("amount", d.amount)`，没有任何一版漏过它——「v1 但缺 amount」不可能由本 App 导出。
@@ -975,7 +1111,7 @@ object BackupCodec {
      *   会把它记成一笔 0 成本持仓。
      *
      * 向后兼容依据同 [decodeDividend] / [decodeAsset]：[encodeTransaction] 对这两个字段
-     * 无条件 `put`、`BACKUP_FORMAT_VERSION` 当前为 2（v1/v2 均支持）、编码器唯一，且**全部历史版本**
+     * 无条件 `put`、`BACKUP_FORMAT_VERSION` 当前为 3（v1/v2/v3 均支持）、编码器唯一，且**全部历史版本**
      * （首版 `d3825c4` 起，逐版核对过）都带着它们（同样不写死版本数，理由见 [decodeDividend]）。
      *
      * `fee` 保持宽容（[doubleField]）：它只是成本的**加项**，缺失按 0 处理不会改变数量与价格

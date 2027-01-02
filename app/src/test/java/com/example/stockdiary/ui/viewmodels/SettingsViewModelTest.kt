@@ -4,7 +4,9 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import com.example.stockdiary.data.backup.BackupCodec
+import com.example.stockdiary.data.backup.BACKUP_FORMAT_VERSION
 import com.example.stockdiary.data.backup.BackupManager
+import com.example.stockdiary.data.backup.PrefsSection
 import com.example.stockdiary.data.dividend.FuyaoCredentialsManager
 import com.example.stockdiary.data.price.SkillCredentialsManager
 import com.example.stockdiary.data.backup.BackupPayload
@@ -1050,6 +1052,107 @@ class SettingsViewModelTest {
         assertEquals("哨兵资产", passed.assets.single().name)
         assertEquals(10L, passed.snapshotDetails.single().snapshotId)
         assertTrue(BackupCodec.hasSameIdentity(passed, BackupCodec.summary(json)))
+    }
+
+    // ---------- v3：折算日 / 拆分标记随备份走 ----------
+    //
+    // 折算日存 SharedPreferences，不在 Room 7 表里。恢复流程会先 clearFetchState()（清整个
+    // dividend_fetch_state），若不把备份里的折算日在其后回填，年度预计 / 收息进度会静默
+    // 退回前后相加的旧口径。
+
+    @Test
+    fun `v3 导出把折算日与拆分标记写进备份prefs节`() = runTest {
+        val backupUri = mockk<Uri>(relaxed = true)
+        val payload = sentinelPayload().copy(formatVersion = BACKUP_FORMAT_VERSION)
+        coEvery { backupManager.buildPayload() } returns payload
+        every { dividendRepository.readAllSplitDates() } returns mapOf("sz161226" to "2025-05-13")
+        every {
+            dividendRepository.readAllSplitFlags()
+        } returns mapOf("sz161226" to true, "sz510300" to true)
+        val sink = ByteArrayOutputStream()
+        every { appContext.contentResolver } returns contentResolver
+        every { contentResolver.openOutputStream(backupUri) } returns sink
+
+        vm.exportBackup(backupUri)
+        assertTrue(waitUntil { vm.uiState.value.backupResult != null })
+
+        assertTrue("导出应成功，实际 ${vm.uiState.value.backupResult}", vm.uiState.value.backupResult?.isSuccess == true)
+        val decoded = BackupCodec.decode(String(sink.toByteArray(), Charsets.UTF_8))
+        assertEquals(mapOf("sz161226" to "2025-05-13"), decoded.prefs.splitDates)
+        assertEquals(mapOf("sz161226" to true, "sz510300" to true), decoded.prefs.splitFlags)
+        // 除 prefs 节外与 BackupManager 给出的载荷逐表一致
+        assertEquals(payload.copy(prefs = decoded.prefs), decoded)
+    }
+
+    @Test
+    fun `导出读取折算日抛错不阻断备份_按空节写出`() = runTest {
+        val backupUri = mockk<Uri>(relaxed = true)
+        coEvery { backupManager.buildPayload() } returns sentinelPayload().copy(formatVersion = BACKUP_FORMAT_VERSION)
+        every { dividendRepository.readAllSplitDates() } throws IllegalStateException("boom")
+        every { dividendRepository.readAllSplitFlags() } returns emptyMap()
+        val sink = ByteArrayOutputStream()
+        every { appContext.contentResolver } returns contentResolver
+        every { contentResolver.openOutputStream(backupUri) } returns sink
+
+        vm.exportBackup(backupUri)
+        assertTrue(waitUntil { vm.uiState.value.backupResult != null })
+
+        assertTrue("账目照常备份，实际 ${vm.uiState.value.backupResult}", vm.uiState.value.backupResult?.isSuccess == true)
+        val decoded = BackupCodec.decode(String(sink.toByteArray(), Charsets.UTF_8))
+        assertEquals(PrefsSection(), decoded.prefs)
+        assertEquals("哨兵资产", decoded.assets.single().name)
+    }
+
+    @Test
+    fun `v3 恢复在clearFetchState之后回填折算日_非法日期丢弃`() = runTest {
+        val uri = mockk<Uri>(relaxed = true)
+        val backup = sentinelPayload().copy(
+            formatVersion = BACKUP_FORMAT_VERSION,
+            prefs = PrefsSection(
+                splitDates = mapOf("sz161226" to "2025-05-13", "bad" to "2026-02-30"),
+                splitFlags = mapOf("sz161226" to true, "sz510300" to true)
+            )
+        )
+        stubInputStream(uri) { BackupCodec.encode(backup) }
+        val order = mutableListOf<String>()
+        coEvery { backupManager.restore(any()) } answers { order.add("restore"); Unit }
+        every { dividendRepository.clearFetchState() } answers { order.add("clearFetchState"); Unit }
+        every { dividendRepository.restoreSplitDates(any(), any()) } answers { order.add("restoreSplit"); Unit }
+
+        vm.readBackup(uri)
+        assertTrue(waitUntil { vm.uiState.value.pendingRestore != null })
+        assertEquals("确认框摘要应带折算日条数", 2, vm.uiState.value.pendingRestore?.summary?.splitDateCount)
+        vm.restoreBackup()
+        assertTrue(waitUntil { vm.uiState.value.backupResult != null })
+
+        assertTrue(vm.uiState.value.backupResult?.isSuccess == true)
+        verify(exactly = 1) {
+            dividendRepository.restoreSplitDates(
+                mapOf("sz161226" to "2025-05-13"),
+                mapOf("sz161226" to true, "sz510300" to true)
+            )
+        }
+        assertTrue("账目事务提交后才回填", order.indexOf("restore") < order.indexOf("clearFetchState"))
+        assertTrue(
+            "折算日回填必须在 clearFetchState 之后，否则刚回填的就被整个 prefs 清空抹掉",
+            order.indexOf("clearFetchState") < order.indexOf("restoreSplit")
+        )
+    }
+
+    @Test
+    fun `旧v1备份恢复_无折算日可回填_不调用回填且恢复仍成功`() = runTest {
+        val uri = mockk<Uri>(relaxed = true)
+        stubInputStream(uri) { backupJson(777L) }
+        coEvery { backupManager.restore(any()) } just Runs
+
+        vm.readBackup(uri)
+        assertTrue(waitUntil { vm.uiState.value.pendingRestore != null })
+        assertEquals(0, vm.uiState.value.pendingRestore?.summary?.splitDateCount)
+        vm.restoreBackup()
+        assertTrue(waitUntil { vm.uiState.value.backupResult != null })
+
+        assertTrue(vm.uiState.value.backupResult?.isSuccess == true)
+        verify(exactly = 0) { dividendRepository.restoreSplitDates(any(), any()) }
     }
 
     @Test

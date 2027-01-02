@@ -61,6 +61,34 @@ internal object BackupRestoreSanitizer {
         }
     }
 
+    /** 折算日清洗结果：保留下来的 symbol → 日期，以及被丢弃的非法条数。 */
+    data class CleanedSplitDates(
+        val splitDates: Map<String, String>,
+        val droppedInvalidSplitDates: Int
+    )
+
+    /**
+     * 清洗备份 `prefs.splitDates` 节（v3 起）：日期非法的条目丢弃并计数，**不整包拒绝**。
+     *
+     * 与四张表的日期口径一致（[isValidIsoDate]：严格 `yyyy-MM-dd` + 真实日历日）。
+     * 不进 [Cleaned] / [cleanInPlace]：那两条路径原地改的是 Room 表列表，而折算日不落 Room，
+     * 由恢复侧在清空抓取簿记之后直写 SharedPreferences，故单独成函数、在调用点写回前清洗。
+     * 丢弃的条目不补：缺失即「这只基金按未折算处理」，下次抓取到拆分详情时会重新记下。
+     */
+    fun cleanSplitDates(splitDates: Map<String, String>): CleanedSplitDates {
+        if (splitDates.isEmpty()) return CleanedSplitDates(splitDates, 0)
+        val kept = LinkedHashMap<String, String>()
+        var dropped = 0
+        for ((symbol, date) in splitDates) {
+            if (!symbol.isBlank() && isValidIsoDate(date)) {
+                kept[symbol] = date
+            } else {
+                dropped++
+            }
+        }
+        return CleanedSplitDates(kept, dropped)
+    }
+
     /**
      * 清洗结果：四张表清洗后的列表 + 各类丢弃计数（用于日志）。
      */

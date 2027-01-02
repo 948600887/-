@@ -171,16 +171,21 @@ object Timeouts {
      * 信号量整个堵死，一轮同步跑到 70 分钟。
      *
      * callTimeout 覆盖从 enqueue 到响应读完的**整段**时间，包括重试与排队，
-     * 是唯一能兜住「主机压根不可达」的手段。
+     * 是「主机压根不可达」的底层兜底。
+     *
+     * 2027-01-02 调整：从 20000 → 35000，**必须比 [REQUEST_HARD_DEADLINE_MS] 大**。
+     * 旧值 20s 会比协程层 30s 硬截止先触发，导致真机日志永远看不到「硬截止触发」，
+     * 既无法核验硬截止是否生效，又让业务层的重试（如基金档案两个候选）各吃一个 20s、
+     * 叠加成 40.9s。现在单次请求统一在 30s 由 OkHttpCallExt 墙钟触发并落明确 WARN，
+     * callTimeout 35s 仅作为取消后线程仍未收尾的最终保险。
      */
-    const val CALL_MS = 20000
+    const val CALL_MS = 35000
 
     /**
-     * 单个可取消网络请求的墙钟硬上限（协程 `withTimeout` 层）。
+     * 单个可取消网络请求（及共享预算业务阶段）的墙钟硬上限（协程 `withTimeout` 层）。
      *
-     * 比 [CALL_MS] 略大，正常情况下先由 OkHttp 自己的 callTimeout 结束；
-     * 它兜的是 callTimeout 覆盖不到/不生效的场景（DNS 阻塞、排队、进程解冻后补触发），
-     * 并且与协程取消绑定：看门狗/退后台取消协程时立即 `Call.cancel()`，
+     * 比 [CALL_MS] 小：正常情况下由它先在 30s 触发、记录「请求硬截止触发」WARN 并
+     * `Call.cancel()` 中断底层 IO；callTimeout 只兜它覆盖不到/取消后仍未返回的极端情况。
      * 全部 API 请求点都已统一走 OkHttpCallExt 的硬截止封装，不会再有无可中断的阻塞 execute 残留。
      */
     const val REQUEST_HARD_DEADLINE_MS = 30000L

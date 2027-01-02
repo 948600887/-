@@ -186,6 +186,10 @@ object LogDiagnostics {
      * 把日志从磁盘读出来。**会做文件 IO，必须在 Dispatchers.IO 上调用。**
      */
     fun collect(context: Context): Report {
+        // 2027-01-02 诊断包：报告头 verbose 字节数（2357700）比 zip 实际条目（2357863）少 163，
+        // 因为生成头时队里还有未落盘记录、随后 zip 打包前才 flush。先强制落盘再取长度/读正文，
+        // 保证报告里的「共 N 字节」与同一时刻磁盘文件一致。
+        AppLogger.forceFlush()
         // crashReportsDir 在外部存储不可用时返 null：此时「读不到崩溃报告」，
         // 与「真的没有崩溃报告」是两件事，但报告里都只能如实呈现为空列表
         val crashFiles = (GlobalExceptionHandler.crashReportsDir(context)
@@ -915,13 +919,24 @@ object LogDiagnostics {
             ) ?: return null
             val target = File(dir, name)
             file = target
+            // 先 flush 再取实际长度与文件列表：UI 的 collect() 与用户点「导出 zip」之间可能又
+            // 落盘了日志；若沿用旧 report 的长度，头部「共 N 字节」会与 zip 条目实际字节数不符。
+            AppLogger.forceFlush()
+            val zipLogFiles = collectZipLogFiles()
+            val freshVerboseFiles = AppLogger.getVerboseLogFiles().orEmpty()
+            val freshReport = report.copy(
+                verboseLogFileCount = freshVerboseFiles.size,
+                verboseLogBytes = freshVerboseFiles.sumOf {
+                    runCatching { it.length() }.getOrDefault(0L)
+                }
+            )
             writeZipReport(
                 target = target,
                 header = buildZipHeader(
                     envInfo = environmentInfo(context),
-                    report = report
+                    report = freshReport
                 ),
-                logFiles = collectZipLogFiles(),
+                logFiles = zipLogFiles,
                 crashFiles = collectZipCrashFiles(context)
             )
             DataExporter.getInstance(context).pruneExports()

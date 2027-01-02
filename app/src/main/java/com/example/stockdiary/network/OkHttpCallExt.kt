@@ -1,14 +1,18 @@
 package com.example.stockdiary.network
 
 import com.example.stockdiary.common.Timeouts
+import com.example.stockdiary.utils.AppLogger
 import java.io.IOException
 import java.net.SocketTimeoutException
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
@@ -16,6 +20,48 @@ import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+
+private const val HARD_DEADLINE_TAG = "OkHttpCallExt"
+
+/**
+ * 协程上下文里的**共享请求墙钟截止点**。
+ *
+ * 单次 HTTP 调用已由 [awaitResponse] / [awaitTextResponse] 限制在 30s 内，但一个业务动作
+ * 常顺序尝试多个候选请求（例如基金档案先问 `jjcc` 两个报告期、失败再问 `zqcc`）。
+ * 若每个候选都重新拿满 30s，叠加后一次「单次业务请求」会远超 30s（真机诊断：13:54:20.032
+ * 发起 `FundArchivesDatas`，13:55:00.913 才收尾，40.9s；实际是两段各 ~20s 的 callTimeout 叠加）。
+ * 在业务编排外层放入本上下文元素，内部每次请求用 [currentRequestDeadlineRemainingMs] 取剩余预算，
+ * 整个动作共享同一个 30s 墙钟，而不是每个候选各拿 30s。
+ */
+internal class RequestDeadline(val deadlineAtMs: Long) : AbstractCoroutineContextElement(RequestDeadline) {
+    companion object Key : CoroutineContext.Key<RequestDeadline>
+    fun remainingMs(now: Long = System.currentTimeMillis()): Long =
+        (deadlineAtMs - now).coerceAtLeast(0L)
+}
+
+/** 取当前协程共享墙钟的剩余毫秒数；不在 [RequestDeadline] 内则使用 [defaultMs]。 */
+internal suspend fun currentRequestDeadlineRemainingMs(defaultMs: Long): Long {
+    val deadline = currentCoroutineContext()[RequestDeadline] ?: return defaultMs
+    return deadline.remainingMs().coerceAtMost(defaultMs)
+}
+
+/** 硬截止触发时的统一日志 + 异常：日志里必须出现「硬截止触发」以便真机诊断核验。 */
+private fun hardDeadlineException(
+    call: Call,
+    timeoutMs: Long,
+    startedAtMs: Long
+): SocketTimeoutException {
+    val request = runCatching { call.request() }.getOrNull()
+    val method = request?.method ?: "?"
+    val rawUrl = request?.url?.toString() ?: "(unknown-url)"
+    val safeUrl = runCatching { AppLogger.sanitizeForLog(rawUrl) }.getOrDefault(rawUrl)
+    val elapsed = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
+    AppLogger.w(
+        "请求硬截止触发 $method $safeUrl timeout=${timeoutMs}ms elapsed=${elapsed}ms（已取消底层 Call）",
+        HARD_DEADLINE_TAG
+    )
+    return SocketTimeoutException("请求超过硬截止时间 ${timeoutMs}ms")
+}
 
 /** 一次文本响应的最小结果：非 2xx 不读响应体（与各调用方既有行为一致）。 */
 internal data class HttpTextResponse(
@@ -39,6 +85,7 @@ internal data class HttpTextResponse(
  * 让调用方按普通网络失败回落下一源，而不是把整轮同步当成外部取消。
  */
 internal suspend fun Call.awaitTextResponse(timeoutMs: Long): HttpTextResponse {
+    val startedAt = System.currentTimeMillis()
     return try {
         withTimeout(timeoutMs) {
             suspendCancellableCoroutine { cont ->
@@ -81,7 +128,7 @@ internal suspend fun Call.awaitTextResponse(timeoutMs: Long): HttpTextResponse {
             }
         }
     } catch (e: TimeoutCancellationException) {
-        throw SocketTimeoutException("请求超过硬截止时间 ${timeoutMs}ms")
+        throw hardDeadlineException(this, timeoutMs, startedAt)
     }
 }
 
@@ -99,6 +146,7 @@ internal suspend fun Call.awaitTextResponse(timeoutMs: Long): HttpTextResponse {
  * 取消同样覆盖「响应体读取」阶段；超过上限按 IOException 走既有失败/降级路径。
  */
 internal suspend fun Call.awaitResponse(timeoutMs: Long = Timeouts.REQUEST_HARD_DEADLINE_MS): Response {
+    val startedAt = System.currentTimeMillis()
     return try {
         withTimeout(timeoutMs) {
             suspendCancellableCoroutine { cont ->
@@ -116,7 +164,7 @@ internal suspend fun Call.awaitResponse(timeoutMs: Long = Timeouts.REQUEST_HARD_
             }
         }
     } catch (e: TimeoutCancellationException) {
-        throw SocketTimeoutException("请求超过硬截止时间 ${timeoutMs}ms")
+        throw hardDeadlineException(this, timeoutMs, startedAt)
     }
 }
 

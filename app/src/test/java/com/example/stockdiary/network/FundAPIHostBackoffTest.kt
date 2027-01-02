@@ -55,6 +55,31 @@ class FundAPIHostBackoffTest {
     }
 
     @Test
+    fun `移动端串号静默窗内跳过轻量源不发请求_回落legacy且不计失败`() = runBlocking {
+        var lightweightCalls = 0
+        var legacyCalls = 0
+        FundAPI.lightweightNavSource = {
+            lightweightCalls++
+            fundInfo(it, "轻量源基金")
+        }
+        FundAPI.legacyNavSource = {
+            legacyCalls++
+            fundInfo(it, "legacy源基金")
+        }
+        FundMobileGuard.markIdentityMismatch("fund_nav", "016718", "161226")
+
+        val info = FundAPI.fetchFundInfo("016718")
+        assertNotNull("静默窗内应由 legacy 回退拿到净值", info)
+        assertEquals("静默窗内绝不能继续请求轻量源", 0, lightweightCalls)
+        assertEquals("legacy 仍应正常请求一次", 1, legacyCalls)
+
+        val light = FundAPI.sourceStatsSnapshot().first { it.source == "基金-轻量源" }
+        assertEquals("静默窗跳过不算源级失败", 0, light.sourceLevelFailure)
+        assertEquals("静默窗跳过计入 skipped", 1, light.skipped)
+        assertTrue(light.degradedReason!!.contains("串号静默窗"))
+    }
+
+    @Test
     fun `514限流让轻量主机冷却_冷却期内跳过请求且原因可见`() = runBlocking {
         var lightweightCalls = 0
         FundAPI.lightweightNavSource = {

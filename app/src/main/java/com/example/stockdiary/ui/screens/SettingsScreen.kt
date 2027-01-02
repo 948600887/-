@@ -96,11 +96,11 @@ fun SettingsScreen(
     // 提示宿主在导航层（见 GoldVaultNavHost）：本页只发消息，不持有 SnackbarHostState，
     // 否则切 Tab 时页面移出组合，刚弹出的提示会被取消、回来又重弹。
     val appSnackbar = LocalAppSnackbar.current
-    // 版本号从包信息动态读取，避免发版后忘记改硬编码的 "1.0.0"
+    // 版本号从包信息动态读取；兜底值同步跟随 build.gradle（避免取不到包信息时退回旧版本号）
     val versionName = remember {
         runCatching {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull() ?: "1.0.0"
+        }.getOrNull() ?: "1.0.1"
     }
     val viewModel: SettingsViewModel = viewModel(factory = createSettingsViewModelFactory(container))
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()

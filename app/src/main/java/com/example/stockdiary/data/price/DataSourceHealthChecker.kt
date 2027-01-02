@@ -10,6 +10,7 @@ import com.example.stockdiary.common.ApiManager
 import com.example.stockdiary.common.Timeouts
 import com.example.stockdiary.utils.AppLogger
 import com.example.stockdiary.network.EastmoneySkillApi
+import com.example.stockdiary.network.FundMobileGuard
 import com.example.stockdiary.network.FundNavParser
 import com.example.stockdiary.network.awaitResponse
 import com.example.stockdiary.network.NetworkClient
@@ -254,6 +255,19 @@ object DataSourceHealthChecker {
     suspend fun checkFundAPI(): DataSourceHealth = withContext(Dispatchers.IO) {
         val startTime = System.currentTimeMillis()
         try {
+            // 2027-01-02：fundmobapi 出口限流串号静默窗内不再请求（否则健康检查也会刷身份不符），
+            // 直接报不可用并标原因，等静默窗结束后的下一轮健康检查自动恢复。
+            if (FundMobileGuard.isQuarantined()) {
+                return@withContext DataSourceHealth(
+                    name = "天天基金",
+                    url = "fundmobapi.eastmoney.com",
+                    isAvailable = false,
+                    latency = 0L,
+                    lastCheck = System.currentTimeMillis(),
+                    category = "基金",
+                    errorMessage = "移动端限流串号静默窗中（跳过请求）"
+                )
+            }
             val request = Request.Builder()
                 .url(
                     "https://fundmobapi.eastmoney.com/FundMNewApi/FundMNBasicInformation" +

@@ -1,7 +1,9 @@
 package com.example.stockdiary.network
 
+import com.example.stockdiary.common.Timeouts
 import java.io.IOException
 import java.net.SocketTimeoutException
+import kotlinx.coroutines.withContext
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.delay
@@ -162,6 +164,23 @@ class OkHttpCallExtTest {
 
         assertTrue("外部取消必须调用 Call.cancel() 打断阻塞 execute", call.canceled)
         assertTrue("取消后应立刻收尾，实际耗时 ${elapsed}ms", elapsed < 1_000)
+    }
+
+    @Test
+    fun `OkHttpCallTimeout必须大于硬截止_保证硬截止先触发并落WARN`() {
+        assertTrue(
+            "CALL_MS=${Timeouts.CALL_MS} 必须大于 REQUEST_HARD_DEADLINE_MS=${Timeouts.REQUEST_HARD_DEADLINE_MS}",
+            Timeouts.CALL_MS > Timeouts.REQUEST_HARD_DEADLINE_MS
+        )
+    }
+
+    @Test
+    fun `共享RequestDeadline按剩余预算收窄单次请求超时`() = runBlocking {
+        val deadline = RequestDeadline(System.currentTimeMillis() + 500L)
+        val remaining = withContext(deadline) {
+            currentRequestDeadlineRemainingMs(Timeouts.REQUEST_HARD_DEADLINE_MS)
+        }
+        assertTrue("剩余预算应被收窄到 1..500ms，实际 $remaining", remaining in 1L..500L)
     }
 
     @Test

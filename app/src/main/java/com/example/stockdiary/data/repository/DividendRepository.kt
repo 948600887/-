@@ -12,7 +12,9 @@ import com.example.stockdiary.network.EastmoneyDividendApiService
 import com.example.stockdiary.network.FundDividendApiService
 import com.example.stockdiary.network.FundDividendFetchOutcome
 import com.example.stockdiary.network.FundDividendPageVerdict
+import com.example.stockdiary.network.FundMobileGuard
 import com.example.stockdiary.network.FuyaoFetchOutcome
+import com.example.stockdiary.network.HostTrafficGate
 import com.example.stockdiary.network.OtcBackoffStore
 import com.example.stockdiary.network.SinaFundDividendResult
 import com.example.stockdiary.network.SourceIdentity
@@ -863,10 +865,22 @@ class DividendRepository private constructor(
                 )
                 return emptyList()
             }
-            AppLogger.w(
-                "基金分红空结果无法确认（档案接口=$profileExists），继续落 fhsp: $fundCode",
-                "DividendRepository"
-            )
+            if (FundMobileGuard.isQuarantined() ||
+                HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_MOBILE)
+            ) {
+                // 2027-01-02 诊断：59 次「档案接口=null」里绝大多数是移动端 IP 配额串号（161226）
+                // 或同域熔断后的预期跳过——请求已不再发出，这里降为 DEBUG 且不再混用
+                // 「档案接口=null」字样，避免和真正的档案接口失败（下面 WARN）混为一谈。
+                AppLogger.d(
+                    "基金分红空结果暂缓确认（移动端串号静默窗/同域熔断中，已跳过档案确认），继续落 fhsp: $fundCode",
+                    "DividendRepository"
+                )
+            } else {
+                AppLogger.w(
+                    "基金分红空结果无法确认（档案接口=$profileExists），继续落 fhsp: $fundCode",
+                    "DividendRepository"
+                )
+            }
         }
 
         // 5. 最后一道：保留现有 fhsp HTML 链路（含熔断/退避/身份校验）

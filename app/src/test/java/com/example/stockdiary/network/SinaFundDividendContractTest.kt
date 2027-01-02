@@ -115,6 +115,29 @@ class SinaFundDividendContractTest {
     }
 
     @Test
+    fun `静默窗内fundExists直接返回null且一个请求都不发`() = kotlinx.coroutines.runBlocking {
+        var requests = 0
+        val service = SinaFundDividendApiService().apply {
+            client = okhttp3.OkHttpClient.Builder()
+                .addInterceptor {
+                    requests++
+                    throw java.io.IOException("静默窗内不应发出请求")
+                }
+                .build()
+        }
+        FundMobileGuard.markIdentityMismatch("fund_profile", "007014", "161226")
+        try {
+            val result = kotlinx.coroutines.withTimeout(1_000L) {
+                service.fundExists("007014")
+            }
+            assertNull("静默窗内档案确认应按未知返回 null", result)
+            assertEquals("静默窗内不得再向 fundmobapi 发无效请求", 0, requests)
+        } finally {
+            FundMobileGuard.resetForTesting()
+        }
+    }
+
+    @Test
     fun `基金档案接口_限流串号计入身份不符并打开移动端静默窗`() {
         val other = """{"Datas":{"FCODE":"161226","SHORTNAME":"x"},"Success":true}"""
         assertNull(parseFundProfileExists(other, "015299"))

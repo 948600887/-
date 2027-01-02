@@ -11,11 +11,14 @@ import com.example.stockdiary.utils.StockCodeManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okhttp3.Request
 import org.json.JSONObject
+import java.net.SocketTimeoutException
 import java.util.Calendar
 import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
@@ -242,10 +245,11 @@ object FundHoldingAPI : FundHoldingLoader {
      * 与 [holdingSource] 分开是为了让单测能**只替换网络**、保留真实的
      * 「档案 → 债券 → 移动端」编排与解析（那是本类最容易写错的部分）。
      */
+    private val defaultArchiveFetcher: suspend (String, Int, Int, Boolean) -> String =
+        { code, year, month, bond -> fetchArchive(code, year, month, bond) }
+
     @Volatile
-    internal var archiveFetcher: suspend (String, Int, Int, Boolean) -> String = { code, year, month, bond ->
-        fetchArchive(code, year, month, bond)
-    }
+    internal var archiveFetcher: suspend (String, Int, Int, Boolean) -> String = defaultArchiveFetcher
 
     /** 移动端接口的取数点（回落路径）：返回已解析的快照；注入点同样只为单测。 */
     @Volatile
@@ -522,7 +526,7 @@ object FundHoldingAPI : FundHoldingLoader {
      */
     internal fun resetForTesting() {
         holdingSource = { code -> fetchFromNetwork(code) }
-        archiveFetcher = { code, year, month, bond -> fetchArchive(code, year, month, bond) }
+        archiveFetcher = defaultArchiveFetcher
         mobileFetcher = { code -> fetchFromMobile(code) }
         allocationFetcher = { code -> fetchFundInvestmentRatio(code) }
         profileFetcher = { code -> fetchFundProfile(code) }
@@ -640,10 +644,23 @@ object FundHoldingAPI : FundHoldingLoader {
 
         if (archiveAllowed) {
             val plan = archivePlan(nowProvider())
+            // 整个档案阶段（jjcc 两个候选 + zqcc 债券表）共享同一个 30s 墙钟预算：
+            // 旧实现每个候选各拿满 awaitResponse 的 30s，且 callTimeout 20s 失败后 catch continue，
+            // 两段叠加出真机 13:54:20.032 → 13:55:00.913 的 40.9s 超时。
+            val archiveDeadline = RequestDeadline(
+                System.currentTimeMillis() + Timeouts.REQUEST_HARD_DEADLINE_MS
+            )
             for (query in plan) {
                 // 并发里别的基金已经撞上 514：本轮立即停手，不再打档案。
                 if (!FundArchiveTrafficGate.canUseArchive(code)) {
                     archiveThrottled = true
+                    break
+                }
+                if (archiveDeadline.remainingMs() <= 0L) {
+                    // 上一候选已触发硬截止（或把预算耗尽）：不再拿下一个候选续命
+                    archiveError = SocketTimeoutException(
+                        "请求超过硬截止时间 ${Timeouts.REQUEST_HARD_DEADLINE_MS}ms"
+                    )
                     break
                 }
                 val body = try {
@@ -654,7 +671,13 @@ object FundHoldingAPI : FundHoldingLoader {
                         archiveThrottled = true
                         null
                     } else {
-                        archiveFetcher(fcode, query.year, query.month, false)
+                        fetchArchiveWithinBudget(
+                            fcode,
+                            query.year,
+                            query.month,
+                            false,
+                            archiveDeadline
+                        )
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -666,6 +689,8 @@ object FundHoldingAPI : FundHoldingLoader {
                     break
                 } catch (e: Exception) {
                     archiveError = e
+                    // 硬截止/超时后绝不再试下一个候选：否则每段各 20~30s 叠加会突破 30s 墙钟
+                    if (e is SocketTimeoutException || archiveDeadline.remainingMs() <= 0L) break
                     continue
                 }
                 if (body == null) break
@@ -700,7 +725,10 @@ object FundHoldingAPI : FundHoldingLoader {
             // 只有股票侧**完全没回过报告期**时才改问债券表：若股票档案回过报告期、
             // 只是与本次请求期不匹配（新基金未到披露日 / 只回了旧期），债券表不能抢答，
             // 否则会丢掉当期股票前十大（应继续走下面的移动端回落）。
-            if (!archiveThrottled && !archiveReturnedPeriods) {
+            if (!archiveThrottled && !archiveReturnedPeriods &&
+                archiveError !is SocketTimeoutException &&
+                archiveDeadline.remainingMs() > 0L
+            ) {
                 val bondQuery = plan.first()
                 val bond = try {
                     FundArchiveTrafficGate.acquire()
@@ -709,7 +737,13 @@ object FundHoldingAPI : FundHoldingLoader {
                         archiveThrottled = true
                         null
                     } else {
-                        val body = archiveFetcher(fcode, bondQuery.year, bondQuery.month, true)
+                        val body = fetchArchiveWithinBudget(
+                            fcode,
+                            bondQuery.year,
+                            bondQuery.month,
+                            true,
+                            archiveDeadline
+                        )
                         FundArchiveTrafficGate.markArchiveOk(code)
                         FundArchivesParser.parseBondArchive(body, code)
                     }
@@ -1055,6 +1089,47 @@ object FundHoldingAPI : FundHoldingLoader {
         return listOf(full, quarter)
     }
 
+    /**
+     * 受共享 [RequestDeadline] 约束的档案请求入口。
+     *
+     * 默认走真实网络：把剩余预算放进协程上下文，由 [fetchArchive] 传给 `awaitResponse`；
+     * 注入的单测假源不读上下文，用 [withTimeout] 兜底，保证任何形态都不越 30s 墙钟。
+     */
+    private suspend fun fetchArchiveWithinBudget(
+        fcode: String,
+        year: Int,
+        month: Int,
+        bond: Boolean,
+        deadline: RequestDeadline
+    ): String {
+        val remaining = deadline.remainingMs()
+        if (remaining <= 0L) {
+            AppLogger.w(
+                "请求硬截止触发 GET 档案 code=$fcode type=${if (bond) "zqcc" else "jjcc"} " +
+                    "period=$year/$month timeout=${Timeouts.REQUEST_HARD_DEADLINE_MS}ms " +
+                    "remaining=0ms（不再发起后续候选）",
+                TAG
+            )
+            throw SocketTimeoutException("请求超过硬截止时间 ${Timeouts.REQUEST_HARD_DEADLINE_MS}ms")
+        }
+        val fetcher = archiveFetcher
+        if (fetcher === defaultArchiveFetcher) {
+            return withContext(deadline) { fetcher(fcode, year, month, bond) }
+        }
+        val startedAt = System.currentTimeMillis()
+        return try {
+            withTimeout(remaining) { fetcher(fcode, year, month, bond) }
+        } catch (e: TimeoutCancellationException) {
+            AppLogger.w(
+                "请求硬截止触发 档案取数点 code=$fcode type=${if (bond) "zqcc" else "jjcc"} " +
+                    "period=$year/$month timeout=${remaining}ms " +
+                    "elapsed=${System.currentTimeMillis() - startedAt}ms",
+                TAG
+            )
+            throw SocketTimeoutException("请求超过硬截止时间 ${Timeouts.REQUEST_HARD_DEADLINE_MS}ms")
+        }
+    }
+
     /** 网页端档案接口：桌面 UA + Referer（移动端 UA 反而拿不到，与移动端接口相反）。 */
     private suspend fun fetchArchive(
         fcode: String,
@@ -1074,7 +1149,16 @@ object FundHoldingAPI : FundHoldingLoader {
             .addHeader("Referer", "${APIEndpoints.Eastmoney.BASE_URL}/ccmx_$fcode.html")
             .build()
         val startedAt = System.currentTimeMillis()
-        val response = client.newCall(request).awaitResponse(Timeouts.REQUEST_HARD_DEADLINE_MS)
+        val remaining = currentRequestDeadlineRemainingMs(Timeouts.REQUEST_HARD_DEADLINE_MS)
+        if (remaining <= 0L) {
+            AppLogger.w(
+                "请求硬截止触发 GET ${AppLogger.sanitizeForLog(url)} " +
+                    "timeout=${Timeouts.REQUEST_HARD_DEADLINE_MS}ms remaining=0ms（候选请求不再发起）",
+                TAG
+            )
+            throw SocketTimeoutException("请求超过硬截止时间 ${Timeouts.REQUEST_HARD_DEADLINE_MS}ms")
+        }
+        val response = client.newCall(request).awaitResponse(remaining)
         response.use {
             // 档案请求级一行（2026-12-21）：代码 / URL 类型 / 闸门是否放行 / 熔断余量 /
             // HTTP 状态，复盘「这轮为什么没数据」只看这一行。频度被 1 次/秒的令牌桶封顶。
@@ -1248,6 +1332,12 @@ object FundHoldingAPI : FundHoldingLoader {
      * 任何失败都归为 [SourceIdentity.UNVERIFIABLE]，由调用方按不可信丢弃。
      */
     private suspend fun probeMobileIdentity(fcode: String): SourceIdentityCheck {
+        // 静默窗内任何 fundmobapi 请求只会再拿回 161226，直接判无法自证、不再浪费请求
+        if (FundMobileGuard.isQuarantined(nowProvider())) {
+            return SourceIdentityCheck(
+                SourceIdentity.UNVERIFIABLE, fcode, detail = "串号静默窗中，跳过自证请求"
+            )
+        }
         val url = APIEndpoints.Eastmoney.MOBILE_BASE_URL +
             APIEndpoints.Eastmoney.FUND_BASIC_INFO_PATH +
             "?FCODE=$fcode&deviceid=Wap&plat=Wap&product=EFund&version=2.0.0"

@@ -2,10 +2,20 @@ package com.example.stockdiary.utils
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.example.stockdiary.network.awaitResponse
 import io.mockk.every
 import io.mockk.mockk
 import java.io.File
+import java.net.SocketTimeoutException
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.runBlocking
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.Request
+import okhttp3.Response
+import okio.Timeout
 import java.util.concurrent.Callable
 import java.util.concurrent.FutureTask
 import org.junit.After
@@ -508,6 +518,47 @@ class AppLoggerTest {
         assertTrue("第一条也不能被丢", main.contains("burst-line-0"))
         assertTrue("最后一条必须在", main.contains("burst-line-${total - 1}"))
         assertFalse("正常爆发不应触发队列溢出告警:\n$main", main.contains("队列溢出丢弃"))
+    }
+
+    /** 硬截止触发时必须在 app.log 留下带「硬截止触发」与 URL 的 WARN，便于真机核验。 */
+    @Test
+    fun 硬截止触发时落盘明确的硬截止日志与URL() {
+        val root = Files.createTempDirectory("applog-hard-deadline").toFile()
+        try {
+            AppLogger.init(contextWithFilesDir(root), debug = false)
+            val call = object : Call {
+                @Volatile private var canceled = false
+                private val release = CountDownLatch(1)
+                private val request = Request.Builder()
+                    .url("https://fundf10.eastmoney.com/FundArchivesDatas.aspx?type=jjcc&code=007014")
+                    .build()
+                override fun request(): Request = request
+                override fun execute(): Response {
+                    release.await(5, TimeUnit.SECONDS)
+                    throw java.io.IOException("Canceled")
+                }
+                override fun enqueue(responseCallback: Callback) = Unit
+                override fun cancel() {
+                    canceled = true
+                    release.countDown()
+                }
+                override fun isCanceled(): Boolean = canceled
+                override fun isExecuted(): Boolean = false
+                override fun timeout(): Timeout = Timeout()
+                override fun clone(): Call = this
+            }
+            val error = runBlocking { runCatching { call.awaitResponse(120L) }.exceptionOrNull() }
+            AppLogger.forceFlush()
+            val log = File(root, "GoldVault/app.log").let {
+                if (it.exists()) it.readText() else ""
+            }
+            assertTrue("超时应转成 SocketTimeoutException", error is SocketTimeoutException)
+            assertTrue("日志必须出现「硬截止触发」:\n$log", log.contains("硬截止触发"))
+            assertTrue("日志必须带上触发硬截止的 URL:\n$log", log.contains("FundArchivesDatas"))
+        } finally {
+            AppLogger.resetForTesting()
+            root.deleteRecursively()
+        }
     }
 
     /** 队列容量与落盘节奏的口径护栏：容量必须远高于旧 1000，窗口必须短于旧 2s。 */

@@ -67,6 +67,31 @@ class FundHoldingAPITest {
     )
 
     @Test
+    fun `档案首候选超时后不再叠加第二个候选_整个档案阶段不超30秒墙钟`() = runBlocking {
+        // 2027-01-02 真机：FundArchivesDatas 13:54:20.032 GET → 13:55:00.913 才报错（40.9s），
+        // 因为是 jjcc 两个候选各跑一次 ~20s callTimeout 叠加。硬截止/超时后必须立刻停止后续候选。
+        var archiveCalls = 0
+        var mobileCalls = 0
+        FundHoldingAPI.archiveFetcher = { _, _, _, _ ->
+            archiveCalls++
+            throw java.net.SocketTimeoutException("模拟首个候选超时")
+        }
+        FundHoldingAPI.mobileFetcher = {
+            mobileCalls++
+            throw FundHoldingParser.FundHoldingParseException(
+                "模拟移动端也失败",
+                FundHoldingParser.FailureKind.SOURCE
+            )
+        }
+
+        val result = FundHoldingAPI.getHoldings("fund_007014", forceRefresh = true)
+
+        assertTrue("档案与移动端都失败应返回错误", result.isError)
+        assertEquals("首个候选超时后不得再试下一个候选（否则 20+20s 叠加）", 1, archiveCalls)
+        assertEquals("移动端回落到一次", 1, mobileCalls)
+    }
+
+    @Test
     fun `缓存命中不重复回源且标记来自缓存`() = runBlocking {
         var calls = 0
         FundHoldingAPI.holdingSource = { code ->

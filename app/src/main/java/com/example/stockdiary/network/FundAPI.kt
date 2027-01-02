@@ -262,6 +262,8 @@ object FundAPI {
         // 同域流量闸（fundmobapi / fund）同样是进程级状态
         HostTrafficGate.resetHostForTesting(HostTrafficGate.HOST_FUND_MOBILE)
         HostTrafficGate.resetHostForTesting(HostTrafficGate.HOST_FUND_LEGACY)
+        // 串号静默窗会短路轻量源：进程级状态，测试之间必须复位
+        FundMobileGuard.resetForTesting()
         // 统计计数器同样是进程级单例，测试之间必须清零
         resetSourceStats()
         // 内存缓存也是进程级单例：测试之间必须清掉，否则上一个用例写入的
@@ -590,6 +592,22 @@ object FundAPI {
         val roundId = RoundSourceFailureScope.currentRoundId()
         val now = System.currentTimeMillis()
         when {
+            // 2027-01-02 诊断：串号静默窗（源端 IP 配额耗尽后任意 FCODE 回 161226）内，
+            // 所有 fundmobapi 调用方都不再发无效请求：净值轻量源直接跳过、回落 legacy，
+            // 避免每只基金都再打一次 161226 刷屏「来源身份不符[fund_nav]」。
+            FundMobileGuard.isQuarantined(now) -> {
+                val remainSec = FundMobileGuard.quarantineRemainingMs(now) / 1000
+                val reason = "移动端串号静默窗中（剩 ${remainSec}s），本轮跳过轻量源"
+                lightweightStats.markDegraded(roundId, reason)
+                lightweightStats.recordSkip(roundId, "串号静默窗跳过本次请求")
+                AppLogger.i(
+                    FailureLogFormat.skipLine(
+                        roundId, fundCode, SOURCE_LIGHTWEIGHT,
+                        "串号静默窗跳过本次请求（剩 ${remainSec}s）"
+                    ),
+                    TAG
+                )
+            }
             isLightweightSourceDisabled() -> {
                 // 没有真实请求，只记录「本轮为什么没走轻量源」；失败计数保持 0
                 lightweightStats.markDegraded(roundId, "连续失败已熔断，本轮直接走 legacy")
@@ -764,6 +782,8 @@ object FundAPI {
             val startedAt = System.currentTimeMillis()
             val roundId = RoundSourceFailureScope.currentRoundId()
             try {
+                // 兜底防御：即使被绕过外层 when 直接调用，串号静默窗内也不发请求
+                if (FundMobileGuard.isQuarantined()) return@withContext null
                 if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_MOBILE)) return@withContext null
                 // 净值是高频只读批量：走后台优先级，给同域交互型请求让行；
                 // 速率 4/s 与既有轻量并发度一致，不会被档案的 1/s 口径拖死。
@@ -823,11 +843,8 @@ object FundAPI {
                         trace?.failureKind = NavFailureKind.SOURCE
                         trace?.countsTowardBreaker = true
                         lightweightStats.recordSourceFailure(roundId, "返回其他基金的数据")
-                        // 同域其它接口同受出口 IP 配额限流：打开移动端持仓回落静默窗
-                        // （移动端持仓响应没有基金码可自证身份，见 FundMobileGuard）。
-                        FundMobileGuard.markIdentityMismatch(
-                            "fund_nav", fundCode, null
-                        )
+                        // 静默窗已由 FundNavParser.parseBasicInfoOutcome 按实际 observed 码打开
+                        // （同域其它接口同受出口 IP 配额限流，见 FundMobileGuard）。
                         AppLogger.w(
                             FailureLogFormat.failureLine(
                                 roundId, fundCode, SOURCE_LIGHTWEIGHT,

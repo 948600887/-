@@ -27,7 +27,7 @@ import androidx.compose.ui.unit.dp
 
 @Composable
 fun AboutDialog(
-    version: String = "1.0.0",
+    version: String = "1.0.1",
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current

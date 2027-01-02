@@ -103,6 +103,9 @@ class SinaFundDividendApiService {
             // 与 FundAPI 轻量净值接口同一套 fundmobapi 请求口径（Wap/EFund/2.0.0 + Mozilla UA）：
             // 旧的 deviceid=1&plat=Android&version=1 会被服务端回 Success=false，解析成 null，
             // 日志里满屏「档案接口=null」，可信空结论永远确认不了、只能反复回落 fhsp。
+            // 2027-01-02 诊断：源端配额耗尽后该接口同样串号回 161226，静默窗内直接按「未知」
+            // 返回 null、不再请求——否则一次分红同步会连撞几十次「来源身份不符[fund_profile]」。
+            if (FundMobileGuard.isQuarantined()) return@withContext null
             if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_MOBILE)) return@withContext null
             HostTrafficGate.acquire(HostTrafficGate.HOST_FUND_MOBILE, TrafficPriority.BACKGROUND)
             val request = Request.Builder()

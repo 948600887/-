@@ -476,6 +476,31 @@ class LogDiagnosticsTest {
         )
     }
 
+    /**
+     * 2027-01-02 诊断包：头部 verbose 字节数比 zip 实际条目少 163 字节——生成头时队列里还有
+     * 未落盘记录。collect() 必须先 forceFlush 再取文件长度，报告里的字节数才等于磁盘实际长度。
+     */
+    @Test
+    fun collect_先flush再取verbose实际长度_报告字节数与磁盘一致() {
+        val root = tempRoot()
+        try {
+            val context = contextWithExternalDir(root)
+            AppLogger.setVerboseFileForTesting(true)
+            AppLogger.v("pending-verbose-line-2027-01-02", "DiagnosticsFlushTest")
+            val report = LogDiagnostics.collect(context)
+            val verboseFile = File(root, "GoldVault/app.verbose.log")
+            assertTrue("verbose 文件应已落盘", verboseFile.exists() && verboseFile.length() > 0L)
+            assertEquals(
+                "报告头里的 verbose 字节数必须等于 flush 后磁盘实际长度",
+                verboseFile.length(),
+                report.verboseLogBytes
+            )
+            assertEquals(1, report.verboseLogFileCount)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     // ---- clear()：崩溃报告删不掉 / 拿不到目录时必须如实返 false ----
 
     /**

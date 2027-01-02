@@ -41,6 +41,9 @@ abstract class StockDatabase : RoomDatabase() {
     abstract fun fundNavCacheDao(): FundNavCacheDao
     
     companion object {
+        /** 当前代码支持的数据库 schema 版本：必须与 @Database(version = ...) 及 19.json 一致。 */
+        const val SUPPORTED_VERSION = 19
+
         @Volatile
         private var INSTANCE: StockDatabase? = null
         
@@ -571,7 +574,7 @@ abstract class StockDatabase : RoomDatabase() {
                 INSTANCE ?: run {
                     val appContext = context.applicationContext
                     // 必须在 Room 打开数据库之前：升级前备份 + 高版本检测。
-                    val canOpenDisk = DatabaseVersionGuard.prepareBeforeOpen(appContext, 19)
+                    val canOpenDisk = DatabaseVersionGuard.prepareBeforeOpen(appContext, SUPPORTED_VERSION)
                     val builder = if (canOpenDisk) {
                         Room.databaseBuilder(
                             appContext,
@@ -579,8 +582,9 @@ abstract class StockDatabase : RoomDatabase() {
                             DatabaseVersionGuard.DATABASE_NAME
                         )
                     } else {
-                        // 磁盘库版本高于当前代码：不打开、不迁移、不覆盖，退回内存库保证不崩，
-                        // 用户已通过 Toast + 错误日志得到「请恢复升级前的备份」提示。
+                        // 磁盘库版本高于当前代码：不打开、不迁移、不覆盖，退回内存库保证不崩。
+                        // DatabaseVersionGuard 已置高版本标记：界面显示阻断页、跳过启动修复与调度，
+                        // 不让用户把内存库里的写入/恢复当成保存成功。
                         Room.inMemoryDatabaseBuilder(appContext, StockDatabase::class.java)
                     }
                     builder

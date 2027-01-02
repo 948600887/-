@@ -586,7 +586,7 @@ object BackupCodec {
      *
      * 为什么可以要求必填（向后兼容依据，见 [decodeAsset] 的说明）：
      * [encodeAsset] 对这三个字段是**无条件** `put`，而 `BACKUP_FORMAT_VERSION` 自引入
-     * 备份起一直是 1（[parseRoot] 拒绝 >1 与 <1），所以本 App 任何一版导出的备份都必然
+     * 备份起始终 >= 1（当前为 2，[parseRoot] 只拒绝 >2 与 <1），所以本 App 任何一版导出的备份都必然
      * 带着它们。缺字段的文件不是本 App 导出的，拒绝才是正确反应。
      */
     private fun JSONObject.requiredDouble(key: String): Double {
@@ -835,9 +835,9 @@ object BackupCodec {
      *
      * 向后兼容的依据（不是猜的，可逐条核对）：
      * 1. [encodeAsset] 对这三个字段是**无条件** `put`（没有 `if`，也没有 `putXxxOrNull`）；
-     * 2. `BACKUP_FORMAT_VERSION` 自备份功能引入起就是 1，[parseRoot] 拒绝 `>1`（未支持）
-     *    与 `<1`（非法）、缺失也拒绝，所以能走到本函数的文件必然声称自己是 v1；
-     * 3. v1 的编码器只有 [encodeAsset] 这一处（导出侧只此一条写 JSON 的路径）。
+     * 2. `BACKUP_FORMAT_VERSION` 自备份功能引入起始终 >= 1（当前为 2，[parseRoot] 接受 v1/v2、
+     *    拒绝 `>2` 与 `<1`（非法）及缺失），所以能走到本函数的文件必然是 v1 或 v2；
+     * 3. 所有版本的编码器只有 [encodeAsset] 这一处（导出侧只此一条写 JSON 的路径）。
      *
      * 因此「v1 但缺这三个字段」的文件不可能由本 App 导出 → 拒绝并指名缺哪个字段，
      * 比塞 0 进去让用户拿到一份钱数不对的库要好。
@@ -874,7 +874,8 @@ object BackupCodec {
      * 1. 分类小计（`stockValue` / `fundValue` / `cryptoValue` / `bankDepositValue` 及对应的
      *    `*Cost`）：**注意，这不是「老备份可能没有」**——[encodeSnapshot] 自备份功能首版
      *    （`d3825c4`）起就无条件 `put` 了全部 17 个字段（没有 `if`、也没有 `putDoubleOrNull`），
-     *    而 `BACKUP_FORMAT_VERSION` 至今仍是 1 且 [parseRoot] 拒绝 `>1` / `<1`，
+     *    而 `BACKUP_FORMAT_VERSION` 当前已是 2 且 [parseRoot] 拒绝 `>2` / `<1`，
+     *    v1/v2 的 [encodeSnapshot] 都无条件 put 这 17 个字段（v2 仅多一个可选的 exchangeRate），
      *    所以本 App 任何一版导出的备份都必然带着它们；缺字段的文件不是本 App 导出的。
      *    这里保持宽容是**取舍而非兼容包袱**：能改变用户钱数的三个合计字段
      *    （`totalAssets` / `totalLiabilities` / `netAssets`）已经必填，历史曲线、区间收益、
@@ -942,8 +943,9 @@ object BackupCodec {
      *
      * 向后兼容依据与 [decodeAsset] 是同一套链（已逐条核对）：
      * 1. [encodeDividend] 对 `amount` 是**无条件** `put`（没有 `if`，也没有 `putDoubleOrNull`）；
-     * 2. `BACKUP_FORMAT_VERSION` 自备份功能引入起一直是 1，[parseRoot] 拒绝 `>1` / `<1` / 缺失；
-     * 3. v1 的编码器只有 [encodeDividend] 一处（导出侧只此一条写 JSON 的路径）。
+     * 2. `BACKUP_FORMAT_VERSION` 自备份功能引入起始终 >= 1（当前为 2，[parseRoot] 接受 v1/v2、
+     *    拒绝 `>2` / `<1` / 缺失）；
+     * 3. 所有版本的编码器只有 [encodeDividend] 一处（导出侧只此一条写 JSON 的路径）。
      * 补充证据：BackupCodec.kt 的**全部历史版本**（首版 `d3825c4` 起，逐版核对过）都是无条件
      * `put("amount", d.amount)`，没有任何一版漏过它——「v1 但缺 amount」不可能由本 App 导出。
      * （刻意不写死版本数：`git log --oneline -- app/src/main/java/com/example/stockdiary/data/backup/BackupCodec.kt`
@@ -973,7 +975,7 @@ object BackupCodec {
      *   会把它记成一笔 0 成本持仓。
      *
      * 向后兼容依据同 [decodeDividend] / [decodeAsset]：[encodeTransaction] 对这两个字段
-     * 无条件 `put`、`BACKUP_FORMAT_VERSION` 至今只有 1、v1 编码器唯一，且**全部历史版本**
+     * 无条件 `put`、`BACKUP_FORMAT_VERSION` 当前为 2（v1/v2 均支持）、编码器唯一，且**全部历史版本**
      * （首版 `d3825c4` 起，逐版核对过）都带着它们（同样不写死版本数，理由见 [decodeDividend]）。
      *
      * `fee` 保持宽容（[doubleField]）：它只是成本的**加项**，缺失按 0 处理不会改变数量与价格

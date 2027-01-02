@@ -6,7 +6,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
@@ -25,6 +29,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
@@ -35,11 +40,35 @@ import com.example.stockdiary.data.sync.AssetSyncManager
 import com.example.stockdiary.ui.navigation.GoldVaultNavHost
 import com.example.stockdiary.ui.theme.GoldVaultTheme
 import com.example.stockdiary.diagnostics.GlobalExceptionHandler
+import com.example.stockdiary.database.DatabaseVersionGuard
 import com.example.stockdiary.diagnostics.StartupTrace
 import com.example.stockdiary.utils.NotificationPermissionGate
 
 /** 崩溃恢复弹窗的冷却窗口：距上次崩溃小于此时长才弹出恢复提示（毫秒） */
 private const val CRASH_RECOVERY_WINDOW_MS = 60_000
+
+/** 高版本数据库（本机数据由更新版本创建）时的阻断页：不展示空库假界面，避免误写/误恢复。 */
+@Composable
+private fun DatabaseVersionBlockedScreen() {
+    Box(
+        modifier = Modifier.fillMaxSize().padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(
+                text = "数据库版本过高，无法打开",
+                style = MaterialTheme.typography.titleLarge
+            )
+            Text(
+                text = "本机数据由更新版本的应用创建，当前安装的版本过旧，无法读取。\n\n" +
+                    "磁盘上的原始数据库没有被改动。请安装最新版本应用后继续使用；" +
+                    "如已降级，请升级回新版本，或清除应用数据后从备份文件恢复。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
 
 class MainActivity : ComponentActivity() {
 
@@ -72,12 +101,17 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            val container = StockDiaryApplication.instance.container
+            val dbBlocked = DatabaseVersionGuard.isHighVersionBlocked()
             GoldVaultTheme {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
+                    if (dbBlocked) {
+                        DatabaseVersionBlockedScreen()
+                        return@Surface
+                    }
+                    val container = StockDiaryApplication.instance.container
                     var showRecoveryDialog by remember { mutableStateOf(false) }
                     var recoveryMessage by remember { mutableStateOf<String?>(null) }
 

@@ -250,6 +250,18 @@ class DataExporterCsvTest {
     }
 
     @Test
+    fun `场内基金存量小数份额导出不被取整`() {
+        val fund = Asset(
+            id = 15, name = "中证500ETF", type = AssetType.FUND, symbol = "sh515080",
+            account = "默认", balance = 20100.5, purchasePrice = 1.58, currentPrice = 1.58
+        )
+        // 场内基金展示/导出默认 0 位；存量小数份额（券商导入）不能被四舍五入成 20101
+        assertEquals("20100.5", parseRow(CsvContent.assetRow(fund))[4])
+        // 整数份额仍按 0 位输出（不补小数零，输出不变）
+        assertEquals("20100", parseRow(CsvContent.assetRow(fund.copy(balance = 20100.0)))[4])
+    }
+
+    @Test
     fun `非零数量不会被导出成 0`() {
         val dust = Asset(
             id = 14, name = "碎股", type = AssetType.STOCK, symbol = "AAPL",

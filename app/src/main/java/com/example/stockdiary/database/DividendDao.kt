@@ -82,10 +82,10 @@ interface DividendDao {
     )
     suspend fun deleteDatesConflictingWithTarget(oldSymbol: String, newSymbol: String)
     
-    @Query("SELECT * FROM dividend ORDER BY date DESC")
+    @Query("SELECT * FROM dividend ORDER BY date DESC, id DESC")
     suspend fun getAllSync(): List<Dividend>
 
-    @Query("SELECT * FROM dividend ORDER BY date DESC LIMIT :limit OFFSET :offset")
+    @Query("SELECT * FROM dividend ORDER BY date DESC, id DESC LIMIT :limit OFFSET :offset")
     suspend fun getDividendsPaged(offset: Int, limit: Int): List<Dividend>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -96,4 +96,16 @@ interface DividendDao {
     
     @Query("SELECT * FROM dividend WHERE symbol = :symbol AND date = :date LIMIT 1")
     suspend fun getBySymbolAndDate(symbol: String, date: String): Dividend?
+
+    /**
+     * 同一天同一标的的**全部**记录（2027-01-02 v19 唯一键扩容后同日允许多行）。
+     *
+     * 显式排序把「手动记录优先、其次 id 小的自动记录」固定下来：Writer 的覆盖/合并
+     * 不再依赖 `LIMIT 1` 的未定义顺序（手动与自动同日并存时曾可能挑错行）。
+     */
+    @Query(
+        "SELECT * FROM dividend WHERE symbol = :symbol AND date = :date " +
+            "ORDER BY isManual DESC, id ASC"
+    )
+    suspend fun getAllBySymbolAndDate(symbol: String, date: String): List<Dividend>
 }

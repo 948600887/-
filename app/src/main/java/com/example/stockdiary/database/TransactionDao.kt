@@ -64,10 +64,10 @@ interface TransactionDao {
     @Query("SELECT SUM(CASE WHEN type = 'BUY' THEN quantity WHEN type = 'SELL' THEN -quantity ELSE 0 END) FROM transactions WHERE symbol = :symbol")
     suspend fun getNetQuantityBySymbol(symbol: String): Double?
     
-    @Query("SELECT * FROM transactions ORDER BY date DESC")
+    @Query("SELECT * FROM transactions ORDER BY date DESC, id DESC")
     suspend fun getAllTransactionsSync(): List<Transaction>
 
-    @Query("SELECT * FROM transactions ORDER BY date DESC LIMIT :limit OFFSET :offset")
+    @Query("SELECT * FROM transactions ORDER BY date DESC, id DESC LIMIT :limit OFFSET :offset")
     suspend fun getTransactionsPaged(offset: Int, limit: Int): List<Transaction>
 
     @Query("DELETE FROM transactions")

@@ -62,7 +62,7 @@ class DividendWriterDeleteGuardTest {
         val dao = mockk<DividendDao>(relaxed = true)
         val cache = mockk<DividendMemoryCache>(relaxed = true)
         coEvery { dao.getBySymbol(symbol) } returns existingAutoRecords(10)
-        coEvery { dao.getBySymbolAndDate(symbol, any()) } returns null
+        coEvery { dao.getAllBySymbolAndDate(symbol, any()) } returns emptyList()
 
         val writer = DividendWriter(
             context = mockk<Context>(relaxed = true),
@@ -85,7 +85,7 @@ class DividendWriterDeleteGuardTest {
         val dao = mockk<DividendDao>(relaxed = true)
         val cache = mockk<DividendMemoryCache>(relaxed = true)
         coEvery { dao.getBySymbol(symbol) } returns existingAutoRecords(10)
-        coEvery { dao.getBySymbolAndDate(symbol, any()) } returns null
+        coEvery { dao.getAllBySymbolAndDate(symbol, any()) } returns emptyList()
 
         val writer = DividendWriter(
             context = mockk<Context>(relaxed = true),
@@ -118,8 +118,8 @@ class DividendWriterDeleteGuardTest {
             payDate = "2025-06-25",
             isManual = false
         )
-        coEvery { dao.getBySymbolAndDate(symbol, day) } returns existing
-        coEvery { dao.getBySymbolAndDate(symbol, nextDay) } returns null
+        coEvery { dao.getAllBySymbolAndDate(symbol, day) } returns listOf(existing)
+        coEvery { dao.getAllBySymbolAndDate(symbol, nextDay) } returns emptyList()
         val incoming = listOf(
             DividendRecord(
                 exDividendDate = day,
@@ -168,7 +168,7 @@ class DividendWriterDeleteGuardTest {
             date = day,
             payDate = "2025-06-25"
         )
-        coEvery { dao.getBySymbolAndDate(symbol, day) } returns existing
+        coEvery { dao.getAllBySymbolAndDate(symbol, day) } returns listOf(existing)
         val writer = DividendWriter(
             context = mockk<Context>(relaxed = true),
             dao = dao,
@@ -209,7 +209,7 @@ class DividendWriterDeleteGuardTest {
             payDate = "2025-06-30",
             isManual = true
         )
-        coEvery { dao.getBySymbolAndDate(symbol, day) } returns manual
+        coEvery { dao.getAllBySymbolAndDate(symbol, day) } returns listOf(manual)
         val writer = DividendWriter(
             context = mockk<Context>(relaxed = true),
             dao = dao,
@@ -233,5 +233,110 @@ class DividendWriterDeleteGuardTest {
 
         coVerify(exactly = 0) { dao.update(any()) }
         coVerify(exactly = 0) { dao.insertAll(any()) }
+    }
+
+    @Test
+    fun `同日手动与自动并存_自动源既不覆盖也不追加重复行`() = runTest {
+        val dao = mockk<DividendDao>(relaxed = true)
+        val cache = mockk<DividendMemoryCache>(relaxed = true)
+        val day = com.example.stockdiary.common.MarketClock.today().minusMonths(2).toString()
+        val manual = Dividend(
+            id = 10, symbol = symbol, name = "贵州茅台", amount = 99.0,
+            date = day, payDate = "2025-06-30", isManual = true
+        )
+        val auto = Dividend(
+            id = 11, symbol = symbol, name = "贵州茅台", amount = 20.0,
+            date = day, payDate = "2025-06-25", isManual = false
+        )
+        // DAO 查询按 isManual DESC, id ASC 返回：手动在前
+        coEvery { dao.getAllBySymbolAndDate(symbol, day) } returns listOf(manual, auto)
+        val writer = DividendWriter(
+            context = mockk<Context>(relaxed = true),
+            dao = dao,
+            cache = cache,
+            transactionRunner = { it() }
+        )
+
+        writer.saveFromFetch(
+            symbol,
+            listOf(
+                DividendRecord(
+                    exDividendDate = day, dividendPerShare = "21.0",
+                    announceDate = "", fiscalYear = "2025", paymentDate = "2025-06-28"
+                )
+            ),
+            isIncremental = true
+        )
+
+        coVerify(exactly = 0) { dao.update(any()) }
+        coVerify(exactly = 0) { dao.insertAll(any()) }
+    }
+
+    @Test
+    fun `同日多笔自动记录_源更正固定在id最小的那条`() = runTest {
+        val dao = mockk<DividendDao>(relaxed = true)
+        val cache = mockk<DividendMemoryCache>(relaxed = true)
+        val day = com.example.stockdiary.common.MarketClock.today().minusMonths(2).toString()
+        val firstAuto = Dividend(
+            id = 5, symbol = symbol, name = "贵州茅台", amount = 20.0,
+            date = day, payDate = "2025-06-25", isManual = false
+        )
+        val secondAuto = Dividend(
+            id = 9, symbol = symbol, name = "贵州茅台", amount = 30.0,
+            date = day, payDate = "2025-06-25", isManual = false
+        )
+        coEvery { dao.getAllBySymbolAndDate(symbol, day) } returns listOf(firstAuto, secondAuto)
+        val writer = DividendWriter(
+            context = mockk<Context>(relaxed = true),
+            dao = dao,
+            cache = cache,
+            transactionRunner = { it() }
+        )
+
+        writer.saveFromFetch(
+            symbol,
+            listOf(
+                DividendRecord(
+                    exDividendDate = day, dividendPerShare = "21.5",
+                    announceDate = "", fiscalYear = "2025", paymentDate = "2025-06-28"
+                )
+            ),
+            isIncremental = true
+        )
+
+        coVerify(exactly = 1) {
+            dao.update(match { it.id == 5 && it.amount == 21.5 && it.payDate == "2025-06-28" })
+        }
+        coVerify(exactly = 0) { dao.insertAll(any()) }
+    }
+
+    @Test
+    fun `手动保存同日已有手动记录_优先覆盖手动行而不是自动行`() = runTest {
+        val dao = mockk<DividendDao>(relaxed = true)
+        val cache = mockk<DividendMemoryCache>(relaxed = true)
+        val day = com.example.stockdiary.common.MarketClock.today().minusMonths(2).toString()
+        val manual = Dividend(
+            id = 10, symbol = symbol, name = "贵州茅台", amount = 99.0,
+            date = day, payDate = "2025-06-30", isManual = true
+        )
+        val auto = Dividend(
+            id = 11, symbol = symbol, name = "贵州茅台", amount = 20.0,
+            date = day, payDate = "2025-06-25", isManual = false
+        )
+        coEvery { dao.getAllBySymbolAndDate(symbol, day) } returns listOf(manual, auto)
+        val writer = DividendWriter(
+            context = mockk<Context>(relaxed = true),
+            dao = dao,
+            cache = cache,
+            transactionRunner = { it() }
+        )
+
+        val savedId = writer.saveManualDividend(
+            Dividend(symbol = symbol, name = "贵州茅台", amount = 120.0, date = day, payDate = "2025-07-01")
+        )
+
+        org.junit.Assert.assertEquals(10L, savedId)
+        coVerify(exactly = 1) { dao.update(match { it.id == 10 && it.amount == 120.0 && it.isManual }) }
+        coVerify(exactly = 0) { dao.insert(any()) }
     }
 }

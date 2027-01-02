@@ -125,11 +125,13 @@ class SettingsViewModelTest {
         mockkObject(PriceSyncScheduler)
         mockkObject(SnapshotScheduler)
         every { PriceSyncScheduler.cancelDailySync(any()) } just Runs
+        every { PriceSyncScheduler.scheduleDailySync(any()) } just Runs
         every { SnapshotScheduler.cancelDailySnapshot(any()) } just Runs
         // deleteAllData 现在同时取消分红补齐（每 4 小时）与分红对账（每周 + 补跑）调度
         mockkObject(DividendPrefetchScheduler)
         mockkObject(DividendAuditScheduler)
         every { DividendPrefetchScheduler.cancel(any()) } just Runs
+        coEvery { DividendPrefetchScheduler.schedule(any()) } just Runs
         every { DividendAuditScheduler.cancel(any()) } just Runs
 
         // init 里的三个 Flow 收集必须给确定性数据源，否则会挂住或落到未初始化实现上抛异常
@@ -229,6 +231,19 @@ class SettingsViewModelTest {
         verify { DividendAuditScheduler.cancel(any()) }
         // 终态应为成功
         assertTrue(vm.uiState.value.deleteResult?.isSuccess == true)
+    }
+
+    @Test
+    fun `重新开启自动同步时同时恢复价格同步与分红补齐排期`() = runBlocking {
+        vm.setAutoPriceSyncEnabled(true)
+
+        verify(timeout = 3000) { PriceSyncScheduler.scheduleDailySync(any()) }
+        // 关闭时取消了分红补齐；重新打开必须排回来，不能等下次冷启动
+        coVerify(timeout = 3000) { DividendPrefetchScheduler.schedule(any()) }
+        // 快照与对账不受此开关影响，不得被顺手取消或重复操作
+        verify(exactly = 0) { SnapshotScheduler.cancelDailySnapshot(any()) }
+        verify(exactly = 0) { DividendAuditScheduler.cancel(any()) }
+        assertTrue(vm.uiState.value.autoPriceSyncEnabled)
     }
 
     @Test

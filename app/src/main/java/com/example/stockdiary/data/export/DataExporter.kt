@@ -27,7 +27,10 @@ import com.example.stockdiary.utils.debts
 import com.example.stockdiary.utils.excludingDebts
 import com.example.stockdiary.utils.toFileTimestamp
 import com.example.stockdiary.utils.totalValueCny
+import java.io.BufferedWriter
 import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStreamWriter
 import java.io.StringWriter
 import java.io.Writer
 import java.math.BigDecimal
@@ -304,6 +307,59 @@ internal fun writeAtomically(
 }
 
 /**
+ * 流式导出的原子落盘：内容先写到同目录临时文件（UTF-8 + BOM 由调用方写），
+ * 写完后再原子替换目标。与 [writeAtomically] 的 rename 失败兜底语义一致，
+ * 但不再把整份 CSV 拼成 String 驻留内存（2027-01-02 复查：分页导出曾用
+ * `StringWriter` + `toString()`，数据库分页省下的内存又被整串写回吃回去）。
+ */
+internal suspend fun writeCsvFileStreaming(target: File, build: suspend (Writer) -> Unit) {
+    val parent = target.parentFile ?: error("导出目标没有父目录: $target")
+    val tmp = File.createTempFile("${target.name}.", EXPORT_TEMP_SUFFIX, parent)
+    try {
+        BufferedWriter(OutputStreamWriter(FileOutputStream(tmp), Charsets.UTF_8), 16 * 1024).use { writer ->
+            writer.write("\uFEFF") // UTF-8 BOM：Excel 识别编码
+            build(writer)
+            writer.flush()
+        }
+        replaceTempFileAtomically(tmp, target)
+    } finally {
+        if (tmp.exists()) tmp.delete()
+    }
+}
+
+/**
+ * 把已写完的 [tmp] 原子替换成 [target]；rename 不支持覆盖时退回「挪旧→rename→失败还原」，
+ * 最后兜底流式拷贝。返回 true 表示走了 rename 替换。
+ */
+internal fun replaceTempFileAtomically(
+    tmp: File,
+    target: File,
+    rename: (File, File) -> Boolean = { from, to -> from.renameTo(to) },
+    moveAside: (File, File) -> Boolean = { from, to -> from.renameTo(to) }
+): Boolean {
+    val parent = target.parentFile ?: error("导出目标没有父目录: $target")
+    if (rename(tmp, target)) return true
+    if (target.exists()) {
+        val backup = File(parent, "${target.name}.bak")
+        backup.delete()
+        if (moveAside(target, backup)) {
+            if (rename(tmp, target)) {
+                backup.delete()
+                return false
+            }
+            if (!moveAside(backup, target)) {
+                AppLogger.w("导出原子替换失败且旧文件未能还原，旧内容保留在 ${backup.name}", "DataExporter")
+            }
+        }
+    }
+    tmp.inputStream().use { input ->
+        target.outputStream().use { output -> input.copyTo(output) }
+    }
+    tmp.delete()
+    return false
+}
+
+/**
  * 导出文件生成器。
  *
  * 分两层：
@@ -423,9 +479,8 @@ class DataExporter(private val context: Context) {
             pruneOldExports()
             val dir = exportDir
             val file = File(dir, exportFileName(prefix, extension, System.currentTimeMillis()) { File(dir, it).exists() })
-            val writer = newBomWriter()
-            writer.use { w -> build(w) }
-            writeAtomically(file, writer.toString())
+            // 真正流式写临时文件再原子替换：不再 StringWriter 攒整份 CSV（否则分页省下的内存全还回去）
+            writeCsvFileStreaming(file) { w -> build(w) }
             Result.success(getUriForFile(file))
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -756,6 +811,12 @@ internal object CsvContent {
     private const val EXPORT_STOCK_PRICE_DIGITS = 4
     private const val EXPORT_FUND_PRICE_DIGITS = 6
 
+    /**
+     * 场内基金存量小数份额（券商导入可能留下 20100.5 份）的导出兜底精度：
+     * 展示/导出默认 0 位只适用于整数份额；有小数时给 6 位再 trim 尾零，避免被取整。
+     */
+    private const val EXPORT_FRACTIONAL_QUANTITY_DIGITS = 6
+
     private val DIVIDEND_HEADER = listOf(
         "代码", "名称", "每10份派息(元)", "当前持仓", "折算金额(原币)",
         "币种", "折算金额(人民币)", "除息日", "到账日", "是否手动添加"
@@ -812,7 +873,7 @@ internal object CsvContent {
             asset.account,
             // 数量/单价按导出精度（股票 4 位、基金单价 6 位）并去掉尾随 0，
             // 保证「数量 × 单价 ≈ 总价值」能在表内直接反算；金额列仍固定 2 位。
-            csvExportNumber(asset.balance, exportQuantityDigits(asset.type, asset.symbol)),
+            csvExportNumber(asset.balance, exportQuantityDigits(asset.type, asset.symbol, asset.balance)),
             // 存款/负债没有行情：单价列留空，避免出现「数量 10 万、单价 0、总价值 10 万」的自相矛盾行
             if (quoted) csvExportNumber(
                 asset.purchasePrice, exportPriceDigits(asset.type, asset.symbol)
@@ -910,7 +971,7 @@ internal object CsvContent {
                     holding?.let { h ->
                         csvNumber(
                             h.balance,
-                            h.asset?.let { quantityPrecisionFor(it.type, it.symbol) } ?: MONEY_DIGITS
+                            h.asset?.let { exportQuantityDigits(it.type, it.symbol, h.balance) } ?: MONEY_DIGITS
                         )
                     } ?: "",
                     amountOriginal?.let { csvNumber(it, amountDigitsOf(holding?.asset)) } ?: "",
@@ -966,7 +1027,7 @@ internal object CsvContent {
             TransactionType.fromValue(tx.type)?.name ?: tx.type,
             // 精度跟资产类型走：旧实现硬编码 2/3 位，加密货币 0.00012345 会被导成 0.00
             // 去掉尾随 0 是为让「数量 × 价格 = 成交金额」能在表内直接复算
-            csvExportNumber(tx.quantity, quantityDigitsOf(resolved.asset)),
+            csvExportNumber(tx.quantity, quantityDigitsOf(resolved.asset, tx.quantity)),
             csvExportNumber(tx.price, priceDigitsOf(resolved.asset)),
             csvNumber(tx.fee, MONEY_DIGITS),
             csvNumber(amount, amountDigitsOf(resolved.asset)),
@@ -1035,7 +1096,7 @@ internal object CsvContent {
                     asset.type.displayName,
                     asset.account,
                     // 与资产 CSV 同一口径：数量/单价按导出精度并可反算市值
-                    csvExportNumber(asset.balance, exportQuantityDigits(asset.type, asset.symbol)),
+                    csvExportNumber(asset.balance, exportQuantityDigits(asset.type, asset.symbol, asset.balance)),
                     if (quoted) csvExportNumber(
                         asset.currentPrice ?: asset.purchasePrice,
                         exportPriceDigits(asset.type, asset.symbol)
@@ -1061,7 +1122,7 @@ internal object CsvContent {
                     tx.symbol,
                     TransactionType.fromValue(tx.type)?.name ?: tx.type,
                     resolved.account,
-                    csvExportNumber(tx.quantity, quantityDigitsOf(resolved.asset)),
+                    csvExportNumber(tx.quantity, quantityDigitsOf(resolved.asset, tx.quantity)),
                     csvExportNumber(tx.price, priceDigitsOf(resolved.asset)),
                     csvNumber(amount, amountDigitsOf(resolved.asset)),
                     resolved.currency ?: "",
@@ -1126,7 +1187,7 @@ internal object CsvContent {
                     holding?.let { h ->
                         csvNumber(
                             h.balance,
-                            h.asset?.let { quantityPrecisionFor(it.type, it.symbol) } ?: MONEY_DIGITS
+                            h.asset?.let { exportQuantityDigits(it.type, it.symbol, h.balance) } ?: MONEY_DIGITS
                         )
                     } ?: "",
                     // 单价列按“每10份派息率”展示，与金额（实际折算）区分
@@ -1228,7 +1289,7 @@ internal object CsvContent {
                         holding?.let { h ->
                             csvNumber(
                                 h.balance,
-                                h.asset?.let { quantityPrecisionFor(it.type, it.symbol) } ?: MONEY_DIGITS
+                                h.asset?.let { exportQuantityDigits(it.type, it.symbol, h.balance) } ?: MONEY_DIGITS
                             )
                         } ?: "",
                         amountOriginal?.let { csvNumber(it, amountDigitsOf(holding?.asset)) } ?: "",
@@ -1285,7 +1346,7 @@ internal object CsvContent {
                     asset.symbol ?: "",
                     asset.type.displayName,
                     asset.account,
-                    csvExportNumber(asset.balance, exportQuantityDigits(asset.type, asset.symbol)),
+                    csvExportNumber(asset.balance, exportQuantityDigits(asset.type, asset.symbol, asset.balance)),
                     if (quoted) csvExportNumber(
                         asset.currentPrice ?: asset.purchasePrice,
                         exportPriceDigits(asset.type, asset.symbol)
@@ -1316,7 +1377,7 @@ internal object CsvContent {
                         tx.symbol,
                         TransactionType.fromValue(tx.type)?.name ?: tx.type,
                         resolved.account,
-                        csvExportNumber(tx.quantity, quantityDigitsOf(resolved.asset)),
+                        csvExportNumber(tx.quantity, quantityDigitsOf(resolved.asset, tx.quantity)),
                         csvExportNumber(tx.price, priceDigitsOf(resolved.asset)),
                         csvNumber(amount, amountDigitsOf(resolved.asset)),
                         resolved.currency ?: "",
@@ -1383,7 +1444,7 @@ internal object CsvContent {
                         holding?.let { h ->
                             csvNumber(
                                 h.balance,
-                                h.asset?.let { quantityPrecisionFor(it.type, it.symbol) } ?: MONEY_DIGITS
+                                h.asset?.let { exportQuantityDigits(it.type, it.symbol, h.balance) } ?: MONEY_DIGITS
                             )
                         } ?: "",
                         csvNumber(d.amount, DIVIDEND_RATE_DIGITS),
@@ -1444,7 +1505,7 @@ internal object CsvContent {
                     // 账户必须出现：多账户用户看不出某笔资产在哪个账户，这份报告就没法对账
                     sb.appendLine("      代码: ${asset.symbol ?: "-"}  账户: ${asset.account}")
                     sb.appendLine(
-                        "      数量: ${csvNumber(asset.balance, quantityPrecisionFor(type, asset.symbol))}"
+                        "      数量: ${csvNumber(asset.balance, fractionalAwareQuantityDigits(type, asset.symbol, asset.balance))}"
                     )
                     sb.appendLine(
                         "      当前价值: ${asset.currency} ${csvNumber(asset.totalValue, MONEY_DIGITS)}" +
@@ -1487,15 +1548,28 @@ internal object CsvContent {
     /** 有行情概念的资产才展示单价：存款/负债没有价格，只有金额 */
     private fun isQuoted(type: AssetType): Boolean = !type.isLiability && type != AssetType.BANK_DEPOSIT
 
-    private fun quantityDigitsOf(asset: Asset?): Int =
-        asset?.let { exportQuantityDigits(it.type, it.symbol) } ?: UNKNOWN_ASSET_DIGITS
+    private fun quantityDigitsOf(asset: Asset?, value: Double): Int =
+        asset?.let { exportQuantityDigits(it.type, it.symbol, value) } ?: UNKNOWN_ASSET_DIGITS
 
     private fun priceDigitsOf(asset: Asset?): Int =
         asset?.let { exportPriceDigits(it.type, it.symbol) } ?: UNKNOWN_ASSET_DIGITS
 
     /** 导出数量精度：只抬高股票的 0 位限制，其余沿用展示精度（加密货币 10 位等不被收窄）。 */
-    private fun exportQuantityDigits(type: AssetType, symbol: String?): Int =
-        if (type == AssetType.STOCK) EXPORT_STOCK_QUANTITY_DIGITS else quantityPrecisionFor(type, symbol)
+    private fun exportQuantityDigits(type: AssetType, symbol: String?, value: Double): Int =
+        if (type == AssetType.STOCK) {
+            EXPORT_STOCK_QUANTITY_DIGITS
+        } else {
+            fractionalAwareQuantityDigits(type, symbol, value)
+        }
+
+    /**
+     * 展示精度（场内基金 0 位）只在数值为整数时可用；存量小数份额（券商导入）给 6 位，
+     * 否则 `csvNumber(20100.5, 0)` 会四舍五入成 20101，导出与界面「按实显示」不一致。
+     */
+    private fun fractionalAwareQuantityDigits(type: AssetType, symbol: String?, value: Double): Int {
+        val base = quantityPrecisionFor(type, symbol)
+        return if (base == 0 && value % 1.0 != 0.0) EXPORT_FRACTIONAL_QUANTITY_DIGITS else base
+    }
 
     /** 导出单价精度：股票 4 位、基金/ETF 6 位、加密货币沿用 [pricePrecisionFor]。 */
     private fun exportPriceDigits(type: AssetType, symbol: String?): Int = when {

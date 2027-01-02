@@ -9,9 +9,12 @@ import com.example.stockdiary.data.price.ExchangeRateManager
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.File
 import java.io.StringWriter
+import java.nio.file.Files
 import java.time.LocalDateTime
 
 /**
@@ -102,5 +105,29 @@ class DataExporterPagedCsvTest {
             fixedAt
         )
         assertEquals(expected, writer.toString())
+    }
+
+    @Test
+    fun `流式导出写入UTF8 BOM并原子替换目标_不遗留临时文件`() = runBlocking {
+        val dir = Files.createTempDirectory("paged-export").toFile()
+        try {
+            val target = File(dir, "out.csv")
+            target.writeText("old-content")
+            writeCsvFileStreaming(target) { w ->
+                w.write("a,b\n")
+                w.write("1,2\n")
+            }
+            val bytes = target.readBytes()
+            assertEquals("UTF-8 BOM", 0xEF.toByte(), bytes[0])
+            assertEquals(0xBB.toByte(), bytes[1])
+            assertEquals(0xBF.toByte(), bytes[2])
+            assertEquals("a,b\n1,2\n", String(bytes, 3, bytes.size - 3, Charsets.UTF_8))
+            assertTrue(
+                "不应遗留临时文件",
+                dir.listFiles().orEmpty().none { it.name.endsWith(EXPORT_TEMP_SUFFIX) }
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

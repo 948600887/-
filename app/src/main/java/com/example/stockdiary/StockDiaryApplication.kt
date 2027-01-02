@@ -3,6 +3,8 @@ package com.example.stockdiary
 import android.app.Activity
 import android.app.Application
 import android.os.Bundle
+import com.example.stockdiary.database.DatabaseVersionGuard
+import com.example.stockdiary.database.StockDatabase
 import com.example.stockdiary.di.AppContainer
 import com.example.stockdiary.network.EastmoneySkillApi
 import com.example.stockdiary.network.FundAPI
@@ -73,6 +75,12 @@ class StockDiaryApplication : Application() {
         // 漏掉它 recordCrash 会因 prefs=null 静默空转（崩溃恢复功能等于不存在）。
         CrashRecoveryManager.init(this)
         CrashRecoveryManager.getInstance().init(this)
+        // 数据库版本预检（只做一次）：高版本库不打开、不迁移、不覆盖；置位阻断标记让
+        // MainActivity 显示阻断页，同时下面跳过启动修复/调度，避免把内存库写入当保存成功。
+        val diskDbAllowed = DatabaseVersionGuard.prepareBeforeOpen(
+            this,
+            StockDatabase.SUPPORTED_VERSION
+        )
         // 进程启动基准（距真实进程 fork）：与下面会话头/首帧/15 步耗时一起拆启动时间线。
         StartupTrace.logProcessBaseline()
         // 会话标记：每次启动写一条带环境信息的日志——诊断报告里能看出第几次启动、
@@ -124,6 +132,14 @@ class StockDiaryApplication : Application() {
 
         // 编排器复用 applicationScope 实例（理由见字段 KDoc）；传 this（Application）而不是
         // 任何 Activity —— PriceSyncCoordinator / 各 Scheduler 拿到的必须是不泄漏的 context。
+        if (!diskDbAllowed) {
+            AppLogger.w(
+                "数据库版本高于当前支持的 ${StockDatabase.SUPPORTED_VERSION}：跳过启动修复、调度与后台任务，界面走阻断页",
+                "AppInit"
+            )
+            return
+        }
+
         val orchestrator = StartupOrchestrator(container, this, applicationScope)
 
         // 注册位置从 onCreate 开头挪到这里（**行为不变**，但值得写明）：

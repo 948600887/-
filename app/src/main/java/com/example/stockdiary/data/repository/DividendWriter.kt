@@ -62,11 +62,14 @@ internal class DividendWriter(
             dao.update(toSave)
             toSave.id.toLong()
         } else {
-            // 如果同一天已存在，则覆盖
-            val existing = dao.getBySymbolAndDate(normalized, toSave.date)
-            if (existing != null) {
-                dao.update(toSave.copy(id = existing.id))
-                existing.id.toLong()
+            // 同一天已存在则覆盖：v19 起同日允许多行（手动+自动 / 多笔自动），
+            // 不能再用 LIMIT 1 随机挑一行；优先覆盖已有手动行，其次 id 最小的自动行，
+            // 保持「用户手动纠错 → 该日只留一条手动记录」的既有语义，避免重复计息。
+            val sameDay = dao.getAllBySymbolAndDate(normalized, toSave.date)
+            val target = sameDay.firstOrNull { it.isManual } ?: sameDay.firstOrNull()
+            if (target != null) {
+                dao.update(toSave.copy(id = target.id))
+                target.id.toLong()
             } else {
                 dao.insert(toSave)
             }
@@ -189,8 +192,15 @@ internal class DividendWriter(
             val dividends = mutableListOf<Dividend>()
             val updates = mutableListOf<Dividend>()
             validRecords.forEach { record ->
-                val existing = dao.getBySymbolAndDate(symbol, record.exDividendDate)
+                // ORDER BY isManual DESC, id ASC：手动记录排最前，自动记录按 id 升序。
+                val sameDay = dao.getAllBySymbolAndDate(symbol, record.exDividendDate)
                 val incomingAmount = record.dividendPerShare.toDoubleOrNull() ?: 0.0
+                val manual = sameDay.firstOrNull { it.isManual }
+                if (manual != null) {
+                    // 手动记录优先：源不得改写，也不再插入一条同日自动记录（否则重复计息）
+                    return@forEach
+                }
+                val existing = sameDay.firstOrNull()
                 if (existing == null) {
                     dividends += Dividend(
                         symbol = symbol,
@@ -200,7 +210,9 @@ internal class DividendWriter(
                         payDate = record.paymentDate,
                         isManual = false
                     )
-                } else if (!existing.isManual) {
+                } else {
+                    // 同日存在自动记录：固定合并到 id 最小的那条（与查询排序一致），
+                    // 不再受 LIMIT 1 未定义顺序影响；其余同日自动行保持原样不误删。
                     val merged = existing.copy(
                         amount = incomingAmount,
                         payDate = record.paymentDate ?: existing.payDate

@@ -493,9 +493,8 @@ class SettingsViewModel(
     /**
      * 导出全量备份到用户在 SAF 里选定的 [uri]。
      *
-     * 先在内存里拼好完整 JSON 字符串再一次性写出：边拼边写一旦中途失败，用户拿到的是
-     * 半截文件，看着像备份成功、恢复时却解析失败。失败时删掉 CreateDocument 已建好的
-     * 空文件/残件，避免误以为备份成功。
+     * 流式编码直接写入 SAF 输出流（`BackupCodec.encodeTo` + 字节上限护栏），不再在内存里
+     * 拼整份 JSON；中途失败/超限时删掉 CreateDocument 已建好的空文件/残件，避免误以为备份成功。
      */
     fun exportBackup(uri: Uri) {
         // 与既有 6 种导出共用守卫（连点只跑一次）；F-02：清空中也挡住「恢复进行中又点导出」
@@ -936,7 +935,7 @@ class SettingsViewModel(
                 // 于是清库后 SnapshotWorker 仍在每天 15:10 运行，对已清空的组合继续建快照
                 // （createSnapshot 不判空），历史净值曲线会多出一串净资产为 0 的点。
                 SnapshotScheduler.cancelDailySnapshot(appContext)
-                // 分红补齐（30 分钟）与分红对账（每日 22:30 + 补跑）同样要取消：
+                // 分红补齐（每 4 小时）与分红对账（每周 22:30 + 补跑）同样要取消：
                 // 不取消会继续常驻唤醒；空库虽有 Worker 守卫，但设备没必要被白叫醒。
                 DividendPrefetchScheduler.cancel(appContext)
                 DividendAuditScheduler.cancel(appContext)
@@ -1155,6 +1154,9 @@ class SettingsViewModel(
                 // 调度收敛到 VM：UI 只管拨开关，避免以后新增入口忘了重排/取消后台任务
                 if (enabled) {
                     PriceSyncScheduler.scheduleDailySync(appContext)
+                    // 关闭时连分红补齐一起取消了；重新打开必须把它排回来，否则本次会话内
+                    // 4 小时分红补齐要等到下次冷启动（StartupOrchestrator）才恢复。
+                    DividendPrefetchScheduler.schedule(appContext)
                 } else {
                     PriceSyncScheduler.cancelDailySync(appContext)
                     // 分红补齐（每 4 小时）同样受「自动刷新价格与分红」总开关控制：

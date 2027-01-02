@@ -1121,7 +1121,10 @@ class SettingsViewModelTest {
 
         vm.readBackup(uri)
         assertTrue(waitUntil { vm.uiState.value.pendingRestore != null })
-        assertEquals("确认框摘要应带折算日条数", 2, vm.uiState.value.pendingRestore?.summary?.splitDateCount)
+        assertEquals(
+            "确认框摘要只计 decode 后可恢复的合法折算日（非法日期已丢弃），须与恢复前二次 decode 同口径",
+            1, vm.uiState.value.pendingRestore?.summary?.splitDateCount
+        )
         vm.restoreBackup()
         assertTrue(waitUntil { vm.uiState.value.backupResult != null })
 

@@ -1411,8 +1411,11 @@ object FundHoldingAPI : FundHoldingLoader {
     private suspend fun fetchFundInvestmentRatio(code: String): Double? {
         // 资产配置接口同样是东财移动端：与移动端持仓共用 fundmobapi 的同域预算。
         if (HostTrafficGate.isBlocked(HostTrafficGate.HOST_FUND_MOBILE)) return null
-        // 串号静默窗内该接口同样只会回别人的数据（且响应无基金码可自证身份）：按未取得处理。
-        if (FundMobileGuard.isQuarantined(nowProvider())) return null
+        // 注意：这里**不**跟随 [FundMobileGuard] 串号静默窗短路。2027-01-02 真机复现：
+        // FundMNBasicInformation / FundMNInverstPosition 配额耗尽后整片回 161226 / 固定 10 股时，
+        // FundMNAssetAllocation 仍按 FCODE 返回各自真实的 JJ 占比（501225=93.72、013402=94.39）。
+        // 若一起短路，fundInvestmentPercent 恒为 0 → QDII-FOF 判定（>=60%）失效 →
+        // 501225/013402 从 QDII 穿透掉回「档案与移动端均无明细」。解析器仍校验 0~100 有限值。
         val fcode = requestFcode(code)
         val url = APIEndpoints.Eastmoney.MOBILE_BASE_URL +
             APIEndpoints.Eastmoney.FUND_ASSET_ALLOCATION_PATH +

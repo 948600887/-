@@ -22,7 +22,10 @@ object QdiiUnderlyingFundResolver {
     private val VERIFIED_DOMESTIC_ETF_CODES: Map<String, String> = mapOf(
         "华夏国证半导体芯片ETF" to "159995",
         "景顺长城中证芯片产业ETF" to "159560",
-        "国泰CES半导体芯片行业ETF" to "512760"
+        "国泰CES半导体芯片行业ETF" to "512760",
+        // 2027-01-02 增补：013402（华夏恒生科技ETF发起式联接）2026Q3 季报前十名基金投资明细
+        // 「华夏恒生科技ETF（QDII）」占比 94.39%，与季报 §2.1.1 目标基金主代码 513180 核对一致。
+        "华夏恒生科技ETF（QDII）" to "513180"
     )
 
     /**

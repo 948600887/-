@@ -246,4 +246,62 @@ class PortfolioLookthroughQdiiTest {
         assertEquals(PortfolioLookthroughCalculator.LookthroughStatus.QDII_FOF_FUNDS, row.status)
         assertEquals(0.0, result.reconciliationGapCny, 1e-6)
     }
+
+    @Test
+    fun `QDII指数联接目标ETF未取到时仍走季报穿透513180`() {
+        // 013402 形态：指数型-海外股票 + HSTECH、无 etfCode（移动端限流拿不到），
+        // 但资产配置给出基金投资 94.39%；季报底层基金「华夏恒生科技ETF（QDII）」映射 513180。
+        val feeder = fund(4, "fund_013402", "华夏恒生科技ETF发起式联接(QDII)A", 100.0, 1.0)
+        val snap = FundHoldingParser.Snapshot(
+            fundCode = "013402",
+            reportDate = "2026-09-30",
+            stocks = emptyList(),
+            bondCount = 0,
+            fofCount = 0,
+            fundType = "指数型-海外股票",
+            indexCode = "HSTECH",
+            fundInvestmentPercent = 94.39,
+            source = FundHoldingParser.SOURCE_ARCHIVE_FULL,
+            fetchedAt = 0L
+        )
+        val holdings = QdiiFundHoldings(
+            fundCode = "013402",
+            reportDate = "2026-09-30",
+            funds = listOf(QdiiUnderlyingFund("华夏恒生科技ETF（QDII）", 94.39, "QDII", "华夏基金"))
+        )
+        val target = etfSnapshot(
+            "513180",
+            Triple("600519", "测试股", 10.0)
+        )
+
+        val result = PortfolioLookthroughCalculator.calculate(
+            assets = listOf(feeder),
+            snapshots = mapOf("fund_013402" to snap),
+            qdiiHoldings = mapOf("fund_013402" to holdings),
+            qdiiUnderlyingSnapshots = mapOf("513180" to target)
+        )
+
+        val lookthrough = result.qdiiLookthroughs.single()
+        assertEquals(1, lookthrough.domesticPenetratedCount)
+        assertEquals("513180", lookthrough.funds.single().resolvedDomesticCode)
+        assertTrue(lookthrough.funds.single().penetratedToStocks)
+        // 100 × 94.39% × 10% = 9.439
+        assertEquals(9.439, result.exposures.single().totalExposureCny, 1e-6)
+        assertEquals(1, result.penetratedFundCount)
+        assertTrue(result.unpenetrated.isEmpty())
+        assertEquals(0.0, result.reconciliationGapCny, 1e-6)
+    }
+
+    @Test
+    fun `指数型QDII判定_无ETFCODE且高基金占比命中_有ETFCODE或境内指数不命中`() {
+        val base = qdiiSnapshot("013402", 94.39).copy(
+            fundType = "指数型-海外股票",
+            indexCode = "HSTECH"
+        )
+        assertTrue("指数型海外联接 + 高基金占比 + 无 ETFCODE → 走季报底层基金", PortfolioLookthroughCalculator.isQdiiFundOfFunds(base))
+        assertFalse("已有 ETFCODE 走既有联接路径", PortfolioLookthroughCalculator.isQdiiFundOfFunds(base.copy(etfCode = "513180")))
+        assertFalse("境内指数联接不得被归成 QDII_FOF", PortfolioLookthroughCalculator.isQdiiFundOfFunds(
+            base.copy(fundType = "指数型-股票", indexCode = "000300")
+        ))
+    }
 }

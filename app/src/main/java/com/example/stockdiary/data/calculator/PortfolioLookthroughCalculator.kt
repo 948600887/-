@@ -1105,11 +1105,18 @@ object PortfolioLookthroughCalculator {
     internal fun isQdiiFundOfFunds(snapshot: FundHoldingParser.Snapshot): Boolean {
         if (snapshot.validStocks.isNotEmpty()) return false
         if (snapshot.bondCount > 0) return false
-        if (snapshot.fundType.contains("指数型") || snapshot.indexCode.isNotBlank()) return false
         val noDetailRows = snapshot.fofCount == 0
         val byInvestmentRatio = snapshot.etfCode.isBlank() &&
             noDetailRows &&
             snapshot.fundInvestmentPercent >= QDII_FOF_MIN_FUND_INVESTMENT_PERCENT
+        val isIndexLike = snapshot.fundType.contains("指数型") || snapshot.indexCode.isNotBlank()
+        // 指数型 QDII 联接（013402：指数型-海外股票 + HSTECH、基金投资 94%）在拿不到 etfCode 时
+        // 同样只能靠 QDII 季报「前十名基金投资明细」定位目标 ETF；非 QDII 的境内指数联接仍排除，
+        // 不把普通境内指数基金错归成 QDII_FOF。拿到 etfCode 时 byInvestmentRatio=false，
+        // 仍走既有 ETF 联接解析路径。
+        val isOverseasIndex = snapshot.fundType.contains("海外") ||
+            snapshot.indexCode.uppercase(Locale.ROOT) in OVERSEAS_INDEX_CODES
+        if (isIndexLike && !(byInvestmentRatio && isOverseasIndex)) return false
         val byFundType = snapshot.fundType.contains("QDII", ignoreCase = true) &&
             snapshot.indexCode.isBlank()
         return byInvestmentRatio || byFundType
